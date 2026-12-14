@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use engineer_core::config::MergeStrategy;
@@ -400,6 +400,270 @@ pub fn merge_task_to_trunk(
     Ok(MergeOutcome::Merged)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+    pub worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitWorktreeInfo {
+    pub path: String,
+    pub branch: Option<String>,
+    pub is_main: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceGitStatus {
+    pub is_repo: bool,
+    pub target_name: String,
+    pub path: String,
+    pub base_branch: String,
+    pub current_branch: Option<String>,
+    pub dirty: bool,
+    pub branches: Vec<GitBranchInfo>,
+    pub worktrees: Vec<GitWorktreeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchOutcome {
+    pub branch: String,
+    pub path: PathBuf,
+}
+
+fn parse_worktree_list(raw: &str) -> Vec<GitWorktreeInfo> {
+    let mut result = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_branch: Option<String> = None;
+
+    let flush = |result: &mut Vec<GitWorktreeInfo>, path: &mut Option<String>, branch: &mut Option<String>| {
+        if let Some(p) = path.take() {
+            let is_main = result.is_empty();
+            result.push(GitWorktreeInfo {
+                path: p,
+                branch: branch.take(),
+                is_main,
+            });
+        } else {
+            branch.take();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut result, &mut cur_path, &mut cur_branch);
+        } else if let Some(p) = trimmed.strip_prefix("worktree ") {
+            cur_path = Some(p.trim().to_string());
+        } else if let Some(b) = trimmed.strip_prefix("branch ") {
+            let name = b
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(b.trim())
+                .to_string();
+            cur_branch = Some(name);
+        }
+    }
+    flush(&mut result, &mut cur_path, &mut cur_branch);
+    result
+}
+
+/// Inspects a workspace target directory for git repository status, local branches, and worktrees.
+pub fn inspect_workspace_git(
+    repo_path: &Path,
+    target_name: &str,
+    base_branch: &str,
+) -> WorkspaceGitStatus {
+    let empty = WorkspaceGitStatus {
+        is_repo: false,
+        target_name: target_name.to_string(),
+        path: repo_path.to_string_lossy().into_owned(),
+        base_branch: base_branch.to_string(),
+        current_branch: None,
+        dirty: false,
+        branches: Vec::new(),
+        worktrees: Vec::new(),
+    };
+    if !repo_path.exists() {
+        return empty;
+    }
+    if run_git(repo_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return empty;
+    }
+
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .or_else(|| {
+            run_git(repo_path, &["rev-parse", "--short", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let dirty = run_git(repo_path, &["status", "--porcelain"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let worktrees = run_git(repo_path, &["worktree", "list", "--porcelain"])
+        .map(|raw| parse_worktree_list(&raw))
+        .unwrap_or_default();
+
+    let canonical_target = repo_path
+        .canonicalize()
+        .unwrap_or_else(|_| repo_path.to_path_buf());
+
+    let branch_names: Vec<String> = run_git(
+        repo_path,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .map(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default();
+
+    let mut branches: Vec<GitBranchInfo> = branch_names
+        .into_iter()
+        .map(|name| {
+            let wt_path = worktrees
+                .iter()
+                .find(|wt| wt.branch.as_deref() == Some(name.as_str()))
+                .map(|wt| wt.path.clone());
+            let is_current = current_branch.as_deref() == Some(name.as_str())
+                && wt_path
+                    .as_deref()
+                    .map(Path::new)
+                    .and_then(|p| p.canonicalize().ok())
+                    .as_deref()
+                    .is_none_or(|p| p == canonical_target.as_path());
+            GitBranchInfo {
+                name,
+                is_current,
+                worktree_path: wt_path,
+            }
+        })
+        .collect();
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
+
+    WorkspaceGitStatus {
+        is_repo: true,
+        target_name: target_name.to_string(),
+        path: repo_path.to_string_lossy().into_owned(),
+        base_branch: base_branch.to_string(),
+        current_branch,
+        dirty,
+        branches,
+        worktrees,
+    }
+}
+
+/// Switches a workspace target's active git branch or linked worktree.
+///
+/// If `worktree_path` is provided, it must match a known worktree from `git worktree list`.
+/// If `branch` is already checked out in a linked worktree, returns that worktree's path
+/// so the workspace target points at it cleanly (git forbids checking out the same branch twice).
+pub fn switch_workspace_git(
+    repo_path: &Path,
+    branch: Option<&str>,
+    worktree_path: Option<&str>,
+    create_new: bool,
+) -> Result<SwitchOutcome, String> {
+    if !repo_path.exists() {
+        return Err(format!("Repository path does not exist: {}", repo_path.display()));
+    }
+    if run_git(repo_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+        return Err(format!("Not a git repository: {}", repo_path.display()));
+    }
+
+    let worktrees = run_git(repo_path, &["worktree", "list", "--porcelain"])
+        .map(|raw| parse_worktree_list(&raw))
+        .unwrap_or_default();
+
+    // Case 1: explicit worktree selection
+    if let Some(wt_req) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let req_canon = Path::new(wt_req)
+            .canonicalize()
+            .map_err(|e| format!("Worktree path does not exist: {wt_req} ({e})"))?;
+        let found = worktrees.iter().find(|wt| {
+            Path::new(&wt.path)
+                .canonicalize()
+                .ok()
+                .as_ref()
+                .is_some_and(|p| p == &req_canon)
+        });
+        let Some(wt) = found else {
+            return Err(format!("Path `{wt_req}` is not a registered git worktree of this repository"));
+        };
+        let active_branch = wt
+            .branch
+            .clone()
+            .ok_or_else(|| "Selected worktree is in detached HEAD state".to_string())?;
+        return Ok(SwitchOutcome {
+            branch: active_branch,
+            path: req_canon,
+        });
+    }
+
+    // Case 2: branch switch or creation
+    let branch_name = branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Provide a branch name or worktree path".to_string())?;
+
+    if branch_name.starts_with('-') || branch_name.contains("..") || branch_name.contains(' ') {
+        return Err(format!("Invalid branch name: `{branch_name}`"));
+    }
+
+    let canonical_target = repo_path
+        .canonicalize()
+        .unwrap_or_else(|_| repo_path.to_path_buf());
+
+    // If branch is already checked out in another worktree, switch workspace target path to it.
+    if let Some(existing_wt) = worktrees.iter().find(|wt| {
+        wt.branch.as_deref() == Some(branch_name)
+    }) {
+        let wt_canon = Path::new(&existing_wt.path)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&existing_wt.path));
+        if wt_canon != canonical_target {
+            return Ok(SwitchOutcome {
+                branch: branch_name.to_string(),
+                path: wt_canon,
+            });
+        }
+        return Ok(SwitchOutcome {
+            branch: branch_name.to_string(),
+            path: canonical_target,
+        });
+    }
+
+    // Refuse checkout if the current target working tree has uncommitted changes.
+    let status = run_git(repo_path, &["status", "--porcelain"])?;
+    if !status.trim().is_empty() {
+        return Err("Working tree has uncommitted changes. Commit or stash them before switching branches.".to_string());
+    }
+
+    if create_new && !branch_exists(repo_path, branch_name) {
+        run_git(repo_path, &["checkout", "-b", branch_name])?;
+    } else {
+        if !branch_exists(repo_path, branch_name) {
+            return Err(format!("Branch `{branch_name}` does not exist"));
+        }
+        run_git(repo_path, &["checkout", branch_name])?;
+    }
+
+    Ok(SwitchOutcome {
+        branch: branch_name.to_string(),
+        path: canonical_target,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +792,45 @@ mod tests {
             MergeOutcome::Conflict {
                 conflicted_files: vec!["README.md".to_string()]
             }
+        );
+    }
+
+    #[test]
+    fn workspace_git_inspect_and_switch_branches_and_worktrees() {
+        let repo = init_repo();
+        let status = inspect_workspace_git(repo.path(), "app", "main");
+        assert!(status.is_repo);
+        assert_eq!(status.current_branch.as_deref(), Some("main"));
+        assert!(!status.dirty);
+        assert_eq!(status.branches.len(), 1);
+        assert!(status.branches[0].is_current);
+
+        // Create and switch to a new branch
+        let created = switch_workspace_git(repo.path(), Some("feat/new-base"), None, true).unwrap();
+        assert_eq!(created.branch, "feat/new-base");
+        let after_create = inspect_workspace_git(repo.path(), "app", "feat/new-base");
+        assert_eq!(after_create.current_branch.as_deref(), Some("feat/new-base"));
+        assert_eq!(after_create.branches.len(), 2);
+
+        // Dirty tree blocks checkout
+        std::fs::write(repo.path().join("dirty.txt"), "uncommitted").unwrap();
+        let err = switch_workspace_git(repo.path(), Some("main"), None, false).unwrap_err();
+        assert!(err.contains("uncommitted"));
+        std::fs::remove_file(repo.path().join("dirty.txt")).unwrap();
+
+        // Clean switch back to main
+        let switched = switch_workspace_git(repo.path(), Some("main"), None, false).unwrap();
+        assert_eq!(switched.branch, "main");
+
+        // Linked worktree selection returns worktree path
+        let wt_dir = TempDir::new().unwrap();
+        let wt_path = wt_dir.path().join("wt-square");
+        git(repo.path(), &["worktree", "add", "-b", "squarev2", wt_path.to_str().unwrap(), "main"]);
+        let by_branch = switch_workspace_git(repo.path(), Some("squarev2"), None, false).unwrap();
+        assert_eq!(by_branch.branch, "squarev2");
+        assert_eq!(
+            by_branch.path.canonicalize().unwrap(),
+            wt_path.canonicalize().unwrap()
         );
     }
 }

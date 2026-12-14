@@ -75,6 +75,7 @@ interface AgentChatViewProps {
   onChangeThinkingLevel?: (level: string) => void;
   onInterrupt: () => void;
   attachmentUploadUrl?: string;
+  branchControl?: ReactNode;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
 }
 
@@ -477,6 +478,7 @@ export function AgentChatView({
   onChangeThinkingLevel,
   onInterrupt,
   attachmentUploadUrl,
+  branchControl,
   renderToolCall,
 }: AgentChatViewProps) {
   const [draft, setDraft] = useState("");
@@ -912,12 +914,12 @@ export function AgentChatView({
           {/* Context bar tucked behind the composer card */}
           <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-separator-border bg-background-secondary-default px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-text-secondary">
             <div className="flex min-w-0 items-center gap-3">
-              {branch && (
+              {branchControl ?? (branch && (
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
                   <span className="truncate">{branch}</span>
                 </span>
-              )}
+              ))}
               <span className="inline-flex min-w-0 items-center gap-1.5">
                 <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
                 <span className="truncate">{workspace}</span>

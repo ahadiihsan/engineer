@@ -447,6 +447,14 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/sessions/{sid}/kill", post(post_kill_workspace_session))
         .route("/api/workspaces/{workspace}/attachments", post(post_workspace_attachment))
         .route(
+            "/api/workspaces/{workspace}/git",
+            get(get_workspace_git),
+        )
+        .route(
+            "/api/workspaces/{workspace}/git/switch",
+            post(post_switch_workspace_git),
+        )
+        .route(
             "/api/workspaces/{workspace}/attachments/{filename}",
             get(get_workspace_attachment).delete(delete_workspace_attachment),
         )
@@ -1536,6 +1544,76 @@ async fn post_workspace_attachment(
         "is_image": meta.is_image,
         "url": url,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchWorkspaceGitBody {
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    create: bool,
+}
+
+async fn get_workspace_git(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiErr> {
+    let ws = load_ws(&state, &workspace)?;
+    let Some(target) = ws.targets.first() else {
+        return Ok(Json(git_worktree::WorkspaceGitStatus {
+            is_repo: false,
+            target_name: String::new(),
+            path: String::new(),
+            base_branch: String::new(),
+            current_branch: None,
+            dirty: false,
+            branches: Vec::new(),
+            worktrees: Vec::new(),
+        }));
+    };
+    Ok(Json(git_worktree::inspect_workspace_git(
+        &target.path,
+        &target.name,
+        &target.base_branch,
+    )))
+}
+
+async fn post_switch_workspace_git(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+    Json(body): Json<SwitchWorkspaceGitBody>,
+) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiErr> {
+    let _guard = state.mutations.lock().unwrap();
+    let mut ws = load_ws(&state, &workspace)?;
+    let Some(target) = ws.targets.first_mut() else {
+        return Err(ApiErr(
+            StatusCode::BAD_REQUEST,
+            "This workspace has no source folder configured".to_string(),
+        ));
+    };
+
+    let outcome = git_worktree::switch_workspace_git(
+        &target.path,
+        body.branch.as_deref(),
+        body.worktree_path.as_deref(),
+        body.create,
+    )
+    .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
+
+    target.base_branch = outcome.branch.clone();
+    target.path = outcome.path.clone();
+    let target_name = target.name.clone();
+    let target_path = target.path.clone();
+    let base_branch = target.base_branch.clone();
+    ws.save()?;
+
+    Ok(Json(git_worktree::inspect_workspace_git(
+        &target_path,
+        &target_name,
+        &base_branch,
+    )))
 }
 
 async fn get_workspace_attachment(
