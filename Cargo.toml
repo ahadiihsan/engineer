@@ -16,15 +16,15 @@ repository = "https://github.com/ahadiihsan/engineer"
 homepage = "https://github.com/ahadiihsan/engineer"
 
 [workspace.dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
-dirs = "6.0"
+dirs = "7.0"
 futures-util = "0.3"
-notify = "8.0"
+notify = "9.0"
 portable-pty = "0.9"
 rand = "0.8"
 rust-embed = "8.5"
