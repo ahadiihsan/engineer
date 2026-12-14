@@ -25,7 +25,8 @@ use engineer_core::playbook::intake_prompt;
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::sessions::{
     create_session, create_session_with_metadata, create_session_with_mode, delete_attachment,
-    detect_attachment_mime, list_attachments, list_sessions, read_session_log, reopen_session,
+    detect_attachment_mime, get_session_record, list_attachments, list_sessions, read_session_log,
+    reopen_session,
     resolve_attachment_path, save_attachment, set_session_archived, update_session_title,
     validate_session_id, SessionMode, SessionRecord, SessionStatus,
 };
@@ -2231,6 +2232,7 @@ struct PreparedSession {
     effective_thinking_level: Option<String>,
     sql_mcp_enabled: bool,
     sql_mcp_internal: bool,
+    agent_session_id: Option<String>,
 }
 
 fn prepare_session_launch(
@@ -2365,6 +2367,7 @@ fn prepare_session_launch(
         effective_thinking_level,
         sql_mcp_enabled: global.sql_mcp.enabled,
         sql_mcp_internal: global.sql_mcp.mcp_internal,
+        agent_session_id: previous.as_ref().and_then(|p| p.agent_session_id.clone()),
     })
 }
 
@@ -2531,8 +2534,11 @@ async fn ws_chat(
 
         let runner = q.runner.clone().unwrap_or_else(|| "claude".to_string());
         let purpose = q.purpose.clone().unwrap_or_else(|| "general".to_string());
+        let mut agent_session_id: Option<String> = None;
         let (session_id, is_resume) = if let Some(sid) = q.resume_session.clone() {
             let _ = reopen_session(&root, &sid);
+            agent_session_id =
+                get_session_record(&root, &sid).and_then(|r| r.agent_session_id);
             (sid, true)
         } else {
             let rec = create_session_with_metadata(
@@ -2577,6 +2583,7 @@ async fn ws_chat(
             thinking_level: q.thinking_level.clone(),
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
+            agent_session_id,
         };
         let chat_hub = Arc::clone(&state.chat_hub);
         return Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, chat_hub)));
@@ -2630,6 +2637,7 @@ async fn ws_chat(
         thinking_level: prep.effective_thinking_level,
         sql_mcp_enabled: prep.sql_mcp_enabled,
         sql_mcp_internal: prep.sql_mcp_internal,
+        agent_session_id: prep.agent_session_id,
     };
     let chat_hub = Arc::clone(&state.chat_hub);
 
