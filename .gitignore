@@ -10,6 +10,7 @@ __pycache__/
 # Local agent skills & editor scratch
 .agents/
 skills-lock.json
+docs/superpowers/
 
 # Secrets & local key material
 .env

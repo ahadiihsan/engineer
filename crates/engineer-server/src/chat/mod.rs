@@ -314,6 +314,9 @@ pub struct ChatLaunchConfig {
     pub item_dir: PathBuf,
     pub artifacts_dir: PathBuf,
     pub extra_source_dirs: Vec<PathBuf>,
+    /// (target name, root) pairs used to expand `@file:`/`@dir:` mentions
+    /// to absolute paths in the prompt sent to the runner.
+    pub mention_targets: Vec<(String, PathBuf)>,
     pub seed_prompt: Option<String>,
     pub resume: bool,
     pub model: Option<String>,
@@ -526,10 +529,11 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         if let Some(tx) = existing_tx {
+            let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
             return tx
                 .send(DriverCommand::SendPrompt {
                     text,
-                    wire_text: None,
+                    wire_text,
                     attachments,
                 })
                 .is_ok();
@@ -565,9 +569,10 @@ impl RunningChat {
             if bundle.truncated {
                 let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
             }
-            Some(format!("{}\n\n## User Message\n{}", bundle.preamble, text))
+            let preamble = format!("{}\n\n## User Message\n", bundle.preamble);
+            expand_wire_text(&text, &self.base_cfg.mention_targets, Some(preamble))
         } else {
-            None
+            expand_wire_text(&text, &self.base_cfg.mention_targets, None)
         };
 
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -628,11 +633,30 @@ impl RunningChat {
     }
 
     pub fn send_prompt(&self, text: impl Into<String>) -> bool {
+        let text = text.into();
+        let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
         self.send_driver_cmd(DriverCommand::SendPrompt {
-            text: text.into(),
-            wire_text: None,
+            text,
+            wire_text,
             attachments: Vec::new(),
         })
+    }
+}
+
+/// Builds the `wire_text` sent to a driver: `@file:`/`@dir:` mentions in
+/// `text` expanded to absolute paths. Returns `None` when nothing changed
+/// (and there is no preamble), so drivers fall back to the raw text.
+fn expand_wire_text(
+    text: &str,
+    targets: &[(String, PathBuf)],
+    preamble: Option<String>,
+) -> Option<String> {
+    let expanded = crate::mentions::expand_mentions(text, targets);
+    match (preamble, expanded == text) {
+        (Some(prefix), true) => Some(format!("{prefix}{text}")),
+        (Some(prefix), false) => Some(format!("{prefix}{expanded}")),
+        (None, true) => None,
+        (None, false) => Some(expanded),
     }
 }
 
@@ -1614,6 +1638,7 @@ mod tests {
             item_dir: item_dir.to_path_buf(),
             artifacts_dir: item_dir.to_path_buf(),
             extra_source_dirs: Vec::new(),
+            mention_targets: Vec::new(),
             seed_prompt: None,
             resume: false,
             model: None,
