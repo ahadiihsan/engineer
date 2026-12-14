@@ -14,8 +14,6 @@ use super::{
     EffortOption, ModelOption, PendingApproval,
 };
 
-/// Parses Claude initialize `models[]` entries, carrying each model's
-/// advertised `supportedEffortLevels` (plain string tiers) as efforts.
 pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
     arr.iter()
         .filter_map(|m| {
@@ -357,8 +355,7 @@ pub async fn run_claude_driver(
                         emitter.set_current_model(Some(model)).await;
                     }
                     DriverCommand::SetThinkingLevel { level } => {
-                        // Claude accepts --effort only at spawn; the level is
-                        // persisted in session state and applied on next launch.
+                        // --effort is spawn-only; applied on next launch.
                         let _ = level;
                     }
                     DriverCommand::Interrupt => {

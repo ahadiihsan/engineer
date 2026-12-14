@@ -4,8 +4,7 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { cx } from "@/utils/cx";
 import type { ChatModelOption } from "../types";
 
-/** Well-known effort tiers. The type stays open (`string`) because runners
- * advertise their own tiers (e.g. "ultra") that must pass through verbatim. */
+/** Open-ended: runners may advertise tiers outside this list (e.g. "ultra"). */
 export type EffortKey =
   | "minimal"
   | "low"
@@ -31,8 +30,7 @@ const EFFORT_CATALOG: Record<string, EffortMeta> = {
   max: { key: "max", label: "Max", order: 6 },
 };
 
-/** Fallback stops shown only when a runner advertises no efforts for the
- * active model and no variant tiers can be parsed from model names/ids. */
+/** Last-resort stops when nothing is advertised or parseable. */
 const DEFAULT_EFFORT_STOPS: EffortMeta[] = [
   EFFORT_CATALOG.low,
   EFFORT_CATALOG.medium,
@@ -41,11 +39,7 @@ const DEFAULT_EFFORT_STOPS: EffortMeta[] = [
   EFFORT_CATALOG.max,
 ];
 
-/** Trailing tier tokens are captured broadly (any single word) so
- * non-catalog variants like `-ultra` still become slider stops;
- * `resolveEffortMeta` assigns them ranks after the known tiers. The token
- * must be a single segment (no `-`/`/` inside) so provider prefixes
- * (`provider/model`) and versions (`opus-5-5`) don't false-positive. */
+// Single-segment tokens only, so provider prefixes and versions don't match.
 const NAME_EFFORT_RE =
   /^(.*?)(?:\s*\(([\w]+)\)|\s*[·|]\s*([\w]+))\s*$/;
 const ID_EFFORT_RE = /[-_]([\w]+)$/;
@@ -57,10 +51,7 @@ function normalizeEffortKey(raw: string): string | null {
   return trimmed.toLowerCase();
 }
 
-/** A name/id-derived tier token only counts when it looks like a tier:
- * a known catalog word, or a single alphabetic word of ≥3 letters that
- * isn't a version fragment. Guards against grouping model families like
- * `claude-opus-5-5` together under a bogus "5" effort. */
+/** Known tier, or a single alphabetic word (≥3 letters) — rejects version fragments. */
 function isPlausibleTierToken(raw: string): boolean {
   const key = normalizeEffortKey(raw);
   if (!key) return false;
@@ -77,12 +68,7 @@ function prettifyEffortValue(value: string): string {
   return words.length ? words.join(" ") : value;
 }
 
-/**
- * Resolves any effort string (catalog tier, advertised custom tier, or a
- * stored settings value) to display metadata. Known tiers use the catalog;
- * unknown tiers keep their raw value as the key, sort after known tiers,
- * and preserve relative order via `orderHint`.
- */
+/** Catalog tiers keep their rank; unknown tiers sort after and prettify. */
 function resolveEffortMeta(
   rawValue: string,
   labelHint?: string,
@@ -112,7 +98,6 @@ interface ParsedModelVariant {
 }
 
 function parseModelOption(option: ChatModelOption): ParsedModelVariant {
-  // Prefer the runner-advertised effort for this exact model, if any.
   const advertised = option.efforts
     ?.map((e) => resolveEffortMeta(e.value, e.label, e.order))
     .filter((e): e is EffortMeta => e !== null)
@@ -140,11 +125,8 @@ function parseModelOption(option: ChatModelOption): ParsedModelVariant {
   if (idMatch) {
     const rawEffort = idMatch[1] ?? "";
     const effort = resolveEffortMeta(rawEffort);
-    // Record an id-derived tier only when the token is a known catalog
-    // tier, or a plausible tier word corroborated by the display name's
-    // last segment. This keeps version/provider suffixes (`opus-5-5`,
-    // `gpt-x`, `big-pickle`) from being mistaken for effort variants.
-    // Base name stays the full display name (previous ID-tier behavior).
+    // Require a known tier or name corroboration, so version/provider
+    // suffixes (opus-5-5, gpt-x, big-pickle) aren't read as efforts.
     const tokenKey = normalizeEffortKey(rawEffort);
     const nameSegments = option.name
       .trim()
@@ -207,9 +189,7 @@ function groupModels(models: ChatModelOption[]): ModelGroup[] {
   }
 
   for (const group of groups) {
-    // A lone variant has no slider to feed; drop any heuristically parsed
-    // tier (e.g. `big-pickle` → "pickle") so it stays inert. Advertised
-    // stops come from `option.efforts` directly and are unaffected.
+    // Lone variants have no slider; drop heuristically parsed tiers.
     if (group.variants.length === 1) {
       group.variants[0].effort = null;
     }
@@ -310,8 +290,7 @@ export function ModelSelector({
     return variants.length > 1 && variants.every((v) => v.effort !== null);
   }, [activeSelection]);
 
-  // Advertised efforts for the active model win over variant-derived stops;
-  // the fixed catalog is only a last-resort fallback.
+  // Advertised stops take precedence over variant-derived ones.
   const advertisedStops: EffortMeta[] = useMemo(() => {
     const option = activeSelection?.variant?.option;
     if (!option?.efforts || option.efforts.length === 0) return [];
@@ -342,9 +321,7 @@ export function ModelSelector({
     const rawLevel = thinkingLevel ?? localEffort;
     const propMeta = rawLevel ? resolveEffortMeta(rawLevel) : null;
     if (propMeta) {
-      // A stored/advertised value that isn't a current stop (e.g. a custom
-      // tier from settings) still displays as itself instead of snapping
-      // to the first stop.
+      // Non-stop values (e.g. custom tiers from settings) display as-is.
       return effortStops.find((s) => s.key === propMeta.key) ?? propMeta;
     }
     return effortStops[0] ?? EFFORT_CATALOG.medium;

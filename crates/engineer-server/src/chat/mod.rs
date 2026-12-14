@@ -20,16 +20,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
-/// One reasoning-effort tier advertised by a runner for a specific model.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EffortOption {
-    /// Wire value sent to the runner, e.g. `"xhigh"`. Opaque — runners may
-    /// advertise non-catalog tiers (`"ultra"`, `"deep"`, …).
     pub value: String,
-    /// Display label; empty → the UI prettifies `value`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
-    /// Sort key; 0 = fall back to advertised list position.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub order: i32,
 }
@@ -38,9 +33,6 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
-/// Rank of well-known effort tiers, used to order advertised stops low→high
-/// regardless of the order a runner lists them in. Unknown tiers rank after
-/// all known ones (their relative advertised order is preserved).
 pub(crate) fn effort_rank(value: &str) -> i32 {
     match value.trim().to_ascii_lowercase().as_str() {
         "none" | "off" => 0,
@@ -54,9 +46,7 @@ pub(crate) fn effort_rank(value: &str) -> i32 {
     }
 }
 
-/// Sorts advertised efforts into thinking-level order (known tiers by rank,
-/// unknown tiers after, stable for ties) and stamps each with a monotonic
-/// `order` so the UI can reproduce the sequence without re-deriving ranks.
+// Known tiers sort by rank, unknown tiers keep advertised order after them.
 pub(crate) fn normalize_efforts(mut efforts: Vec<EffortOption>) -> Vec<EffortOption> {
     efforts.retain(|e| !e.value.trim().is_empty());
     efforts.sort_by_key(|e| effort_rank(&e.value));
@@ -71,9 +61,6 @@ pub(crate) fn normalize_efforts(mut efforts: Vec<EffortOption>) -> Vec<EffortOpt
 pub struct ModelOption {
     pub id: String,
     pub name: String,
-    /// Effort tiers this runner advertises for this model, in advertised
-    /// order. Empty when the runner exposes no per-model effort list — the
-    /// UI then falls back to variant-encoded tiers or the default stops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<EffortOption>,
 }
@@ -615,10 +602,6 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetModel { model });
     }
 
-    /// Updates the thinking level immediately in session state (even when the
-    /// driver is deferred) and forwards `SetThinkingLevel` to the active
-    /// driver. The level is an opaque string — runners advertise their own
-    /// tiers and validation is limited to trimming empties.
     pub async fn set_thinking_level(&self, level: Option<String>) {
         let cleaned = sanitize_thinking_level(level.as_deref());
         {
@@ -1004,9 +987,6 @@ pub(crate) fn now_timestamp() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
 }
 
-/// Trims a thinking-level value; empty/whitespace-only becomes `None`
-/// (runner default). No allow-list: runners advertise their own tiers and
-/// settings files may carry custom values.
 pub(crate) fn sanitize_thinking_level(level: Option<&str>) -> Option<String> {
     level
         .map(str::trim)
@@ -1686,8 +1666,7 @@ mod tests {
 
     #[test]
     fn set_thinking_level_client_msg_deserializes() {
-        // Regression: WorkspaceChatView sends this message; without a matching
-        // ChatClientMsg variant it was silently dropped.
+        // Regression: this message was silently dropped before the variant existed.
         let parsed: ChatClientMsg =
             serde_json::from_str(r#"{"type":"set_thinking_level","level":"ultra"}"#).unwrap();
         match parsed {
@@ -1721,7 +1700,6 @@ mod tests {
         let rec = get_session_record(tmp.path(), &rec.id).unwrap();
         assert_eq!(rec.thinking_level.as_deref(), Some("ultra"));
 
-        // Whitespace-only clears back to the runner default.
         running.set_thinking_level(Some("  ".to_string())).await;
         let rec = get_session_record(tmp.path(), &rec.id).unwrap();
         assert_eq!(rec.thinking_level, None);

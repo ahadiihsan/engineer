@@ -13,10 +13,6 @@ use super::{
     DriverCommand, EffortOption, ModelOption, PendingApproval,
 };
 
-/// Parses a Codex `model/list` result array into model options carrying each
-/// model's advertised reasoning efforts (`supportedReasoningEfforts`), plus a
-/// map of model id → `defaultReasoningEffort` for preselection. Shared by the
-/// live driver and the settings probe so both expose identical effort stops.
 pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<String, String>) {
     let mut defaults: HashMap<String, String> = HashMap::new();
     let models = arr
@@ -693,8 +689,6 @@ pub async fn run_codex_driver(
     let mut thread_start_req_id: Option<u64> = None;
     let mut model_list_req_id: Option<u64> = None;
     let mut selected_model: Option<String> = cfg.model.clone();
-    // Seeded from launch settings; refined per-model from `model/list`
-    // defaults when no explicit level was configured.
     let mut selected_effort: Option<String> =
         super::sanitize_thinking_level(cfg.thinking_level.as_deref());
     let mut effort_explicit = selected_effort.is_some();
@@ -788,7 +782,6 @@ pub async fn run_codex_driver(
                         emitter.set_current_model(Some(model)).await;
                     }
                     DriverCommand::SetThinkingLevel { level } => {
-                        // Applies from the next turn/start (protocol semantics).
                         effort_explicit = level.is_some();
                         selected_effort = level;
                     }
@@ -1338,14 +1331,11 @@ mod tests {
         let x = &models[0];
         assert_eq!(x.id, "gpt-x");
         let values: Vec<&str> = x.efforts.iter().map(|e| e.value.as_str()).collect();
-        // Known tiers sorted low→high regardless of advertised order; the
-        // non-catalog "ultra" tier is preserved after them.
         assert_eq!(values, vec!["low", "medium", "high", "xhigh", "max", "ultra"]);
         assert_eq!(x.efforts[0].label, "Fastest");
         assert_eq!(x.efforts[0].order, 1);
         assert_eq!(defaults.get("gpt-x").map(String::as_str), Some("high"));
 
-        // Models without advertised efforts stay effort-less (UI fallback).
         assert!(models[1].efforts.is_empty());
         assert!(!defaults.contains_key("gpt-y"));
     }

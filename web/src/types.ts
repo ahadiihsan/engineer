@@ -156,16 +156,12 @@ export type ChatApprovalLevel = "ask" | "auto_edits" | "auto";
 export interface ChatModelOption {
   id: string;
   name: string;
-  /** Effort tiers the runner advertises for this model, low→high. Absent when none are advertised. */
   efforts?: EffortOption[];
 }
 
 export interface EffortOption {
-  /** Wire value sent to the runner, e.g. "xhigh". Opaque — may be a non-catalog tier like "ultra". */
   value: string;
-  /** Display label; absent/empty → UI prettifies `value`. */
   label?: string;
-  /** Sort key assigned by the backend; absent → list position. */
   order?: number;
 }
 

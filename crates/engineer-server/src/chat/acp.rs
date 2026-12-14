@@ -66,17 +66,12 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
     blocks
 }
 
-/// A thinking/effort `configOption` advertised by an ACP agent (opencode
-/// exposes one per session; the tiers apply session-wide, not per model).
 pub(super) struct AcpThinkingOption {
     pub config_id: String,
     pub current_value: Option<String>,
     pub options: Vec<EffortOption>,
 }
 
-/// Finds the thinking/effort config option in an ACP payload's
-/// `configOptions`, matching on category or id (`effort`, `thinking`,
-/// `thought`, `reasoning`).
 pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
     let config_opts = container.get("configOptions").and_then(|v| v.as_array())?;
     let opt = config_opts.iter().find(|o| {
@@ -195,8 +190,7 @@ pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
                         .collect()
                 })
                 .unwrap_or_default();
-            // A thinking/effort config option applies session-wide; surface
-            // its tiers on every model so the picker can show them.
+            // Thinking tiers are session-wide; mirror them onto every model.
             if let Some(thinking) = extract_acp_thinking_option(container) {
                 for model in &mut avail {
                     if model.efforts.is_empty() {
@@ -383,9 +377,6 @@ pub async fn run_acp_driver(
                     DriverCommand::SetThinkingLevel { level } => {
                         thinking_explicit = level.is_some();
                         selected_thinking = level;
-                        // Applies immediately when the agent advertised a
-                        // thinking config option; otherwise the level is
-                        // kept for the next session init and otherwise inert.
                         if let (Some(sid), Some(opt), Some(value)) = (
                             acp_session_id.as_deref(),
                             thinking_option.as_ref(),
@@ -896,7 +887,6 @@ mod tests {
         let values: Vec<&str> = opt.options.iter().map(|o| o.value.as_str()).collect();
         assert_eq!(values, vec!["low", "high", "ultra"]);
 
-        // Session-wide tiers are surfaced on every model.
         let (_, avail) = extract_acp_models(&payload).expect("should parse models");
         assert_eq!(avail.len(), 1);
         assert_eq!(avail[0].efforts.len(), 3);
