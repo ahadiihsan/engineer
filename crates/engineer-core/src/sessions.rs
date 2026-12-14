@@ -46,6 +46,8 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_level: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
@@ -138,6 +140,7 @@ pub fn create_session_with_metadata(
         title,
         purpose,
         model: None,
+        thinking_level: None,
         approval_level: None,
         archived: false,
     };
@@ -226,6 +229,34 @@ pub fn update_session_model(item_dir: &Path, session_id: &str, model: Option<&st
     for rec in &mut records {
         if rec.id == session_id {
             rec.model = cleaned.clone();
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Updates the persisted thinking level (effort) for a recorded session.
+pub fn update_session_thinking_level(
+    item_dir: &Path,
+    session_id: &str,
+    thinking_level: Option<&str>,
+) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let cleaned = thinking_level
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.thinking_level = cleaned.clone();
         }
     }
     write_index(&index_path, &records)
