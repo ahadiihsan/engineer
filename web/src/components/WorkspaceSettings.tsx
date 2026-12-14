@@ -12,6 +12,7 @@ import { AgentSettings, useAgentModels } from "./AgentSettings";
 import { GcloudSettings } from "./GcloudSettings";
 import { ModelSelector } from "./ModelSelector";
 import { SqlMcpSettings } from "./SqlMcpSettings";
+import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
 import { WorkspaceFilesView } from "./WorkspaceFilesView";
 
 async function request(url: string, method = "GET", body?: object) {
@@ -367,6 +368,22 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
                 </Button>
               </div>
               {pickerError && <p role="alert" className="text-body-regular text-text-error-primary">{pickerError}</p>}
+              {workspace.targets[0] && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-button-default bg-background-primary-default px-3 py-2.5">
+                  <div className="flex min-w-0 flex-col">
+                    <span className="text-body-medium text-text-primary">Branch &amp; worktree</span>
+                    <span className="text-caption-1-regular text-text-secondary">
+                      New work-item branches are created from the workspace&apos;s active branch.
+                    </span>
+                  </div>
+                  <WorkspaceBranchPicker
+                    workspace={workspace.id}
+                    variant="default"
+                    currentBranch={workspace.targets[0].current_branch ?? workspace.targets[0].base_branch}
+                    onSwitched={() => void onChanged()}
+                  />
+                </div>
+              )}
             </section>
 
             <section aria-labelledby="workspace-github" className="flex flex-col gap-2">

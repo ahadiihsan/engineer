@@ -504,6 +504,29 @@ export interface DashboardSummary {
   attention_queue: DashboardAttention[];
 }
 
+export interface GitBranchInfo {
+  name: string;
+  is_current: boolean;
+  worktree_path: string | null;
+}
+
+export interface GitWorktreeInfo {
+  path: string;
+  branch: string | null;
+  is_main: boolean;
+}
+
+export interface WorkspaceGitStatus {
+  is_repo: boolean;
+  target_name: string;
+  path: string;
+  base_branch: string;
+  current_branch: string | null;
+  dirty: boolean;
+  branches: GitBranchInfo[];
+  worktrees: GitWorktreeInfo[];
+}
+
 export const STAGES: Stage[] = [
   "triage",
   "brief",

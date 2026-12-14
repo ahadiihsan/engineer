@@ -25,7 +25,9 @@ import { cx } from "@/utils/cx";
 import { AgentChatView } from "./AgentChatView";
 import { AgentIcon, agentLabel } from "./AgentIcon";
 import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
+import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
+import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
 import { WorkspaceFilesView } from "./WorkspaceFilesView";
 import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
@@ -1194,6 +1196,19 @@ export function WorkspaceChatView({
                   const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
                   return target?.current_branch ?? target?.base_branch ?? undefined;
                 })()}
+                branchControl={
+                  selectedWs ? (
+                    <WorkspaceBranchPicker
+                      workspace={selectedWs}
+                      variant="compact"
+                      currentBranch={(() => {
+                        const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
+                        return target?.current_branch ?? target?.base_branch ?? undefined;
+                      })()}
+                      onSwitched={() => void onWorkspacesChanged()}
+                    />
+                  ) : undefined
+                }
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
                 messages={messages}
@@ -1244,7 +1259,22 @@ export function WorkspaceChatView({
                   socketRef.current?.send(JSON.stringify({ type: "interrupt" }));
                 }}
                 renderToolCall={(call) => {
-                  if (call.name !== "propose_work_items") return null;
+                  const isTool = (name: string) =>
+                    call.name === name || call.name.endsWith(`__${name}`);
+                  if (isTool("propose_branch_switch")) {
+                    const proposal = parseProposedBranchSwitch(call.input);
+                    if (!proposal) return null;
+                    const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
+                    return (
+                      <ProposedBranchSwitchCard
+                        workspace={selectedWs}
+                        currentBranch={target?.current_branch ?? target?.base_branch ?? undefined}
+                        proposal={proposal}
+                        onSwitched={() => void onWorkspacesChanged()}
+                      />
+                    );
+                  }
+                  if (!isTool("propose_work_items")) return null;
                   const parsed = parseProposedWorkItems(call.input);
                   if (!parsed) return null;
                   return (
