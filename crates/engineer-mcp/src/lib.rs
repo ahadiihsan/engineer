@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+mod context_resources;
 mod sql_bridge;
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +313,10 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         }
     }
 
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend(context_resources::tool_definitions());
+    }
+
     if let Ok(global) = GlobalConfig::load(global_config_path) {
         if global.sql_mcp.enabled && global.sql_mcp.mcp_internal {
             if let Some(arr) = tools.as_array_mut() {
@@ -340,6 +345,14 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
         }
         "propose_work_items" => handle_propose_work_items(args),
         "propose_branch_switch" => handle_propose_branch_switch(args, is_workspace_session()),
+        "list_context_resources"
+        | "add_context_resource"
+        | "remove_context_resource"
+        | "search_context_resources" => {
+            resolve_ws(ws_override, global_config_path, cwd).and_then(|ws| {
+                context_resources::handle_tool(name, args, &ws, global_config_path)
+            })
+        }
         sql_name if sql_name.starts_with("sql_") => {
             sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
         }
@@ -405,6 +418,14 @@ fn handle_get_context(
         gcloud_cfg.read_only = true;
     }
     engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud_cfg);
+    let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
+        .map(|r| r.counts().synced)
+        .unwrap_or(0);
+    engineer_core::config::apply_context_resources_prompt_rule(
+        &mut manifest.prompt,
+        true,
+        synced_resources,
+    );
     Ok(json!({
         "manifest": manifest,
         "session_boundary": {
@@ -814,7 +835,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 9);
+        assert_eq!(tools, 13);
 
         let ctx_resp = handle_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_stage_context","arguments":{"id":"FEAT-7"}}}"#,
@@ -892,7 +913,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 15);
+        assert_eq!(tools, 19);
 
         // sql_list_databases filters to "demo" workspace and hides password
         let db_resp = handle_line(
@@ -919,7 +940,7 @@ mod tests {
         )
         .unwrap();
         let tools2 = list_resp2.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools2, 9);
+        assert_eq!(tools2, 13);
     }
 
     #[test]

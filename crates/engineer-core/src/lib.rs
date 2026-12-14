@@ -4,6 +4,8 @@ pub mod execution;
 pub mod frontmatter;
 pub mod manifest;
 pub mod playbook;
+pub mod rag;
+pub mod rag_store;
 pub mod rewind;
 pub mod sessions;
 pub mod sql_mcp;

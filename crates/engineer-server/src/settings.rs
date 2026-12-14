@@ -1400,6 +1400,7 @@ mod tests {
             github_changed: tokio::sync::Notify::new(),
             github_cursors: tokio::sync::Mutex::new(Default::default()),
             limits_cache: tokio::sync::Mutex::new(None),
+            rag_sync_in_flight: Mutex::new(HashSet::new()),
         })
     }
 

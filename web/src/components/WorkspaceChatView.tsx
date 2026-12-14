@@ -27,8 +27,11 @@ import { AgentIcon, agentLabel } from "./AgentIcon";
 import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
+import { ChangedFilesCard } from "./ChangedFilesCard";
+import { ContextResourcesPicker } from "./ContextResourcesPicker";
 import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
-import { WorkspaceFilesView } from "./WorkspaceFilesView";
+import { WorkspaceFilesView, type FilesSubTab } from "./WorkspaceFilesView";
+import type { LocalFileCitation } from "./RichMarkdown";
 import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
 import type {
@@ -38,6 +41,7 @@ import type {
   PendingApproval,
   SessionRecord,
   WorkItemSummary,
+  WorkspaceDiffResponse,
   WorkspaceSummary,
 } from "../types";
 
@@ -93,7 +97,11 @@ export function WorkspaceChatView({
   theme?: "light" | "dark";
 }) {
   const [selectedWs, setSelectedWs] = useState<string>(activeWorkspace || workspaces[0]?.id || "");
-  const [panelMode, setPanelMode] = useState<{ kind: "chat" } | { kind: "settings"; wsId: string } | { kind: "files"; wsId: string }>({ kind: "chat" });
+  const [panelMode, setPanelMode] = useState<
+    | { kind: "chat" }
+    | { kind: "settings"; wsId: string }
+    | { kind: "files"; wsId: string; tab?: FilesSubTab; file?: LocalFileCitation | null }
+  >({ kind: "chat" });
   const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionRecord[]>>({});
   const [loadingWs, setLoadingWs] = useState<Record<string, boolean>>({});
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -110,7 +118,64 @@ export function WorkspaceChatView({
   const [actionError, setActionError] = useState("");
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [workspaceDiff, setWorkspaceDiff] = useState<WorkspaceDiffResponse | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+
+  const loadWorkspaceDiff = useCallback(async (wsId: string) => {
+    if (!wsId) {
+      setWorkspaceDiff(null);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/git/diff`);
+      if (res.ok) {
+        const json: WorkspaceDiffResponse = await res.json();
+        setWorkspaceDiff(json);
+      }
+    } catch {
+      // Non-blocking diff summary.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedWs) {
+      setWorkspaceDiff(null);
+      return;
+    }
+    void loadWorkspaceDiff(selectedWs);
+  }, [selectedWs, messages.length, loadWorkspaceDiff]);
+
+  const openDiffReviewTab = useCallback(
+    (focusFileKey?: string) => {
+      if (!selectedWs) return;
+      const tabId = `diff:${selectedWs}`;
+      setRightTabsByWs((prev) => {
+        const existing = prev[selectedWs] ?? [];
+        const idx = existing.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const next = [...existing];
+          next[idx] = { ...next[idx], focusFileKey };
+          return { ...prev, [selectedWs]: next };
+        }
+        return {
+          ...prev,
+          [selectedWs]: [
+            ...existing,
+            {
+              id: tabId,
+              kind: "diff",
+              title: "Changes",
+              workspace: selectedWs,
+              focusFileKey,
+            },
+          ],
+        };
+      });
+      setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: tabId }));
+      setRightPanelOpen(true);
+    },
+    [selectedWs],
+  );
   const [approvalLevel, setApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [currentModel, setCurrentModel] = useState<string | null>(null);
   const [availableModels, setAvailableModels] = useState<ChatModelOption[]>([]);
@@ -187,6 +252,41 @@ export function WorkspaceChatView({
       cancelled = true;
     };
   }, [selectedWs]);
+
+  const openFilePreviewTab = useCallback(
+    (citation: LocalFileCitation) => {
+      if (!selectedWs) return;
+      const cleanPath = citation.ref.split("#")[0].replace(/:\d+(?::\d+)?$/, "");
+      const filename = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
+      const tabId = `file:${cleanPath}`;
+      setRightTabsByWs((prev) => {
+        const existing = prev[selectedWs] ?? [];
+        const idx = existing.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const next = [...existing];
+          next[idx] = { ...next[idx], line: citation.line, title: filename };
+          return { ...prev, [selectedWs]: next };
+        }
+        return {
+          ...prev,
+          [selectedWs]: [
+            ...existing,
+            {
+              id: tabId,
+              kind: "file",
+              title: filename,
+              workspace: selectedWs,
+              fileRef: citation.ref,
+              line: citation.line,
+            },
+          ],
+        };
+      });
+      setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: tabId }));
+      setRightPanelOpen(true);
+    },
+    [selectedWs],
+  );
 
   const openNewTerminalTab = useCallback(
     (wsId?: string) => {
@@ -1107,6 +1207,8 @@ export function WorkspaceChatView({
           <WorkspaceFilesView
             workspaces={workspaces}
             initialWorkspace={panelMode.wsId}
+            initialTab={panelMode.tab}
+            initialDirectoryFile={panelMode.file}
             onBack={() => setPanelMode({ kind: "chat" })}
             onSelectWorkItem={(itemId, wsId) => {
               setPanelMode({ kind: "chat" });
@@ -1227,6 +1329,32 @@ export function WorkspaceChatView({
                     />
                   ) : undefined
                 }
+                resourcesControl={
+                  selectedWs ? (
+                    <ContextResourcesPicker
+                      workspace={selectedWs}
+                      onManageResources={() =>
+                        setPanelMode({
+                          kind: "files",
+                          wsId: selectedWs,
+                          tab: "context_resources",
+                        })
+                      }
+                    />
+                  ) : undefined
+                }
+                onOpenLocalFile={selectedWs ? openFilePreviewTab : undefined}
+                footerSlot={
+                  workspaceDiff && workspaceDiff.files_changed > 0 && messages.length > 0 ? (
+                    <ChangedFilesCard
+                      diff={workspaceDiff}
+                      onReview={openDiffReviewTab}
+                      onSelectFile={(file) =>
+                        openDiffReviewTab(`${file.target_id}::${file.path}`)
+                      }
+                    />
+                  ) : undefined
+                }
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
                 messages={messages}
@@ -1342,6 +1470,15 @@ export function WorkspaceChatView({
                     onCloseTab={closeRightTab}
                     onNewTerminal={() => openNewTerminalTab(selectedWs)}
                     onCollapse={() => setRightPanelOpen(false)}
+                    onOpenInDirectory={({ targetId, path, line }) => {
+                      if (!selectedWs) return;
+                      setPanelMode({
+                        kind: "files",
+                        wsId: selectedWs,
+                        tab: "directory",
+                        file: { ref: `${targetId}/${path}`, line },
+                      });
+                    }}
                   />
                 </div>
               </>

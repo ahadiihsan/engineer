@@ -25,9 +25,9 @@ use engineer_core::playbook::intake_prompt;
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::sessions::{
     create_session, create_session_with_metadata, create_session_with_mode, delete_attachment,
-    detect_attachment_mime, get_session_record, list_attachments, list_sessions, read_session_log,
-    reopen_session,
-    resolve_attachment_path, save_attachment, set_session_archived, update_session_title,
+    delete_workspace_file, detect_attachment_mime, get_session_record, list_attachments,
+    list_sessions, list_workspace_files, read_session_log, reopen_session, resolve_attachment_path,
+    resolve_workspace_file_path, save_attachment, set_session_archived, update_session_title,
     validate_session_id, SessionMode, SessionRecord, SessionStatus,
 };
 use engineer_core::state::{
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 mod chat;
+mod context_resources;
 mod git_worktree;
 mod mentions;
 mod github;
@@ -73,6 +74,7 @@ struct AppState {
     github_changed: tokio::sync::Notify,
     github_cursors: tokio::sync::Mutex<github::Cursors>,
     limits_cache: tokio::sync::Mutex<Option<(std::time::Instant, usage::AgentLimitsResponseDto)>>,
+    rag_sync_in_flight: Mutex<HashSet<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -424,6 +426,7 @@ fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
         github_changed: tokio::sync::Notify::new(),
         github_cursors: tokio::sync::Mutex::default(),
         limits_cache: tokio::sync::Mutex::new(None),
+        rag_sync_in_flight: Mutex::new(HashSet::new()),
     })
 }
 
@@ -452,6 +455,54 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/open-folder", post(settings::open_workspace_folder))
         .route("/api/workspaces/{workspace}/folder-repository", post(github::folder_repository))
         .route("/api/workspaces/{workspace}/files", get(get_workspace_files))
+        .route(
+            "/api/workspaces/{workspace}/files/{filename}",
+            get(get_workspace_file).delete(delete_workspace_file_handler),
+        )
+        .route(
+            "/api/workspaces/{workspace}/directory",
+            get(context_resources::get_directory),
+        )
+        .route(
+            "/api/workspaces/{workspace}/directory/file",
+            get(context_resources::get_directory_file),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources",
+            get(context_resources::get_context_resources),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/upload",
+            post(context_resources::post_upload_context_resource),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/link",
+            post(context_resources::post_link_context_resource),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/prune-missing",
+            post(context_resources::post_prune_missing),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/sync",
+            post(context_resources::post_sync_context_resources),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/vector-log",
+            get(context_resources::get_vector_log),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/open-folder",
+            post(context_resources::post_open_resources_folder),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/search",
+            post(context_resources::post_search_context_resources),
+        )
+        .route(
+            "/api/workspaces/{workspace}/context-resources/{id}",
+            axum::routing::delete(context_resources::delete_context_resource),
+        )
         .route("/api/workspaces/{workspace}/mention-files", get(get_workspace_mention_files))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
@@ -462,6 +513,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/workspaces/{workspace}/git",
             get(get_workspace_git),
+        )
+        .route(
+            "/api/workspaces/{workspace}/git/diff",
+            get(context_resources::get_workspace_diff),
         )
         .route(
             "/api/workspaces/{workspace}/git/switch",
@@ -1649,6 +1704,39 @@ async fn delete_workspace_attachment(
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     delete_attachment(&root, &filename)?;
+    let _ = context_resources::unlink_if_linked(
+        &ws,
+        engineer_core::rag::ResourceSourceKind::Attachment,
+        Path::new(&format!(".workspace/attachments/{filename}")),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_workspace_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, filename)): AxumPath<(String, String)>,
+) -> Result<Response, ApiErr> {
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    let path = resolve_workspace_file_path(&root, &filename)?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(attachment_response(&filename, bytes))
+}
+
+async fn delete_workspace_file_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, filename)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiErr> {
+    let _guard = state.mutations.lock().unwrap();
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    delete_workspace_file(&root, &filename)?;
+    let _ = context_resources::unlink_if_linked(
+        &ws,
+        engineer_core::rag::ResourceSourceKind::WorkspaceFile,
+        Path::new(&format!(".workspace/{filename}")),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2049,7 +2137,19 @@ async fn delete_attachment_handler(
     let _guard = state.mutations.lock().unwrap();
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
+    let rel_path = item
+        .dir
+        .strip_prefix(&ws.artifacts_dir)
+        .ok()
+        .map(|p| p.join("attachments").join(&filename));
     delete_attachment(&item.dir, &filename)?;
+    if let Some(rel) = rel_path {
+        let _ = context_resources::unlink_if_linked(
+            &ws,
+            engineer_core::rag::ResourceSourceKind::Attachment,
+            &rel,
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2068,6 +2168,27 @@ async fn get_workspace_files(
     let mut total_size = 0u64;
     let mut files = Vec::new();
     let ws_root = workspace_sessions_root(&ws);
+    for file in list_workspace_files(&ws_root) {
+        total_size = total_size.saturating_add(file.size);
+        let modified_at = std::fs::metadata(&file.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+        let url = format!("/api/workspaces/{}/files/{}", ws.id, file.filename);
+        files.push(WorkspaceFileDto {
+            work_item_id: WORKSPACE_SESSION_KEY.to_string(),
+            work_item_title: "Workspace chat".to_string(),
+            archived: false,
+            id: file.id,
+            relative_path: format!(".workspace/{}", file.filename),
+            filename: file.filename,
+            mime_type: file.mime_type,
+            size: file.size,
+            is_image: file.is_image,
+            modified_at,
+            url,
+        });
+    }
     for att in list_attachments(&ws_root) {
         total_size = total_size.saturating_add(att.size);
         let modified_at = std::fs::metadata(&att.path)
@@ -2322,6 +2443,14 @@ fn prepare_session_launch(
         )
     };
     engineer_core::config::apply_gcloud_prompt_rule(&mut seed_prompt, &global.gcloud);
+    let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
+        .map(|r| r.counts().synced)
+        .unwrap_or(0);
+    engineer_core::config::apply_context_resources_prompt_rule(
+        &mut seed_prompt,
+        true,
+        synced_resources,
+    );
 
     let extra_source_dirs = if stage.is_none() {
         ws.targets.iter().map(|target| target.path.clone()).collect()
@@ -2557,8 +2686,25 @@ async fn ws_chat(
             .first()
             .map(|t| t.path.clone())
             .unwrap_or_else(|| ws.artifacts_dir.clone());
-        let seed_prompt = if !is_resume && purpose == "intake" {
-            Some(intake_prompt().to_string())
+        let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
+            .map(|r| r.counts().synced)
+            .unwrap_or(0);
+        let seed_prompt = if !is_resume {
+            let mut prompt = if purpose == "intake" {
+                intake_prompt().to_string()
+            } else {
+                String::new()
+            };
+            engineer_core::config::apply_context_resources_prompt_rule(
+                &mut prompt,
+                true,
+                synced_resources,
+            );
+            if prompt.trim().is_empty() {
+                None
+            } else {
+                Some(prompt)
+            }
         } else {
             None
         };
@@ -3077,11 +3223,17 @@ mod api_tests {
         .unwrap();
         let prd_name = prd_uploaded.0["filename"].as_str().unwrap().to_string();
 
-        // Workspace files list includes both work item and workspace chat attachments
+        // Direct workspace files (e.g. markdown produced by workspace chat in .workspace/)
+        let ws_root = workspace_sessions_root(&ws);
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::write(ws_root.join("trd-draft.md"), b"# TRD").unwrap();
+        std::fs::write(ws_root.join(".DS_Store"), b"ignored").unwrap();
+
+        // Workspace files list includes work item attachments, workspace chat attachments, and direct workspace files
         let files = get_workspace_files(State(Arc::clone(&state)), AxumPath("demo".to_string()))
             .await
             .unwrap();
-        assert_eq!(files.0.files.len(), 2);
+        assert_eq!(files.0.files.len(), 3);
         assert!(files.0.files.iter().any(|f| f.work_item_id == "FEAT-3" && f.filename == saved_name));
         assert!(files.0.files.iter().any(|f| {
             f.work_item_id == WORKSPACE_SESSION_KEY
@@ -3089,7 +3241,42 @@ mod api_tests {
                 && f.relative_path == format!(".workspace/attachments/{prd_name}")
                 && f.url == format!("/api/workspaces/demo/attachments/{prd_name}")
         }));
-        assert_eq!(files.0.total_size, 16);
+        assert!(files.0.files.iter().any(|f| {
+            f.work_item_id == WORKSPACE_SESSION_KEY
+                && f.filename == "trd-draft.md"
+                && f.relative_path == ".workspace/trd-draft.md"
+                && f.url == "/api/workspaces/demo/files/trd-draft.md"
+                && f.mime_type == "text/markdown"
+        }));
+        assert!(!files.0.files.iter().any(|f| f.filename == ".DS_Store"));
+        assert_eq!(files.0.total_size, 21);
+
+        // Serving direct workspace file enforces sandbox headers; dotfiles and traversal are rejected
+        let md_resp = get_workspace_file(
+            State(Arc::clone(&state)),
+            AxumPath(("demo".to_string(), "trd-draft.md".to_string())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(md_resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/markdown");
+        assert_eq!(md_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            md_resp.headers().get("content-security-policy").unwrap(),
+            "default-src 'none'; sandbox"
+        );
+        assert!(resolve_workspace_file_path(&ws_root, ".DS_Store").is_err());
+        assert!(resolve_workspace_file_path(&ws_root, "../workspace.yaml").is_err());
+        assert!(resolve_workspace_file_path(&ws_root, "sessions/index.json").is_err());
+
+        // Delete direct workspace file removes it
+        let del_file_status = delete_workspace_file_handler(
+            State(Arc::clone(&state)),
+            AxumPath(("demo".to_string(), "trd-draft.md".to_string())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_file_status, StatusCode::NO_CONTENT);
+        assert!(!ws_root.join("trd-draft.md").exists());
 
         // Delete workspace chat attachment removes it
         let del_ws_status = delete_workspace_attachment(

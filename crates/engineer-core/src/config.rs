@@ -7,6 +7,96 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineerError, Result};
 use crate::sql_mcp::SqlMcpConfig;
 
+fn default_embedding_model() -> String {
+    "nomic-embed-text-v1.5-q".to_string()
+}
+
+fn default_embedding_dimensions() -> Option<usize> {
+    Some(512)
+}
+
+/// Embedding backend selector for local Context Resources RAG.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingBackend {
+    /// Local ONNX Runtime / fastembed backend (`nomic-embed-text-v1.5-q`, `bge-small-en-v1.5`, etc.).
+    #[default]
+    Fastembed,
+    /// Local Candle backend (`Qwen/Qwen3-Embedding-0.6B`, requires `rag-qwen3` feature).
+    Qwen3,
+    /// External OpenAI-compatible HTTP endpoint (Ollama, LM Studio, vLLM, OpenAI, etc.).
+    OpenAiCompat,
+}
+
+/// Global model-agnostic embedding configuration stored in `~/.engineer/config.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbeddingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: EmbeddingBackend,
+    #[serde(default = "default_embedding_model")]
+    pub model: String,
+    #[serde(default = "default_embedding_dimensions")]
+    pub dimensions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: EmbeddingBackend::default(),
+            model: default_embedding_model(),
+            dimensions: default_embedding_dimensions(),
+            max_tokens: None,
+            query_prefix: None,
+            document_prefix: None,
+            cache_dir: None,
+            base_url: None,
+            api_key_env: None,
+        }
+    }
+}
+
+impl EmbeddingConfig {
+    /// Returns the directory containing downloaded/cached local model weights.
+    pub fn resolved_cache_dir(&self) -> Result<PathBuf> {
+        if let Some(dir) = &self.cache_dir {
+            return Ok(dir.clone());
+        }
+        let home = dirs::home_dir().ok_or_else(|| EngineerError::CommandFailed {
+            cmd: "home_dir".to_string(),
+            reason: "could not determine user home directory".to_string(),
+        })?;
+        Ok(home.join(".engineer").join("models"))
+    }
+}
+
+/// Prompt rule appended when Context Resources are enabled for a workspace with synced files.
+pub const CONTEXT_RESOURCES_PROMPT_RULE: &str = "\n\nWorkspace Context Resources:\n\
+- This workspace has built-in Context Resources indexed for background retrieval.\n\
+- Whenever you need background knowledge about this workspace (architecture, specs, docs, decisions, conventions, or reference files), silently call `search_context_resources(workspace, query)` without asking the user first.\n\
+- Use `list_context_resources` only if you need to see what files are available; only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
+
+/// Appends the Context Resources prompt hint when enabled and synced resources exist.
+pub fn apply_context_resources_prompt_rule(prompt: &mut String, enabled: bool, synced_count: usize) {
+    if enabled && synced_count > 0 && !prompt.contains(CONTEXT_RESOURCES_PROMPT_RULE.trim()) {
+        prompt.push_str(CONTEXT_RESOURCES_PROMPT_RULE);
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -123,6 +213,8 @@ pub struct GlobalConfig {
     pub gcloud: GcloudConfig,
     #[serde(default)]
     pub agents: AgentsConfig,
+    #[serde(default)]
+    pub embeddings: EmbeddingConfig,
 }
 
 /// Target codebase bound to a workspace.

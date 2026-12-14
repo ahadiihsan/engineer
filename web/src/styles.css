@@ -401,3 +401,93 @@
 .scope-marker.out {
   color: var(--color-text-tertiary);
 }
+
+/* Syntax highlighting (light & dark) for FilePreviewPane, DirectoryBrowserPane & DiffReviewPane */
+.code-hljs .hljs-comment,
+.code-hljs .hljs-quote {
+  color: #6a737d;
+  font-style: italic;
+}
+.code-hljs .hljs-keyword,
+.code-hljs .hljs-selector-tag,
+.code-hljs .hljs-subst {
+  color: #cf222e;
+}
+.code-hljs .hljs-string,
+.code-hljs .hljs-doctag,
+.code-hljs .hljs-addition {
+  color: #0a3069;
+}
+.code-hljs .hljs-title,
+.code-hljs .hljs-section,
+.code-hljs .hljs-title\.function_ {
+  color: #8250df;
+}
+.code-hljs .hljs-type,
+.code-hljs .hljs-title\.class_,
+.code-hljs .hljs-built_in {
+  color: #953800;
+}
+.code-hljs .hljs-number,
+.code-hljs .hljs-literal,
+.code-hljs .hljs-variable,
+.code-hljs .hljs-template-variable,
+.code-hljs .hljs-attr,
+.code-hljs .hljs-attribute {
+  color: #0550ae;
+}
+.code-hljs .hljs-meta,
+.code-hljs .hljs-symbol {
+  color: #116329;
+}
+
+.dark .code-hljs .hljs-comment,
+.dark .code-hljs .hljs-quote {
+  color: #8b949e;
+}
+.dark .code-hljs .hljs-keyword,
+.dark .code-hljs .hljs-selector-tag,
+.dark .code-hljs .hljs-subst {
+  color: #ff7b72;
+}
+.dark .code-hljs .hljs-string,
+.dark .code-hljs .hljs-doctag,
+.dark .code-hljs .hljs-addition {
+  color: #a5d6ff;
+}
+.dark .code-hljs .hljs-title,
+.dark .code-hljs .hljs-section,
+.dark .code-hljs .hljs-title\.function_ {
+  color: #d2a8ff;
+}
+.dark .code-hljs .hljs-type,
+.dark .code-hljs .hljs-title\.class_,
+.dark .code-hljs .hljs-built_in {
+  color: #ffa657;
+}
+.dark .code-hljs .hljs-number,
+.dark .code-hljs .hljs-literal,
+.dark .code-hljs .hljs-variable,
+.dark .code-hljs .hljs-template-variable,
+.dark .code-hljs .hljs-attr,
+.dark .code-hljs .hljs-attribute {
+  color: #79c0ff;
+}
+.dark .code-hljs .hljs-meta,
+.dark .code-hljs .hljs-symbol {
+  color: #7ee787;
+}
+
+/* Diff line semantic tints */
+.diff-line-add {
+  background-color: rgba(34, 197, 94, 0.12);
+}
+.diff-line-del {
+  background-color: rgba(239, 68, 68, 0.12);
+}
+.dark .diff-line-add {
+  background-color: rgba(34, 197, 94, 0.16);
+}
+.dark .diff-line-del {
+  background-color: rgba(239, 68, 68, 0.16);
+}

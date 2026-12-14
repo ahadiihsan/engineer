@@ -78,6 +78,153 @@ export interface WorkspaceFilesResponse {
   files: WorkspaceFileItem[];
 }
 
+export type ResourceSourceKind =
+  | "uploaded"
+  | "workspace_file"
+  | "directory_file"
+  | "attachment";
+
+export type ResourceVectorStatus =
+  | "unindexed"
+  | "indexing"
+  | "synced"
+  | "stale"
+  | "missing"
+  | "error";
+
+export type VectorLogAction =
+  | "sync"
+  | "remove"
+  | "unlink"
+  | "prune_missing"
+  | "model_rebuild";
+
+export interface ActiveModelInfo {
+  backend: "fastembed" | "qwen3" | "open_ai_compat";
+  model: string;
+  dimensions: number;
+}
+
+export interface ResourceEntry {
+  id: string;
+  source_kind: ResourceSourceKind;
+  target_id?: string | null;
+  path: string;
+  display_name: string;
+  mime_type: string;
+  size_bytes: number;
+  mtime_ms?: number | null;
+  sha256?: string | null;
+  indexed_sha256?: string | null;
+  chunk_count: number;
+  status: ResourceVectorStatus;
+  last_indexed_at?: string | null;
+  last_error?: string | null;
+  added_by: "user_ui" | "file_manager" | "mcp";
+  added_at: string;
+}
+
+export interface ResourceStatusCounts {
+  total: number;
+  synced: number;
+  unindexed: number;
+  stale: number;
+  missing: number;
+  indexing: number;
+  error: number;
+}
+
+export interface VectorLogRun {
+  started_at: string;
+  finished_at: string;
+  action: VectorLogAction;
+  status: string;
+  files_processed: number;
+  files_removed: number;
+  files_failed: number;
+  chunks_written: number;
+  chunks_removed: number;
+  error?: string | null;
+}
+
+export interface ContextResourcesResponse {
+  workspace: string;
+  resources_dir: string;
+  active_model: ActiveModelInfo;
+  configured_model: ActiveModelInfo;
+  embeddings_enabled: boolean;
+  model_mismatch: boolean;
+  sync_in_progress: boolean;
+  last_sync_at: string | null;
+  last_sync_duration_ms: number | null;
+  counts: ResourceStatusCounts;
+  entries: ResourceEntry[];
+  recent_runs: VectorLogRun[];
+}
+
+export interface DirectoryRoot {
+  target_id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  target_id: string;
+  is_dir: boolean;
+  size: number;
+  modified_at: string | null;
+  in_context: boolean;
+  resource_id: string | null;
+  context_status: ResourceVectorStatus | null;
+}
+
+export interface DirectoryListResponse {
+  workspace: string;
+  roots: DirectoryRoot[];
+  target_id: string | null;
+  path: string;
+  entries: DirectoryEntry[];
+}
+
+export interface DirectoryFilePreview {
+  target_id: string;
+  path: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  modified_at: string | null;
+  content: string;
+  truncated: boolean;
+  in_context: boolean;
+  resource_id: string | null;
+  context_status: ResourceVectorStatus | null;
+}
+
+export interface WorkspaceDiffHunk {
+  header: string;
+  lines: string[];
+}
+
+export interface WorkspaceDiffFile {
+  target_id: string;
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunks: WorkspaceDiffHunk[];
+}
+
+export interface WorkspaceDiffResponse {
+  workspace: string;
+  files_changed: number;
+  total_additions: number;
+  total_deletions: number;
+  files: WorkspaceDiffFile[];
+}
+
 export interface MentionFileItem {
   target: string;
   /** Path relative to the target root, `/`-separated. Empty for the root dir itself. */
