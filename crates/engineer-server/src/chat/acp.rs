@@ -209,6 +209,7 @@ pub async fn run_acp_driver(
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut acp_session_id: Option<String> = None;
+    let mut selected_model: Option<String> = cfg.model.clone();
     let mut new_sess_req_id: Option<u64> = None;
     let mut init_set_model_req_id: Option<u64> = None;
     let mut active_prompt_req_id: Option<u64> = None;
@@ -222,7 +223,11 @@ pub async fn run_acp_driver(
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
-                    DriverCommand::SendPrompt { text, attachments } => {
+                    DriverCommand::SendPrompt {
+                        text,
+                        wire_text,
+                        attachments,
+                    } => {
                         let mut blocks = Vec::new();
                         for att in &attachments {
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
@@ -236,8 +241,9 @@ pub async fn run_acp_driver(
                             blocks,
                             created_at: now_timestamp(),
                         }).await;
+                        let prompt_text = wire_text.unwrap_or(text);
                         let Some(sid) = &acp_session_id else {
-                            pending_prompts.push((text, attachments));
+                            pending_prompts.push((prompt_text, attachments));
                             emitter.set_turn_active(true, "starting").await;
                             continue;
                         };
@@ -253,7 +259,7 @@ pub async fn run_acp_driver(
                                 "method": "session/prompt",
                                 "params": {
                                     "sessionId": sid,
-                                    "prompt": build_acp_prompt_blocks(&text, &attachments),
+                                    "prompt": build_acp_prompt_blocks(&prompt_text, &attachments),
                                 }
                             }),
                         ).await?;
@@ -283,6 +289,8 @@ pub async fn run_acp_driver(
                         }
                     }
                     DriverCommand::SetModel { model } => {
+                        selected_model = Some(model.clone());
+                        emitter.set_current_model(Some(model.clone())).await;
                         if let Some(sid) = &acp_session_id {
                             let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                             write_rpc(
@@ -298,7 +306,6 @@ pub async fn run_acp_driver(
                                 }),
                             )
                             .await?;
-                            emitter.set_current_model(Some(model)).await;
                         }
                     }
                     DriverCommand::Interrupt => {
@@ -388,21 +395,24 @@ pub async fn run_acp_driver(
                                     if avail.is_empty() && cfg.runner == "opencode" {
                                         avail = super::list_opencode_models().await;
                                     }
-                                    emitter.set_models(cur, avail).await;
+                                    if selected_model.is_none() {
+                                        selected_model = cur;
+                                    }
+                                    emitter.set_models(selected_model.clone(), avail).await;
                                 } else if cfg.runner == "opencode" {
                                     let avail = super::list_opencode_models().await;
                                     if !avail.is_empty() {
-                                        emitter.set_models(None, avail).await;
+                                        emitter.set_models(selected_model.clone(), avail).await;
                                     }
                                 }
                             }
                             acp_session_id = sid.clone();
                             let needs_model_switch = matches!(
-                                (&sid, &cfg.model),
+                                (&sid, &selected_model),
                                 (Some(_), Some(pref)) if current_model_id.as_deref() != Some(pref.as_str())
                             );
                             if needs_model_switch {
-                                if let (Some(sid), Some(pref)) = (&sid, &cfg.model) {
+                                if let (Some(sid), Some(pref)) = (&sid, &selected_model) {
                                     let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                                     init_set_model_req_id = Some(req_id);
                                     write_rpc(
@@ -646,9 +656,13 @@ pub async fn run_acp_driver(
                         }
                         "config_option_update" => {
                             if let Some((cur, avail)) = extract_acp_models(update) {
+                                let was_none = selected_model.is_none();
+                                if was_none {
+                                    selected_model = cur.clone();
+                                }
                                 if !avail.is_empty() {
-                                    emitter.set_models(cur, avail).await;
-                                } else if cur.is_some() {
+                                    emitter.set_models(selected_model.clone(), avail).await;
+                                } else if was_none && cur.is_some() {
                                     emitter.set_current_model(cur).await;
                                 }
                             }

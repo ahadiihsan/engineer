@@ -1389,6 +1389,7 @@ mod tests {
         Arc::new(AppState {
             global_config_path,
             hub: Arc::new(crate::pty::SessionHub::default()),
+            terminal_hub: Arc::new(crate::pty::TerminalHub::default()),
             chat_hub,
             orchestrator,
             model_cache: tokio::sync::Mutex::default(),

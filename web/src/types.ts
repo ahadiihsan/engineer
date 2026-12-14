@@ -21,6 +21,7 @@ export interface TargetStatus {
   name: string;
   path: string;
   base_branch: string;
+  current_branch?: string | null;
   verify_cmd: string | null;
   exists: boolean;
 }

@@ -312,6 +312,7 @@ export function App() {
   const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
   const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
+  const [chatCurrentRunner, setChatCurrentRunner] = useState<string>("claude");
   const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
   const [chatActiveTurn, setChatActiveTurn] = useState(false);
   const [chatLiveThinking, setChatLiveThinking] = useState("");
@@ -911,6 +912,7 @@ export function App() {
         case "snapshot":
           receivedSnapshot = true;
           setLiveSessionId(data.session_id);
+          if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           setChatApprovalLevel(data.approval_level ?? "ask");
           setChatCurrentModel(data.current_model ?? null);
           setChatAvailableModels(data.available_models ?? []);
@@ -991,6 +993,19 @@ export function App() {
             setChatAvailableModels(data.available_models);
             const r = params.get("runner");
             if (r) cacheRunnerModels(r, data.available_models);
+          }
+          break;
+        case "runner_switched":
+          if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
+          if (data.message) setChatMessages((prev) => [...prev, data.message]);
+          setChatPendingApprovals([]);
+          setChatActiveTurn(false);
+          setChatLiveThinking("");
+          setChatLiveText("");
+          {
+            const item = params.get("item");
+            const workspace = params.get("workspace");
+            if (item && workspace) void fetchSessions(workspace, item);
           }
           break;
         case "turn_state":
@@ -4541,8 +4556,10 @@ export function App() {
                               workspace={activeWs}
                               branch={
                                 selectedTask?.work_branch ??
-                                workspaces.find((w) => w.id === activeWs)?.targets?.[0]?.base_branch ??
-                                "main"
+                                (() => {
+                                  const target = workspaces.find((w) => w.id === activeWs)?.targets?.[0];
+                                  return target?.current_branch ?? target?.base_branch ?? undefined;
+                                })()
                               }
                               itemId={selectedItem.id}
                               theme={theme}
@@ -4551,11 +4568,19 @@ export function App() {
                               approvalLevel={chatApprovalLevel}
                               currentModel={chatCurrentModel}
                               availableModels={chatAvailableModels}
+                              currentRunner={chatCurrentRunner}
                               activeTurn={chatActiveTurn}
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
                               connected={chatConnected}
                               readOnly={selectedSessionId !== "live"}
+                              onChangeRunner={(runner) => {
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "switch_runner", runner })
+                                  );
+                                }
+                              }}
                               onSendMessage={(text, attachments) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
                                   chatWsRef.current.send(

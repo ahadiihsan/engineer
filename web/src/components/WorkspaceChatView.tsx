@@ -13,6 +13,7 @@ import {
   RiMore2Line,
   RiSettings3Line,
   RiSparklingLine,
+  RiTerminalBoxLine,
 } from "@remixicon/react";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/badges/chip";
@@ -22,8 +23,11 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
 import { AgentChatView } from "./AgentChatView";
+import { AgentIcon, agentLabel } from "./AgentIcon";
+import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
 import { WorkspaceFilesView } from "./WorkspaceFilesView";
+import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
 import type {
   ChatApprovalLevel,
@@ -95,6 +99,7 @@ export function WorkspaceChatView({
   const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
 
   const [newChatPicker, setNewChatPicker] = useState<{ open: boolean; purpose: "general" | "intake" }>({ open: false, purpose: "general" });
+  const [agentPickTarget, setAgentPickTarget] = useState<{ purpose: "general" | "intake"; wsId: string } | null>(null);
   const [pickerQuery, setPickerQuery] = useState("");
   const [menuOpenWs, setMenuOpenWs] = useState<string | null>(null);
   const [showArchivedByWs, setShowArchivedByWs] = useState<Record<string, boolean>>({});
@@ -117,6 +122,172 @@ export function WorkspaceChatView({
   const socketRef = useRef<WebSocket | null>(null);
   const initialPayloadRef = useRef<{ text: string; attachments: string[] } | null>(null);
   const consumedNonceRef = useRef<number | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const terminalSeqRef = useRef<number>(1);
+
+  // Right split panel (terminal tabs now; extensible to diff, files, preview later)
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [rightTabsByWs, setRightTabsByWs] = useState<Record<string, RightPanelTab[]>>({});
+  const [activeRightTabByWs, setActiveRightTabByWs] = useState<Record<string, string | null>>({});
+  const [rightPanelWidthPct, setRightPanelWidthPct] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem("engineer.chatSplitWidthPct"));
+      if (Number.isFinite(saved) && saved >= 25 && saved <= 75) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 45;
+  });
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+
+  const currentRightTabs = useMemo(
+    () => (selectedWs ? (rightTabsByWs[selectedWs] ?? []) : []),
+    [rightTabsByWs, selectedWs],
+  );
+  const currentActiveRightTabId = selectedWs ? (activeRightTabByWs[selectedWs] ?? null) : null;
+
+  // Hydrate existing running terminals when switching workspaces.
+  useEffect(() => {
+    if (!selectedWs) return;
+    let cancelled = false;
+    void fetch(`/api/workspaces/${encodeURIComponent(selectedWs)}/terminals`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((items: Array<{ id: string; workspace: string; title: string; cwd: string; alive: boolean }>) => {
+        if (cancelled || !Array.isArray(items)) return;
+        setRightTabsByWs((prev) => {
+          const existing = prev[selectedWs] ?? [];
+          const existingIds = new Set(existing.map((t) => t.id));
+          const merged = [...existing];
+          for (const item of items) {
+            if (!item.alive || existingIds.has(item.id)) continue;
+            merged.push({
+              id: item.id,
+              kind: "terminal",
+              title: item.title || "Terminal",
+              workspace: selectedWs,
+              cwd: item.cwd,
+            });
+          }
+          if (merged.length === existing.length) return prev;
+          return { ...prev, [selectedWs]: merged };
+        });
+        if (items.length > 0) {
+          setActiveRightTabByWs((prev) => {
+            if (prev[selectedWs]) return prev;
+            return { ...prev, [selectedWs]: items[0].id };
+          });
+        }
+      })
+      .catch(() => {
+        // ignore transient errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWs]);
+
+  const openNewTerminalTab = useCallback(
+    (wsId?: string) => {
+      const targetWs = wsId ?? selectedWs;
+      if (!targetWs) return;
+      const seq = terminalSeqRef.current++;
+      const id = `term-${Date.now()}-${seq}`;
+      const existing = rightTabsByWs[targetWs] ?? [];
+      const tabTitle = existing.length === 0 ? targetWs : `${targetWs} (${existing.length + 1})`;
+      const newTab: RightPanelTab = {
+        id,
+        kind: "terminal",
+        title: tabTitle,
+        workspace: targetWs,
+      };
+      setRightTabsByWs((prev) => ({
+        ...prev,
+        [targetWs]: [...(prev[targetWs] ?? []), newTab],
+      }));
+      setActiveRightTabByWs((prev) => ({
+        ...prev,
+        [targetWs]: id,
+      }));
+      setRightPanelOpen(true);
+    },
+    [rightTabsByWs, selectedWs],
+  );
+
+  const closeRightTab = useCallback(
+    (tabId: string) => {
+      if (!selectedWs) return;
+      const tabs = rightTabsByWs[selectedWs] ?? [];
+      const closing = tabs.find((t) => t.id === tabId);
+      const remaining = tabs.filter((t) => t.id !== tabId);
+
+      setRightTabsByWs((prev) => ({
+        ...prev,
+        [selectedWs]: remaining,
+      }));
+      setActiveRightTabByWs((prev) => {
+        if (prev[selectedWs] !== tabId) return prev;
+        return {
+          ...prev,
+          [selectedWs]: remaining.length > 0 ? remaining[remaining.length - 1].id : null,
+        };
+      });
+
+      if (closing?.kind === "terminal") {
+        void fetch(
+          `/api/workspaces/${encodeURIComponent(selectedWs)}/terminals/${encodeURIComponent(tabId)}`,
+          { method: "DELETE" },
+        ).catch(() => {});
+      }
+
+      if (remaining.length === 0) {
+        setRightPanelOpen(false);
+      }
+    },
+    [rightTabsByWs, selectedWs],
+  );
+
+  const toggleRightPanel = useCallback(() => {
+    if (rightPanelOpen) {
+      setRightPanelOpen(false);
+      return;
+    }
+    if (currentRightTabs.length === 0 && selectedWs) {
+      openNewTerminalTab(selectedWs);
+    } else {
+      setRightPanelOpen(true);
+    }
+  }, [currentRightTabs.length, openNewTerminalTab, rightPanelOpen, selectedWs]);
+
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const onMove = (e: MouseEvent) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPct = ((rect.right - e.clientX) / rect.width) * 100;
+      const clamped = Math.min(75, Math.max(25, rawPct));
+      setRightPanelWidthPct(clamped);
+    };
+    const onUp = () => {
+      setIsDraggingSplit(false);
+      try {
+        window.localStorage.setItem("engineer.chatSplitWidthPct", String(Math.round(rightPanelWidthPct)));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [isDraggingSplit, rightPanelWidthPct]);
 
   useEffect(() => {
     if (!selectedWs && (activeWorkspace || workspaces[0]?.id)) {
@@ -200,6 +371,7 @@ export function WorkspaceChatView({
             case "snapshot": {
               const sid = typeof msg.session_id === "string" ? msg.session_id : null;
               if (sid) setActiveSessionId(sid);
+              if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
@@ -229,6 +401,17 @@ export function WorkspaceChatView({
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
               break;
+            case "runner_switched": {
+              if (typeof msg.runner === "string") setActiveRunner(msg.runner);
+              const dividerMsg = msg.message as ChatMessage | undefined;
+              if (dividerMsg) setMessages((prev) => [...prev, dividerMsg]);
+              setPendingApprovals([]);
+              setActiveTurn(false);
+              setLiveThinking("");
+              setLiveText("");
+              void fetchSessions(opts.wsId);
+              break;
+            }
             case "user_message": {
               const userMsg = msg.message as ChatMessage | undefined;
               if (userMsg) setMessages((prev) => [...prev, userMsg]);
@@ -466,15 +649,21 @@ export function WorkspaceChatView({
     if (!wsId) return;
     setNewChatPicker({ open: false, purpose: "general" });
     setPickerQuery("");
+    setAgentPickTarget({ purpose, wsId });
+  };
+
+  const launchFreshChatWithRunner = (purpose: "general" | "intake", wsId: string, runner: string) => {
+    if (!wsId) return;
+    setAgentPickTarget(null);
     setMessages([]);
     setPendingApprovals([]);
     setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId,
-      runner: defaultRunner || "claude",
+      runner,
       purpose,
-      model: currentModel,
-      thinkingLevel,
+      model: null,
+      thinkingLevel: null,
       title: purpose === "intake" ? "PRD intake" : undefined,
     });
   };
@@ -905,29 +1094,48 @@ export function WorkspaceChatView({
             }}
           />
         ) : (
-          <>
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-4 py-2.5">
-              <div className="flex min-w-0 items-center gap-1.5 text-body-2-medium">
-                <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
-                <span className="truncate text-text-secondary">{selectedWs || "Workspace"}</span>
-                {activeSession && (
-                  <>
-                    <RiArrowRightSLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
-                    <span className="truncate text-text-primary">{shortSessionTitle(activeSession)}</span>
-                  </>
-                )}
-                {activePurpose === "intake" && (
-                  <Chip variant="caption" color="blue" className="ms-1">
-                    PRD intake
-                  </Chip>
-                )}
+          <div ref={splitContainerRef} className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              <div className="flex h-[45px] shrink-0 items-center justify-between gap-2 border-b border-separator-border px-4">
+                <div className="flex min-w-0 items-center gap-1.5 text-body-2-medium">
+                  <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                  <span className="truncate text-text-secondary">{selectedWs || "Workspace"}</span>
+                  {activeSession && (
+                    <>
+                      <RiArrowRightSLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                      <span className="truncate text-text-primary">{shortSessionTitle(activeSession)}</span>
+                    </>
+                  )}
+                  {activePurpose === "intake" && (
+                    <Chip variant="caption" color="blue" className="ms-1">
+                      PRD intake
+                    </Chip>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {wsError && (
+                    <span role="alert" className="truncate text-caption-1-regular text-text-error-primary">
+                      {wsError}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={rightPanelOpen ? "Hide terminal panel" : "Open terminal panel"}
+                    aria-pressed={rightPanelOpen}
+                    title={rightPanelOpen ? "Hide terminal panel" : "Open terminal"}
+                    disabled={!selectedWs}
+                    onClick={toggleRightPanel}
+                    className={cx(
+                      "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-40",
+                      rightPanelOpen
+                        ? "bg-background-secondary-default text-text-primary"
+                        : "text-foreground-icon-tertiary hover:bg-background-secondary-hover hover:text-text-primary",
+                    )}
+                  >
+                    <RiTerminalBoxLine aria-hidden className="size-4" />
+                  </button>
+                </div>
               </div>
-              {wsError && (
-                <span role="alert" className="truncate text-caption-1-regular text-text-error-primary">
-                  {wsError}
-                </span>
-              )}
-            </div>
 
             {activePurpose === "intake" && (activeSessionId || connected) && (
               <div className="flex shrink-0 items-center gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2 text-caption-1-regular text-text-secondary">
@@ -982,6 +1190,10 @@ export function WorkspaceChatView({
             ) : (
               <AgentChatView
                 workspace={selectedWs}
+                branch={(() => {
+                  const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
+                  return target?.current_branch ?? target?.base_branch ?? undefined;
+                })()}
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
                 messages={messages}
@@ -989,6 +1201,7 @@ export function WorkspaceChatView({
                 approvalLevel={approvalLevel}
                 currentModel={currentModel}
                 availableModels={availableModels}
+                currentRunner={activeRunner}
                 thinkingLevel={thinkingLevel}
                 activeTurn={activeTurn}
                 liveThinking={liveThinking}
@@ -996,6 +1209,11 @@ export function WorkspaceChatView({
                 connected={connected}
                 attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
                 onSendMessage={sendMessage}
+                onChangeRunner={(runner) => {
+                  socketRef.current?.send(
+                    JSON.stringify({ type: "switch_runner", runner }),
+                  );
+                }}
                 onAnswerApproval={(requestId, decision, answers) => {
                   socketRef.current?.send(
                     JSON.stringify({
@@ -1042,9 +1260,94 @@ export function WorkspaceChatView({
                 }}
               />
             )}
-          </>
+            </div>
+
+            {rightPanelOpen && (
+              <>
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Resize terminal panel"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setIsDraggingSplit(true);
+                  }}
+                  className={cx(
+                    "group relative w-1 shrink-0 cursor-col-resize select-none transition-colors duration-150",
+                    isDraggingSplit
+                      ? "bg-accent-500"
+                      : "bg-transparent hover:bg-accent-500/50",
+                  )}
+                />
+                <div
+                  style={{ width: `${rightPanelWidthPct}%` }}
+                  className="flex min-h-0 min-w-[240px] max-w-[75%] shrink-0 overflow-hidden"
+                >
+                  <WorkspaceRightPanel
+                    tabs={currentRightTabs}
+                    activeTabId={currentActiveRightTabId}
+                    theme={theme}
+                    onSelectTab={(id) => {
+                      if (!selectedWs) return;
+                      setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: id }));
+                    }}
+                    onCloseTab={closeRightTab}
+                    onNewTerminal={() => openNewTerminalTab(selectedWs)}
+                    onCollapse={() => setRightPanelOpen(false)}
+                  />
+                </div>
+              </>
+            )}
+          </div>
         )}
       </section>
+
+      <Modal
+        isOpen={Boolean(agentPickTarget)}
+        size="sm"
+        onOpenChange={(open) => {
+          if (!open) setAgentPickTarget(null);
+        }}
+      >
+        <ModalHeader
+          title={
+            agentPickTarget?.purpose === "intake"
+              ? "Choose an agent for PRD intake"
+              : "Choose an agent for new chat"
+          }
+        />
+        <ModalBody className="flex flex-col gap-3">
+          <p className="text-caption-1-regular text-text-secondary">
+            {agentPickTarget?.wsId
+              ? `Starting in ${agentPickTarget.wsId}. You can switch agents anytime mid-session.`
+              : "You can switch agents anytime mid-session."}
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {DEFAULT_CHAT_RUNNERS.map((runner) => {
+              const isDefault = runner === (defaultRunner || "claude");
+              return (
+                <Button
+                  key={runner}
+                  variant="secondary"
+                  size="medium"
+                  className={cx(
+                    "min-h-11 justify-start",
+                    isDefault && "border-accent-500/60",
+                  )}
+                  onClick={() => {
+                    if (agentPickTarget) {
+                      launchFreshChatWithRunner(agentPickTarget.purpose, agentPickTarget.wsId, runner);
+                    }
+                  }}
+                >
+                  <AgentIcon runner={runner} size={16} />
+                  <span>{agentLabel(runner)}</span>
+                </Button>
+              );
+            })}
+          </div>
+        </ModalBody>
+      </Modal>
 
       <Modal
         isOpen={Boolean(deleteTargetWs)}

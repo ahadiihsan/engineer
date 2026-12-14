@@ -43,6 +43,10 @@ pub struct SessionRecord {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_level: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
 }
@@ -133,6 +137,8 @@ pub fn create_session_with_metadata(
         mode,
         title,
         purpose,
+        model: None,
+        approval_level: None,
         archived: false,
     };
 
@@ -166,6 +172,88 @@ pub fn update_session_title(item_dir: &Path, session_id: &str, title: &str) -> R
     for rec in &mut records {
         if rec.id == session_id {
             rec.title = Some(trimmed.to_string());
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Updates the active runner of a recorded session if it exists.
+pub fn update_session_runner(item_dir: &Path, session_id: &str, runner: &str) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let trimmed = runner.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.runner = trimmed.to_string();
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Returns a single recorded session by ID, if present.
+pub fn get_session_record(item_dir: &Path, session_id: &str) -> Option<SessionRecord> {
+    let _guard = SESSION_INDEX_LOCK.lock().ok()?;
+    let index_path = item_dir.join("sessions").join("index.json");
+    let raw = std::fs::read_to_string(&index_path).ok()?;
+    let records: Vec<SessionRecord> = serde_json::from_str(&raw).ok()?;
+    records.into_iter().find(|r| r.id == session_id)
+}
+
+/// Updates the persisted model ID for a recorded session.
+pub fn update_session_model(item_dir: &Path, session_id: &str, model: Option<&str>) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let cleaned = model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.model = cleaned.clone();
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Updates the persisted approval level (run mode) for a recorded session.
+pub fn update_session_approval_level(
+    item_dir: &Path,
+    session_id: &str,
+    approval_level: &str,
+) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let trimmed = approval_level.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.approval_level = Some(trimmed.to_string());
         }
     }
     write_index(&index_path, &records)
@@ -267,6 +355,13 @@ pub fn session_chat_path(item_dir: &Path, session_id: &str) -> PathBuf {
     item_dir
         .join("sessions")
         .join(format!("{session_id}.chat.jsonl"))
+}
+
+/// Returns the overflow Markdown handoff transcript path for a given session ID.
+pub fn session_handoff_path(item_dir: &Path, session_id: &str) -> PathBuf {
+    item_dir
+        .join("sessions")
+        .join(format!("{session_id}.handoff.md"))
 }
 
 /// Returns a validated log file path inside `<item_dir>/sessions/`.
@@ -571,5 +666,60 @@ mod tests {
             assert!(validate_session_id(bad).is_err(), "expected error for {bad:?}");
             assert!(read_session_log(tmp.path(), bad).is_err(), "expected read error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn updates_only_target_session_runner() {
+        let tmp = TempDir::new().unwrap();
+        let s1 = create_session_with_metadata(
+            tmp.path(),
+            Some(Stage::Brief),
+            None,
+            "claude",
+            SessionMode::Chat,
+            Some("Auth design".to_string()),
+            Some("general".to_string()),
+        )
+        .unwrap();
+        let s2 = create_session_with_mode(
+            tmp.path(),
+            Some(Stage::Spec),
+            None,
+            "codex",
+            SessionMode::Chat,
+        )
+        .unwrap();
+
+        update_session_runner(tmp.path(), &s1.id, "opencode").unwrap();
+
+        let listed = list_sessions(tmp.path()).unwrap();
+        let r1 = listed.iter().find(|r| r.id == s1.id).unwrap();
+        let r2 = listed.iter().find(|r| r.id == s2.id).unwrap();
+        assert_eq!(r1.runner, "opencode");
+        assert_eq!(r1.title.as_deref(), Some("Auth design"));
+        assert_eq!(r1.purpose.as_deref(), Some("general"));
+        assert_eq!(r1.stage, Some(Stage::Brief));
+        assert_eq!(r2.runner, "codex");
+
+        let handoff = session_handoff_path(tmp.path(), &s1.id);
+        assert_eq!(handoff, tmp.path().join("sessions").join("sess-001.handoff.md"));
+    }
+
+    #[test]
+    fn persists_model_and_approval_level_across_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let s1 = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        update_session_model(tmp.path(), &s1.id, Some("opus")).unwrap();
+        update_session_approval_level(tmp.path(), &s1.id, "auto_edits").unwrap();
+
+        let loaded = get_session_record(tmp.path(), &s1.id).unwrap();
+        assert_eq!(loaded.model.as_deref(), Some("opus"));
+        assert_eq!(loaded.approval_level.as_deref(), Some("auto_edits"));
+
+        update_session_model(tmp.path(), &s1.id, None).unwrap();
+        let cleared = get_session_record(tmp.path(), &s1.id).unwrap();
+        assert_eq!(cleared.model, None);
+        assert_eq!(cleared.approval_level.as_deref(), Some("auto_edits"));
     }
 }

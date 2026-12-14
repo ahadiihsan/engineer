@@ -220,13 +220,19 @@ pub async fn run_claude_driver(
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut pending_permissions: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
+    let mut selected_model: Option<String> = cfg.model.clone();
+    let mut pending_set_model_reqs: HashMap<String, (String, Option<String>)> = HashMap::new();
 
     loop {
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
-                    DriverCommand::SendPrompt { text, attachments } => {
+                    DriverCommand::SendPrompt {
+                        text,
+                        wire_text,
+                        attachments,
+                    } => {
                         let mut blocks = Vec::new();
                         for att in &attachments {
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
@@ -241,7 +247,8 @@ pub async fn run_claude_driver(
                             created_at: now_timestamp(),
                         };
                         emitter.push_user_message(msg).await;
-                        write_ndjson(&mut stdin, &build_user_message_json(&text, &attachments)).await?;
+                        let prompt_text = wire_text.as_deref().unwrap_or(&text);
+                        write_ndjson(&mut stdin, &build_user_message_json(prompt_text, &attachments)).await?;
                     }
                     DriverCommand::AnswerApproval { request_id, decision, answers } => {
                         if let Some((tool_name, orig_input)) = pending_permissions.remove(&request_id) {
@@ -282,6 +289,9 @@ pub async fn run_claude_driver(
                     }
                     DriverCommand::SetModel { model } => {
                         let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
+                        let prev_model = selected_model.clone();
+                        selected_model = Some(model.clone());
+                        pending_set_model_reqs.insert(req_id.clone(), (model.clone(), prev_model));
                         write_ndjson(
                             &mut stdin,
                             &json!({
@@ -355,19 +365,41 @@ pub async fn run_claude_driver(
                                             Some(ModelOption { id, name })
                                         })
                                         .collect();
-                                    let cur = payload
-                                        .get("model")
+                                    if selected_model.is_none() {
+                                        selected_model = payload
+                                            .get("model")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_string)
+                                            .or_else(|| models.first().map(|m| m.id.clone()));
+                                    }
+                                    emitter.set_models(selected_model.clone(), models).await;
+                                }
+                            } else if let Some((requested, prev_model)) =
+                                pending_set_model_reqs.remove(req_id)
+                            {
+                                if resp.get("subtype").and_then(|v| v.as_str()) == Some("error") {
+                                    let err = resp
+                                        .get("error")
                                         .and_then(|v| v.as_str())
-                                        .map(str::to_string)
-                                        .or_else(|| models.first().map(|m| m.id.clone()));
-                                    emitter.set_models(cur, models).await;
+                                        .unwrap_or("unknown error");
+                                    emitter
+                                        .push_error(format!(
+                                            "Failed to switch Claude model to `{requested}`: {err}"
+                                        ))
+                                        .await;
+                                    if selected_model.as_deref() == Some(requested.as_str()) {
+                                        selected_model = prev_model.clone();
+                                        emitter.set_current_model(prev_model).await;
+                                    }
                                 }
                             }
                         }
                     }
                     "system" => {
-                        if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
-                            emitter.set_current_model(Some(m.to_string())).await;
+                        if selected_model.is_none() {
+                            if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+                                emitter.set_current_model(Some(m.to_string())).await;
+                            }
                         }
                     }
                     "stream_event" => {
@@ -392,8 +424,10 @@ pub async fn run_claude_driver(
                         }
                     }
                     "assistant" => {
-                        if let Some(m) = val.pointer("/message/model").and_then(|v| v.as_str()) {
-                            emitter.set_current_model(Some(m.to_string())).await;
+                        if selected_model.is_none() {
+                            if let Some(m) = val.pointer("/message/model").and_then(|v| v.as_str()) {
+                                emitter.set_current_model(Some(m.to_string())).await;
+                            }
                         }
                         if let Some(content) = val.pointer("/message/content").and_then(|v| v.as_array()) {
                             let mut blocks = Vec::new();
