@@ -9,8 +9,9 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use super::{
-    apply_common_env, now_timestamp, should_auto_approve, ChatAttachmentRef, ChatBlock,
-    ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand, ModelOption, PendingApproval,
+    apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve,
+    ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
+    EffortOption, ModelOption, PendingApproval,
 };
 
 async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
@@ -65,6 +66,67 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
     blocks
 }
 
+pub(super) struct AcpThinkingOption {
+    pub config_id: String,
+    pub current_value: Option<String>,
+    pub options: Vec<EffortOption>,
+}
+
+pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
+    let config_opts = container.get("configOptions").and_then(|v| v.as_array())?;
+    let opt = config_opts.iter().find(|o| {
+        let category = o.get("category").and_then(|v| v.as_str()).unwrap_or("");
+        let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        matches!(category, "effort" | "thinking" | "thought" | "reasoning")
+            || matches!(id, "effort" | "thinking" | "thought" | "reasoning")
+    })?;
+    let config_id = opt
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "thinking".to_string());
+    let current_value = opt
+        .get("currentValue")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let options: Vec<EffortOption> = opt
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let value = o
+                        .get("value")
+                        .or_else(|| o.get("id"))
+                        .and_then(|v| v.as_str())?
+                        .to_string();
+                    let label = o
+                        .get("name")
+                        .or_else(|| o.get("description"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some(EffortOption {
+                        value,
+                        label,
+                        order: 0,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if options.is_empty() {
+        return None;
+    }
+    Some(AcpThinkingOption {
+        config_id,
+        current_value,
+        options: super::normalize_efforts(options),
+    })
+}
+
 pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
     if let Some(models_obj) = container.get("models").filter(|v| !v.is_null()) {
         let cur = models_obj
@@ -89,7 +151,7 @@ pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
                             .and_then(|v| v.as_str())
                             .unwrap_or(&id)
                             .to_string();
-                        Some(ModelOption { id, name })
+                        Some(ModelOption::new(id, name))
                     })
                     .collect()
             })
@@ -107,7 +169,7 @@ pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let avail = model_opt
+            let mut avail: Vec<ModelOption> = model_opt
                 .get("options")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -123,11 +185,19 @@ pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(&id)
                                 .to_string();
-                            Some(ModelOption { id, name })
+                            Some(ModelOption::new(id, name))
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+            // Thinking tiers are session-wide; mirror them onto every model.
+            if let Some(thinking) = extract_acp_thinking_option(container) {
+                for model in &mut avail {
+                    if model.efforts.is_empty() {
+                        model.efforts = thinking.options.clone();
+                    }
+                }
+            }
             return Some((cur, avail));
         }
     }
@@ -201,6 +271,10 @@ pub async fn run_acp_driver(
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut acp_session_id: Option<String> = None;
+    let mut thinking_option: Option<AcpThinkingOption> = None;
+    let mut selected_thinking: Option<String> =
+        sanitize_thinking_level(cfg.thinking_level.as_deref());
+    let mut thinking_explicit = selected_thinking.is_some();
     let mut selected_model: Option<String> = cfg.model.clone();
     let mut new_sess_req_id: Option<u64> = None;
     let mut init_set_model_req_id: Option<u64> = None;
@@ -294,6 +368,31 @@ pub async fn run_acp_driver(
                                     "params": {
                                         "sessionId": sid,
                                         "modelId": model,
+                                    }
+                                }),
+                            )
+                            .await?;
+                        }
+                    }
+                    DriverCommand::SetThinkingLevel { level } => {
+                        thinking_explicit = level.is_some();
+                        selected_thinking = level;
+                        if let (Some(sid), Some(opt), Some(value)) = (
+                            acp_session_id.as_deref(),
+                            thinking_option.as_ref(),
+                            selected_thinking.as_deref(),
+                        ) {
+                            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "session/set_config_option",
+                                    "params": {
+                                        "sessionId": sid,
+                                        "configId": opt.config_id,
+                                        "value": value,
                                     }
                                 }),
                             )
@@ -401,6 +500,39 @@ pub async fn run_acp_driver(
                             acp_session_id = sid.clone();
                             if let Some(sid_val) = &sid {
                                 emitter.set_agent_session_id(sid_val.clone()).await;
+                            }
+                            if let Some(result) = val.get("result") {
+                                if let Some(opt) = extract_acp_thinking_option(result) {
+                                    if !thinking_explicit {
+                                        if let Some(cur) = opt.current_value.clone() {
+                                            selected_thinking = Some(cur);
+                                        }
+                                    }
+                                    thinking_option = Some(opt);
+                                }
+                            }
+                            if let (Some(sid_ref), Some(opt), Some(value)) = (
+                                acp_session_id.as_deref(),
+                                thinking_option.as_ref(),
+                                selected_thinking.as_deref(),
+                            ) {
+                                if thinking_explicit {
+                                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                    let _ = write_rpc(
+                                        &mut stdin,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "method": "session/set_config_option",
+                                            "params": {
+                                                "sessionId": sid_ref,
+                                                "configId": opt.config_id,
+                                                "value": value,
+                                            }
+                                        }),
+                                    )
+                                    .await;
+                                }
                             }
                             let needs_model_switch = matches!(
                                 (&sid, &selected_model),
@@ -650,6 +782,14 @@ pub async fn run_acp_driver(
                             }
                         }
                         "config_option_update" => {
+                            if let Some(opt) = extract_acp_thinking_option(update) {
+                                if !thinking_explicit {
+                                    if let Some(cur) = opt.current_value.clone() {
+                                        selected_thinking = Some(cur);
+                                    }
+                                }
+                                thinking_option = Some(opt);
+                            }
                             if let Some((cur, avail)) = extract_acp_models(update) {
                                 let was_none = selected_model.is_none();
                                 if was_none {
@@ -725,5 +865,34 @@ mod tests {
         assert_eq!(avail.len(), 2);
         assert_eq!(avail[0].id, "opencode/big-pickle");
         assert_eq!(avail[0].name, "OpenCode/Big Pickle");
+    }
+
+    #[test]
+    fn extract_acp_thinking_option_reads_effort_config_option() {
+        let payload = json!({
+            "configOptions": [
+                { "id": "model", "category": "model", "currentValue": "m1", "options": [{ "value": "m1", "name": "M1" }] },
+                {
+                    "id": "thinking",
+                    "category": "thinking",
+                    "currentValue": "medium",
+                    "options": [
+                        { "value": "high", "name": "High" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "ultra", "name": "Ultra" }
+                    ]
+                }
+            ]
+        });
+        let opt = extract_acp_thinking_option(&payload).expect("should find thinking option");
+        assert_eq!(opt.config_id, "thinking");
+        assert_eq!(opt.current_value.as_deref(), Some("medium"));
+        let values: Vec<&str> = opt.options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(values, vec!["low", "high", "ultra"]);
+
+        let (_, avail) = extract_acp_models(&payload).expect("should parse models");
+        assert_eq!(avail.len(), 1);
+        assert_eq!(avail[0].efforts.len(), 3);
+        assert_eq!(avail[0].efforts[2].value, "ultra");
     }
 }

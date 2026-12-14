@@ -376,6 +376,7 @@ export function WorkspaceChatView({
               if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
+              setThinkingLevel(typeof msg.current_thinking_level === "string" ? msg.current_thinking_level : null);
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
               setMessages(Array.isArray(msg.messages) ? (msg.messages as ChatMessage[]) : []);
               setPendingApprovals(Array.isArray(msg.pending_approvals) ? (msg.pending_approvals as PendingApproval[]) : []);

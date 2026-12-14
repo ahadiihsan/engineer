@@ -11,8 +11,62 @@ use tokio::sync::mpsc;
 use super::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
     ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
-    ModelOption, PendingApproval,
+    EffortOption, ModelOption, PendingApproval,
 };
+
+pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
+    arr.iter()
+        .filter_map(|m| {
+            let id = m
+                .get("value")
+                .or_else(|| m.get("id"))
+                .or_else(|| m.get("model"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let name = m
+                .get("displayName")
+                .or_else(|| m.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let efforts: Vec<EffortOption> = m
+                .get("supportedEffortLevels")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            if let Some(s) = item.as_str() {
+                                return Some(EffortOption {
+                                    value: s.to_string(),
+                                    label: String::new(),
+                                    order: 0,
+                                });
+                            }
+                            let value = item
+                                .get("value")
+                                .or_else(|| item.get("reasoningEffort"))
+                                .and_then(|v| v.as_str())?
+                                .to_string();
+                            let label = item
+                                .get("name")
+                                .or_else(|| item.get("description"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(EffortOption {
+                                value,
+                                label,
+                                order: 0,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ModelOption::with_efforts(id, name, efforts))
+        })
+        .collect()
+}
 
 async fn write_ndjson(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
     let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
@@ -142,6 +196,9 @@ pub async fn run_claude_driver(
     }
     if let Some(model) = &cfg.model {
         cmd.args(["--model", model]);
+    }
+    if let Some(level) = super::sanitize_thinking_level(cfg.thinking_level.as_deref()) {
+        cmd.args(["--effort", &level]);
     }
     for dir in std::iter::once(&cfg.item_dir).chain(&cfg.extra_source_dirs) {
         if *dir != cfg.cwd {
@@ -298,6 +355,10 @@ pub async fn run_claude_driver(
                         .await?;
                         emitter.set_current_model(Some(model)).await;
                     }
+                    DriverCommand::SetThinkingLevel { level } => {
+                        // --effort is spawn-only; applied on next launch.
+                        let _ = level;
+                    }
                     DriverCommand::Interrupt => {
                         let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
                         let _ = write_ndjson(
@@ -345,24 +406,7 @@ pub async fn run_claude_driver(
                             if req_id == init_id {
                                 let payload = resp.get("response").unwrap_or(resp);
                                 if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
-                                    let models: Vec<ModelOption> = arr
-                                        .iter()
-                                        .filter_map(|m| {
-                                            let id = m
-                                                .get("value")
-                                                .or_else(|| m.get("id"))
-                                                .or_else(|| m.get("model"))
-                                                .and_then(|v| v.as_str())?
-                                                .to_string();
-                                            let name = m
-                                                .get("displayName")
-                                                .or_else(|| m.get("name"))
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or(&id)
-                                                .to_string();
-                                            Some(ModelOption { id, name })
-                                        })
-                                        .collect();
+                                    let models = parse_claude_models(arr);
                                     if selected_model.is_none() {
                                         selected_model = payload
                                             .get("model")
@@ -571,4 +615,36 @@ pub async fn run_claude_driver(
 
     let _ = child.wait().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_models_carries_supported_effort_levels() {
+        let arr = json!([
+            {
+                "value": "opus",
+                "displayName": "Opus",
+                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+            },
+            {
+                "value": "haiku",
+                "displayName": "Haiku",
+                "supportedEffortLevels": [{ "value": "low", "name": "Low" }]
+            },
+            { "value": "bare", "displayName": "Bare" }
+        ]);
+        let models = parse_claude_models(arr.as_array().unwrap());
+        assert_eq!(models.len(), 3);
+
+        let values: Vec<&str> = models[0].efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, vec!["low", "medium", "high", "xhigh", "max"]);
+
+        assert_eq!(models[1].efforts.len(), 1);
+        assert_eq!(models[1].efforts[0].label, "Low");
+
+        assert!(models[2].efforts.is_empty());
+    }
 }
