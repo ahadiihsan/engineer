@@ -130,7 +130,7 @@ jobs:
           tar -C "$stage" -czf "dist/${stage}.tar.gz" .
           rm -rf "$stage"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*.tar.gz
