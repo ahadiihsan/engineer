@@ -99,10 +99,11 @@ export function WorkspaceFilesView({
     setDeletingKey(key);
     setError("");
     try {
-      const res = await fetch(
-        `/api/work-items/${encodeURIComponent(file.work_item_id)}/attachments/${encodeURIComponent(file.filename)}?workspace=${encodeURIComponent(workspaceId)}`,
-        { method: "DELETE" },
-      );
+      const url =
+        file.work_item_id === "__workspace__"
+          ? `/api/workspaces/${encodeURIComponent(workspaceId)}/attachments/${encodeURIComponent(file.filename)}`
+          : `/api/work-items/${encodeURIComponent(file.work_item_id)}/attachments/${encodeURIComponent(file.filename)}?workspace=${encodeURIComponent(workspaceId)}`;
+      const res = await fetch(url, { method: "DELETE" });
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         throw new Error(err?.error || "Could not delete file.");
@@ -245,14 +246,18 @@ export function WorkspaceFilesView({
                     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-body-medium text-text-primary">{file.filename}</span>
-                        <button
-                          type="button"
-                          onClick={() => onSelectWorkItem(file.work_item_id, workspaceId)}
-                          className="cursor-pointer rounded-full border border-separator-border bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-primary hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                          title={file.work_item_title}
-                        >
-                          {file.work_item_id}
-                        </button>
+                        {file.work_item_id === "__workspace__" ? (
+                          <Chip variant="caption" color="blue">Workspace chat</Chip>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSelectWorkItem(file.work_item_id, workspaceId)}
+                            className="cursor-pointer rounded-full border border-separator-border bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-primary hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            title={file.work_item_title}
+                          >
+                            {file.work_item_id}
+                          </button>
+                        )}
                         {file.archived && <Chip variant="caption" color="neutral">Archived</Chip>}
                       </div>
                       <span className="truncate font-mono text-caption-1-regular text-text-secondary" title={file.relative_path}>
