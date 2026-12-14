@@ -287,6 +287,31 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         }
     ]);
 
+    if is_workspace_session() {
+        if let Some(arr) = tools.as_array_mut() {
+            arr.push(json!({
+                "name": "propose_branch_switch",
+                "description": "Propose switching the workspace's active git branch or linked worktree. Only allowed in workspace chat sessions, never in work-item sessions. Never mutates git itself — always displays an interactive confirmation card in chat so the user can accept or decline.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": { "type": "string" },
+                        "branch": { "type": "string", "description": "Target git branch name to check out or create" },
+                        "worktree_path": { "type": "string", "description": "Optional path to an existing linked git worktree" },
+                        "create": { "type": "boolean", "description": "Whether to create the branch if it does not exist" },
+                        "reason": { "type": "string", "description": "Short explanation shown to the user explaining why the branch/worktree switch is requested" }
+                    }
+                }
+            }));
+        }
+    }
+
     if let Ok(global) = GlobalConfig::load(global_config_path) {
         if global.sql_mcp.enabled && global.sql_mcp.mcp_internal {
             if let Some(arr) = tools.as_array_mut() {
@@ -314,6 +339,7 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
             handle_fail_ticket_verification(args, ws_override, global_config_path, cwd)
         }
         "propose_work_items" => handle_propose_work_items(args),
+        "propose_branch_switch" => handle_propose_branch_switch(args, is_workspace_session()),
         sql_name if sql_name.starts_with("sql_") => {
             sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
         }
@@ -529,6 +555,52 @@ fn handle_run_verification(
     let item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
     let report = run_layer1_verify(&ws, &item).map_err(|e| e.to_string())?;
     Ok(json!({ "report": report }))
+}
+
+fn is_workspace_session() -> bool {
+    matches!(
+        std::env::var("ENGINEER_ITEM").ok().as_deref(),
+        Some("__workspace__")
+    )
+}
+
+fn handle_propose_branch_switch(args: &Value, workspace_session: bool) -> Result<Value, String> {
+    if !workspace_session {
+        return Err(
+            "propose_branch_switch is only allowed in workspace chat sessions, not in work-item sessions."
+                .to_string(),
+        );
+    }
+    let branch = args
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let worktree_path = args
+        .get("worktree_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if branch.is_none() && worktree_path.is_none() {
+        return Err("Provide either `branch` or `worktree_path` to propose a switch.".to_string());
+    }
+    let create = args.get("create").and_then(|v| v.as_bool()).unwrap_or(false);
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    Ok(json!({
+        "kind": "propose_branch_switch",
+        "status": "awaiting_user_confirmation",
+        "branch": branch,
+        "worktree_path": worktree_path,
+        "create": create,
+        "reason": reason,
+        "message": "An interactive confirmation card has been shown in chat. Wait for the user to accept or decline before assuming the branch or worktree changed."
+    }))
 }
 
 fn handle_propose_work_items(args: &Value) -> Result<Value, String> {
@@ -1000,5 +1072,20 @@ mod tests {
             st.tickets["ISSUE-2-01"].last_error.as_deref(),
             Some("409 Conflict missing on stale If-Match")
         );
+    }
+
+    #[test]
+    fn propose_branch_switch_only_allowed_in_workspace_sessions() {
+        let args = json!({ "branch": "squarev2", "reason": "Move to Square payment branch" });
+        let err = handle_propose_branch_switch(&args, false).unwrap_err();
+        assert!(err.contains("only allowed in workspace chat sessions"));
+
+        let ok = handle_propose_branch_switch(&args, true).unwrap();
+        assert_eq!(ok["kind"], "propose_branch_switch");
+        assert_eq!(ok["status"], "awaiting_user_confirmation");
+        assert_eq!(ok["branch"], "squarev2");
+
+        let missing = handle_propose_branch_switch(&json!({}), true).unwrap_err();
+        assert!(missing.contains("branch"));
     }
 }
