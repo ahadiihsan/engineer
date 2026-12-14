@@ -1,0 +1,1206 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode } from "react";
+import {
+  RiAddLine,
+  RiArrowDownSLine,
+  RiArrowRightSLine,
+  RiArrowUpLine,
+  RiCheckLine,
+  RiCloseLine,
+  RiErrorWarningLine,
+  RiFileCodeLine,
+  RiFileLine,
+  RiFileTextLine,
+  RiFolderLine,
+  RiGitBranchLine,
+  RiImageLine,
+  RiMicLine,
+  RiShieldCheckLine,
+  RiStopFill,
+  RiTableLine,
+  RiVideoLine,
+} from "@remixicon/react";
+import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
+import { ComposerLoader } from "@/components/application/composer-loader/composer-loader";
+import { Button } from "@/components/base/buttons/button";
+import { Select, SelectItem } from "@/components/base/select/select";
+import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
+import { cx } from "@/utils/cx";
+import { ModelSelector } from "./ModelSelector";
+import { RichMarkdown } from "./RichMarkdown";
+import type {
+  ChatApprovalLevel,
+  ChatAttachmentRef,
+  ChatBlock,
+  ChatMessage,
+  ChatModelOption,
+  PendingApproval,
+} from "../types";
+
+export interface ComposerAttachmentItem {
+  localId: string;
+  filename: string;
+  previewUrl?: string;
+  uploading: boolean;
+  progress?: number;
+  error?: string;
+  uploaded?: ChatAttachmentRef;
+}
+
+interface AgentChatViewProps {
+  workspace: string;
+  branch?: string;
+  contextPercent?: number;
+  itemId: string;
+  theme: "light" | "dark";
+  messages: ChatMessage[];
+  pendingApprovals: PendingApproval[];
+  approvalLevel: ChatApprovalLevel;
+  currentModel: string | null;
+  availableModels: ChatModelOption[];
+  thinkingLevel?: string | null;
+  activeTurn: boolean;
+  liveThinking: string;
+  liveText: string;
+  connected: boolean;
+  readOnly?: boolean;
+  onSendMessage: (text: string, attachmentFilenames: string[]) => void;
+  onAnswerApproval: (requestId: string, decision: string, answers?: Record<string, string>) => void;
+  onChangeApprovalLevel: (level: ChatApprovalLevel) => void;
+  onChangeModel: (model: string) => void;
+  onChangeThinkingLevel?: (level: string) => void;
+  onInterrupt: () => void;
+  attachmentUploadUrl?: string;
+  renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
+}
+
+function summarizeToolInput(name: string, input: unknown): string {
+  if (!input || typeof input !== "object") return "";
+  const obj = input as Record<string, unknown>;
+  const candidate =
+    obj.command ??
+    obj.CommandLine ??
+    obj.file_path ??
+    obj.path ??
+    obj.Path ??
+    obj.TargetFile ??
+    obj.DirectoryPath ??
+    obj.pattern ??
+    obj.query ??
+    obj.Query ??
+    obj.url ??
+    obj.title;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return "";
+    const looksLikePath = trimmed.startsWith("/") && !trimmed.includes(" ");
+    const display = looksLikePath
+      ? trimmed.split("/").filter(Boolean).slice(-2).join("/")
+      : trimmed;
+    const base = display.split("/").pop() ?? display;
+    if (name.toLowerCase().includes(base.toLowerCase())) {
+      return "";
+    }
+    return display.length > 72 ? `…${display.slice(-69)}` : display;
+  }
+  return "";
+}
+
+function attachmentIcon(filename: string) {
+  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
+  if (["csv", "xls", "xlsx", "tsv"].includes(ext)) return RiTableLine;
+  if (["json", "ts", "tsx", "js", "jsx", "rs", "py", "html", "css"].includes(ext)) return RiFileCodeLine;
+  if (["mp4", "mov", "webm", "avi", "mkv"].includes(ext)) return RiVideoLine;
+  if (["pdf", "md", "txt", "doc", "docx", "log"].includes(ext)) return RiFileTextLine;
+  return RiFileLine;
+}
+
+function uploadAttachmentWithProgress(
+  url: string,
+  payload: { filename: string; data_base64: string },
+  onProgress: (pct: number) => void
+): Promise<ChatAttachmentRef> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        const pct = Math.min(95, Math.max(1, Math.round((e.loaded / e.total) * 95)));
+        onProgress(pct);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as ChatAttachmentRef);
+        } catch {
+          reject(new Error("Invalid server response"));
+        }
+      } else {
+        try {
+          const err = JSON.parse(xhr.responseText) as { error?: string };
+          reject(new Error(err.error ?? "Upload failed"));
+        } catch {
+          reject(new Error("Upload failed"));
+        }
+      }
+    };
+    xhr.onerror = () => reject(new Error("Upload failed"));
+    xhr.send(JSON.stringify(payload));
+  });
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      resolve(result);
+    };
+    reader.onerror = () => reject(new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function ToolCallCard({
+  name,
+  input,
+  result,
+  onPreviewImage,
+}: {
+  name: string;
+  input: unknown;
+  result?: Extract<ChatBlock, { type: "tool_result" }>;
+  onPreviewImage: (url: string, alt: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const summary = summarizeToolInput(name, input);
+  const isRunning = !result;
+  const isError = Boolean(result?.is_error);
+
+  return (
+    <div className="min-w-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      >
+        {isRunning && (
+          <span
+            aria-label="Running"
+            className="size-1.5 shrink-0 rounded-full bg-accent-500 animate-pulse"
+          />
+        )}
+        <span className="shrink-0 text-text-secondary group-hover:text-text-primary">
+          {name}
+        </span>
+        {summary && (
+          <span className="truncate font-mono text-caption-2-regular text-text-tertiary">
+            {summary}
+          </span>
+        )}
+        {isError && (
+          <span className="shrink-0 text-caption-2-semibold text-text-error-primary">
+            failed
+          </span>
+        )}
+        {open ? (
+          <RiArrowDownSLine
+            aria-hidden
+            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+          />
+        ) : (
+          <RiArrowRightSLine
+            aria-hidden
+            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+          />
+        )}
+      </button>
+      {open && (
+        <div className="mt-1.5 flex flex-col gap-2 rounded-xl border border-separator-border bg-background-secondary-default p-3">
+          {input !== null && input !== undefined && (
+            <div>
+              <div className="mb-1 text-caption-2-semibold text-text-tertiary">Input</div>
+              <pre className="max-h-40 overflow-auto rounded-lg bg-background-primary-default p-2 font-mono text-caption-2-medium text-text-secondary whitespace-pre-wrap wrap-anywhere">
+                {typeof input === "string" ? input : JSON.stringify(input, null, 2)}
+              </pre>
+            </div>
+          )}
+          {result && (
+            <div>
+              <div className="mb-1 text-caption-2-semibold text-text-tertiary">Output</div>
+              <pre className="max-h-56 overflow-auto rounded-lg bg-background-primary-default p-2 font-mono text-caption-2-medium text-text-primary whitespace-pre-wrap wrap-anywhere">
+                {result.output || "(empty output)"}
+              </pre>
+              {result.images && result.images.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {result.images.map((img) => (
+                    <button
+                      key={img.id}
+                      type="button"
+                      onClick={() => onPreviewImage(img.url, img.filename)}
+                      className="size-16 overflow-hidden rounded-lg border border-separator-border cursor-pointer hover:border-accent-500"
+                    >
+                      <img src={img.url} alt={img.filename} className="size-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReasoningBlock({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="min-w-0">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="group inline-flex items-center gap-1 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-secondary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      >
+        <span>Thought process</span>
+        {open ? (
+          <RiArrowDownSLine aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+        ) : (
+          <RiArrowRightSLine aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+        )}
+      </button>
+      {open && (
+        <div className="mt-1.5 border-s-2 border-separator-border ps-3 text-caption-1-regular text-text-secondary whitespace-pre-wrap wrap-anywhere">
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UserTextBubble({ text }: { text: string }) {
+  const isLong = text.length > 420 || text.split("\n").length > 8;
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="flex max-w-[72%] flex-col items-end gap-1">
+      <div className="w-full rounded-2xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-body-2-regular leading-relaxed text-text-primary">
+        <div
+          className={cx(
+            "whitespace-pre-wrap wrap-anywhere",
+            isLong && !expanded && "line-clamp-4"
+          )}
+        >
+          {text}
+        </div>
+        {isLong && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="mt-1.5 rounded text-caption-1-medium text-text-tertiary hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          >
+            {expanded ? "Show less" : "Show full prompt"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ApprovalCard({
+  approval,
+  onAnswer,
+}: {
+  approval: PendingApproval;
+  onAnswer: (requestId: string, decision: string, answers?: Record<string, string>) => void;
+}) {
+  const [selectedAnswers, setSelectedAnswers] = useState<Record<string, string[]>>({});
+
+  if (approval.kind === "question" && approval.questions.length > 0) {
+    const buildAnswerPayload = (): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const q of approval.questions) {
+        const key = q.id || q.question;
+        const vals = selectedAnswers[key] ?? [];
+        if (vals.length > 0) {
+          out[q.question] = vals.join(", ");
+        }
+      }
+      return out;
+    };
+
+    return (
+      <div className="rounded-2xl border border-accent-300 bg-background-primary-default p-3.5 shadow-xs flex flex-col gap-3">
+        <div className="flex items-center gap-2 text-caption-1-semibold text-text-primary">
+          <RiShieldCheckLine aria-hidden className="size-4 text-accent-600" />
+          <span>Agent question</span>
+        </div>
+        {approval.questions.map((q) => {
+          const key = q.id || q.question;
+          const current = selectedAnswers[key] ?? [];
+          return (
+            <div key={q.id || q.question} className="flex flex-col gap-1.5">
+              {q.header && (
+                <div className="text-caption-2-semibold uppercase tracking-wide text-text-tertiary">
+                  {q.header}
+                </div>
+              )}
+              <div className="text-body-medium text-text-primary">{q.question}</div>
+              {q.options.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {q.options.map((opt) => {
+                    const chosen = current.includes(opt.label);
+                    return (
+                      <Button
+                        key={opt.label}
+                        variant={chosen ? "primary" : "secondary"}
+                        size="small"
+                        title={opt.description || undefined}
+                        onClick={() =>
+                          setSelectedAnswers((prev) => {
+                            const prevList = prev[key] ?? [];
+                            if (q.multi_select) {
+                              const nextList = prevList.includes(opt.label)
+                                ? prevList.filter((v) => v !== opt.label)
+                                : [...prevList, opt.label];
+                              return { ...prev, [key]: nextList };
+                            }
+                            return { ...prev, [key]: [opt.label] };
+                          })
+                        }
+                      >
+                        {opt.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  placeholder="Type your answer..."
+                  value={current[0] ?? ""}
+                  onChange={(e) =>
+                    setSelectedAnswers((prev) => ({
+                      ...prev,
+                      [key]: e.target.value ? [e.target.value] : [],
+                    }))
+                  }
+                  className="rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-body-regular text-text-primary outline-none focus:border-border-focus-ring"
+                />
+              )}
+            </div>
+          );
+        })}
+        <div className="flex justify-end gap-2">
+          <Button
+            variant="ghost"
+            size="small"
+            onClick={() => onAnswer(approval.request_id, "deny")}
+          >
+            Dismiss
+          </Button>
+          <Button
+            variant="primary"
+            size="small"
+            leadingIcon={RiCheckLine}
+            onClick={() => onAnswer(approval.request_id, "allow_once", buildAnswerPayload())}
+          >
+            Submit answer
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-2xl border border-separator-border bg-status-yellow-background p-3.5 flex flex-col gap-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-2 text-caption-1-semibold text-status-yellow-text">
+          <RiShieldCheckLine aria-hidden className="size-4 shrink-0" />
+          <span>Permission requested: {approval.tool_name}</span>
+        </span>
+      </div>
+      <div className="rounded-lg bg-background-primary-default/80 px-3 py-2 font-mono text-caption-2-medium text-text-primary whitespace-pre-wrap wrap-anywhere">
+        {approval.summary}
+      </div>
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button
+          variant="secondary"
+          size="small"
+          onClick={() => onAnswer(approval.request_id, "deny")}
+        >
+          Deny
+        </Button>
+        <Button
+          variant="primary"
+          size="small"
+          leadingIcon={RiCheckLine}
+          onClick={() => onAnswer(approval.request_id, "allow_once")}
+        >
+          Allow once
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function AgentChatView({
+  workspace,
+  branch,
+  contextPercent,
+  itemId,
+  theme,
+  messages,
+  pendingApprovals,
+  approvalLevel,
+  currentModel,
+  availableModels,
+  thinkingLevel,
+  activeTurn,
+  liveThinking,
+  liveText,
+  connected,
+  readOnly = false,
+  onSendMessage,
+  onAnswerApproval,
+  onChangeApprovalLevel,
+  onChangeModel,
+  onChangeThinkingLevel,
+  onInterrupt,
+  attachmentUploadUrl,
+  renderToolCall,
+}: AgentChatViewProps) {
+  const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [lightbox, setLightbox] = useState<{ url: string; alt: string } | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const fade = useScrollFade();
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+
+  const speechSupported =
+    typeof window !== "undefined" &&
+    ("SpeechRecognition" in window || "webkitSpeechRecognition" in window);
+
+  const toggleVoiceInput = useCallback(() => {
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SpeechRec = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    const rec = new SpeechRec();
+    rec.continuous = false;
+    rec.interimResults = false;
+    rec.onresult = (event) => {
+      const parts: string[] = [];
+      for (let i = 0; i < event.results.length; i++) {
+        const item = event.results[i]?.[0]?.transcript;
+        if (item) parts.push(item);
+      }
+      const spoken = parts.join(" ").trim();
+      if (spoken) {
+        setDraft((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+      }
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => {
+      recognitionRef.current = null;
+      setListening(false);
+    };
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  }, [listening]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+    };
+  }, []);
+
+  // Pair tool_result blocks by call_id so each tool call renders as a single card
+  const toolResultsById = useMemo(() => {
+    const map = new Map<string, Extract<ChatBlock, { type: "tool_result" }>>();
+    for (const m of messages) {
+      for (const b of m.blocks) {
+        if (b.type === "tool_result") {
+          map.set(b.call_id, b);
+        }
+      }
+    }
+    return map;
+  }, [messages]);
+
+  const visibleMessages = useMemo(
+    () => messages.filter((m) => m.blocks.some((b) => b.type !== "tool_result")),
+    [messages]
+  );
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, liveText, liveThinking, pendingApprovals.length]);
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  const uploadFiles = useCallback(
+    async (files: File[]) => {
+      for (const file of files) {
+        const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const isImg = file.type.startsWith("image/");
+        const previewUrl = isImg ? URL.createObjectURL(file) : undefined;
+        setAttachments((prev) => [
+          ...prev,
+          { localId, filename: file.name, previewUrl, uploading: true, progress: 5 },
+        ]);
+        try {
+          const dataBase64 = await fileToBase64(file);
+          const url =
+            attachmentUploadUrl ??
+            `/api/work-items/${encodeURIComponent(itemId)}/attachments?workspace=${encodeURIComponent(workspace)}`;
+          const uploaded = await uploadAttachmentWithProgress(
+            url,
+            { filename: file.name, data_base64: dataBase64 },
+            (pct) => {
+              setAttachments((prev) =>
+                prev.map((a) => (a.localId === localId ? { ...a, progress: pct } : a))
+              );
+            }
+          );
+          setAttachments((prev) =>
+            prev.map((a) =>
+              a.localId === localId ? { ...a, uploading: false, progress: 100, uploaded } : a
+            )
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Upload failed";
+          setAttachments((prev) =>
+            prev.map((a) => (a.localId === localId ? { ...a, uploading: false, error: msg } : a))
+          );
+        }
+      }
+    },
+    [itemId, workspace]
+  );
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const files: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      void uploadFiles(files);
+    }
+  };
+
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (readOnly) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      void uploadFiles(files);
+    }
+  };
+
+  const uploadingAny = attachments.some((a) => a.uploading);
+  const readyAttachments = attachments.filter((a) => a.uploaded).map((a) => a.uploaded!);
+  const canSend =
+    !readOnly && connected && !uploadingAny && (draft.trim().length > 0 || readyAttachments.length > 0);
+
+  const submitMessage = () => {
+    if (!canSend) return;
+    onSendMessage(
+      draft.trim(),
+      readyAttachments.map((a) => a.filename)
+    );
+    setDraft("");
+    for (const a of attachments) {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    }
+    setAttachments([]);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submitMessage();
+    }
+  };
+
+  return (
+    <div
+      className="relative flex min-h-0 flex-1 flex-col bg-background-primary-default"
+      onDragOver={(e) => {
+        if (readOnly) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={() => setDragging(false)}
+      onDrop={handleDrop}
+    >
+      {dragging && (
+        <div className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-accent-500 bg-accent-50/80 text-body-medium text-accent-700">
+          Drop images or files to attach
+        </div>
+      )}
+
+      {/* Transcript */}
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          onScroll={fade.onScroll}
+          className="h-full overflow-y-auto px-5 py-4"
+        >
+          <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
+            {visibleMessages.length === 0 && !activeTurn && (
+              <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
+                <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
+                <span>Send a message or paste/drop an image to start collaborating.</span>
+              </div>
+            )}
+
+            {visibleMessages.map((msg, msgIdx) => {
+              const prevMsg = msgIdx > 0 ? visibleMessages[msgIdx - 1] : null;
+              const isSameAssistantTurn =
+                msg.role === "assistant" && prevMsg?.role === "assistant";
+              const prevWasMetaOnly =
+                prevMsg?.role === "assistant" &&
+                prevMsg.blocks.every(
+                  (b) => b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
+                );
+              const currIsMetaOnly =
+                msg.role === "assistant" &&
+                msg.blocks.every(
+                  (b) => b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
+                );
+
+              const spacingClass =
+                msgIdx === 0
+                  ? ""
+                  : isSameAssistantTurn
+                    ? prevWasMetaOnly && currIsMetaOnly
+                      ? "mt-1"
+                      : prevWasMetaOnly
+                        ? "mt-3"
+                        : "mt-2"
+                    : "mt-5";
+
+              if (msg.role === "system") {
+                return (
+                  <div
+                    key={msg.id}
+                    className={cx(
+                      spacingClass,
+                      "flex items-start gap-2 rounded-xl border border-separator-border bg-background-secondary-default px-3 py-2 text-caption-1-regular text-text-error-primary"
+                    )}
+                  >
+                    <RiErrorWarningLine aria-hidden className="size-4 shrink-0 mt-0.5" />
+                    <span className="whitespace-pre-wrap wrap-anywhere">
+                      {msg.blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n")}
+                    </span>
+                  </div>
+                );
+              }
+
+              if (msg.role === "user") {
+                const images = msg.blocks.filter(
+                  (b): b is Extract<ChatBlock, { type: "image" }> => b.type === "image"
+                );
+                const texts = msg.blocks.filter(
+                  (b): b is Extract<ChatBlock, { type: "text" }> => b.type === "text"
+                );
+                return (
+                  <div key={msg.id} className={cx(spacingClass, "flex flex-col items-end gap-1.5")}>
+                    {images.length > 0 && (
+                      <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
+                        {images.map(({ attachment }) =>
+                          attachment.is_image ? (
+                            <button
+                              key={attachment.id}
+                              type="button"
+                              onClick={() => setLightbox({ url: attachment.url, alt: attachment.filename })}
+                              className="size-16 overflow-hidden rounded-xl border border-separator-border cursor-pointer hover:border-accent-500"
+                            >
+                              <img
+                                src={attachment.url}
+                                alt={attachment.filename}
+                                className="size-full object-cover"
+                              />
+                            </button>
+                          ) : (
+                            <a
+                              key={attachment.id}
+                              href={attachment.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-separator-border bg-background-secondary-default px-2.5 py-1.5 text-caption-1-medium text-text-primary hover:border-accent-400"
+                            >
+                              <RiFileTextLine aria-hidden className="size-3.5" />
+                              <span className="max-w-40 truncate">{attachment.filename}</span>
+                            </a>
+                          )
+                        )}
+                      </div>
+                    )}
+                    {texts.length > 0 && (
+                      <UserTextBubble text={texts.map((t) => t.text).join("\n\n")} />
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <div key={msg.id} className={cx(spacingClass, "flex flex-col gap-1.5")}>
+                  {msg.blocks.map((block, idx) => {
+                    if (block.type === "reasoning") {
+                      return <ReasoningBlock key={idx} text={block.text} />;
+                    }
+                    if (block.type === "tool_call") {
+                      const custom = renderToolCall?.(block);
+                      if (custom) {
+                        return <div key={block.call_id || idx}>{custom}</div>;
+                      }
+                      return (
+                        <ToolCallCard
+                          key={block.call_id || idx}
+                          name={block.name}
+                          input={block.input}
+                          result={toolResultsById.get(block.call_id)}
+                          onPreviewImage={(url, alt) => setLightbox({ url, alt })}
+                        />
+                      );
+                    }
+                    if (block.type === "text") {
+                      const prevBlock = idx > 0 ? msg.blocks[idx - 1] : null;
+                      const afterMeta = prevBlock && prevBlock.type !== "text";
+                      return (
+                        <div
+                          key={idx}
+                          className={cx(
+                            "chat-prose min-w-0 text-text-primary",
+                            afterMeta && "mt-1.5"
+                          )}
+                        >
+                          <RichMarkdown content={block.text} theme={theme} />
+                        </div>
+                      );
+                    }
+                    if (block.type === "image") {
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() =>
+                            setLightbox({ url: block.attachment.url, alt: block.attachment.filename })
+                          }
+                          className="size-24 overflow-hidden rounded-xl border border-separator-border cursor-pointer hover:border-accent-500"
+                        >
+                          <img
+                            src={block.attachment.url}
+                            alt={block.attachment.filename}
+                            className="size-full object-cover"
+                          />
+                        </button>
+                      );
+                    }
+                    return null;
+                  })}
+                </div>
+              );
+            })}
+
+            {/* Live streaming turn */}
+            {activeTurn && (
+              <div className={cx(visibleMessages.length > 0 && "mt-3", "flex flex-col gap-1.5")}>
+                {liveThinking && <ReasoningBlock text={liveThinking} />}
+                {liveText ? (
+                  <div className={cx("chat-prose min-w-0 text-text-primary", liveThinking && "mt-1.5")}>
+                    <RichMarkdown content={liveText} theme={theme} />
+                  </div>
+                ) : (
+                  <AgentThinking variant="wave" label="Working" showTimer />
+                )}
+              </div>
+            )}
+
+            {/* Inline pending approvals */}
+            {pendingApprovals.map((approval) => (
+              <div key={approval.request_id} className="mt-4">
+                <ApprovalCard
+                  approval={approval}
+                  onAnswer={onAnswerApproval}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+        <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
+      </div>
+
+      {/* Composer */}
+      {!readOnly && (
+        <div className="shrink-0 bg-background-primary-default px-5 pb-3.5 pt-1.5">
+          <div className="mx-auto w-full max-w-3xl">
+          {/* Context bar tucked behind the composer card */}
+          <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-separator-border bg-background-secondary-default px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-text-secondary">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+                <span className="truncate">{branch || "main"}</span>
+              </span>
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+                <span className="truncate">{workspace}</span>
+              </span>
+            </div>
+            {typeof contextPercent === "number" && (
+              <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
+                <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    className="text-separator-border-strong"
+                  />
+                  <circle
+                    cx="8"
+                    cy="8"
+                    r="6"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 6}
+                    strokeDashoffset={
+                      2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
+                    }
+                    className="text-foreground-icon-secondary"
+                  />
+                </svg>
+                <span>{Math.round(contextPercent)}%</span>
+              </span>
+            )}
+          </div>
+
+          <ComposerLoader
+            active={activeTurn}
+            radius={22}
+            className="relative z-10 w-full rounded-[22px] shadow-sm"
+          >
+            <div className="flex w-full flex-col gap-2.5 rounded-[22px] border border-separator-border bg-transparent px-3.5 pt-3 pb-2.5">
+              {attachments.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {attachments.map((att) => {
+                    const FileIcon = attachmentIcon(att.filename);
+                    const pct = Math.max(0, Math.min(100, att.progress ?? 0));
+                    return (
+                      <div
+                        key={att.localId}
+                        className={cx(
+                          "group relative flex size-14 shrink-0 flex-col justify-between overflow-hidden rounded-xl border bg-background-primary-default",
+                          att.error ? "border-border-error-default" : "border-separator-border"
+                        )}
+                      >
+                        {/* Animated perimeter progress border while uploading */}
+                        {att.uploading && (
+                          <svg
+                            aria-hidden
+                            viewBox="0 0 56 56"
+                            className="pointer-events-none absolute inset-0 z-10 size-full"
+                          >
+                            <rect
+                              x="1"
+                              y="1"
+                              width="54"
+                              height="54"
+                              rx="11"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              pathLength={100}
+                              strokeDasharray={`${Math.max(12, pct)} 100`}
+                              className="text-accent-500 transition-[stroke-dasharray] duration-200 ease-out"
+                              style={{
+                                animation:
+                                  pct < 15
+                                    ? "bui-composer-loader-dash 1.8s linear infinite"
+                                    : undefined,
+                              }}
+                            />
+                          </svg>
+                        )}
+
+                        {att.previewUrl ? (
+                          <img
+                            src={att.previewUrl}
+                            alt={att.filename}
+                            className={cx(
+                              "size-full object-cover",
+                              att.uploading && "opacity-75 transition-opacity"
+                            )}
+                          />
+                        ) : (
+                          <div className="flex size-full flex-col justify-between p-1.5">
+                            <div className="flex items-start justify-between gap-1">
+                              <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-background-secondary-default text-foreground-icon-secondary">
+                                <FileIcon aria-hidden className="size-3.5" />
+                              </span>
+                            </div>
+                            <span className="truncate text-caption-2-medium text-text-secondary">
+                              {att.filename}
+                            </span>
+                          </div>
+                        )}
+
+                        {att.uploading ? (
+                          <span className="absolute right-1 top-1 z-20 rounded bg-background-primary-default/90 px-1 text-caption-2-semibold tabular-nums text-accent-500">
+                            {pct}%
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`Remove ${att.filename}`}
+                            onClick={() => {
+                              if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+                              setAttachments((prev) =>
+                                prev.filter((x) => x.localId !== att.localId)
+                              );
+                              if (att.uploaded?.filename) {
+                                void fetch(
+                                  `/api/work-items/${encodeURIComponent(itemId)}/attachments/${encodeURIComponent(att.uploaded.filename)}?workspace=${encodeURIComponent(workspace)}`,
+                                  { method: "DELETE" }
+                                );
+                              }
+                            }}
+                            className={cx(
+                              "absolute right-1 top-1 z-20 flex size-4 items-center justify-center rounded-full cursor-pointer transition-colors",
+                              att.previewUrl
+                                ? "bg-text-primary/65 text-background-primary-default hover:bg-text-primary"
+                                : "bg-background-tertiary-default text-text-secondary hover:bg-background-tertiary-hover hover:text-text-primary"
+                            )}
+                          >
+                            <RiCloseLine aria-hidden className="size-3" />
+                          </button>
+                        )}
+
+                        {att.error && (
+                          <span
+                            className="absolute bottom-1 right-1 z-20 flex size-4 items-center justify-center rounded-full bg-text-error-primary text-caption-2-semibold text-background-primary-default"
+                            title={att.error}
+                          >
+                            !
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={draft}
+                onPaste={handlePaste}
+                onKeyDown={handleKeyDown}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
+                }}
+                placeholder={
+                  connected
+                    ? "Hi, what do you need today?"
+                    : "Connecting to agent…"
+                }
+                className="w-full resize-none bg-transparent px-1 py-0.5 text-body-2-regular text-text-primary placeholder:text-text-placeholder outline-none"
+              />
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*,.pdf,.md,.txt,.json,.log,.csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      if (files.length > 0) void uploadFiles(files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    iconOnly
+                    leadingIcon={RiAddLine}
+                    aria-label="Attach image or file"
+                    title="Attach image or file"
+                    className="size-8 rounded-full border-transparent bg-background-secondary-default shadow-none hover:bg-background-secondary-hover"
+                    onClick={() => fileInputRef.current?.click()}
+                  />
+                  <Select
+                    aria-label="Approval mode"
+                    size="sm"
+                    selectedKey={approvalLevel}
+                    onSelectionChange={(key) => {
+                      if (key) onChangeApprovalLevel(String(key) as ChatApprovalLevel);
+                    }}
+                    triggerClassName="rounded-full border-transparent bg-transparent px-2.5 py-1 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default [&>svg]:hidden"
+                    renderValue={({ selectedText }) => (
+                      <span className="inline-flex items-center gap-1.5">
+                        <RiShieldCheckLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+                        <span>{selectedText || "Auto"}</span>
+                      </span>
+                    )}
+                  >
+                    <SelectItem id="ask" textValue="Ask">
+                      Ask approvals
+                    </SelectItem>
+                    <SelectItem id="auto_edits" textValue="Auto-edits">
+                      Auto-edits
+                    </SelectItem>
+                    <SelectItem id="auto" textValue="Auto">
+                      Auto
+                    </SelectItem>
+                  </Select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <ModelSelector
+                    currentModel={currentModel}
+                    availableModels={availableModels}
+                    thinkingLevel={thinkingLevel}
+                    onChangeModel={onChangeModel}
+                    onChangeThinkingLevel={onChangeThinkingLevel}
+                  />
+
+                  {activeTurn && (
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      iconOnly
+                      leadingIcon={RiStopFill}
+                      aria-label="Stop response"
+                      title="Stop response"
+                      className="size-8 rounded-full"
+                      onClick={onInterrupt}
+                    />
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    iconOnly
+                    leadingIcon={RiMicLine}
+                    aria-label={listening ? "Stop voice input" : "Voice input"}
+                    title={
+                      !speechSupported
+                        ? "Voice input is not supported in this browser"
+                        : listening
+                          ? "Stop voice input"
+                          : "Voice input"
+                    }
+                    disabled={!speechSupported || !connected}
+                    className={cx(
+                      "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
+                      listening && "border-accent-500 bg-accent-50 text-accent-600"
+                    )}
+                    onClick={toggleVoiceInput}
+                  />
+                  <Button
+                    variant="primary"
+                    size="small"
+                    iconOnly
+                    leadingIcon={RiArrowUpLine}
+                    aria-label="Send message"
+                    className="size-8 rounded-full"
+                    disabled={!canSend}
+                    onClick={submitMessage}
+                  />
+                </div>
+              </div>
+            </div>
+          </ComposerLoader>
+          </div>
+        </div>
+      )}
+
+      {/* Image Lightbox */}
+      {lightbox && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.alt}
+          onClick={() => setLightbox(null)}
+          className="fixed inset-0 z-200 flex items-center justify-center bg-black/80 p-6"
+        >
+          <button
+            type="button"
+            aria-label="Close image preview"
+            onClick={() => setLightbox(null)}
+            className="absolute right-4 top-4 flex size-9 items-center justify-center rounded-full bg-background-primary-default text-text-primary cursor-pointer"
+          >
+            <RiCloseLine aria-hidden className="size-5" />
+          </button>
+          <img
+            src={lightbox.url}
+            alt={lightbox.alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88vh] max-w-[92vw] rounded-xl object-contain shadow-lg"
+          />
+        </div>
+      )}
+    </div>
+  );
+}

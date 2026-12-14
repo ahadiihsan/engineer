@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engineer-core",
+    "crates/engineer-mcp",
+    "crates/engineer-server",
+    "crates/engineer-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "ICM-grounded Engineering Control Plane CLI, MCP server, and local Web UI"
+repository = "https://github.com/ahadiihsan/engineer"
+homepage = "https://github.com/ahadiihsan/engineer"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+futures-util = "0.3"
+notify = "8.0"
+portable-pty = "0.9"
+rand = "0.8"
+rust-embed = "8.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+tempfile = "3.14"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+mime_guess = "2.0"

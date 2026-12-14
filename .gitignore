@@ -1,0 +1,21 @@
+/target/
+.DS_Store
+**/*.rs.bk
+/web/node_modules/
+/web/dist/
+*.tsbuildinfo
+__pycache__/
+*.pyc
+
+# Local agent skills & editor scratch
+.agents/
+skills-lock.json
+
+# Secrets & local key material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+master.key
+

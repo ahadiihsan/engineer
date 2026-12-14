@@ -1,0 +1,4750 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import {
+  RiAddLine,
+  RiArrowLeftLine,
+  RiArrowRightLine,
+  RiArrowUpLine,
+  RiBugLine,
+  RiChat3Line,
+  RiCheckLine,
+  RiCloseLine,
+  RiCodeSSlashLine,
+  RiCollapseDiagonalLine,
+  RiDashboardLine,
+  RiEditLine,
+  RiExpandDiagonalLine,
+  RiEyeLine,
+  RiEyeOffLine,
+  RiFileList3Line,
+  RiFolder3Line,
+  RiGitRepositoryLine,
+  RiHistoryLine,
+  RiKanbanView,
+  RiTerminalBoxLine,
+  RiListCheck2,
+  RiLockLine,
+  RiRefreshLine,
+  RiSearchLine,
+  RiSettings3Line,
+  RiShieldCheckLine,
+  RiSidebarFoldLine,
+  RiSidebarUnfoldLine,
+  RiSparklingLine,
+  RiStopCircleLine,
+} from "@remixicon/react";
+import { Button } from "@/components/base/buttons/button";
+import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
+import { CloseButton } from "@/components/base/buttons/close-button";
+import { Input } from "@/components/base/input/input";
+import {
+  Modal,
+  ModalBody,
+  ModalFooter,
+  ModalHeader,
+} from "@/components/base/modal/modal";
+import { Popover, PopoverHeader, PopoverTrigger } from "@/components/base/popover/popover";
+import { SearchField } from "@/components/base/search-field/search-field";
+import { Select, SelectItem } from "@/components/base/select/select";
+import { Tab, TabList, TabPanel, Tabs } from "@/components/base/tabs/tabs";
+import { Switch } from "@/components/base/switch/switch";
+import { Textarea } from "@/components/base/textarea/textarea";
+import { ThemeToggle, useThemeMode } from "@/components/application/theme/theme-toggle";
+import { cx } from "@/utils/cx";
+import { AgentIcon, agentLabel } from "./components/AgentIcon";
+import { AgentChatView } from "./components/AgentChatView";
+import { AgentPickerModal } from "./components/AgentPickerModal";
+import { NewWorkItemModal, type PendingWorkItemFile } from "./components/NewWorkItemModal";
+import { ReviewBoardView } from "./components/ReviewBoardView";
+import { EngineerSettings, WorkspaceSettings } from "./components/WorkspaceSettings";
+import { useAgentModels } from "./components/AgentSettings";
+import { ModelSelector } from "./components/ModelSelector";
+import { TagChip, TagInput, normalizeTags } from "./components/TagInput";
+import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
+import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
+import { formatBytes, uploadWorkItemAttachment, uploadWorkspaceAttachment } from "./utils/attachments";
+import { GcloudAuthModal } from "./components/GcloudSettings";
+import { AgentLimitsSidebar } from "./components/AgentLimitsSidebar";
+import { BriefView } from "./components/BriefView";
+import { DashboardView } from "./components/DashboardView";
+import { TaskDiffReview } from "./components/TaskDiffReview";
+import { RichMarkdown, extractMarkdownHeadings } from "./components/RichMarkdown";
+import { streamVerification, VerificationConsole, type VerificationState } from "./components/VerificationConsole";
+import {
+  AgentLimit,
+  AgentLimitsResponse,
+  AgentSetting,
+  ChatApprovalLevel,
+  ChatMessage,
+  ChatModelOption,
+  ContextManifest,
+  DashboardSummary,
+  GcloudStatus,
+  PendingApproval,
+  ReadmeView,
+  STAGES,
+  SessionMode,
+  SessionRecord,
+  Stage,
+  TaskAgentConfig,
+  TaskAgentMode,
+  TicketCard,
+  TicketPriority,
+  TicketSeverity,
+  TicketStatus,
+  WorkItemSummary,
+  WorkType,
+  WorkspaceSummary,
+} from "./types";
+
+type WorkTab = "overview" | "inquiry" | "brief" | "spec" | "design" | "tasks" | "verify";
+
+type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file: string };
+
+const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
+
+const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "deepseek"] as const;
+const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode"]);
+const supportsChatMode = (r: string) => CHAT_CAPABLE_RUNNERS.has(r);
+const getSavedRunnerModel = (r: string): string | null => {
+  try {
+    return window.localStorage.getItem(`engineer.model.${r}`);
+  } catch {
+    return null;
+  }
+};
+const saveRunnerModel = (r: string, model: string) => {
+  try {
+    window.localStorage.setItem(`engineer.model.${r}`, model);
+  } catch {
+    // ignore storage quota errors
+  }
+};
+const SELECTED_WORKSPACES_KEY = "engineer.selectedWorkspaces";
+const getSavedWorkspaces = (): string[] => {
+  try {
+    const raw = window.localStorage.getItem(SELECTED_WORKSPACES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+};
+const saveSelectedWorkspaces = (ids: string[]) => {
+  try {
+    window.localStorage.setItem(SELECTED_WORKSPACES_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore storage quota errors
+  }
+};
+const cacheRunnerModels = (r: string, models: ChatModelOption[]) => {
+  if (!models.length) return;
+  try {
+    window.localStorage.setItem(`engineer.models.${r}`, JSON.stringify(models));
+  } catch {
+    // ignore storage quota errors
+  }
+};
+const actionFocus = "text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring";
+
+function WorkTypeIcon({ type, className }: { type: WorkType; className?: string }) {
+  return type === "FEATURE" ? (
+    <RiSparklingLine aria-hidden className={cx("size-3.5 shrink-0 text-accent-500", className)} />
+  ) : (
+    <RiBugLine aria-hidden className={cx("size-3.5 shrink-0 text-foreground-icon-secondary", className)} />
+  );
+}
+
+function WorkTypeBadge({ type }: { type: WorkType }) {
+  return (
+    <span className={cx(
+      "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-caption-1-medium font-mono",
+      type === "FEATURE" ? "bg-accent-50 text-accent-600" : "bg-background-tertiary-default text-text-secondary"
+    )}>
+      <WorkTypeIcon type={type} className="size-3" />
+      {type}
+    </span>
+  );
+}
+
+export function App() {
+  const theme = useThemeMode();
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const [workspacesLoaded, setWorkspacesLoaded] = useState(false);
+  const [addWorkspaceOpen, setAddWorkspaceOpen] = useState(false);
+  const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>(getSavedWorkspaces);
+  const [items, setItems] = useState<WorkItemSummary[]>([]);
+  const [ticketCards, setTicketCards] = useState<TicketCard[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedItem = items.find((item) => item.id === selectedId) ?? null;
+  const primaryWs = selectedWorkspaces[0] ?? workspaces[0]?.id ?? "";
+  const activeWs = selectedItem?.workspace ?? primaryWs;
+  const selectedDraft = Boolean(selectedItem?.draft);
+  const selectedDraftRef = useRef(selectedDraft);
+  selectedDraftRef.current = selectedDraft;
+  const [selectedTicketFile, setSelectedTicketFile] = useState<string | null>(null);
+  const [manifest, setManifest] = useState<ContextManifest | null>(null);
+
+  const [activeSection, setActiveSection] = useState<"dashboard" | "board" | "workspaces" | "settings">("board");
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [activeView, setActiveView] = useState<"board" | "review">("board");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [boardFilter, setBoardFilter] = useState<"all" | "FEATURE" | "ISSUE" | "gate">("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [agentCommandActive, setAgentCommandActive] = useState<boolean>(false);
+  const [agentSettings, setAgentSettings] = useState<AgentSetting[] | null>(null);
+  const [agentLimits, setAgentLimits] = useState<AgentLimit[]>([]);
+  const [agentLimitsLoading, setAgentLimitsLoading] = useState(false);
+  const [commandRunner, setCommandRunner] = useState<string>("codex");
+  const visibleCommandRunners = useMemo(
+    () => (agentSettings ? agentSettings.filter((a) => a.available && a.enabled).map((a) => a.id) : [...COMMAND_RUNNERS]),
+    [agentSettings],
+  );
+  const visibleRunners = useMemo(() => [...visibleCommandRunners, "shell"], [visibleCommandRunners]);
+  useEffect(() => {
+    if (visibleCommandRunners.length > 0 && !visibleCommandRunners.includes(commandRunner)) {
+      setCommandRunner(visibleCommandRunners[0]);
+    }
+  }, [visibleCommandRunners, commandRunner]);
+  const topbarInputRef = useRef<HTMLInputElement>(null);
+  const selectedWorkspacesRef = useRef<string[]>(selectedWorkspaces);
+  selectedWorkspacesRef.current = selectedWorkspaces;
+  const activeWsRef = useRef(activeWs);
+  activeWsRef.current = activeWs;
+
+  const [agentPrompt, setAgentPrompt] = useState<string>("");
+  const [commandError, setCommandError] = useState(false);
+  const [topbarAttachments, setTopbarAttachments] = useState<File[]>([]);
+  const [topbarModel, setTopbarModel] = useState<string | null>(null);
+  const [topbarThinkingLevel, setTopbarThinkingLevel] = useState<string | null>(null);
+  const [topbarSubmitting, setTopbarSubmitting] = useState(false);
+  const topbarFileInputRef = useRef<HTMLInputElement>(null);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [newMenuStep, setNewMenuStep] = useState<"root" | "workspace">("root");
+  const [newMenuWsQuery, setNewMenuWsQuery] = useState("");
+  const [pendingChatLaunch, setPendingChatLaunch] = useState<WorkspaceChatLaunch | null>(null);
+  const { models: topbarModels, loadingModels: topbarModelsLoading } = useAgentModels(
+    agentCommandActive ? commandRunner : "",
+  );
+  const [githubIssueRefreshing, setGithubIssueRefreshing] = useState(false);
+  const [draftRefresh, setDraftRefresh] = useState<{
+    workspace: string;
+    busy: boolean;
+    message?: string;
+    error?: boolean;
+  }>();
+  const currentDraftRefresh = draftRefresh?.workspace === activeWs ? draftRefresh : undefined;
+  const [activeIntakeCol, setActiveIntakeCol] = useState<"draft" | "planning">("planning");
+  const [activeExecCol, setActiveExecCol] = useState<"in_progress" | "delivery">("in_progress");
+
+  const [movingDraft, setMovingDraft] = useState(false);
+  const [verifyFailOpen, setVerifyFailOpen] = useState(false);
+  const [verifyFailReason, setVerifyFailReason] = useState("");
+  const [verifyRewindStage, setVerifyRewindStage] = useState<Stage>("design");
+  const [verifyFailBusy, setVerifyFailBusy] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [verificationRun, setVerificationRun] = useState<VerificationState | null>(null);
+  const [verificationVisible, setVerificationVisible] = useState(false);
+  const verificationRunning = useRef(false);
+  const itemVerification = verificationRun?.workspace === activeWs && verificationRun.itemId === selectedId
+    ? verificationRun
+    : null;
+  const showVerification = verificationVisible && itemVerification !== null;
+  const [detailPane, setDetailPane] = useState<"document" | "sessions">("document");
+  const [agentPanelExpanded, setAgentPanelExpanded] = useState<boolean>(false);
+  const agentPanelOpen = detailPane === "sessions";
+  const [agentScope, setAgentScope] = useState<AgentScope>({ kind: "stage" });
+  const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
+  const ptyConnectTimer = useRef<number | undefined>(undefined);
+  const panelHeadingRef = useRef<HTMLHeadingElement>(null);
+  const panelTriggerRef = useRef<HTMLElement | null>(null);
+  const [artifactLoading, setArtifactLoading] = useState(false);
+  const [reviewArtifact, setReviewArtifact] = useState<{ key: string; content: string | null } | null>(null);
+  const [activeFile, setActiveFile] = useState<string>("README.md");
+  const [fileContent, setFileContent] = useState<string>("");
+  const [readmeView, setReadmeView] = useState<ReadmeView | null>(null);
+  const [workTab, setWorkTab] = useState<WorkTab>("overview");
+  const [artifactMode, setArtifactMode] = useState<"hybrid" | "raw">("hybrid");
+  const [rawEditing, setRawEditing] = useState<boolean>(false);
+  const [docSearchQuery, setDocSearchQuery] = useState<string>("");
+  const [parityWarnings, setParityWarnings] = useState<string[]>([]);
+  const [statusMsg, setStatusMsg] = useState<string>("");
+  const [savedFlash, setSavedFlash] = useState<string>("");
+
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>("home");
+  const [sessionLog, setSessionLog] = useState<string>("");
+  const [sessionReopenFilter, setSessionReopenFilter] = useState<"stage" | "all" | "active">("stage");
+  const [sessionSearchQuery, setSessionSearchQuery] = useState<string>("");
+  const [pendingAgentScope, setPendingAgentScope] = useState<AgentScope | null>(null);
+
+  const [newModalOpen, setNewModalOpen] = useState(false);
+  const [newKind, setNewKind] = useState<WorkType>("FEATURE");
+  const [gcloudStatus, setGcloudStatus] = useState<GcloudStatus | null>(null);
+  const [checkingGcloud, setCheckingGcloud] = useState(false);
+  const [gcloudModalOpen, setGcloudModalOpen] = useState(false);
+  const [disablingGcloud, setDisablingGcloud] = useState(false);
+  const [settingsVersion, setSettingsVersion] = useState(0);
+  const [newId, setNewId] = useState("");
+  const [newTitle, setNewTitle] = useState("");
+  const [newDescription, setNewDescription] = useState("");
+  const [newDraft, setNewDraft] = useState(false);
+  const [newTags, setNewTags] = useState<string[]>([]);
+  const [newWorkspace, setNewWorkspace] = useState<string>("");
+  const [targetChatWs, setTargetChatWs] = useState<string>("");
+  const [pendingNewFiles, setPendingNewFiles] = useState<PendingWorkItemFile[]>([]);
+  const [createAttempted, setCreateAttempted] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const newIdRef = useRef<HTMLInputElement>(null);
+  const newTitleRef = useRef<HTMLInputElement>(null);
+
+  const [runner, setRunner] = useState("codex");
+  const [preferredMode, setPreferredMode] = useState<SessionMode>("chat");
+  const [sessionViewMode, setSessionViewMode] = useState<SessionMode>("terminal");
+  const [ptyConnected, setPtyConnected] = useState(false);
+  const [chatConnected, setChatConnected] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
+  const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
+  const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
+  const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
+  const [chatActiveTurn, setChatActiveTurn] = useState(false);
+  const [chatLiveThinking, setChatLiveThinking] = useState("");
+  const [chatLiveText, setChatLiveText] = useState("");
+
+  const termElRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const replayElRef = useRef<HTMLDivElement | null>(null);
+  const replayTermRef = useRef<Terminal | null>(null);
+  const replayFitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const chatWsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    if (workspacesLoaded) {
+      saveSelectedWorkspaces(selectedWorkspaces);
+    }
+  }, [selectedWorkspaces, workspacesLoaded]);
+
+  const fetchWorkspaces = useCallback(async () => {
+    const res = await fetch("/api/workspaces");
+    if (!res.ok) return;
+    const data: WorkspaceSummary[] = await res.json();
+    const validIds = new Set(data.map((w) => w.id));
+    setWorkspaces(data);
+    setWorkspacesLoaded(true);
+    setItems((prev) => {
+      const next = prev.filter((item) => !item.workspace || validIds.has(item.workspace));
+      if (next.length !== prev.length) {
+        setSelectedId((sel) => (sel && !next.some((item) => item.id === sel) ? null : sel));
+        return next;
+      }
+      return prev;
+    });
+    setTicketCards((prev) => {
+      const next = prev.filter((card) => !card.workspace || validIds.has(card.workspace));
+      return next.length === prev.length ? prev : next;
+    });
+    setSelectedWorkspaces((prev) => {
+      const valid = prev.filter((id) => validIds.has(id));
+      if (valid.length > 0) return valid;
+      const active = data.find((w) => w.active)?.id;
+      if (active) return [active];
+      return data[0] ? [data[0].id] : [];
+    });
+  }, []);
+
+  const fetchAgentLimits = useCallback(async (refresh = false) => {
+    setAgentLimitsLoading(true);
+    try {
+      const res = await fetch(refresh ? "/api/agents/limits?refresh=1" : "/api/agents/limits");
+      if (!res.ok) return;
+      const data: AgentLimitsResponse = await res.json();
+      setAgentLimits(data.agents ?? []);
+    } finally {
+      setAgentLimitsLoading(false);
+    }
+  }, []);
+
+  const fetchDashboard = useCallback(async () => {
+    setDashboardLoading(true);
+    try {
+      const res = await fetch("/api/dashboard");
+      if (!res.ok) return;
+      const data: DashboardSummary = await res.json();
+      setDashboard(data);
+    } finally {
+      setDashboardLoading(false);
+    }
+  }, []);
+
+  const fetchItems = useCallback(async (wsTarget?: string | string[]): Promise<WorkItemSummary[] | null> => {
+    const targetList = Array.isArray(wsTarget)
+      ? wsTarget
+      : selectedWorkspacesRef.current.length > 0
+        ? selectedWorkspacesRef.current
+        : wsTarget
+          ? [wsTarget]
+          : [];
+    if (targetList.length === 0) {
+      setItems([]);
+      setTicketCards([]);
+      return [];
+    }
+    const results = await Promise.all(
+      targetList.map(async (wsId) => {
+        const [itemsRes, ticketsRes] = await Promise.all([
+          fetch(`/api/work-items?workspace=${encodeURIComponent(wsId)}`),
+          fetch(`/api/tickets?workspace=${encodeURIComponent(wsId)}`),
+        ]);
+        const [nextItems, nextTickets] = await Promise.all([
+          itemsRes.ok ? (itemsRes.json() as Promise<WorkItemSummary[]>) : [],
+          ticketsRes.ok ? (ticketsRes.json() as Promise<TicketCard[]>) : [],
+        ]);
+        return {
+          items: nextItems.map((it) => ({ ...it, workspace: wsId })),
+          tickets: nextTickets.map((t) => ({ ...t, workspace: wsId })),
+        };
+      }),
+    );
+    const mergedItems = results.flatMap((r) => r.items);
+    const mergedTickets = results.flatMap((r) => r.tickets);
+    setItems(mergedItems);
+    setTicketCards(mergedTickets);
+    return mergedItems;
+  }, []);
+
+  const refreshDrafts = async () => {
+    if (!activeWs || draftRefresh?.busy) return;
+    const workspace = activeWs;
+    setDraftRefresh({ workspace, busy: true, message: "Checking GitHub…" });
+    try {
+      const response = await fetch(`/api/workspaces/${encodeURIComponent(workspace)}/drafts/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) {
+        throw new Error(result?.error ?? "Could not refresh drafts. Reload Engineer and try again.");
+      }
+      await fetchItems(workspace);
+      const changes = [];
+      if (result.imported > 0) changes.push(result.imported === 1 ? "1 new draft." : `${result.imported} new drafts.`);
+      if (result.updated > 0) changes.push(result.updated === 1 ? "1 work item updated." : `${result.updated} work items updated.`);
+      const message = result.errors.length
+        ? [...changes, "Some GitHub checks failed.", ...result.errors].join("\n")
+        : changes.length ? changes.join(" ")
+          : result.sources === 0 ? "No GitHub repositories or Projects were found for this workspace."
+            : "No new drafts or GitHub updates.";
+      setDraftRefresh({ workspace, busy: false, message, error: result.errors.length > 0 });
+    } catch (error) {
+      setDraftRefresh({
+        workspace,
+        busy: false,
+        message: error instanceof Error ? error.message : "Could not refresh drafts.",
+        error: true,
+      });
+    }
+  };
+
+  const artifactTarget = useRef("");
+  const artifactRequest = useRef(0);
+
+  const fetchManifest = useCallback(async (wsId: string, itemId: string) => {
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(itemId)}/manifest?workspace=${encodeURIComponent(wsId)}`
+    );
+    if (res.ok) setManifest(await res.json());
+  }, []);
+
+  const fetchSessions = useCallback(async (wsId: string, itemId: string) => {
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(itemId)}/sessions?workspace=${encodeURIComponent(wsId)}`
+    );
+    if (res.ok) {
+      const records: SessionRecord[] = await res.json();
+      if (activeWsRef.current === wsId && selectedIdRef.current === itemId) setSessions(records);
+    }
+  }, []);
+
+  const refreshArtifact = useCallback(async (wsId: string, itemId: string, file: string) => {
+    const target = JSON.stringify([wsId, itemId, file]);
+    if (artifactTarget.current !== target) return;
+    const request = ++artifactRequest.current;
+    const [content, readme] = await Promise.all([
+      fetch(`/api/work-items/${encodeURIComponent(itemId)}/artifact?workspace=${encodeURIComponent(wsId)}&file=${encodeURIComponent(file)}`)
+        .then(async (res) => res.ok ? (await res.json()).content as string : ""),
+      fetch(`/api/work-items/${encodeURIComponent(itemId)}/readme?workspace=${encodeURIComponent(wsId)}`)
+        .then(async (res) => res.ok ? await res.json() as ReadmeView : null),
+    ]);
+    if (request !== artifactRequest.current || target !== artifactTarget.current) return;
+    setArtifactLoading(false);
+    if (!rawEditingRef.current) setFileContent(content);
+    if (readme) setReadmeView(readme);
+  }, []);
+
+  const loadArtifact = useCallback(
+    async (wsId: string, itemId: string, file: string) => {
+      const target = JSON.stringify([wsId, itemId, file]);
+      if (target !== artifactTarget.current) {
+        setFileContent("");
+        setArtifactLoading(true);
+      }
+      artifactTarget.current = target;
+      setActiveFile(file);
+      setRawEditing(false);
+      rawEditingRef.current = false;
+      await refreshArtifact(wsId, itemId, file);
+    },
+    [refreshArtifact]
+  );
+
+  const selectedIdRef = useRef<string>(selectedId);
+  selectedIdRef.current = selectedId;
+  const drawerOpenRef = useRef<boolean>(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
+  const activeFileRef = useRef<string>(activeFile);
+  activeFileRef.current = activeFile;
+  const rawEditingRef = useRef<boolean>(rawEditing);
+  rawEditingRef.current = rawEditing;
+
+  const checkGcloudStatus = useCallback(async (openModalIfUnauthenticated: boolean) => {
+    setCheckingGcloud(true);
+    try {
+      const res = await fetch("/api/settings/gcloud/status");
+      if (!res.ok) return;
+      const status: GcloudStatus = await res.json();
+      setGcloudStatus(status);
+      if (openModalIfUnauthenticated && !status.authenticated) {
+        setGcloudModalOpen(true);
+      } else if (status.authenticated) {
+        setGcloudModalOpen(false);
+      }
+    } finally {
+      setCheckingGcloud(false);
+    }
+  }, []);
+
+  const disableGcloud = useCallback(async () => {
+    setDisablingGcloud(true);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gcloud_enabled: false }),
+      });
+      if (res.ok) {
+        setGcloudModalOpen(false);
+        setSettingsVersion((v) => v + 1);
+      }
+    } finally {
+      setDisablingGcloud(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchWorkspaces();
+    void fetchAgentLimits(false);
+    const interval = window.setInterval(() => {
+      void fetchAgentLimits(false);
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, [fetchWorkspaces, fetchAgentLimits]);
+
+  useEffect(() => {
+    let disposed = false;
+    const checkOnStartup = async () => {
+      try {
+        const res = await fetch("/api/settings");
+        if (!res.ok || disposed) return;
+        const data: { gcloud?: { enabled?: boolean }; agents?: AgentSetting[] } = await res.json();
+        if (!disposed && data.agents) {
+          setAgentSettings(data.agents);
+        }
+        if (!disposed && data.gcloud?.enabled) {
+          await checkGcloudStatus(true);
+        }
+      } catch {
+        // Ignore startup check errors when server is unreachable.
+      }
+    };
+    void checkOnStartup();
+    return () => {
+      disposed = true;
+    };
+  }, [checkGcloudStatus]);
+
+  const selectedWorkspacesKey = selectedWorkspaces.join("\0");
+
+  useEffect(() => {
+    if (selectedWorkspaces.length === 0) return;
+    void fetchItems(selectedWorkspaces);
+
+    let timer: number | undefined;
+    const sources = selectedWorkspaces.map((wsId) => {
+      const events = new EventSource(`/api/events?workspace=${encodeURIComponent(wsId)}`);
+      events.onmessage = () => {
+        if (timer) window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          void fetchItems(selectedWorkspacesRef.current);
+          void fetchDashboard();
+          const id = selectedIdRef.current;
+          const itemWs = activeWsRef.current;
+          if (id && itemWs) {
+            if (!selectedDraftRef.current) {
+              fetchManifest(itemWs, id);
+              fetchSessions(itemWs, id);
+            }
+            if (drawerOpenRef.current && !rawEditingRef.current) {
+              refreshArtifact(itemWs, id, activeFileRef.current);
+            }
+          }
+        }, 120);
+      };
+      return events;
+    });
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      for (const s of sources) s.close();
+    };
+  }, [selectedWorkspacesKey, fetchDashboard, fetchItems, fetchManifest, fetchSessions, refreshArtifact]);
+
+  useEffect(() => {
+    if (activeSection === "dashboard") {
+      void fetchDashboard();
+    }
+  }, [activeSection, fetchDashboard]);
+
+  useEffect(() => {
+    if (activeWs && selectedId && !selectedDraft) {
+      fetchManifest(activeWs, selectedId);
+      fetchSessions(activeWs, selectedId);
+    } else {
+      setManifest(null);
+      setSessions([]);
+    }
+  }, [activeWs, selectedId, selectedDraft, fetchManifest, fetchSessions]);
+
+  // Live PTY xterm.js lifecycle
+  useEffect(() => {
+    if (!drawerOpen || selectedSessionId !== "live" || !termElRef.current) return;
+    if (termRef.current) {
+      fitRef.current?.fit();
+      return;
+    }
+
+    const term = new Terminal({
+      cursorBlink: true,
+      screenReaderMode: true,
+      fontSize: 12.5,
+      lineHeight: 1.35,
+      letterSpacing: 0,
+      scrollback: 5000,
+      fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace',
+      theme: {
+        background: "#121316",
+        foreground: "#F4F5F7",
+        cursor: "#F26A2E",
+        selectionBackground: "rgba(242, 106, 46, 0.28)",
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.loadAddon(new WebLinksAddon());
+    term.open(termElRef.current);
+    fit.fit();
+    term.focus();
+
+    term.onData((data) => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "input", data }));
+      }
+    });
+
+    termRef.current = term;
+    fitRef.current = fit;
+
+    let resizeTimer: number | undefined;
+    const sendResize = () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (!termElRef.current?.clientWidth) return;
+        fit.fit();
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+        }
+      }, 50);
+    };
+
+    const observer = new ResizeObserver(sendResize);
+    observer.observe(termElRef.current);
+    return () => {
+      window.clearTimeout(resizeTimer);
+      observer.disconnect();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+  }, [drawerOpen, selectedSessionId]);
+
+  // Past session transcript replay
+  useEffect(() => {
+    if (!drawerOpen || selectedSessionId === "home" || selectedSessionId === "live" || !replayElRef.current) {
+      if (replayTermRef.current) {
+        replayTermRef.current.dispose();
+        replayTermRef.current = null;
+        replayFitRef.current = null;
+      }
+      return;
+    }
+    if (!replayTermRef.current) {
+      const replay = new Terminal({
+        disableStdin: true,
+        cursorBlink: false,
+        screenReaderMode: true,
+        fontSize: 12.5,
+        lineHeight: 1.35,
+        letterSpacing: 0,
+        scrollback: 5000,
+        fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace',
+        theme: {
+          background: "#121316",
+          foreground: "#F4F5F7",
+        },
+      });
+      const fit = new FitAddon();
+      replay.loadAddon(fit);
+      replay.loadAddon(new WebLinksAddon());
+      replay.open(replayElRef.current);
+      fit.fit();
+      replayTermRef.current = replay;
+      replayFitRef.current = fit;
+    }
+    const replay = replayTermRef.current;
+    replay.reset();
+    replayFitRef.current?.fit();
+    if (sessionLog) {
+      replay.write(sessionLog);
+    } else {
+      replay.writeln("\x1b[90m(empty session log)\x1b[0m");
+    }
+
+    let resizeTimer: number | undefined;
+    const observer = new ResizeObserver(() => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        if (!replayElRef.current?.clientWidth) return;
+        replayFitRef.current?.fit();
+      }, 50);
+    });
+    observer.observe(replayElRef.current);
+    return () => {
+      window.clearTimeout(resizeTimer);
+      observer.disconnect();
+    };
+  }, [drawerOpen, selectedSessionId, sessionLog]);
+
+  useEffect(() => {
+    if (!drawerOpen && replayTermRef.current) {
+      replayTermRef.current.dispose();
+      replayTermRef.current = null;
+      replayFitRef.current = null;
+    }
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    if (drawerOpen && agentPanelOpen && selectedSessionId === "home") {
+      panelHeadingRef.current?.focus();
+    }
+  }, [drawerOpen, agentPanelOpen, selectedSessionId, showVerification]);
+
+  const detachPtySocket = () => {
+    window.clearTimeout(ptyConnectTimer.current);
+    wsRef.current?.close();
+    wsRef.current = null;
+    setPtyConnected(false);
+    termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    chatWsRef.current?.close();
+    chatWsRef.current = null;
+    setChatConnected(false);
+    setChatActiveTurn(false);
+  };
+
+  const stopPtySession = async () => {
+    detachPtySocket();
+    if (activeWs && selectedId && liveSessionId) {
+      await fetch(
+        `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(liveSessionId)}/kill?workspace=${encodeURIComponent(activeWs)}`,
+        { method: "POST" }
+      );
+      await fetchSessions(activeWs, selectedId);
+    }
+  };
+
+  const closeAgentPanel = () => {
+    detachPtySocket();
+    setSelectedSessionId("home");
+    setVerificationVisible(false);
+    setAgentPanelExpanded(false);
+    setDetailPane("document");
+    requestAnimationFrame(() => {
+      if (panelTriggerRef.current?.isConnected) panelTriggerRef.current.focus();
+      else document.getElementById("work-agent-history")?.focus();
+    });
+  };
+
+  const showAgentHistory = (scope: AgentScope, filter: "stage" | "all" = "stage") => {
+    panelTriggerRef.current = document.activeElement as HTMLElement | null;
+    detachPtySocket();
+    setVerificationVisible(false);
+    setAgentScope(scope);
+    setSessionReopenFilter(filter);
+    setSessionSearchQuery("");
+    setPendingAgentScope(null);
+    setSelectedSessionId("home");
+    setDetailPane("sessions");
+  };
+
+  const connectPtySocket = (params: URLSearchParams, banner?: string, prompt?: string) => {
+    detachPtySocket();
+    setSessionViewMode("terminal");
+    setLiveSessionId(params.get("attach"));
+    setVerificationVisible(false);
+    setSelectedSessionId("live");
+    setDetailPane("sessions");
+
+    ptyConnectTimer.current = window.setTimeout(() => {
+      const term = termRef.current;
+      if (term) {
+        term.reset();
+        if (banner) term.writeln(banner);
+      }
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const sock = new WebSocket(`${proto}//${window.location.host}/api/pty?${params.toString()}`);
+      sock.binaryType = "arraybuffer";
+      sock.onopen = () => {
+        if (wsRef.current !== sock) return;
+        setPtyConnected(true);
+        if (prompt) {
+          window.setTimeout(() => {
+            if (wsRef.current === sock && sock.readyState === WebSocket.OPEN) {
+              sock.send(JSON.stringify({ type: "input", data: `${prompt}\r` }));
+            }
+          }, 450);
+        }
+        fitRef.current?.fit();
+        if (termRef.current) {
+          sock.send(JSON.stringify({ type: "resize", cols: termRef.current.cols, rows: termRef.current.rows }));
+        }
+      };
+      sock.onmessage = (ev) => {
+        if (wsRef.current !== sock) return;
+        if (ev.data instanceof ArrayBuffer) {
+          termRef.current?.write(new Uint8Array(ev.data));
+        } else {
+          try {
+            const { session_id } = JSON.parse(ev.data) as { session_id: string };
+            setLiveSessionId(session_id);
+            const item = params.get("item");
+            const workspace = params.get("workspace");
+            if (item && workspace) void fetchSessions(workspace, item);
+          } catch {
+            // ignore malformed control frame
+          }
+        }
+      };
+      sock.onclose = () => {
+        if (wsRef.current !== sock) return;
+        setPtyConnected(false);
+        termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        const item = params.get("item");
+        const workspace = params.get("workspace");
+        if (item && workspace === activeWsRef.current && item === selectedIdRef.current) {
+          fetchSessions(workspace, item);
+        }
+      };
+      wsRef.current = sock;
+      sock.onerror = () => {
+        if (wsRef.current === sock) termRef.current?.writeln("\r\n[engineer] Could not connect to the agent session.");
+      };
+    }, 30);
+  };
+
+  const connectChatSocket = (params: URLSearchParams) => {
+    detachPtySocket();
+    setSessionViewMode("chat");
+    setChatMessages([]);
+    setChatPendingApprovals([]);
+    setChatCurrentModel(null);
+    setChatAvailableModels([]);
+    setChatLiveThinking("");
+    setChatLiveText("");
+    setChatActiveTurn(false);
+    setLiveSessionId(params.get("attach"));
+    setVerificationVisible(false);
+    setSelectedSessionId("live");
+    setDetailPane("sessions");
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    let receivedSnapshot = false;
+    const sock = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
+    sock.onopen = () => {
+      if (chatWsRef.current !== sock) return;
+      setChatConnected(true);
+    };
+    sock.onmessage = (ev) => {
+      if (chatWsRef.current !== sock) return;
+      let data: any;
+      try {
+        data = JSON.parse(ev.data as string);
+      } catch {
+        return;
+      }
+      switch (data.type) {
+        case "snapshot":
+          receivedSnapshot = true;
+          setLiveSessionId(data.session_id);
+          setChatApprovalLevel(data.approval_level ?? "ask");
+          setChatCurrentModel(data.current_model ?? null);
+          setChatAvailableModels(data.available_models ?? []);
+          {
+            const r = params.get("runner");
+            if (r && Array.isArray(data.available_models)) {
+              cacheRunnerModels(r, data.available_models);
+            }
+          }
+          setChatMessages(data.messages ?? []);
+          setChatPendingApprovals(data.pending_approvals ?? []);
+          setChatActiveTurn(Boolean(data.active_turn));
+          setChatLiveThinking(data.live_thinking ?? "");
+          setChatLiveText(data.live_text ?? "");
+          {
+            const item = params.get("item");
+            const workspace = params.get("workspace");
+            if (item && workspace) void fetchSessions(workspace, item);
+          }
+          break;
+        case "user_message":
+          setChatMessages((prev) => [...prev, data.message]);
+          setChatLiveThinking("");
+          setChatLiveText("");
+          break;
+        case "assistant_delta":
+          if (data.kind === "reasoning") {
+            setChatLiveThinking((prev) => prev + (data.delta ?? ""));
+          } else {
+            setChatLiveText((prev) => prev + (data.delta ?? ""));
+          }
+          break;
+        case "assistant_message":
+          setChatMessages((prev) => [...prev, data.message]);
+          setChatLiveThinking("");
+          setChatLiveText("");
+          break;
+        case "tool_call":
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: `tool-${data.call_id}`,
+              role: "assistant",
+              blocks: [{ type: "tool_call", call_id: data.call_id, name: data.name, input: data.input }],
+              created_at: "",
+            },
+          ]);
+          break;
+        case "tool_result":
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: `toolres-${data.call_id}`,
+              role: "assistant",
+              blocks: [
+                {
+                  type: "tool_result",
+                  call_id: data.call_id,
+                  name: data.name,
+                  output: data.output,
+                  is_error: Boolean(data.is_error),
+                  images: data.images ?? [],
+                },
+              ],
+              created_at: "",
+            },
+          ]);
+          break;
+        case "approval_request":
+          setChatPendingApprovals((prev) => [...prev, data.approval]);
+          break;
+        case "approval_resolved":
+          setChatPendingApprovals((prev) => prev.filter((p) => p.request_id !== data.request_id));
+          break;
+        case "models_updated":
+          setChatCurrentModel(data.current_model ?? null);
+          if (Array.isArray(data.available_models)) {
+            setChatAvailableModels(data.available_models);
+            const r = params.get("runner");
+            if (r) cacheRunnerModels(r, data.available_models);
+          }
+          break;
+        case "turn_state":
+          setChatActiveTurn(Boolean(data.active_turn));
+          if (!data.active_turn) {
+            setChatLiveThinking("");
+            setChatLiveText("");
+          }
+          break;
+        case "error":
+          setChatMessages((prev) => [
+            ...prev,
+            {
+              id: `err-${Date.now()}`,
+              role: "system",
+              blocks: [{ type: "text", text: data.message }],
+              created_at: "",
+            },
+          ]);
+          break;
+      }
+    };
+    sock.onclose = () => {
+      if (chatWsRef.current !== sock) return;
+      chatWsRef.current = null;
+      setChatConnected(false);
+      setChatActiveTurn(false);
+      const item = params.get("item");
+      const workspace = params.get("workspace");
+      if (item && workspace === activeWsRef.current && item === selectedIdRef.current) {
+        void fetchSessions(workspace, item);
+      }
+    };
+    sock.onerror = () => {
+      if (chatWsRef.current !== sock) return;
+      const attachSid = params.get("attach");
+      const item = params.get("item");
+      const workspace = params.get("workspace");
+      if (!receivedSnapshot && attachSid && item && workspace) {
+        void fetch(
+          `/api/work-items/${encodeURIComponent(item)}/sessions/${encodeURIComponent(attachSid)}/chat?workspace=${encodeURIComponent(workspace)}`
+        )
+          .then(async (res) => {
+            if (!res.ok) throw new Error("not found");
+            const data = await res.json();
+            if (chatWsRef.current !== sock) return;
+            setSelectedSessionId(attachSid);
+            setChatMessages(data.messages ?? []);
+            void fetchSessions(workspace, item);
+          })
+          .catch(() => {
+            if (chatWsRef.current !== sock) return;
+            setChatMessages((prev) => [
+              ...prev,
+              {
+                id: `err-${Date.now()}`,
+                role: "system",
+                blocks: [{ type: "text", text: "Could not connect to the agent chat session." }],
+                created_at: "",
+              },
+            ]);
+          });
+        return;
+      }
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          role: "system",
+          blocks: [{ type: "text", text: "Could not connect to the agent chat session." }],
+          created_at: "",
+        },
+      ]);
+    };
+    chatWsRef.current = sock;
+  };
+
+  const startPtySession = (scope: AgentScope, chosenRunner: string, previous?: SessionRecord, modeOverride?: SessionMode) => {
+    if (!activeWs || !selectedId) return;
+    setAgentScope(scope);
+    const effectiveMode =
+      modeOverride ??
+      previous?.mode ??
+      (supportsChatMode(chosenRunner) ? preferredMode : "terminal");
+    const params = new URLSearchParams({ workspace: activeWs, runner: chosenRunner, item: selectedId });
+    if (scope.kind === "ticket") params.set("ticket", scope.file);
+    if (scope.kind === "work") params.set("work_scope", "true");
+    if (previous) params.set("resume_session", previous.id);
+    if (effectiveMode === "chat" && supportsChatMode(chosenRunner)) {
+      const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
+      const configuredDefault = agentSetting?.default_model ?? null;
+      const savedModel = configuredDefault || getSavedRunnerModel(chosenRunner);
+      if (savedModel) params.set("model", savedModel);
+      if (agentSetting?.default_thinking_level) {
+        params.set("thinking_level", agentSetting.default_thinking_level);
+      }
+      connectChatSocket(params);
+      return;
+    }
+    connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${selectedId}…`);
+  };
+
+  const chooseAgent = (scope: AgentScope) => {
+    panelTriggerRef.current = document.activeElement as HTMLElement | null;
+    setSessionReopenFilter("stage");
+    setSessionSearchQuery("");
+    setPendingAgentScope(scope);
+  };
+
+  const attachPtySession = (sess: SessionRecord) => {
+    if (!activeWs || !selectedId) return;
+    setRunner(sess.runner);
+    const params = new URLSearchParams({
+      workspace: activeWs,
+      runner: sess.runner,
+      item: selectedId,
+      attach: sess.id,
+    });
+    if (sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl")) {
+      connectChatSocket(params);
+    } else {
+      connectPtySocket(params);
+    }
+  };
+
+  const inspectPastSession = async (sess: SessionRecord) => {
+    if (!selectedId) return;
+    detachPtySocket();
+    setSessionLog("");
+    setChatMessages([]);
+    setChatPendingApprovals([]);
+    setSelectedSessionId(sess.id);
+    setDetailPane("sessions");
+    const isChat = sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl");
+    if (isChat) {
+      setSessionViewMode("chat");
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(sess.id)}/chat?workspace=${encodeURIComponent(activeWs)}`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        setChatMessages(data.messages ?? []);
+      }
+      return;
+    }
+    setSessionViewMode("terminal");
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(sess.id)}/log?workspace=${encodeURIComponent(activeWs)}`
+    );
+    if (res.ok) {
+      const data = await res.json();
+      setSessionLog(data.log || "(empty session log)");
+    }
+  };
+
+  const workTickets = workTab === "tasks" ? ticketCards.filter((ticket) => ticket.parent_id === selectedId) : [];
+  const selectedTask = workTickets.find((ticket) => ticket.file === selectedTicketFile);
+  const taskAction = selectedTask && !selectedItem?.archived ? ({
+    ready: { label: "Start Dev", status: "in_progress" },
+    in_progress: { label: "Send to Verification", status: "verification" },
+    verification: { label: "Approve Task", status: "done" },
+    done: null,
+  } satisfies Record<TicketStatus, { label: string; status: TicketStatus } | null>)[selectedTask.status] : null;
+
+  const stageRank = (stage: Stage): number => STAGES.indexOf(stage);
+
+  const tabForStage = (stage: Stage): WorkTab => {
+    if (stage === "triage" || stage === "brief") return "brief";
+    if (stage === "spec") return "spec";
+    if (stage === "design") return "design";
+    if (stage === "tickets" || stage === "dev") return "tasks";
+    if (stage === "verification") return "verify";
+    return "overview";
+  };
+
+  const fileForTab = (tab: WorkTab, item: WorkItemSummary, ticketFile?: string | null): string => {
+    if (tab === "overview") return "README.md";
+    if (tab === "inquiry") return "inquiry.md";
+    if (tab === "brief") return "brief.md";
+    if (tab === "spec") return "spec.md";
+    if (tab === "design") return "design.md";
+    if (tab === "verify") return "verification-report.md";
+    const t = ticketFile ?? (item.active_ticket && item.tickets.includes(item.active_ticket) ? item.active_ticket : item.tickets[0]);
+    return t ? `tickets/${t}` : "README.md";
+  };
+
+  const selectWorkTab = (tab: WorkTab, itemOverride?: WorkItemSummary, ticketOverride?: string | null) => {
+    const item = itemOverride ?? selectedItem;
+    if (!item) return;
+    setWorkTab(tab);
+    setArtifactMode("hybrid");
+    setRawEditing(false);
+    setDocSearchQuery("");
+    setParityWarnings([]);
+    if (tab === "tasks") {
+      setSelectedTicketFile(ticketOverride ?? null);
+      if (ticketOverride) {
+        loadArtifact(activeWs, item.id, `tickets/${ticketOverride}`);
+      }
+    } else {
+      setSelectedTicketFile(null);
+      loadArtifact(activeWs, item.id, fileForTab(tab, item, ticketOverride));
+    }
+  };
+
+  const isTabSkipped = (item: WorkItemSummary, tab: WorkTab): boolean => {
+    const r = stageRank(item.stage);
+    if (tab === "spec") return r >= stageRank("tickets") && !item.artifacts.includes("spec.md");
+    if (tab === "design") return r >= stageRank("tickets") && !item.artifacts.includes("design.md");
+    return false;
+  };
+
+  const isTabDisabled = (item: WorkItemSummary, tab: WorkTab): boolean => {
+    const r = stageRank(item.stage);
+    if (tab === "overview" || tab === "inquiry" || tab === "brief") return false;
+    if (tab === "spec") return (r < stageRank("spec") && !item.artifacts.includes("spec.md")) || isTabSkipped(item, "spec");
+    if (tab === "design") return (r < stageRank("design") && !item.artifacts.includes("design.md")) || isTabSkipped(item, "design");
+    if (tab === "tasks") return r < stageRank("tickets") && item.tickets.length === 0;
+    if (tab === "verify") return r < stageRank("dev") && !item.artifacts.includes("verification-report.md");
+    return false;
+  };
+
+  const isTabCompleted = (item: WorkItemSummary, tab: WorkTab): boolean => {
+    const r = stageRank(item.stage);
+    if (tab === "overview" || tab === "inquiry") return true;
+    if (tab === "brief") return r > stageRank("brief") || (item.stage === "brief" && item.gate === "passed");
+    if (tab === "spec") return r > stageRank("spec") && item.artifacts.includes("spec.md");
+    if (tab === "design") return r > stageRank("design") && item.artifacts.includes("design.md");
+    if (tab === "tasks") return r > stageRank("tickets");
+    if (tab === "verify") return r > stageRank("verification");
+    return false;
+  };
+
+  const evidenceFiles = useMemo(
+    () => (selectedItem?.artifacts ?? []).filter((file) => file.startsWith("evidence/")),
+    [selectedItem]
+  );
+
+  const openEvidenceFile = useCallback(
+    (file: string) => {
+      if (!selectedItem) return;
+      setWorkTab("brief");
+      setArtifactMode("hybrid");
+      setRawEditing(false);
+      void loadArtifact(activeWs, selectedItem.id, file);
+    },
+    [activeWs, selectedItem, loadArtifact]
+  );
+
+  const openCard = (item: WorkItemSummary) => {
+    if (selectedId !== item.id || selectedTicketFile !== null) {
+      detachPtySocket();
+      setSessions([]);
+    }
+    setSelectedId(item.id);
+    setSelectedTicketFile(null);
+    setSelectedSessionId("home");
+    setSessionReopenFilter("stage");
+    setSessionSearchQuery("");
+    setPendingAgentScope(null);
+    setAgentScope({ kind: "stage" });
+    setVerificationVisible(false);
+    setDetailPane("document");
+    setDrawerOpen(true);
+    if (item.draft || item.github_linked) setStatusMsg("");
+    selectWorkTab(item.draft ? "inquiry" : tabForStage(item.stage), item, null);
+    if (!item.draft) fetchSessions(activeWs, item.id);
+  };
+
+  const openTicketCard = (ticket: TicketCard) => {
+    if (selectedId !== ticket.parent_id || selectedTicketFile !== ticket.file) {
+      detachPtySocket();
+      setSessions([]);
+    }
+    setSelectedId(ticket.parent_id);
+    setSelectedTicketFile(ticket.file);
+    setSelectedSessionId("home");
+    setSessionReopenFilter("stage");
+    setSessionSearchQuery("");
+    setPendingAgentScope(null);
+    setAgentScope({ kind: "stage" });
+    setVerificationVisible(false);
+    setDetailPane("document");
+    setDrawerOpen(true);
+    const parent = items.find((i) => i.id === ticket.parent_id);
+    if (parent) {
+      selectWorkTab("tasks", parent, ticket.file);
+    } else {
+      setWorkTab("tasks");
+      loadArtifact(activeWs, ticket.parent_id, `tickets/${ticket.file}`);
+    }
+    fetchSessions(activeWs, ticket.parent_id);
+  };
+
+  const transitionTicketStatus = async (ticketFile: string, status: TicketStatus) => {
+    if (!selectedItem) return;
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(selectedItem.id)}/tickets/${encodeURIComponent(ticketFile)}/status?workspace=${encodeURIComponent(activeWs)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    setStatusMsg(res.ok ? data.message ?? "Updated task" : data.error ?? "Failed");
+    await fetchItems(activeWs);
+    await refreshArtifact(activeWs, selectedItem.id, `tickets/${ticketFile}`);
+  };
+
+  const updateTicketMeta = async (
+    ticketFile: string,
+    patch: {
+      priority?: TicketPriority;
+      severity?: TicketSeverity;
+      order?: number;
+      auto_work?: boolean;
+      depends_on?: string[];
+      agent_config?: TaskAgentConfig;
+    }
+  ) => {
+    if (!selectedItem) return;
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(selectedItem.id)}/tickets/${encodeURIComponent(ticketFile)}/meta?workspace=${encodeURIComponent(activeWs)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      }
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setStatusMsg(data.error ?? "Failed to update task metadata");
+      return;
+    }
+    await fetchItems(activeWs);
+  };
+
+  const toggleSequence = async (itemId: string, active: boolean) => {
+    const action = active ? "pause" : "start";
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(itemId)}/execution/${action}?workspace=${encodeURIComponent(activeWs)}`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setStatusMsg(data.error ?? `Failed to ${action} sequence`);
+    } else {
+      setStatusMsg(active ? "Sequence paused" : "Sequence started");
+    }
+    await fetchItems(activeWs);
+  };
+
+  const resumeInterruptedTask = async (itemId: string, ticketFile: string) => {
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/resume?workspace=${encodeURIComponent(activeWs)}`,
+      { method: "POST" }
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setStatusMsg(data.error ?? "Failed to resume task");
+    }
+    await fetchItems(activeWs);
+  };
+
+  const submitFailVerification = async (itemId: string, ticketFile: string) => {
+    if (!verifyFailReason.trim() || verifyFailBusy) return;
+    setVerifyFailBusy(true);
+    try {
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/fail-verification?workspace=${encodeURIComponent(activeWs)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: verifyFailReason.trim() }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatusMsg(data.error ?? "Failed to mark verification failed");
+      } else {
+        setStatusMsg("Verification failed — sent back to In Progress for re-implementation");
+        setVerifyFailOpen(false);
+        setVerifyFailReason("");
+      }
+      await fetchItems(activeWs);
+    } finally {
+      setVerifyFailBusy(false);
+    }
+  };
+
+  const submitRewindRequest = async (itemId: string) => {
+    if (!verifyFailReason.trim() || verifyFailBusy) return;
+    setVerifyFailBusy(true);
+    try {
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(itemId)}/rewind?workspace=${encodeURIComponent(activeWs)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_stage: verifyRewindStage, reason: verifyFailReason.trim() }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatusMsg(data.error ?? "Failed to request rewind");
+      } else {
+        setStatusMsg(data.message ?? `Rewind requested -> ${verifyRewindStage}`);
+        setVerifyFailOpen(false);
+        setVerifyFailReason("");
+      }
+      await fetchItems(activeWs);
+    } finally {
+      setVerifyFailBusy(false);
+    }
+  };
+
+  const closeWorkspaceDrawer = () => {
+    artifactTarget.current = "";
+    setPendingAgentScope(null);
+    detachPtySocket();
+    setLiveSessionId(null);
+    setAgentPanelExpanded(false);
+    setDrawerOpen(false);
+  };
+
+  const moveDraftToPlanning = async () => {
+    if (!selectedItem?.draft || movingDraft) return;
+    setMovingDraft(true);
+    setStatusMsg("");
+    try {
+      const response = await fetch(
+        `/api/work-items/${encodeURIComponent(selectedItem.id)}/plan?workspace=${encodeURIComponent(activeWs)}`,
+        { method: "POST" },
+      );
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null);
+        throw new Error(failure?.error || "Could not move the draft to Planning.");
+      }
+      closeWorkspaceDrawer();
+      setActiveIntakeCol("planning");
+      await fetchItems(activeWs);
+      requestAnimationFrame(() => document.getElementById("board-column-planning")?.focus());
+    } catch (error) {
+      setStatusMsg(error instanceof Error ? error.message : "Could not reach Engineer.");
+    } finally {
+      setMovingDraft(false);
+    }
+  };
+
+  const refreshGithubIssue = async () => {
+    if (!selectedItem?.github_linked || githubIssueRefreshing || rawEditingRef.current) return;
+    const workspace = activeWs;
+    const itemId = selectedItem.id;
+    const isCurrent = () => activeWsRef.current === workspace && selectedIdRef.current === itemId && drawerOpenRef.current;
+    setGithubIssueRefreshing(true);
+    setStatusMsg("Checking GitHub…");
+    try {
+      const response = await fetch(
+        `/api/workspaces/${encodeURIComponent(workspace)}/work-items/${encodeURIComponent(itemId)}/github/refresh`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+      );
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) {
+        throw new Error(result?.error ?? "Could not refresh this GitHub issue.");
+      }
+      await fetchItems(workspace);
+      if (isCurrent()) {
+        await refreshArtifact(workspace, itemId, activeFileRef.current);
+        if (isCurrent()) setStatusMsg(result.updated ? "Updated from GitHub." : "Already up to date.");
+      }
+    } catch (error) {
+      if (isCurrent()) setStatusMsg(error instanceof Error ? error.message : "Could not refresh this GitHub issue.");
+    } finally {
+      setGithubIssueRefreshing(false);
+    }
+  };
+
+  const flashSaved = (msg: string) => {
+    setStatusMsg(msg);
+    setSavedFlash(msg);
+    setTimeout(() => setSavedFlash(""), 2500);
+  };
+
+  const saveArtifact = async () => {
+    if (!selectedItem || activeFile === "README.md") return;
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(selectedItem.id)}/artifact?workspace=${encodeURIComponent(activeWs)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file: activeFile, content: fileContent }),
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setRawEditing(false);
+      setParityWarnings(Array.isArray(data.parity_warnings) ? data.parity_warnings : []);
+      flashSaved(`Saved ${activeFile}`);
+      await fetchItems(activeWs);
+      await loadArtifact(activeWs, selectedItem.id, activeFile);
+    } else {
+      flashSaved(`Failed to save ${activeFile}`);
+    }
+  };
+
+  const runItemAction = async (itemId: string, endpoint: string, body?: object, reloadFile?: string) => {
+    const res = await fetch(
+      `/api/work-items/${encodeURIComponent(itemId)}/${endpoint}?workspace=${encodeURIComponent(activeWs)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    setStatusMsg(res.ok ? data.message ?? "Done" : data.error ?? "Action failed");
+    const advanced = res.ok && (endpoint === "advance" || endpoint === "approve-advance" || endpoint === "bypass");
+    if (advanced) {
+      const session = sessions.find((s) => s.id === liveSessionId);
+      if (session?.stage && !session.ticket && selectedId === itemId && session.stage === selectedItem?.stage) {
+        await stopPtySession();
+        closeAgentPanel();
+      }
+      if (items.some((item) => item.id === itemId && item.stage === "tickets") && endpoint === "approve-advance") {
+        await fetch(
+          `/api/work-items/${encodeURIComponent(itemId)}/execution/start?workspace=${encodeURIComponent(activeWs)}`,
+          { method: "POST" }
+        );
+      }
+      if (items.some((item) => item.id === itemId && item.stage === "verification")) setActiveExecCol("delivery");
+    }
+    const nextItems = await fetchItems(activeWs);
+    await fetchManifest(activeWs, itemId);
+    const updatedItem = advanced && selectedId === itemId
+      ? nextItems?.find((item) => item.id === itemId)
+      : undefined;
+    if (updatedItem) {
+      selectWorkTab(tabForStage(updatedItem.stage), updatedItem, null);
+      requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>('[aria-label="Work stages"] [role="tab"][aria-selected="true"]')?.focus();
+      });
+    } else if (reloadFile) {
+      await loadArtifact(activeWs, itemId, reloadFile);
+    }
+  };
+
+  const showVerificationOutput = () => {
+    panelTriggerRef.current = document.activeElement as HTMLElement | null;
+    setVerificationVisible(true);
+    setDetailPane("sessions");
+  };
+
+  const startVerification = async () => {
+    if (!selectedItem || selectedItem.archived || verificationRunning.current) return;
+    const itemId = selectedItem.id;
+    const workspace = activeWs;
+    verificationRunning.current = true;
+    setVerificationRun({ workspace, itemId, output: "", status: "running", message: "Layer 1 running…" });
+    showVerificationOutput();
+    try {
+      await streamVerification(workspace, itemId, (event) => {
+        setVerificationRun((run) => {
+          if (!run) return run;
+          if (event.type === "output") {
+            return { ...run, output: (run.output + event.text).slice(-120_000) };
+          }
+          if (event.type === "error") return { ...run, status: "error", message: event.message };
+          if (event.skipped) return { ...run, status: "skipped", message: "Skipped · no verification command configured" };
+          const exit = event.exitCode === null ? "" : ` · exit ${event.exitCode}`;
+          return {
+            ...run,
+            status: event.passed ? "passed" : "failed",
+            message: `${event.passed ? "Passed" : "Failed"}${exit}`,
+          };
+        });
+        if (event.type === "finished") void refreshArtifact(workspace, itemId, "verification-report.md");
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Verification output is unavailable.";
+      setVerificationRun((run) => run && { ...run, status: "error", message });
+    } finally {
+      verificationRunning.current = false;
+    }
+  };
+
+  const triggerAction = async (endpoint: string, body?: object) => {
+    if (!selectedItem) return;
+    await runItemAction(selectedItem.id, endpoint, body, activeFile);
+  };
+
+  const reviewItems = items.filter(
+    (i) => !i.draft && !i.archived && (i.gate === "awaiting_approval" || i.gate === "rewind_required")
+  );
+
+  const activeReviewItem = reviewItems.find((item) => item.id === selectedId) ?? reviewItems[0] ?? null;
+  const reviewItemId = activeReviewItem?.id;
+  const reviewFile = activeReviewItem ? fileForTab(tabForStage(activeReviewItem.stage), activeReviewItem) : null;
+  const reviewKey = JSON.stringify([activeWs, reviewItemId, reviewFile]);
+  const reviewPreview = reviewArtifact?.key === reviewKey ? reviewArtifact : null;
+  const canApproveReview = activeReviewItem?.gate === "awaiting_approval" &&
+    (activeReviewItem.stage === "tickets" || activeReviewItem.stage === "dev"
+      ? activeReviewItem.tickets.length > 0
+      : Boolean(reviewPreview?.content?.trim()));
+
+  useEffect(() => {
+    if (activeSection !== "board" || activeView !== "review" || !reviewItemId || !reviewFile) return;
+    const request = new AbortController();
+    const query = new URLSearchParams({ workspace: activeWs, file: reviewFile });
+    void fetch(`/api/work-items/${encodeURIComponent(reviewItemId)}/artifact?${query}`, { signal: request.signal })
+      .then(async (response) => {
+        const content = response.ok ? (await response.json()).content : null;
+        if (!request.signal.aborted) setReviewArtifact({ key: reviewKey, content });
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setReviewArtifact({ key: reviewKey, content: null });
+      });
+    return () => request.abort();
+  }, [activeSection, activeView, activeWs, reviewFile, reviewItemId, reviewKey]);
+
+  const changeNewModal = (open: boolean) => {
+    if (open && workspaces.length === 0) return;
+    if (!open && creating) return;
+    if (!open) {
+      for (const f of pendingNewFiles) {
+        if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+      }
+      setPendingNewFiles([]);
+    }
+    setCreateAttempted(false);
+    setCreateError("");
+    setNewModalOpen(open);
+  };
+
+  const createNewItem = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (creating) return;
+    setCreateAttempted(true);
+    setCreateError("");
+    const id = newId.trim();
+    const title = newTitle.trim();
+    if (!id || !title) {
+      (!id ? newIdRef : newTitleRef).current?.focus();
+      return;
+    }
+    const targetWs = newWorkspace || activeWs || primaryWs;
+    if (!targetWs) {
+      setCreateError("Add a workspace before creating a work item.");
+      return;
+    }
+    setCreating(true);
+    try {
+      const res = await fetch(`/api/work-items?workspace=${encodeURIComponent(targetWs)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          title,
+          type: newKind,
+          draft: newDraft,
+          tags: normalizeTags(newTags),
+          description: newDescription.trim() || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const failure = await res.json().catch(() => null);
+        setCreateError(failure?.error || "Could not create the work item. Try again.");
+        return;
+      }
+      if (pendingNewFiles.length > 0) {
+        for (const pending of pendingNewFiles) {
+          await uploadWorkItemAttachment(targetWs, id, pending.file);
+        }
+        for (const pending of pendingNewFiles) {
+          if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+        }
+        setPendingNewFiles([]);
+      }
+      setNewModalOpen(false);
+      setNewId("");
+      setNewTitle("");
+      setNewDescription("");
+      setActiveIntakeCol(newDraft ? "draft" : "planning");
+      setNewDraft(false);
+      setNewTags([]);
+      await fetchItems(targetWs);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : "Could not reach Engineer. Try again.");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const stageBadgeLabel = (stage: Stage): string => {
+    const map: Record<Stage, string> = {
+      triage: "Triaging",
+      brief: "Briefing",
+      spec: "Specifying",
+      design: "Designing",
+      tickets: "Breaking Down",
+      dev: "Developing",
+      verification: "Verifying",
+      delivery: "Delivered",
+    };
+    return map[stage];
+  };
+
+  const stageGuidance = (stage: Stage): string => {
+    const map: Record<Stage, string> = {
+      triage: "Assess the issue, produce the brief, and decide whether to fast-track past Spec & Design.",
+      brief: "Lock the goal, in/out scope, and success measurements from the inquiry.",
+      spec: "Define behavioral rules, functional requirements, and acceptance scenarios.",
+      design: "Map the technical architecture, data flow, and edge cases.",
+      tickets: "Break the design down into focused, implementable tasks.",
+      dev: "Implement the selected task inside its target repository.",
+      verification: "Validate implementation against spec rules and Layer 1 checks.",
+      delivery: "Work item delivered — review archived artifacts or session transcripts.",
+    };
+    return map[stage];
+  };
+
+  const currentStage = selectedItem?.stage;
+  const canOpenStageSessions = currentStage && !selectedDraft && !selectedItem.archived &&
+    currentStage !== "dev" && currentStage !== "delivery" && tabForStage(currentStage) === workTab;
+  const showStageSessionsInToolbar = canOpenStageSessions &&
+    (currentStage === "tickets" ? workTickets.length > 0 : !artifactLoading && Boolean(fileContent.trim()));
+
+  const renderStageEmptyState = (title: string) => {
+    if (artifactLoading) return <p role="status" className="text-body-regular text-text-secondary">Loading artifact…</p>;
+    return (
+      <div className="mx-auto flex max-w-xl flex-col items-center gap-4 px-4 py-12 text-center">
+        <div className="flex flex-col items-center gap-2">
+          <RiTerminalBoxLine aria-hidden="true" className="size-7 text-foreground-icon-secondary" />
+          <h3 className="text-title-3-semibold text-text-primary">{title}</h3>
+          {canOpenStageSessions && <p className="text-body-regular text-text-secondary">{stageGuidance(currentStage)}</p>}
+        </div>
+        {canOpenStageSessions && (
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button variant="primary" size="medium" onClick={() => chooseAgent({ kind: "stage" })}>
+              Start agent session
+            </Button>
+            <Button variant="secondary" size="medium" leadingIcon={RiHistoryLine}
+              onClick={() => showAgentHistory({ kind: "stage" })}
+            >
+              Session history
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const openMountedFile = (fullPath: string) => {
+    if (!selectedItem) return;
+    closeAgentPanel();
+    const base = fullPath.split("/").pop() ?? "";
+    if (fullPath.includes("/tickets/")) {
+      setSelectedTicketFile(base);
+      selectWorkTab("tasks", selectedItem, base);
+    } else if (base === "README.md") {
+      selectWorkTab("overview");
+    } else if (base === "inquiry.md") {
+      selectWorkTab("inquiry");
+    } else if (base === "brief.md") {
+      selectWorkTab("brief");
+    } else if (base === "spec.md") {
+      selectWorkTab("spec");
+    } else if (base === "design.md") {
+      selectWorkTab("design");
+    } else if (base === "verification-report.md") {
+      selectWorkTab("verify");
+    }
+  };
+
+  const renderTicketStateBadge = (t: TicketCard, siblings: TicketCard[], options?: { compact?: boolean }) => {
+    const unmetDeps = (t.depends_on ?? []).filter((depId) => {
+      const dep = siblings.find((c) => c.id === depId);
+      return dep ? dep.exec_state !== "merged" && dep.status !== "verification" && dep.status !== "done" : false;
+    });
+    if (t.exec_state === "running") {
+      return (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-50 px-2 py-0.5 text-caption-1-medium text-accent-600">
+          <span aria-hidden className="inline-block size-2 animate-spin rounded-full border-2 border-accent-500 border-t-transparent" />
+          Running
+        </span>
+      );
+    }
+    if (t.exec_state === "queued") {
+      return (
+        <span className="rounded-full bg-background-secondary-default border border-separator-border px-2 py-0.5 text-caption-1-medium text-text-secondary">
+          {unmetDeps.length > 0 ? `Waiting on ${unmetDeps[0]}` : "Queued"}
+        </span>
+      );
+    }
+    if (t.exec_state === "awaiting_review") {
+      return (
+        <span className="rounded-full bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+          Ready for Review{t.diff_stats ? ` (+${t.diff_stats.additions} -${t.diff_stats.deletions})` : ""}
+        </span>
+      );
+    }
+    if (t.exec_state === "conflict") {
+      return (
+        <span className="rounded-full bg-notification-error-background px-2 py-0.5 text-caption-1-medium text-notification-error-foreground">
+          Merge Conflict
+        </span>
+      );
+    }
+    if (t.exec_state === "interrupted" || t.exec_state === "failed") {
+      return (
+        <span className="rounded-full bg-notification-error-background px-2 py-0.5 text-caption-1-medium text-notification-error-foreground">
+          {t.exec_state === "interrupted" ? "Interrupted" : "Failed"}
+        </span>
+      );
+    }
+    if (options?.compact) {
+      if (t.board_stage === "verification") {
+        return (
+          <span className="rounded-md bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+            In Review
+          </span>
+        );
+      }
+      return null;
+    }
+    return (
+      <span className="rounded-full bg-background-primary-default border border-separator-border px-2 py-0.5 text-caption-1-medium font-mono text-text-secondary">
+        {t.status.replaceAll("_", " ")}
+      </span>
+    );
+  };
+
+  const gateBadgeInfo = (gate: string): { label: string; tone: "warn" } | null => {
+    if (gate === "awaiting_approval") return { label: "Needs Human", tone: "warn" };
+    if (gate === "rewind_required") return { label: "Rewind", tone: "warn" };
+    return null;
+  };
+
+  const normalizedQuery = agentCommandActive ? "" : searchQuery.trim().toLowerCase();
+
+  const existingTags = useMemo(() => {
+    const all: string[] = [];
+    for (const item of items) {
+      for (const tag of item.tags ?? []) {
+        if (!all.includes(tag)) all.push(tag);
+      }
+    }
+    return all.sort();
+  }, [items]);
+
+  const updateItemTags = async (itemId: string, wsId: string, tags: string[]) => {
+    const normalized = normalizeTags(tags);
+    const res = await fetch(`/api/work-items/${encodeURIComponent(itemId)}/tags?workspace=${encodeURIComponent(wsId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tags: normalized }),
+    });
+    if (!res.ok) return;
+    const updated = (await res.json()) as WorkItemSummary;
+    setItems((prev) =>
+      prev.map((it) => (it.id === itemId && (!it.workspace || it.workspace === wsId) ? { ...it, tags: updated.tags } : it)),
+    );
+  };
+
+  const launchIntakeChat = (overrideWs?: string) => {
+    const wsId = overrideWs || targetChatWs || activeWs || primaryWs;
+    if (!wsId) return;
+    setNewMenuOpen(false);
+    setActiveSection("workspaces");
+    setPendingChatLaunch({
+      nonce: Date.now(),
+      workspace: wsId,
+      runner: visibleCommandRunners[0] ?? commandRunner,
+      purpose: "intake",
+      title: "PRD intake",
+    });
+  };
+
+  const matchesSearch = (item: WorkItemSummary) => {
+    if (!normalizedQuery) return true;
+    const tagQuery = normalizedQuery.replace(/^#+/, "");
+    return (
+      item.id.toLowerCase().includes(normalizedQuery) ||
+      item.title.toLowerCase().includes(normalizedQuery) ||
+      item.stage.toLowerCase().includes(normalizedQuery) ||
+      (item.tags ?? []).some((t) => t.toLowerCase().includes(tagQuery))
+    );
+  };
+
+  const filteredItems = items.filter((item) => {
+    if (!matchesSearch(item)) return false;
+    if (boardFilter === "all") return true;
+    if (boardFilter === "FEATURE") return item.type === "FEATURE";
+    if (boardFilter === "ISSUE") return item.type === "ISSUE";
+    return item.gate === "awaiting_approval" || item.gate === "rewind_required";
+  });
+
+  const filteredTicketCards = ticketCards.filter((tc) => {
+    const parent = items.find((i) => i.id === tc.parent_id);
+    if (parent?.archived || parent?.draft) return false;
+    if (normalizedQuery) {
+      const hitSelf =
+        tc.id.toLowerCase().includes(normalizedQuery) ||
+        tc.title.toLowerCase().includes(normalizedQuery) ||
+        tc.parent_id.toLowerCase().includes(normalizedQuery);
+      if (!hitSelf && !(parent && matchesSearch(parent))) return false;
+    }
+    if (boardFilter === "all") return true;
+    if (!parent) return false;
+    if (boardFilter === "FEATURE") return parent.type === "FEATURE";
+    if (boardFilter === "ISSUE") return parent.type === "ISSUE";
+    return parent.gate === "awaiting_approval" || parent.gate === "rewind_required";
+  });
+
+  const toggleWorkspace = (id: string) => {
+    setSelectedWorkspaces((prev) => {
+      if (prev.includes(id)) {
+        if (prev.length === 1) return prev;
+        return prev.filter((w) => w !== id);
+      }
+      return [...prev, id];
+    });
+  };
+
+  const selectAllWorkspaces = () => {
+    setSelectedWorkspaces(workspaces.map((w) => w.id));
+  };
+
+  const changeCommandMode = (active: boolean) => {
+    if (active && !agentCommandActive && searchQuery.trim() && !agentPrompt.trim()) {
+      setAgentPrompt(searchQuery);
+    }
+    setAgentCommandActive(active);
+    setCommandError(false);
+    topbarInputRef.current?.focus();
+    window.requestAnimationFrame(() => {
+      topbarInputRef.current?.focus();
+    });
+  };
+
+  const showBoardSearch = activeSection === "board" && activeView === "board" && workspaces.length > 0;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        e.key !== "/" || e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented ||
+        !showBoardSearch || drawerOpen || newModalOpen ||
+        target?.closest('input, textarea, select, [contenteditable="true"], [role="listbox"]')
+      ) return;
+      e.preventDefault();
+      changeCommandMode(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newModalOpen, drawerOpen, showBoardSearch]);
+
+  const handleAgentSubmit = async (value: string) => {
+    if (!agentCommandActive || topbarSubmitting) return;
+    const wsId = targetChatWs || activeWs || primaryWs;
+    if (!wsId) {
+      setCommandError(true);
+      return;
+    }
+    const text = value.trim();
+    if (!text && topbarAttachments.length === 0) return;
+
+    setTopbarSubmitting(true);
+    setCommandError(false);
+    try {
+      const uploadedFilenames: string[] = [];
+      for (const file of topbarAttachments) {
+        const uploaded = await uploadWorkspaceAttachment(wsId, file);
+        uploadedFilenames.push(uploaded.filename);
+      }
+      setTopbarAttachments([]);
+      setAgentPrompt("");
+      setAgentCommandActive(false);
+      setActiveSection("workspaces");
+      setPendingChatLaunch({
+        nonce: Date.now(),
+        workspace: wsId,
+        runner: commandRunner,
+        purpose: "general",
+        model: topbarModel,
+        thinkingLevel: topbarThinkingLevel,
+        initialPrompt: text,
+        attachmentFilenames: uploadedFilenames,
+        title: text ? text.slice(0, 48) : uploadedFilenames[0],
+      });
+    } catch {
+      setCommandError(true);
+    } finally {
+      setTopbarSubmitting(false);
+    }
+  };
+
+  const boardColumns: {
+    id: "draft" | "planning" | "ready_to_dev" | "in_progress" | "verification" | "delivery";
+    title: string;
+    stages: Stage[];
+    kind: "draft" | "epic" | "tickets" | "exec" | "delivery";
+  }[] = [
+    { id: "draft", title: "Draft", stages: [], kind: "draft" },
+    { id: "planning", title: "Planning", stages: ["triage", "brief", "spec", "design"], kind: "epic" },
+    { id: "ready_to_dev", title: "Ready to Dev", stages: ["tickets"], kind: "tickets" },
+    { id: "in_progress", title: "In Progress", stages: ["dev"], kind: "exec" },
+    { id: "verification", title: "Verification", stages: ["verification"], kind: "exec" },
+    { id: "delivery", title: "Delivery", stages: ["delivery"], kind: "delivery" },
+  ];
+
+  const focusPageHeading = () => {
+    requestAnimationFrame(() => document.getElementById("engineer-page-title")?.focus());
+  };
+
+  const expandBoardColumn = (column: typeof activeExecCol | typeof activeIntakeCol) => {
+    if (column === "planning" || column === "draft") setActiveIntakeCol(column);
+    else setActiveExecCol(column);
+    requestAnimationFrame(() => document.getElementById(`board-column-${column}`)?.focus());
+  };
+
+  const navItems: { id: "dashboard" | "board" | "workspaces" | "settings"; label: string; icon: typeof RiDashboardLine }[] = [
+    { id: "dashboard", label: "Dashboard", icon: RiDashboardLine },
+    { id: "board", label: "Board", icon: RiKanbanView },
+    { id: "workspaces", label: "Workspaces", icon: RiFolder3Line },
+    { id: "settings", label: "Settings", icon: RiSettings3Line },
+  ];
+
+  const sectionTitle =
+    activeSection === "dashboard"
+      ? "Dashboard"
+      : activeSection === "workspaces"
+        ? "Workspaces"
+        : activeSection === "settings"
+          ? "Settings"
+          : activeView === "review" ? "Review Board" : "Board";
+
+  return (
+    <div className="flex h-dvh flex-col gap-2 overflow-hidden bg-background-secondary-default p-2 sm:flex-row sm:gap-3 sm:p-3">
+      {/* Left Floating Island: Sidebar */}
+      <aside
+        className={cx(
+          "flex shrink-0 items-center rounded-2xl border border-separator-border bg-background-primary-default shadow-xs sm:flex-col sm:items-stretch sm:rounded-3xl",
+          sidebarCollapsed ? "sm:w-17" : "sm:w-17 lg:w-56"
+        )}
+      >
+        <div className="hidden h-16 items-center border-b border-separator-border sm:flex">
+          <span className={cx(
+            "relative ms-4 h-12 w-8 shrink-0 overflow-hidden",
+            !sidebarCollapsed && "lg:w-36"
+          )}>
+            <img
+              className="absolute -left-2 top-0 h-12 w-36 max-w-none"
+              src={theme === "light" ? "/logo-light.png" : "/logo-dark.png"}
+              alt="Engineer"
+            />
+          </span>
+          {!sidebarCollapsed && (
+            <Button
+              variant="ghost"
+              size="small"
+              iconOnly
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+              className="ms-auto me-3 hidden shrink-0 lg:inline-flex"
+              leadingIcon={RiSidebarFoldLine}
+              onClick={() => setSidebarCollapsed(true)}
+            />
+          )}
+        </div>
+
+        <nav className="flex min-w-0 flex-1 items-stretch gap-1 p-1.5 sm:flex-col sm:p-2.5" aria-label="Main navigation">
+          {sidebarCollapsed && (
+            <Button
+              variant="ghost"
+              size="small"
+              iconOnly
+              aria-label="Expand sidebar"
+              title="Expand sidebar"
+              leadingIcon={RiSidebarUnfoldLine}
+              onClick={() => setSidebarCollapsed(false)}
+              className="mx-auto mb-1 hidden lg:inline-flex"
+            />
+          )}
+          {navItems.map((n) => {
+            const Icon = n.icon;
+            const active = activeSection === n.id;
+            return (
+              <button
+                key={n.id}
+                type="button"
+                aria-label={n.label}
+                aria-current={active ? "page" : undefined}
+                title={n.label}
+                onClick={() => {
+                  setActiveSection(n.id);
+                  setAgentCommandActive(false);
+                  setCommandError(false);
+                  if (n.id === "board") setActiveView("board");
+                }}
+                className={cx(
+                  "flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-caption-2-medium transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring sm:flex-none",
+                  !sidebarCollapsed && "lg:flex-row lg:justify-start lg:gap-2.5 lg:px-3 lg:text-body-medium",
+                  active
+                    ? "bg-accent-50 text-accent-600"
+                    : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary"
+                )}
+              >
+                <Icon aria-hidden className="size-4.5 shrink-0" />
+                <span className={cx("sm:hidden", !sidebarCollapsed && "lg:inline")}>{n.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <AgentLimitsSidebar
+          limits={agentLimits}
+          loading={agentLimitsLoading}
+          collapsed={sidebarCollapsed}
+          onRefresh={() => void fetchAgentLimits(true)}
+        />
+
+        <div className="flex shrink-0 items-center justify-center border-s border-separator-border p-1.5 sm:border-s-0 sm:border-t sm:p-2">
+          <div className={cx(!sidebarCollapsed && "lg:hidden")}>
+            <ThemeToggle collapsed />
+          </div>
+          {!sidebarCollapsed && (
+            <div className="hidden w-full lg:block">
+              <ThemeToggle />
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Right Floating Island: Topbar + Main Content */}
+      <div className="@container/shell flex min-h-0 flex-1 min-w-0 flex-col rounded-2xl sm:rounded-3xl border border-separator-border bg-background-primary-default shadow-xs overflow-hidden">
+        <header className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default px-3 @lg/topbar:px-5">
+          <div className={cx(
+            "grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 py-2.5",
+            showBoardSearch && "@3xl/topbar:min-h-16 @3xl/topbar:grid-cols-[minmax(max-content,1fr)_minmax(0,36rem)_minmax(max-content,1fr)]"
+          )}>
+            <div className="flex min-h-10 min-w-0 items-center gap-1.5">
+              {activeSection === "board" ? (
+                <>
+                  {activeView === "review" && (
+                    <h1 id="engineer-page-title" tabIndex={-1} className="shrink-0 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring">{sectionTitle}</h1>
+                  )}
+                  <PopoverTrigger>
+                    <Button
+                      variant="ghost"
+                      size="small"
+                      isDisabled={workspaces.length === 0}
+                      aria-label="Select workspaces"
+                      leadingIcon={RiFolder3Line}
+                      className="min-h-11 max-w-60 justify-start px-2.5 text-text-primary"
+                    >
+                      <span className="truncate">
+                        {selectedWorkspaces.length === 0
+                          ? "Workspaces"
+                          : selectedWorkspaces.length === workspaces.length && workspaces.length > 1
+                            ? `All workspaces (${workspaces.length})`
+                            : selectedWorkspaces.length === 1
+                              ? selectedWorkspaces[0]
+                              : `${selectedWorkspaces.length} workspaces`}
+                      </span>
+                    </Button>
+                    <Popover placement="bottom start" className="w-64 p-2">
+                      <div className="flex items-center justify-between px-2 py-1.5">
+                        <span className="text-caption-1-semibold text-text-secondary">Workspaces</span>
+                        {workspaces.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={selectAllWorkspaces}
+                            className="cursor-pointer text-caption-1-medium text-accent-600 hover:underline outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring rounded"
+                          >
+                            Select all
+                          </button>
+                        )}
+                      </div>
+                      <ul className="mt-1 flex max-h-64 flex-col gap-0.5 overflow-y-auto">
+                        {workspaces.map((workspace) => {
+                          const checked = selectedWorkspaces.includes(workspace.id);
+                          return (
+                            <li key={workspace.id}>
+                              <button
+                                type="button"
+                                onClick={() => toggleWorkspace(workspace.id)}
+                                className={cx(
+                                  "flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-start text-body-regular transition-colors outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                                  checked
+                                    ? "bg-accent-50 text-accent-600"
+                                    : "text-text-primary hover:bg-background-secondary-hover",
+                                )}
+                              >
+                                <span className="truncate font-mono text-caption-1-medium">{workspace.id}</span>
+                                {checked && <RiCheckLine aria-hidden className="size-4 shrink-0 text-accent-600" />}
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                      <div className="mt-1.5 border-t border-separator-border pt-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setAddWorkspaceOpen(true)}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-start text-caption-1-medium text-text-secondary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        >
+                          <RiAddLine aria-hidden className="size-3.5 shrink-0" />
+                          <span>Add workspace</span>
+                        </button>
+                      </div>
+                    </Popover>
+                  </PopoverTrigger>
+                </>
+              ) : (
+                <h1 id="engineer-page-title" tabIndex={-1} className="truncate text-title-2-semibold text-text-primary">{sectionTitle}</h1>
+              )}
+            </div>
+
+            {showBoardSearch && (
+              <div className="col-span-2 row-start-2 min-w-0 @3xl/topbar:col-span-1 @3xl/topbar:col-start-2 @3xl/topbar:row-start-1">
+                <div
+                  className={cx(
+                    "flex flex-col border transition-[border-radius,border-color,background-color,box-shadow,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+                    agentCommandActive
+                      ? "rounded-3xl border-border-button-default bg-background-primary-default p-2 shadow-sm focus-within:border-border-button-hover"
+                      : "rounded-xl border-border-button-default bg-background-secondary-default px-1.5 py-1 shadow-none focus-within:border-border-button-hover",
+                  )}
+                >
+                  {/* Persistent Row 1: ONE single <input> mounted across both modes so focus never drops */}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <input
+                      ref={topbarFileInputRef}
+                      type="file"
+                      multiple
+                      className="hidden"
+                      disabled={topbarSubmitting}
+                      onChange={(e) => {
+                        const picked = Array.from(e.target.files ?? []);
+                        if (picked.length > 0) setTopbarAttachments((prev) => [...prev, ...picked]);
+                        e.target.value = "";
+                      }}
+                    />
+                    {agentCommandActive ? (
+                      <button
+                        type="button"
+                        aria-label="Attach files to prompt"
+                        title="Attach files"
+                        disabled={topbarSubmitting}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => topbarFileInputRef.current?.click()}
+                        className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-background-secondary-default text-foreground-icon-secondary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary active:bg-background-primary-active focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
+                      >
+                        <RiAddLine aria-hidden className="size-4" />
+                      </button>
+                    ) : (
+                      <span className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
+                        <RiSearchLine aria-hidden className="size-4" />
+                      </span>
+                    )}
+                    <input
+                      ref={topbarInputRef}
+                      type="text"
+                      aria-label={agentCommandActive ? "Agent prompt" : "Search cards"}
+                      placeholder={agentCommandActive ? `Ask ${agentLabel(commandRunner)}…` : "Search cards or #tag…"}
+                      value={agentCommandActive ? agentPrompt : searchQuery}
+                      onChange={(e) => {
+                        if (agentCommandActive) {
+                          setAgentPrompt(e.target.value);
+                        } else {
+                          setSearchQuery(e.target.value);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          if (agentCommandActive) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            changeCommandMode(false);
+                          } else if (searchQuery) {
+                            e.preventDefault();
+                            setSearchQuery("");
+                          }
+                          return;
+                        }
+                        if (e.key === "/" && !agentCommandActive && !searchQuery && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                          e.preventDefault();
+                          changeCommandMode(true);
+                          return;
+                        }
+                        if (e.key === "Enter" && agentCommandActive && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleAgentSubmit(agentPrompt);
+                        }
+                      }}
+                      className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body-regular text-text-primary placeholder:text-text-placeholder outline-none"
+                    />
+                    {agentCommandActive ? (
+                      <button
+                        type="button"
+                        aria-label="Return to card search"
+                        title="Return to card search (Esc)"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => changeCommandMode(false)}
+                        className="inline-flex shrink-0 cursor-pointer items-center rounded-md border border-separator-border bg-background-secondary-default px-1.5 py-0.5 text-caption-1-medium text-text-secondary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                      >
+                        Esc
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label="Ask AI"
+                        aria-pressed={false}
+                        title="Ask AI (/)"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => changeCommandMode(true)}
+                        className="me-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-separator-border bg-background-primary-default px-2 py-1 text-caption-1-medium text-text-secondary outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-primary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                      >
+                        <RiSparklingLine aria-hidden className="size-3.5 text-accent-600" />
+                        <span>Ask AI</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* In-flow smoothly expanding Composer Drawer (agent mode only; pushes board down cleanly, never overlaps) */}
+                  <div
+                    className={cx(
+                      "grid transition-[grid-template-rows,opacity,transform,filter] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+                      agentCommandActive
+                        ? "grid-rows-[1fr] opacity-100 scale-100 blur-0 duration-220"
+                        : "pointer-events-none grid-rows-[0fr] opacity-0 scale-95 blur-[2px] duration-150",
+                    )}
+                  >
+                    <div className="overflow-hidden">
+                      {topbarAttachments.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 px-1 pt-2">
+                          {topbarAttachments.map((file, idx) => (
+                            <span
+                              key={`${file.name}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-separator-border bg-background-secondary-default px-2 py-0.5 text-caption-2-medium text-text-secondary"
+                            >
+                              <span className="max-w-40 truncate">{file.name}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${file.name}`}
+                                onClick={() => setTopbarAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                                className="cursor-pointer rounded-sm text-foreground-icon-tertiary outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                              >
+                                <RiCloseLine aria-hidden className="size-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="mt-2 flex items-center justify-between gap-2 border-t border-separator-border pt-2">
+                        <div className="flex min-w-0 items-center gap-1">
+                          {selectedWorkspaces.length > 1 && (
+                            <Select
+                              aria-label="Target workspace"
+                              size="sm"
+                              selectedKey={
+                                selectedWorkspaces.includes(targetChatWs)
+                                  ? targetChatWs
+                                  : selectedWorkspaces[0] ?? null
+                              }
+                              onSelectionChange={(key) => {
+                                if (key) setTargetChatWs(String(key));
+                              }}
+                              triggerClassName="min-h-8 gap-1 rounded-full border-transparent bg-transparent px-2 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default"
+                              popoverClassName="min-w-40"
+                              renderValue={() => (
+                                <span className="flex items-center gap-1">
+                                  <RiFolder3Line aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+                                  <span className="max-w-24 truncate">
+                                    {selectedWorkspaces.includes(targetChatWs)
+                                      ? targetChatWs
+                                      : selectedWorkspaces[0]}
+                                  </span>
+                                </span>
+                              )}
+                            >
+                              {selectedWorkspaces.map((wsId) => (
+                                <SelectItem key={wsId} id={wsId} textValue={wsId}>
+                                  {wsId}
+                                </SelectItem>
+                              ))}
+                            </Select>
+                          )}
+                          <Select
+                            aria-label="Select agent runner"
+                          size="sm"
+                          isDisabled={visibleCommandRunners.length === 0}
+                          selectedKey={visibleCommandRunners.includes(commandRunner) ? commandRunner : null}
+                          onSelectionChange={(key) => {
+                            const next = visibleCommandRunners.find((option) => option === key);
+                            if (next) {
+                              setCommandRunner(next);
+                              setTopbarModel(null);
+                              setTopbarThinkingLevel(null);
+                            }
+                          }}
+                          triggerClassName="min-h-8 gap-1.5 rounded-full border-transparent bg-transparent px-2 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default"
+                          popoverClassName="min-w-44"
+                          renderValue={() => (
+                            <span className="flex items-center gap-1.5">
+                              {visibleCommandRunners.length > 0 ? (
+                                <>
+                                  <AgentIcon runner={commandRunner} size={16} />
+                                  <span>{agentLabel(commandRunner)}</span>
+                                </>
+                              ) : (
+                                <span className="text-caption-1-regular text-text-tertiary">No agents</span>
+                              )}
+                            </span>
+                          )}
+                        >
+                          {visibleCommandRunners.map((option) => (
+                            <SelectItem key={option} id={option} textValue={agentLabel(option)} className="justify-between gap-3">
+                              <span className="flex items-center gap-2.5">
+                                <AgentIcon runner={option} size={18} />
+                                {agentLabel(option)}
+                              </span>
+                              {option === commandRunner && <RiCheckLine aria-hidden className="size-4 shrink-0 text-accent-600" />}
+                            </SelectItem>
+                          ))}
+                        </Select>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <ModelSelector
+                            currentModel={topbarModel}
+                            availableModels={topbarModels}
+                            thinkingLevel={topbarThinkingLevel}
+                            onChangeModel={setTopbarModel}
+                            onChangeThinkingLevel={setTopbarThinkingLevel}
+                            loading={topbarModelsLoading}
+                            placement="bottom end"
+                          />
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="small"
+                            iconOnly
+                            leadingIcon={RiArrowUpLine}
+                            aria-label="Send prompt to workspace chat"
+                            disabled={topbarSubmitting || (!agentPrompt.trim() && topbarAttachments.length === 0)}
+                            className="size-8 shrink-0 rounded-full"
+                            onClick={() => void handleAgentSubmit(agentPrompt)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showBoardSearch && commandError && (
+              <p role="status" className="col-span-full row-start-3 text-body-2-regular text-text-error-primary @3xl/topbar:col-start-2 @3xl/topbar:col-span-1 @3xl/topbar:row-start-2">
+                Select a workspace before launching a chat session.
+              </p>
+            )}
+
+            <div className={cx("col-start-2 row-start-1 flex min-h-10 items-center justify-end", showBoardSearch && "@3xl/topbar:col-start-3")}>
+              {showBoardSearch && (
+                <PopoverTrigger
+                  isOpen={newMenuOpen}
+                  onOpenChange={(open) => {
+                    setNewMenuOpen(open);
+                    if (!open) {
+                      setNewMenuStep("root");
+                      setNewMenuWsQuery("");
+                    }
+                  }}
+                >
+                  <Button
+                    variant="primary"
+                    size="small"
+                    leadingIcon={RiAddLine}
+                    aria-label="New Work Item"
+                    disabled={workspaces.length === 0}
+                    title={workspaces.length === 0 ? "Add a workspace first" : undefined}
+                  >
+                    <span className="hidden @sm/topbar:inline">New Work Item</span>
+                    <span className="@sm/topbar:hidden">New</span>
+                  </Button>
+                  <Popover placement="bottom end" className="w-64 p-1.5">
+                    {newMenuStep === "root" ? (
+                      <div className="flex flex-col gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewWorkspace(activeWs || primaryWs);
+                            setNewMenuOpen(false);
+                            changeNewModal(true);
+                          }}
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        >
+                          <RiAddLine aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" />
+                          <span className="flex flex-col">
+                            <span className="text-body-2-medium text-text-primary">Manual input</span>
+                            <span className="text-caption-2-regular text-text-secondary">Create one work item directly</span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!activeWs && !primaryWs && workspaces.length === 0}
+                          onClick={() => {
+                            if (selectedWorkspaces.length > 1) {
+                              setNewMenuWsQuery("");
+                              setNewMenuStep("workspace");
+                            } else {
+                              launchIntakeChat(selectedWorkspaces[0] || activeWs || primaryWs);
+                            }
+                          }}
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
+                        >
+                          <RiChat3Line aria-hidden className="mt-0.5 size-4 shrink-0 text-accent-600" />
+                          <span className="flex min-w-0 flex-1 flex-col">
+                            <span className="text-body-2-medium text-text-primary">Assisted by agent</span>
+                            <span className="text-caption-2-regular text-text-secondary">Break down a PRD into atomic items</span>
+                          </span>
+                          {selectedWorkspaces.length > 1 && (
+                            <RiArrowRightLine aria-hidden className="mt-1 size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex items-center gap-1 px-1 pt-0.5">
+                          <button
+                            type="button"
+                            aria-label="Back"
+                            onClick={() => setNewMenuStep("root")}
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          >
+                            <RiArrowLeftLine aria-hidden className="size-3.5" />
+                          </button>
+                          <span className="text-caption-1-semibold text-text-secondary">Choose workspace</span>
+                        </div>
+                        <SearchField
+                          size="small"
+                          shape="rounded"
+                          aria-label="Filter workspaces"
+                          placeholder="Filter workspaces…"
+                          value={newMenuWsQuery}
+                          onChange={setNewMenuWsQuery}
+                        />
+                        <ul className="flex max-h-60 flex-col gap-0.5 overflow-y-auto">
+                          {selectedWorkspaces
+                            .filter((wsId) =>
+                              wsId.toLowerCase().includes(newMenuWsQuery.trim().toLowerCase()),
+                            )
+                            .map((wsId) => (
+                              <li key={wsId}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setNewMenuStep("root");
+                                    setNewMenuWsQuery("");
+                                    launchIntakeChat(wsId);
+                                  }}
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                                >
+                                  <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                                  <span className="truncate">{wsId}</span>
+                                </button>
+                              </li>
+                            ))}
+                        </ul>
+                      </div>
+                    )}
+                  </Popover>
+                </PopoverTrigger>
+              )}
+            </div>
+          </div>
+        </header>
+
+        <main className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label={sectionTitle}>
+        {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
+          <WorkspaceEmptyState
+            section={activeSection}
+            theme={theme}
+            onAddWorkspace={() => setAddWorkspaceOpen(true)}
+            onOpenSettings={() => setActiveSection("settings")}
+          />
+        ) : activeSection === "dashboard" ? (
+          <DashboardView
+            selectedWorkspaces={selectedWorkspaces}
+            workspaces={workspaces}
+            agentSettings={agentSettings}
+            dashboard={dashboard}
+            loading={dashboardLoading}
+            onRefresh={() => void fetchDashboard()}
+            onSelectWorkItem={(itemId, wsId) => {
+              if (wsId && !selectedWorkspaces.includes(wsId)) {
+                setSelectedWorkspaces((prev) => [...prev, wsId]);
+              }
+              setActiveSection("board");
+              setActiveView("board");
+              setSelectedId(itemId);
+            }}
+            onToggleWorkspace={toggleWorkspace}
+          />
+        ) : activeSection === "workspaces" ? (
+          <WorkspaceChatView
+            workspaces={workspaces}
+            activeWorkspace={activeWs}
+            defaultRunner={visibleCommandRunners[0] ?? commandRunner}
+            existingTags={existingTags}
+            pendingLaunch={pendingChatLaunch}
+            onConsumeLaunch={() => setPendingChatLaunch(null)}
+            onWorkspacesChanged={fetchWorkspaces}
+            onWorkItemsCreated={() => {
+              if (activeWs) void fetchItems(activeWs);
+            }}
+            onAddWorkspace={() => setAddWorkspaceOpen(true)}
+            onSelectWorkItem={(itemId, wsId) => {
+              if (wsId && !selectedWorkspaces.includes(wsId)) {
+                setSelectedWorkspaces((prev) => [...prev, wsId]);
+              }
+              setActiveSection("board");
+              setActiveView("board");
+              setSelectedId(itemId);
+            }}
+            theme={theme}
+          />
+        ) : activeSection === "settings" ? (
+          <EngineerSettings
+            workspaces={workspaces}
+            gcloudStatus={gcloudStatus}
+            checkingGcloud={checkingGcloud}
+            settingsVersion={settingsVersion}
+            onCheckGcloud={checkGcloudStatus}
+            onOpenGcloudModal={() => setGcloudModalOpen(true)}
+            onAgentsChanged={setAgentSettings}
+          />
+        ) : activeView === "board" ? (
+          <>
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2 sm:px-5">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <h1 id="engineer-page-title" tabIndex={-1} className="me-2 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring">Board</h1>
+                <ButtonGroup aria-label="Filter work items" size="small" className="max-w-full flex-wrap">
+                  <ButtonGroupItem selected={boardFilter === "all"} onClick={() => setBoardFilter("all")}>
+                    All
+                  </ButtonGroupItem>
+                  <ButtonGroupItem selected={boardFilter === "FEATURE"} onClick={() => setBoardFilter("FEATURE")}>
+                    Features
+                  </ButtonGroupItem>
+                  <ButtonGroupItem selected={boardFilter === "ISSUE"} onClick={() => setBoardFilter("ISSUE")}>
+                    Issues
+                  </ButtonGroupItem>
+                  <ButtonGroupItem selected={boardFilter === "gate"} onClick={() => setBoardFilter("gate")}>
+                    Needs gate ({reviewItems.length})
+                  </ButtonGroupItem>
+                </ButtonGroup>
+
+                <Button
+                  variant="secondary"
+                  size="small"
+                  trailingIcon={RiArrowRightLine}
+                  onClick={() => {
+                    setAgentCommandActive(false);
+                    setCommandError(false);
+                    setActiveView("review");
+                    setStatusMsg("");
+                    focusPageHeading();
+                  }}
+                >
+                  Review Board ({reviewItems.length})
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto bg-background-full p-3 @min-[57rem]/shell:flex-row @min-[57rem]/shell:gap-4 @min-[57rem]/shell:p-5">
+              {boardColumns.map((col) => {
+                const colItems = filteredItems.filter(
+                  (item) => col.kind === "draft"
+                    ? item.draft && !item.archived
+                    : !item.draft && (col.stages.includes(item.stage) ||
+                      (col.kind === "epic" && item.stage === "tickets" && item.tickets.length === 0))
+                );
+                const colTickets = filteredTicketCards.filter((tc) => col.stages.includes(tc.board_stage));
+                const unslicedItems =
+                  col.kind === "exec"
+                    ? colItems.filter((i) => i.tickets.length === 0)
+                    : [];
+                const colCount =
+                  col.kind === "tickets"
+                    ? colTickets.length
+                    : col.kind === "exec"
+                      ? colTickets.length + unslicedItems.length
+                      : colItems.length;
+
+                const dot = col.kind === "delivery"
+                  ? "bg-notification-success-foreground"
+                  : col.id === "in_progress"
+                    ? "bg-accent-500"
+                    : col.id === "verification"
+                      ? "bg-status-yellow-text"
+                      : "bg-text-tertiary";
+                const pairedColumn = col.id === "draft" || col.id === "planning"
+                  ? activeIntakeCol : activeExecCol;
+
+                if (col.id !== "ready_to_dev" && col.id !== "verification" && col.id !== pairedColumn) {
+                  const columnId = col.id;
+                  return (
+                    <button type="button" aria-expanded={false}
+                      key={col.id}
+                      onClick={() => expandBoardColumn(columnId)}
+                      title={`Expand ${col.title} column`}
+                      className={cx(
+                        "flex min-h-11 shrink-0 cursor-pointer items-center gap-2.5 rounded-2xl border border-separator-border bg-background-secondary-default px-3 py-2 transition-colors hover:border-border-button-hover hover:bg-background-secondary-hover @min-[57rem]/shell:w-12 @min-[57rem]/shell:flex-col @min-[57rem]/shell:justify-start @min-[57rem]/shell:gap-3 @min-[57rem]/shell:px-0 @min-[57rem]/shell:py-3.5",
+                        actionFocus
+                      )}
+                    >
+                      <span
+                        className={cx(
+                          "block rounded-md px-1.5 py-0.5 text-caption-1-semibold font-mono",
+                          col.kind === "delivery" && colCount > 0
+                            ? "bg-notification-success-background text-notification-success-foreground"
+                            : "border border-separator-border bg-background-primary-default text-text-secondary"
+                        )}
+                      >
+                        {colCount}
+                      </span>
+                      <span aria-hidden className={cx("block size-2 shrink-0 rounded-full", dot)} />
+                      <span className="block delivery-rail-label text-body-semibold text-text-secondary">
+                        {col.title}
+                      </span>
+                    </button>
+                  );
+                }
+
+                return (
+                  <div
+                    key={col.id}
+                    className="flex shrink-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-secondary-default @min-[57rem]/shell:min-w-56 @min-[57rem]/shell:flex-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border px-3.5 py-2.5">
+                      <div className="flex items-center gap-2">
+                        <span aria-hidden className={cx("size-2 rounded-full", dot)} />
+                        <h2 tabIndex={-1} id={`board-column-${col.id}`} className="text-headline-semibold text-text-primary">
+                          {col.title}
+                        </h2>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {col.kind === "draft" && (
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            leadingIcon={RiRefreshLine}
+                            aria-label="Refresh drafts from GitHub"
+                            disabled={!activeWs || draftRefresh?.busy}
+                            onClick={() => void refreshDrafts()}
+                          >
+                            Refresh
+                          </Button>
+                        )}
+                        <span className="rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-1-medium font-mono text-text-secondary">
+                          {colCount}
+                        </span>
+                      </div>
+                    </div>
+                    {col.kind === "draft" && currentDraftRefresh?.message && (
+                      <p
+                        role="status"
+                        className={cx(
+                          "border-b border-separator-border px-3.5 py-2 whitespace-pre-line wrap-anywhere text-caption-1-regular",
+                          currentDraftRefresh.error ? "text-text-error-primary" : "text-text-secondary"
+                        )}
+                      >
+                        {currentDraftRefresh.message}
+                      </p>
+                    )}
+
+                    <div className="flex flex-1 flex-col gap-2.5 p-2.5 @min-[57rem]/shell:overflow-y-auto">
+                      {col.kind === "draft" || col.kind === "epic" || col.kind === "delivery" ? (
+                        colItems.map((item) => {
+                          const g = gateBadgeInfo(item.gate);
+                          const planningStages: Stage[] = ["brief", "spec", "design", "tickets"];
+                          const activeStageIdx = planningStages.indexOf(item.stage);
+                          return (
+                            <button type="button" aria-haspopup="dialog"
+                              key={item.id}
+                              onClick={() => openCard(item)}
+                              className={cx(
+                                "group flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
+                                actionFocus
+                              )}
+                            >
+                              <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <WorkTypeIcon type={item.type} />
+                                  <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                    {item.id}
+                                  </span>
+                                </span>
+                                {g ? (
+                                  <span className="shrink-0 rounded-md bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+                                    {g.label}
+                                  </span>
+                                ) : col.kind !== "epic" ? (
+                                  <span className="shrink-0 rounded-md bg-background-secondary-default px-2 py-0.5 text-caption-1-medium text-text-secondary">
+                                    {item.draft ? "Draft" : stageBadgeLabel(item.stage)}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="block text-body-medium text-text-primary">{item.title}</span>
+                              {item.tags && item.tags.length > 0 && (
+                                <span className="flex flex-wrap gap-1 pt-0.5">
+                                  {item.tags.slice(0, 3).map((tag) => (
+                                    <TagChip key={tag} tag={tag} />
+                                  ))}
+                                  {item.tags.length > 3 && (
+                                    <span className="text-caption-2-regular text-text-tertiary">+{item.tags.length - 3}</span>
+                                  )}
+                                </span>
+                              )}
+                              {!item.draft && col.kind === "epic" && (
+                                <span className="flex items-center gap-2 pt-0.5">
+                                  <span className="flex items-center gap-1" aria-hidden>
+                                    {planningStages.map((st, idx) => (
+                                      <span
+                                        key={st}
+                                        className={cx(
+                                          "size-1.5 rounded-full",
+                                          idx <= activeStageIdx ? "bg-accent-500" : "bg-separator-border-strong"
+                                        )}
+                                      />
+                                    ))}
+                                  </span>
+                                  <span className="text-caption-1-medium text-text-tertiary">
+                                    {stageBadgeLabel(item.stage)}
+                                  </span>
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      ) : (
+                        <>
+                          {(() => {
+                            const grouped = new Map<string, TicketCard[]>();
+                            for (const tc of colTickets) {
+                              const arr = grouped.get(tc.parent_id) ?? [];
+                              arr.push(tc);
+                              grouped.set(tc.parent_id, arr);
+                            }
+                            return Array.from(grouped.entries()).map(([parentId, childTickets]) => {
+                              const parent = items.find((i) => i.id === parentId);
+                              const totalTickets = parent?.tickets.length ?? childTickets.length;
+                              return (
+                                <div
+                                  key={parentId}
+                                  className="flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-tertiary-default/45 p-1.5"
+                                >
+                                  <button type="button" aria-haspopup="dialog" disabled={!parent}
+                                    onClick={() => parent && openCard(parent)}
+                                    className={cx(
+                                      "flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 cursor-pointer transition-colors hover:bg-background-primary-default/70 disabled:cursor-default",
+                                      actionFocus
+                                    )}
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <WorkTypeIcon type={parent?.type ?? "ISSUE"} />
+                                      <span className="shrink-0 text-caption-1-medium font-mono text-text-secondary">
+                                        {parentId}
+                                      </span>
+                                      <span aria-hidden className="text-caption-1-medium text-text-tertiary">·</span>
+                                      <span className="truncate text-body-2-semibold text-text-primary">
+                                        {parent?.title ?? childTickets[0]?.parent_title}
+                                      </span>
+                                    </span>
+                                    <span className="shrink-0 rounded-md bg-background-primary-default/80 px-2 py-0.5 text-caption-1-medium font-mono text-text-tertiary">
+                                      {childTickets.length}/{totalTickets}
+                                    </span>
+                                  </button>
+                                  <div className="flex flex-col gap-1.5">
+                                    {childTickets.map((t) => {
+                                      const parentSiblings = ticketCards.filter((c) => c.parent_id === t.parent_id);
+                                      const stateBadge = renderTicketStateBadge(t, parentSiblings, { compact: true });
+                                      return (
+                                        <button type="button" aria-haspopup="dialog"
+                                          key={`${t.parent_id}/${t.file}`}
+                                          onClick={() => openTicketCard(t)}
+                                          className={cx(
+                                            "flex flex-col gap-2 rounded-lg border border-separator-border bg-background-primary-default p-3 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover text-start",
+                                            actionFocus
+                                          )}
+                                        >
+                                          <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                                            <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                              {t.id}
+                                            </span>
+                                            {stateBadge}
+                                          </span>
+                                          <span className="block text-body-medium text-text-primary">{t.title}</span>
+                                          <span className="flex items-center gap-1.5 text-caption-1-medium text-text-tertiary">
+                                            <RiGitRepositoryLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                                            <span className="truncate">{t.target_repo}</span>
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            });
+                          })()}
+                          {unslicedItems.map((item) => (
+                            <button type="button" aria-haspopup="dialog"
+                              key={item.id}
+                              onClick={() => openCard(item)}
+                              className={cx(
+                                "flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
+                                actionFocus
+                              )}
+                            >
+                              <span className="flex w-full min-w-0 items-center justify-between gap-2">
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <WorkTypeIcon type={item.type} />
+                                  <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                    {item.id}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 rounded-md bg-background-secondary-default px-2 py-0.5 text-caption-1-medium text-text-secondary">
+                                  {stageBadgeLabel(item.stage)}
+                                </span>
+                              </span>
+                              <span className="block text-body-medium text-text-primary">{item.title}</span>
+                              {item.tags && item.tags.length > 0 && (
+                                <span className="flex flex-wrap gap-1 pt-0.5">
+                                  {item.tags.slice(0, 3).map((tag) => (
+                                    <TagChip key={tag} tag={tag} />
+                                  ))}
+                                  {item.tags.length > 3 && (
+                                    <span className="text-caption-2-regular text-text-tertiary">+{item.tags.length - 3}</span>
+                                  )}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </>
+                      )}
+
+                      {colCount === 0 && (
+                        <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-separator-border-strong px-4 py-8 text-center">
+                          <RiFileList3Line aria-hidden className="size-5 text-foreground-icon-tertiary" />
+                          <p className="text-caption-1-medium text-text-tertiary">
+                            {col.id === "ready_to_dev" ? "No tickets ready" : "No work items"}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <ReviewBoardView
+            reviewItems={reviewItems}
+            activeReviewItem={activeReviewItem}
+            reviewFile={reviewFile}
+            reviewPreview={reviewPreview}
+            canApproveReview={canApproveReview}
+            statusMsg={statusMsg}
+            theme={theme}
+            actionFocus={actionFocus}
+            stageBadgeLabel={stageBadgeLabel}
+            onBackToBoard={() => {
+              setActiveView("board");
+              focusPageHeading();
+            }}
+            onSelectItem={setSelectedId}
+            onOpenWorkspace={openCard}
+            onRunItemAction={runItemAction}
+          />
+        )}
+        </main>
+      </div>
+
+      {/* Work Item Modal (BoardUI Modal) */}
+      <Modal
+        isOpen={drawerOpen && Boolean(selectedItem)}
+        onOpenChange={(open) => {
+          if (!open && !movingDraft) closeWorkspaceDrawer();
+        }}
+        size="full"
+        aria-label={selectedItem ? `${selectedItem.id} ${selectedItem.title}` : "Work item workspace"}
+        className={cx("h-full gap-0 p-0", agentPanelOpen && agentPanelExpanded && "max-w-[min(1680px,98vw)] h-[96vh]")}
+      >
+        {selectedItem && (
+          <div className="flex h-full flex-col overflow-hidden">
+            {/* Modal Header */}
+            <div className="flex shrink-0 items-start justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-5">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span className="text-body-medium font-mono text-text-secondary shrink-0">
+                  {selectedItem.id}
+                </span>
+                <span className="text-text-tertiary">/</span>
+                <h2 className="text-title-3-semibold text-text-primary truncate">
+                  {selectedItem.title}
+                </h2>
+                <span className={cx(
+                  "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-caption-1-semibold",
+                  selectedDraft ? "bg-background-tertiary-default text-text-secondary" : "bg-status-yellow-background text-status-yellow-text"
+                )}>
+                  <span aria-hidden className="size-1.5 rounded-full bg-current" />
+                  {selectedDraft ? "Draft" : stageBadgeLabel(selectedItem.stage)}
+                </span>
+                {(() => {
+                  const g = gateBadgeInfo(selectedItem.gate);
+                  if (selectedDraft || !g) return null;
+                  return (
+                    <span className="rounded-full border border-separator-border bg-background-secondary-default px-2.5 py-0.5 text-caption-1-semibold text-text-secondary shrink-0">
+                      {g.label}
+                    </span>
+                  );
+                })()}
+                {statusMsg && (
+                  <span role="status" className="basis-full text-caption-1-medium text-text-secondary">{statusMsg}</span>
+                )}
+                <div className="basis-full pt-1">
+                  <TagInput
+                    tags={selectedItem.tags ?? []}
+                    onChange={(next) => void updateItemTags(selectedItem.id, selectedItem.workspace ?? activeWs, next)}
+                    suggestions={existingTags}
+                    placeholder="Add tag…"
+                    compact
+                    className="max-w-md"
+                  />
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {!selectedDraft &&
+                  ticketCards.some(
+                    (t) =>
+                      t.parent_id === selectedItem.id &&
+                      (t.status === "ready" || t.status === "in_progress")
+                  ) &&
+                  (selectedItem.stage === "dev" || selectedItem.sequence_active) && (() => {
+                    const hasPausedProgress = ticketCards.some(
+                      (t) =>
+                        t.parent_id === selectedItem.id &&
+                        t.exec_state &&
+                        t.exec_state !== "idle"
+                    );
+                    return (
+                      <Button
+                        variant={selectedItem.sequence_active ? "secondary" : "primary"}
+                        size="small"
+                        onClick={() => void toggleSequence(selectedItem.id, Boolean(selectedItem.sequence_active))}
+                      >
+                        {selectedItem.sequence_active
+                          ? "Pause Sequence"
+                          : hasPausedProgress
+                            ? "Resume Sequence"
+                            : "Start Sequence"}
+                      </Button>
+                    );
+                  })()}
+                {!selectedDraft && (
+                  <>
+                    <Button
+                      id="work-agent-history"
+                      variant="ghost"
+                      size="small"
+                      leadingIcon={RiHistoryLine}
+                      iconOnly
+                      aria-label="Work session history"
+                      title="Work session history"
+                      onClick={() =>
+                        showAgentHistory(
+                          selectedItem.stage === "delivery" ? { kind: "work" } : { kind: "stage" },
+                          "all"
+                        )
+                      }
+                    />
+                    <Button variant="secondary" size="small" leadingIcon={RiTerminalBoxLine}
+                      aria-label="Start a work-wide agent session"
+                      onClick={() => chooseAgent({ kind: "work" })}
+                    >
+                      Work agent
+                    </Button>
+                  </>
+                )}
+                <CloseButton size="md" aria-label="Close modal" disabled={movingDraft} onClick={closeWorkspaceDrawer} />
+              </div>
+            </div>
+
+            {Boolean(selectedItem.ticket_errors?.length) && (
+              <ul className="shrink-0 space-y-1 border-b border-separator-border px-3 py-2 text-caption-1-medium text-text-error-primary sm:px-5">
+                {selectedItem.ticket_errors?.map((error) => <li key={error} className="wrap-anywhere">{error}</li>)}
+              </ul>
+            )}
+
+            {!selectedDraft && selectedItem.gate === "rewind_required" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2.5 text-body-regular text-status-yellow-text sm:px-5">
+                <span>
+                  Upstream rewind requested → <strong>{selectedItem.rewind_target}</strong>
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="small"
+                    onClick={() => triggerAction("rewind-resolve", { apply: true })}
+                  >
+                    Approve Patch &amp; Rewind
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    onClick={() => triggerAction("rewind-resolve", { apply: false })}
+                  >
+                    Override
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className={cx("grid min-h-0 flex-1 grid-cols-1", agentPanelOpen && !agentPanelExpanded && "lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]")}>
+              <Tabs
+                selectedKey={workTab}
+                onSelectionChange={(key) => selectWorkTab(key as WorkTab)}
+                keyboardActivation="manual"
+                className={cx(
+                  "min-h-0 min-w-0 gap-0 bg-background-primary-default",
+                  agentPanelOpen && agentPanelExpanded ? "hidden" : "lg:flex",
+                  agentPanelOpen && !agentPanelExpanded && "hidden lg:border-e lg:border-separator-border"
+                )}
+              >
+                <div className="shrink-0">
+                  <TabList wrap aria-label="Work stages" className="gap-0 px-1">
+                    {([
+                      { id: "overview", label: "Overview" },
+                      { id: "inquiry", label: "Inquiry" },
+                      { id: "brief", label: selectedItem.type === "ISSUE" && selectedItem.stage === "triage" ? "Triage & Brief" : "Brief" },
+                      { id: "spec", label: "Specification" },
+                      { id: "design", label: "Design" },
+                      { id: "tasks", label: `Tasks (${selectedItem.tickets.length})` },
+                      { id: "verify", label: "Verify" },
+                    ] satisfies { id: WorkTab; label: string }[]).filter(({ id }) => !selectedDraft || id === "overview" || id === "inquiry").map(({ id, label }) => {
+                      const disabled = isTabDisabled(selectedItem, id);
+                      const skipped = isTabSkipped(selectedItem, id);
+                      const completed = !selectedDraft && !disabled && isTabCompleted(selectedItem, id);
+                      const current = tabForStage(selectedItem.stage) === id;
+                      return (
+                        <Tab
+                          key={id}
+                          id={id}
+                          isDisabled={disabled}
+                          onClick={() => {
+                            if (id === "brief" && workTab === "brief" && activeFile !== "brief.md") {
+                              selectWorkTab("brief");
+                            }
+                          }}
+                          className="min-h-11 shrink-0 border-b-2 border-transparent px-2 data-selected:border-accent-600 focus-visible:ring-inset"
+                        >
+                          {completed && <RiCheckLine aria-hidden className="size-3.5 text-notification-success-foreground" />}
+                          {!completed && current && <span aria-hidden className="size-1.5 rounded-full bg-accent-500" />}
+                          {label}
+                          {skipped && <span className="text-caption-2-medium text-text-tertiary">Skipped</span>}
+                          {disabled && !skipped && <RiLockLine aria-hidden className="size-3 text-text-tertiary" />}
+                          {current && <span className="sr-only">, current stage</span>}
+                        </Tab>
+                      );
+                    })}
+                  </TabList>
+                </div>
+
+                <TabPanel key={workTab} id={workTab} className="relative flex min-h-0 min-w-0 flex-1 flex-col focus-visible:ring-inset">
+                {workTab !== "overview" && (workTab !== "tasks" || (workTickets.length > 0 && (Boolean(selectedTask) || showStageSessionsInToolbar))) && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-3 py-2">
+                    {workTab === "tasks" ? (
+                      selectedTask ? (
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            leadingIcon={RiArrowLeftLine}
+                            aria-label="Back to task list"
+                            onClick={() => {
+                              setSelectedTicketFile(null);
+                              setArtifactMode("hybrid");
+                              setRawEditing(false);
+                            }}
+                          >
+                            Tasks
+                          </Button>
+                          <span aria-hidden className="text-text-tertiary">/</span>
+                          <span className="truncate font-mono text-caption-2-medium text-text-secondary">
+                            {selectedTask.id}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="truncate font-mono text-caption-2-medium text-text-tertiary">
+                          {workTickets.length} {workTickets.length === 1 ? "task" : "tasks"}
+                        </span>
+                      )
+                    ) : workTab === "brief" && activeFile.startsWith("evidence/") ? (
+                      <nav aria-label="Brief breadcrumb" className="flex min-w-0 items-center gap-1.5 font-mono text-caption-2-medium">
+                        <button
+                          type="button"
+                          onClick={() => selectWorkTab("brief")}
+                          className="cursor-pointer rounded px-1 py-0.5 text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
+                        >
+                          brief.md
+                        </button>
+                        <span aria-hidden className="text-text-tertiary">&gt;</span>
+                        <span className="truncate text-text-primary">{activeFile.replace(/^evidence\//, "")}</span>
+                      </nav>
+                    ) : (
+                      <span className="truncate font-mono text-caption-2-medium text-text-tertiary">{activeFile}</span>
+                    )}
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      {(workTab === "spec" || workTab === "design") && artifactMode === "hybrid" && (
+                        <>
+                          <PopoverTrigger>
+                            <Button variant="secondary" size="small" leadingIcon={RiListCheck2}>
+                              Outline
+                            </Button>
+                            <Popover placement="bottom end" className="w-68" aria-label="Document outline">
+                              {({ close }) => {
+                                const headings = extractMarkdownHeadings(fileContent, true);
+                                return (
+                                  <>
+                                    <PopoverHeader title="Outline" />
+                                    <div className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
+                                      {headings.length === 0 ? (
+                                        <div className="py-2 text-caption-1-regular text-text-tertiary">
+                                          No headings in document
+                                        </div>
+                                      ) : (
+                                        headings.map((h) => (
+                                          <button
+                                            key={h.index}
+                                            type="button"
+                                            onClick={() => {
+                                              document
+                                                .getElementById(`md-heading-${h.index}`)
+                                                ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                              close();
+                                            }}
+                                            className={cx(
+                                              "w-full text-left truncate rounded-lg px-2 py-1.5 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary cursor-pointer",
+                                              h.level === 3 && "pl-5 text-caption-2-medium"
+                                            )}
+                                          >
+                                            {h.text}
+                                          </button>
+                                        ))
+                                      )}
+                                    </div>
+                                  </>
+                                );
+                              }}
+                            </Popover>
+                          </PopoverTrigger>
+
+                          <SearchField
+                            size="small"
+                            shape="rounded"
+                            aria-label="Search in document"
+                            placeholder="Search in document"
+                            value={docSearchQuery}
+                            onChange={setDocSearchQuery}
+                            className="w-36 max-w-full sm:w-44"
+                          />
+                        </>
+                      )}
+
+                      {(workTab === "tasks" && selectedTask ? true : showStageSessionsInToolbar) && (
+                        <Button
+                          variant="secondary"
+                          size="small"
+                          leadingIcon={RiHistoryLine}
+                          onClick={() =>
+                            showAgentHistory(
+                              workTab === "tasks" && selectedTask
+                                ? { kind: "ticket", file: selectedTask.file }
+                                : { kind: "stage" }
+                            )
+                          }
+                        >
+                          {workTab === "tasks" && selectedTask ? "Task sessions" : "Stage sessions"}
+                        </Button>
+                      )}
+                      {(workTab !== "tasks" || selectedTask) && (
+                        <ButtonGroup size="small">
+                          <ButtonGroupItem
+                            size="small"
+                            iconOnly
+                            selected={artifactMode === "hybrid"}
+                            leadingIcon={RiEyeLine}
+                            aria-label="App View"
+                            title="App View"
+                            onClick={() => {
+                              setArtifactMode("hybrid");
+                              setRawEditing(false);
+                            }}
+                          />
+                          <ButtonGroupItem
+                            size="small"
+                            iconOnly
+                            selected={artifactMode === "raw"}
+                            leadingIcon={RiCodeSSlashLine}
+                            aria-label="Raw Markdown"
+                            title="Raw Markdown"
+                            onClick={() => {
+                              setArtifactMode("raw");
+                            }}
+                          />
+                        </ButtonGroup>
+                      )}
+                      {workTab === "inquiry" && selectedItem.github_linked && (
+                        <Button
+                          variant="secondary"
+                          size="small"
+                          leadingIcon={RiRefreshLine}
+                          iconOnly
+                          aria-label="Refresh inquiry from GitHub"
+                          title="Refresh inquiry from GitHub"
+                          aria-busy={githubIssueRefreshing}
+                          disabled={githubIssueRefreshing || rawEditing}
+                          onClick={() => void refreshGithubIssue()}
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {parityWarnings.length > 0 && (
+                  <div className="border-b border-separator-border bg-status-yellow-background px-4 py-2 text-caption-1-medium text-status-yellow-text">
+                    <strong>Parity Check:</strong> {parityWarnings.join(" · ")}
+                  </div>
+                )}
+
+                {/* Main Scrollable Content */}
+                {workTab === "overview" && readmeView ? (
+                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
+                    <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2">
+                      <span className="brief-card-label">Summary</span>
+                      {readmeView.description || readmeView.explanation ? (
+                        <RichMarkdown
+                          content={[readmeView.description, readmeView.explanation].filter(Boolean).join("\n\n")}
+                          theme={theme}
+                        />
+                      ) : (
+                        <div className="rich-md-empty">
+                          Summary will be populated once Brief / Triage completes.
+                        </div>
+                      )}
+                    </div>
+
+                    {!selectedDraft && <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2.5">
+                      <span className="brief-card-label">Artifacts</span>
+                      <div className="flex flex-col gap-1.5">
+                        {readmeView.artifact_index.map((line, i) => {
+                          const parsed = parseArtifactLine(line);
+                          const targetTab: WorkTab | null =
+                            parsed.file === "inquiry.md"
+                              ? "inquiry"
+                              : parsed.file === "brief.md"
+                                ? "brief"
+                                : parsed.file === "spec.md"
+                                  ? "spec"
+                                  : parsed.file === "design.md"
+                                    ? "design"
+                                    : parsed.file === "tickets/"
+                                      ? "tasks"
+                                      : null;
+                          const canOpen = targetTab !== null && !isTabDisabled(selectedItem, targetTab);
+                          return (
+                            <button type="button" disabled={!canOpen}
+                              key={i}
+                              onClick={() => {
+                                if (canOpen && targetTab) selectWorkTab(targetTab);
+                              }}
+                              className={cx(
+                                "flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular",
+                                canOpen && "cursor-pointer hover:border-accent-400"
+                              )}
+                            >
+                              <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary">
+                                <span
+                                  className={cx(
+                                    "inline-flex size-5 items-center justify-center rounded-md text-caption-2-medium",
+                                    parsed.kind === "done"
+                                      ? "bg-notification-success-background text-notification-success-foreground"
+                                      : parsed.kind === "warn"
+                                        ? "bg-status-yellow-background text-status-yellow-text"
+                                        : "bg-background-secondary-default text-text-tertiary"
+                                  )}
+                                >
+                                  {parsed.icon}
+                                </span>
+                                <span>{parsed.file.replace(/\.md$/, "").replace(/\/$/, "")}</span>
+                              </span>
+                              <span className="block text-caption-1-medium text-text-secondary">{parsed.status}</span>
+                            </button>
+                          );
+                        })}
+                        {evidenceFiles.map((file) => (
+                          <button
+                            type="button"
+                            key={file}
+                            onClick={() => openEvidenceFile(file)}
+                            className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular cursor-pointer hover:border-accent-400"
+                          >
+                            <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary">
+                              <span className="inline-flex size-5 items-center justify-center rounded-md bg-notification-success-background text-caption-2-medium text-notification-success-foreground">
+                                ✓
+                              </span>
+                              <span>{file}</span>
+                            </span>
+                            <span className="block text-caption-1-medium text-text-secondary">Evidence</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>}
+
+                    {(selectedItem.attachments?.length ?? 0) > 0 && (
+                      <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2.5">
+                        <span className="brief-card-label">Support Files</span>
+                        <div className="flex flex-col gap-1.5">
+                          {(selectedItem.attachments ?? []).map((att) => {
+                            const attUrl = `/api/work-items/${encodeURIComponent(selectedItem.id)}/attachments/${encodeURIComponent(att.filename)}?workspace=${encodeURIComponent(selectedItem.workspace ?? activeWs)}`;
+                            return (
+                              <a
+                                key={att.filename}
+                                href={attUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular hover:border-accent-400"
+                              >
+                                <span className="truncate font-mono text-caption-1-semibold text-text-primary">
+                                  {att.filename}
+                                </span>
+                                <span className="shrink-0 text-caption-1-medium text-text-secondary">
+                                  {formatBytes(att.size)}
+                                </span>
+                              </a>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2">
+                      <span className="brief-card-label">Change Log</span>
+                      <div className="flex flex-col gap-1.5">
+                        {readmeView.revision_log.map((line, i) => {
+                          const rev = parseRevisionLine(line);
+                          return (
+                            <div
+                              key={i}
+                              className="flex items-baseline gap-2.5 rounded-lg bg-background-primary-default px-3 py-1.5 text-caption-1-regular"
+                            >
+                              {rev.time && (
+                                <span className="font-mono text-caption-2-medium text-text-tertiary whitespace-nowrap">
+                                  {rev.time}
+                                </span>
+                              )}
+                              {rev.tag && (
+                                <span className="rounded bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-medium text-text-primary whitespace-nowrap">
+                                  {rev.tag}
+                                </span>
+                              )}
+                              <span className="text-text-primary">{rev.message}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ) : workTab === "tasks" && artifactMode === "hybrid" ? (
+                  <section
+                    key={selectedTask?.file}
+                    aria-label="Task content"
+                    tabIndex={0}
+                    className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
+                  >
+                    {selectedTask ? (
+                      <article className="mx-auto max-w-3xl">
+                        <header className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-separator-border pb-4">
+                          <div className="min-w-0 flex-1 basis-64">
+                            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                              {selectedTask.exec_state && selectedTask.exec_state !== "idle" && (
+                                <span className="font-mono text-caption-1-medium text-text-secondary">
+                                  {selectedTask.status.replaceAll("_", " ")}
+                                </span>
+                              )}
+                              {renderTicketStateBadge(selectedTask, workTickets)}
+                            </div>
+                            <h3 className="wrap-anywhere text-title-3-semibold text-text-primary">{selectedTask.title}</h3>
+                            <p className="mt-2 wrap-anywhere font-mono text-caption-1-regular text-text-secondary">
+                              {selectedTask.target_repo} · {selectedTask.target_paths.join(", ") || "all paths"}
+                            </p>
+                            {selectedTask.depends_on && selectedTask.depends_on.length > 0 && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                <span className="text-caption-2-medium text-text-tertiary">Depends on:</span>
+                                {selectedTask.depends_on.map((depId) => {
+                                  const depTask = workTickets.find((t) => t.id === depId);
+                                  const satisfied =
+                                    depTask?.exec_state === "merged" ||
+                                    depTask?.status === "verification" ||
+                                    depTask?.status === "done";
+                                  return (
+                                    <button
+                                      key={depId}
+                                      type="button"
+                                      onClick={() => {
+                                        if (!depTask) return;
+                                        setSelectedTicketFile(depTask.file);
+                                        setArtifactMode("hybrid");
+                                        setRawEditing(false);
+                                        void loadArtifact(activeWs, depTask.parent_id, `tickets/${depTask.file}`);
+                                      }}
+                                      disabled={!depTask}
+                                      className={cx(
+                                        "inline-flex items-center gap-1 rounded-full border border-separator-border px-2 py-0.5 font-mono text-caption-2-medium",
+                                        satisfied
+                                          ? "bg-notification-success-background text-notification-success-foreground"
+                                          : "bg-status-yellow-background text-status-yellow-text",
+                                        depTask && "cursor-pointer hover:border-accent-400"
+                                      )}
+                                    >
+                                      {depId}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!selectedItem.archived && selectedTask.session_id && (
+                              <Button
+                                variant="secondary"
+                                size="small"
+                                leadingIcon={RiTerminalBoxLine}
+                                onClick={() => {
+                                  const sid = selectedTask.session_id!;
+                                  const sess = sessions.find((s) => s.id === sid);
+                                  if (sess) {
+                                    if (sess.status === "running") {
+                                      attachPtySession(sess);
+                                    } else {
+                                      void inspectPastSession(sess);
+                                    }
+                                  } else {
+                                    connectChatSocket(new URLSearchParams({
+                                      workspace: activeWs,
+                                      item: selectedItem.id,
+                                      attach: sid,
+                                    }));
+                                  }
+                                }}
+                              >
+                                Live Agent Session
+                              </Button>
+                            )}
+                            {!selectedItem.archived &&
+                              selectedTask.status === "in_progress" &&
+                              (!selectedTask.exec_state || selectedTask.exec_state === "idle") &&
+                              !selectedTask.work_branch && (
+                                <Button variant="secondary" size="small" leadingIcon={RiTerminalBoxLine}
+                                  onClick={() => chooseAgent({ kind: "ticket", file: selectedTask.file })}
+                                >
+                                  Work with agent
+                                </Button>
+                              )}
+                            {!selectedItem.archived && selectedTask.status === "verification" && (
+                              <>
+                                <Button
+                                  variant="secondary"
+                                  size="small"
+                                  disabled={itemVerification?.status === "running"}
+                                  onClick={() => void startVerification()}
+                                >
+                                  {itemVerification?.status === "running" ? "Verifying…" : "Run Verify"}
+                                </Button>
+                                <Button
+                                  variant="secondary"
+                                  size="small"
+                                  onClick={() => setVerifyFailOpen((open) => !open)}
+                                >
+                                  Fail Verification
+                                </Button>
+                              </>
+                            )}
+                            {!selectedItem.archived &&
+                              selectedTask.status === "in_progress" &&
+                              (selectedTask.exec_state === "interrupted" ||
+                                selectedTask.exec_state === "failed" ||
+                                (selectedTask.exec_state === "awaiting_review" && selectedTask.has_worktree === false)) && (
+                                <Button
+                                  variant="primary"
+                                  size="small"
+                                  onClick={() => void resumeInterruptedTask(selectedItem.id, selectedTask.file)}
+                                >
+                                  Resume Task
+                                </Button>
+                              )}
+                            {taskAction &&
+                              !(selectedItem.sequence_active && taskAction.status === "in_progress") &&
+                              !(taskAction.status === "verification" && Boolean(selectedTask.work_branch)) && (
+                              <Button
+                                variant="primary"
+                                size="small"
+                                onClick={() => transitionTicketStatus(selectedTask.file, taskAction.status)}
+                              >
+                                {taskAction.label}
+                              </Button>
+                            )}
+                          </div>
+                        </header>
+                        {!selectedItem.archived && selectedTask.status === "verification" && verifyFailOpen && (
+                          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-notification-error-background bg-notification-error-background/15 p-3.5">
+                            <p className="text-caption-1-semibold text-text-error-primary">
+                              Report Verification Failure
+                            </p>
+                            <Textarea
+                              aria-label="Verification failure details"
+                              placeholder="Describe what failed verification or what needs to be redesigned…"
+                              rows={3}
+                              value={verifyFailReason}
+                              isDisabled={verifyFailBusy}
+                              onChange={(value) => setVerifyFailReason(value)}
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <Button
+                                variant="primary"
+                                size="small"
+                                disabled={verifyFailBusy || !verifyFailReason.trim()}
+                                onClick={() => void submitFailVerification(selectedItem.id, selectedTask.file)}
+                              >
+                                {verifyFailBusy ? "Submitting…" : "Re-implement Task"}
+                              </Button>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  aria-label="Rewind target stage"
+                                  value={verifyRewindStage}
+                                  disabled={verifyFailBusy}
+                                  onChange={(e) => setVerifyRewindStage(e.target.value as Stage)}
+                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                >
+                                  <option value="design">Redesign (design)</option>
+                                  <option value="spec">Re-spec (spec)</option>
+                                  <option value="brief">Re-brief (brief)</option>
+                                  <option value="tickets">Re-slice (tickets)</option>
+                                </select>
+                                <Button
+                                  variant="secondary"
+                                  size="small"
+                                  disabled={verifyFailBusy || !verifyFailReason.trim()}
+                                  onClick={() => void submitRewindRequest(selectedItem.id)}
+                                >
+                                  Request Redesign
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {!selectedItem.archived && selectedTask.status === "ready" ? (
+                          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5">
+                            <div className="flex flex-wrap items-center gap-3">
+                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                                Priority
+                                <select
+                                  value={selectedTask.priority ?? "medium"}
+                                  onChange={(e) => void updateTicketMeta(selectedTask.file, { priority: e.target.value as TicketPriority })}
+                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                >
+                                  <option value="urgent">Urgent</option>
+                                  <option value="high">High</option>
+                                  <option value="medium">Medium</option>
+                                  <option value="low">Low</option>
+                                </select>
+                              </label>
+                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                                Severity
+                                <select
+                                  value={selectedTask.severity ?? "minor"}
+                                  onChange={(e) => void updateTicketMeta(selectedTask.file, { severity: e.target.value as TicketSeverity })}
+                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                >
+                                  <option value="critical">Critical</option>
+                                  <option value="major">Major</option>
+                                  <option value="minor">Minor</option>
+                                  <option value="trivial">Trivial</option>
+                                </select>
+                              </label>
+                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                                Order
+                                <input
+                                  key={`order-${selectedTask.file}-${selectedTask.order ?? 0}`}
+                                  type="number"
+                                  min={0}
+                                  defaultValue={selectedTask.order ?? 0}
+                                  onBlur={(e) => {
+                                    const val = parseInt(e.target.value, 10);
+                                    if (!Number.isNaN(val) && val !== (selectedTask.order ?? 0)) {
+                                      void updateTicketMeta(selectedTask.file, { order: val });
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
+                                  }}
+                                  className="h-8 w-16 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                />
+                              </label>
+                              <div className="ms-auto flex items-center gap-2">
+                                <span className="text-caption-1-medium text-text-secondary">Auto-work</span>
+                                <Switch
+                                  aria-label="Toggle auto-work for this task"
+                                  isSelected={selectedTask.auto_work ?? true}
+                                  onChange={(checked) => void updateTicketMeta(selectedTask.file, { auto_work: checked })}
+                                />
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 border-t border-separator-border pt-2.5">
+                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                                Agent
+                                <select
+                                  value={selectedTask.agent_config?.mode ?? "default"}
+                                  onChange={(e) => {
+                                    const mode = e.target.value as TaskAgentMode;
+                                    void updateTicketMeta(selectedTask.file, {
+                                      agent_config: {
+                                        mode,
+                                        agent: mode === "custom" ? (selectedTask.agent_config?.agent || "claude") : null,
+                                        model: mode === "custom" ? (selectedTask.agent_config?.model ?? null) : null,
+                                        thinking_level: mode === "custom" ? (selectedTask.agent_config?.thinking_level ?? null) : null,
+                                      },
+                                    });
+                                  }}
+                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                >
+                                  <option value="default">Default (Workspace)</option>
+                                  <option value="custom">Custom</option>
+                                </select>
+                              </label>
+                              {selectedTask.agent_config?.mode === "custom" && (
+                                <>
+                                  <select
+                                    aria-label="Custom agent runner"
+                                    value={selectedTask.agent_config.agent ?? "claude"}
+                                    onChange={(e) => void updateTicketMeta(selectedTask.file, {
+                                      agent_config: { ...selectedTask.agent_config!, mode: "custom", agent: e.target.value },
+                                    })}
+                                    className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  >
+                                    <option value="claude">Claude</option>
+                                    <option value="codex">Codex</option>
+                                    <option value="agy">Antigravity</option>
+                                    <option value="opencode">OpenCode</option>
+                                  </select>
+                                  <input
+                                    key={`model-${selectedTask.file}-${selectedTask.agent_config.model ?? ""}`}
+                                    type="text"
+                                    placeholder="Model (optional)"
+                                    defaultValue={selectedTask.agent_config.model ?? ""}
+                                    onBlur={(e) => {
+                                      const nextModel = e.target.value.trim() || null;
+                                      if (nextModel !== (selectedTask.agent_config?.model ?? null)) {
+                                        void updateTicketMeta(selectedTask.file, {
+                                          agent_config: { ...selectedTask.agent_config!, mode: "custom", model: nextModel },
+                                        });
+                                      }
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
+                                    }}
+                                    className="h-8 w-36 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-regular text-text-primary outline-none focus:border-border-focus-ring"
+                                  />
+                                  <select
+                                    aria-label="Custom thinking level"
+                                    value={selectedTask.agent_config.thinking_level ?? ""}
+                                    onChange={(e) => void updateTicketMeta(selectedTask.file, {
+                                      agent_config: { ...selectedTask.agent_config!, mode: "custom", thinking_level: e.target.value || null },
+                                    })}
+                                    className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  >
+                                    <option value="">Default thinking</option>
+                                    <option value="low">Low</option>
+                                    <option value="medium">Medium</option>
+                                    <option value="high">High</option>
+                                  </select>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-caption-1-medium text-text-secondary">
+                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 capitalize text-text-primary">
+                              Priority: {selectedTask.priority ?? "medium"}
+                            </span>
+                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 capitalize text-text-primary">
+                              Severity: {selectedTask.severity ?? "minor"}
+                            </span>
+                            {selectedTask.order !== undefined && selectedTask.order !== null && (
+                              <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 font-mono text-text-primary">
+                                Order: {selectedTask.order}
+                              </span>
+                            )}
+                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 text-text-primary">
+                              Auto-work: {(selectedTask.auto_work ?? true) ? "On" : "Off"}
+                            </span>
+                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 text-text-primary">
+                              Agent: {selectedTask.agent_config?.mode === "custom" ? (selectedTask.agent_config.agent || "custom") : "Default"}
+                            </span>
+                          </div>
+                        )}
+                        {!selectedItem.archived && selectedTask.status === "in_progress" && (
+                          <TaskDiffReview
+                            workspace={activeWs}
+                            itemId={selectedItem.id}
+                            ticketFile={selectedTask.file}
+                            execState={selectedTask.exec_state}
+                            hasWorktree={selectedTask.has_worktree}
+                            lastError={selectedTask.last_error}
+                            onUpdated={() => fetchItems(activeWs).then(() => undefined)}
+                          />
+                        )}
+                        <RichMarkdown content={fileContent} theme={theme} emptyMessage="This task has no written content." />
+                      </article>
+                    ) : workTickets.length ? (
+                      <div className="mx-auto flex max-w-3xl flex-col gap-3">
+                        {workTickets.some((t) => (t.depends_on?.length ?? 0) > 0) && (() => {
+                          const sanitizeId = (s: string) => s.replace(/[^a-zA-Z0-9_]/g, "_");
+                          const lines = ["```mermaid", "flowchart LR"];
+                          for (const t of workTickets) {
+                            const safeTitle = t.title.replace(/"/g, "'").slice(0, 36);
+                            lines.push(`  ${sanitizeId(t.id)}["${t.id}: ${safeTitle}"]`);
+                          }
+                          for (const t of workTickets) {
+                            for (const dep of t.depends_on ?? []) {
+                              lines.push(`  ${sanitizeId(dep)} --> ${sanitizeId(t.id)}`);
+                            }
+                          }
+                          lines.push("```");
+                          return (
+                            <details className="rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5">
+                              <summary className="cursor-pointer text-caption-1-semibold text-text-secondary select-none">
+                                Dependency map
+                              </summary>
+                              <div className="mt-2">
+                                <RichMarkdown content={lines.join("\n")} theme={theme} stripLeadingH1={false} />
+                              </div>
+                            </details>
+                          );
+                        })()}
+                        <div className="flex flex-col gap-2.5">
+                        {workTickets.map((task) => {
+                          const deps = task.depends_on ?? [];
+                          return (
+                          <button
+                            key={task.file}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTicketFile(task.file);
+                              setArtifactMode("hybrid");
+                              setRawEditing(false);
+                              void loadArtifact(activeWs, task.parent_id, `tickets/${task.file}`);
+                            }}
+                            className={cx(
+                              "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5 transition-colors hover:border-accent-400 hover:bg-background-secondary-hover",
+                              actionFocus
+                            )}
+                          >
+                            <div className="flex min-w-0 flex-1 flex-col gap-1 text-start">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-caption-2-medium text-text-secondary">
+                                  {task.id}
+                                </span>
+                                {renderTicketStateBadge(task, workTickets)}
+                              </div>
+                              <span className="wrap-anywhere text-body-medium text-text-primary">
+                                {task.title}
+                              </span>
+                              <span className="wrap-anywhere font-mono text-caption-2-medium text-text-tertiary">
+                                {task.target_repo} · {task.target_paths.join(", ") || "all paths"}
+                              </span>
+                              {deps.length > 0 && (
+                                <span className="wrap-anywhere font-mono text-caption-2-medium text-text-secondary">
+                                  Depends on: {deps.join(", ")}
+                                </span>
+                              )}
+                            </div>
+                            <RiArrowRightLine aria-hidden="true" className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                          </button>
+                          );
+                        })}
+                        </div>
+                      </div>
+                    ) : (
+                      renderStageEmptyState("No tasks have been created yet.")
+                    )}
+                  </section>
+                ) : artifactMode === "raw" ? (
+                  rawEditing ? (
+                    <div className="flex flex-1 min-h-0">
+                      <textarea
+                        value={fileContent}
+                        onChange={(e) => setFileContent(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key !== "Tab") return;
+                          e.preventDefault();
+                          const el = e.currentTarget;
+                          const start = el.selectionStart;
+                          const end = el.selectionEnd;
+                          if (e.shiftKey) {
+                            const lineStart = fileContent.lastIndexOf("\n", start - 1) + 1;
+                            const linePrefix = fileContent.slice(lineStart, start);
+                            const removeLen = linePrefix.startsWith("  ") ? 2 : linePrefix.startsWith(" ") ? 1 : 0;
+                            if (removeLen > 0) {
+                              setFileContent(fileContent.slice(0, lineStart) + fileContent.slice(lineStart + removeLen));
+                              requestAnimationFrame(() => {
+                                el.selectionStart = Math.max(lineStart, start - removeLen);
+                                el.selectionEnd = Math.max(lineStart, end - removeLen);
+                              });
+                            }
+                          } else {
+                            setFileContent(`${fileContent.slice(0, start)}  ${fileContent.slice(end)}`);
+                            requestAnimationFrame(() => {
+                              el.selectionStart = start + 2;
+                              el.selectionEnd = start + 2;
+                            });
+                          }
+                        }}
+                        className="flex-1 w-full h-full resize-none border-none bg-background-primary-default p-5 pb-5 font-mono text-body-regular text-text-primary outline-none"
+                      />
+                    </div>
+                  ) : (
+                    <div tabIndex={0} aria-label="Raw Markdown source" role="region"
+                    className="flex-1 min-h-0 overflow-auto p-3 focus-visible:outline-2 focus-visible:outline-border-focus-ring sm:p-5">
+                      <pre className="m-0 rounded-2xl border border-separator-border bg-background-secondary-default p-4 font-mono text-caption-1-regular leading-relaxed text-text-primary whitespace-pre-wrap break-words">
+                        <code>{fileContent || "(empty file)"}</code>
+                      </pre>
+                    </div>
+                  )
+                ) : workTab === "brief" ? (
+                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5">
+                    {activeFile.startsWith("evidence/") ? (
+                      <RichMarkdown
+                        content={fileContent}
+                        theme={theme}
+                        stripLeadingH1={false}
+                        emptyMessage="Evidence file is empty."
+                        onSelectArtifact={openEvidenceFile}
+                      />
+                    ) : fileContent.trim() || evidenceFiles.length > 0 ? (
+                      <BriefView
+                        content={fileContent}
+                        theme={theme}
+                        evidenceFiles={evidenceFiles}
+                        onSelectArtifact={openEvidenceFile}
+                      />
+                    ) : (
+                      renderStageEmptyState("No brief has been created yet.")
+                    )}
+                  </div>
+                ) : workTab === "verify" ? (
+                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
+                    <div className="flex items-center justify-between gap-4 rounded-2xl border border-separator-border bg-background-secondary-default p-4">
+                      <div>
+                        <div className="text-body-medium text-text-primary">Layer 1 Verification</div>
+                        <div className="text-caption-1-regular text-text-secondary">
+                          {selectedItem.archived
+                            ? "Verification report captured before delivery."
+                            : "Runs the workspace verification command and captures git diff into the report."}
+                        </div>
+                      </div>
+                      {!selectedItem.archived && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {itemVerification && (
+                            <Button variant="secondary" size="small" onClick={showVerificationOutput}>
+                              View output
+                            </Button>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="small"
+                            disabled={verificationRun?.status === "running"}
+                            onClick={startVerification}
+                          >
+                            {itemVerification?.status === "running" ? "Layer 1 running…" : "Run Layer 1 Verify"}
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                    {itemVerification?.status === "running" && fileContent.trim() && (
+                      <p className="text-caption-1-semibold text-text-secondary">Previous verification report</p>
+                    )}
+                    {fileContent.trim() ? <RichMarkdown content={fileContent} theme={theme} />
+                      : renderStageEmptyState("No verification report yet.")}
+                  </div>
+                ) : (
+                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5">
+                    {!fileContent.trim() && (workTab === "spec" || workTab === "design")
+                      ? renderStageEmptyState(workTab === "spec" ? "No specification has been created yet." : "No design has been created yet.")
+                      : <RichMarkdown
+                          content={fileContent}
+                          theme={theme}
+                          idPrefix={workTab === "spec" || workTab === "design" ? "md-heading" : undefined}
+                          searchQuery={workTab === "spec" || workTab === "design" ? docSearchQuery : ""}
+                          emptyMessage="No inquiry description recorded yet."
+                          onSelectArtifact={openEvidenceFile}
+                        />}
+                  </div>
+                )}
+
+                {/* Floating Stage / Edit Pill */}
+                {(() => {
+                  const hasStageContent = (() => {
+                    if (selectedItem.stage === "tickets" || selectedItem.stage === "dev") {
+                      return selectedItem.tickets.length > 0;
+                    }
+                    if (
+                      selectedItem.stage === "triage" ||
+                      selectedItem.stage === "brief" ||
+                      selectedItem.stage === "spec" ||
+                      selectedItem.stage === "design" ||
+                      selectedItem.stage === "verification"
+                    ) {
+                      return fileContent.trim().length > 0;
+                    }
+                    return false;
+                  })();
+                  const showStageAction =
+                    !selectedDraft && selectedItem.stage !== "delivery" &&
+                    workTab === tabForStage(selectedItem.stage) &&
+                    hasStageContent;
+                  const canEditCurrent =
+                    !selectedItem.archived && workTab !== "overview" && (workTab !== "tasks" || Boolean(selectedTicketFile));
+                  const showEditAction = artifactMode === "raw" && rawEditing && activeFile !== "README.md";
+                  if (!selectedDraft && !showStageAction && !canEditCurrent && !savedFlash) return null;
+
+                  const stageActionLabel = (): string => {
+                    if (selectedItem.stage === "triage" || selectedItem.stage === "brief") return "Approve Brief & Advance →";
+                    if (selectedItem.stage === "spec") return "Approve Spec & Advance →";
+                    if (selectedItem.stage === "design") return "Approve Design & Advance →";
+                    if (selectedItem.stage === "tickets") return "Approve Tasks & Start Dev →";
+                    if (selectedItem.stage === "dev") return "Finish Dev & Verify →";
+                    if (selectedItem.stage === "verification") return "Approve & Deliver →";
+                    return "Advance →";
+                  };
+
+                  return (
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-separator-border bg-background-primary-default p-2">
+                      <div>
+                        {savedFlash && (
+                          <span className="pointer-events-auto rounded-full bg-notification-success-background px-3 py-1 text-caption-1-semibold text-notification-success-foreground shadow-sm">
+                            {savedFlash}
+                          </span>
+                        )}
+                      </div>
+
+                      {showEditAction ? (
+                        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            onClick={() => {
+                              setRawEditing(false);
+                              loadArtifact(activeWs, selectedItem.id, activeFile);
+                            }}
+                          >
+                            Cancel
+                          </Button>
+                          <Button variant="primary" size="small" onClick={saveArtifact}>
+                            Save {activeFile}
+                          </Button>
+                        </div>
+                      ) : (showStageAction || canEditCurrent || selectedDraft) && (
+                        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+                          {showStageAction &&
+                            selectedItem.stage === "triage" &&
+                            selectedItem.gate === "bypassed" && (
+                              <Button variant="secondary" size="small" onClick={() => triggerAction("bypass")}>
+                                Fast-Track →
+                              </Button>
+                            )}
+                          {showStageAction && (
+                            <Button
+                              variant={selectedTask ? "secondary" : "primary"}
+                              size="small"
+                              disabled={selectedItem.gate === "rewind_required" || itemVerification?.status === "running"}
+                              onClick={() => triggerAction("approve-advance")}
+                            >
+                              {stageActionLabel()}
+                            </Button>
+                          )}
+                          {selectedDraft && (
+                            <Button variant="primary" size="small" disabled={movingDraft} onClick={() => void moveDraftToPlanning()}>
+                              {movingDraft ? "Moving…" : "Move to Planning"}
+                            </Button>
+                          )}
+                          {canEditCurrent && (
+                            <Button
+                              variant="secondary"
+                              size="small"
+                              leadingIcon={RiEditLine}
+                              onClick={() => {
+                                setArtifactMode("raw");
+                                setRawEditing(true);
+                              }}
+                            >
+                              Edit
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+                </TabPanel>
+              </Tabs>
+
+              {!selectedDraft && agentPanelOpen && <section
+                aria-labelledby="work-agent-panel-heading"
+                className="@container/session flex min-h-0 min-w-0 flex-col bg-background-secondary-default"
+              >
+                <header className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2">
+                  <h3 id="work-agent-panel-heading" ref={panelHeadingRef} tabIndex={-1} className="text-headline-medium text-text-primary outline-none">
+                    {showVerification ? "Verification output" : "Working agent"}
+                  </h3>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="small"
+                      iconOnly
+                      leadingIcon={agentPanelExpanded ? RiCollapseDiagonalLine : RiExpandDiagonalLine}
+                      aria-label={agentPanelExpanded ? "Restore split view" : "Expand panel"}
+                      title={agentPanelExpanded ? "Restore split view" : "Expand panel"}
+                      className="hidden lg:inline-flex"
+                      onClick={() => setAgentPanelExpanded((v) => !v)}
+                    />
+                    <CloseButton size="sm" aria-label={showVerification ? "Close verification output" : "Close agent panel"} onClick={closeAgentPanel} />
+                  </div>
+                </header>
+                {showVerification && itemVerification && (
+                  <VerificationConsole run={itemVerification} onBack={closeAgentPanel} />
+                )}
+                <div className={cx("flex min-h-0 flex-1 flex-col", showVerification && "hidden")}>
+                {(() => {
+                  const scopedSessions = sessions.filter((s) => {
+                    if (agentScope.kind === "work") return !s.stage;
+                    if (agentScope.kind === "ticket") {
+                      const matchingTask = ticketCards.find(
+                        (t) => t.parent_id === selectedItem.id && t.file === agentScope.file
+                      );
+                      return s.ticket === agentScope.file || (matchingTask ? s.ticket === matchingTask.id : false);
+                    }
+                    return s.stage === selectedItem.stage && !s.ticket;
+                  });
+                  const scopeLabel = agentScope.kind === "work" ? "Whole Work" : agentScope.kind === "ticket" ? "This Task" : "This Stage";
+                  const canStartAgent = agentScope.kind !== "ticket" ||
+                    (!selectedItem.archived && ticketCards.some((ticket) => ticket.parent_id === selectedItem.id && ticket.file === agentScope.file && ticket.status !== "done"));
+                  const activeSessions = selectedItem.archived ? [] : sessions.filter((s) => s.status === "running");
+                  const baseSessions =
+                    sessionReopenFilter === "stage"
+                      ? scopedSessions
+                      : sessionReopenFilter === "active"
+                        ? activeSessions
+                        : sessions;
+                  const sq = sessionSearchQuery.trim().toLowerCase();
+                  const visibleSessions = sq
+                    ? baseSessions.filter(
+                        (s) =>
+                          s.id.toLowerCase().includes(sq) ||
+                          sessionScopeLabel(s).toLowerCase().includes(sq) ||
+                          s.runner.toLowerCase().includes(sq)
+                      )
+                    : baseSessions;
+                  const inspectedSess =
+                    selectedSessionId === "live"
+                      ? sessions.find((s) => s.id === liveSessionId)
+                      : selectedSessionId !== "home"
+                        ? sessions.find((s) => s.id === selectedSessionId)
+                        : undefined;
+
+                  if (selectedSessionId === "home") {
+                    return (
+                      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4 sm:p-5">
+                        <div className="flex min-w-0 flex-col gap-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h4 className="text-body-medium text-text-primary">Session history</h4>
+                            <SearchField
+                              size="small"
+                              shape="rounded"
+                              aria-label="Search sessions"
+                              placeholder="Search sessions..."
+                              value={sessionSearchQuery}
+                              onChange={setSessionSearchQuery}
+                              className="w-48 max-w-full"
+                            />
+                          </div>
+
+                          <div>
+                            <ButtonGroup size="small" aria-label="Filter session history" className="max-w-full flex-wrap">
+                              <ButtonGroupItem
+                                size="small"
+                                selected={sessionReopenFilter === "stage"}
+                                onClick={() => setSessionReopenFilter("stage")}
+                              >
+                                {scopeLabel} ({scopedSessions.length})
+                              </ButtonGroupItem>
+                              <ButtonGroupItem
+                                size="small"
+                                selected={sessionReopenFilter === "all"}
+                                onClick={() => setSessionReopenFilter("all")}
+                              >
+                                All ({sessions.length})
+                              </ButtonGroupItem>
+                              <ButtonGroupItem
+                                size="small"
+                                selected={sessionReopenFilter === "active"}
+                                onClick={() => setSessionReopenFilter("active")}
+                              >
+                                Active ({activeSessions.length})
+                              </ButtonGroupItem>
+                            </ButtonGroup>
+                          </div>
+
+                          {visibleSessions.length === 0 ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-separator-border bg-background-secondary-default px-3.5 py-3 text-caption-1-regular text-text-tertiary">
+                              <span>
+                                {sessionReopenFilter === "stage"
+                                  ? "No sessions for this scope yet."
+                                  : sessionReopenFilter === "active"
+                                    ? "No active sessions running."
+                                    : "No matching sessions found."}
+                              </span>
+                              {sessionReopenFilter === "stage" && sessions.length > 0 && (
+                                <Button variant="secondary" size="small" onClick={() => setSessionReopenFilter("all")}>
+                                  Show all ({sessions.length})
+                                </Button>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="max-h-56 overflow-y-auto rounded-xl border border-separator-border bg-background-secondary-default divide-y divide-separator-border">
+                              {visibleSessions.map((s) => (
+                                <button type="button" aria-label={`${!selectedItem.archived && s.status === "running" ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
+                                  key={s.id}
+                                  onClick={() => {
+                                    if (!selectedItem.archived && s.status === "running") attachPtySession(s);
+                                    else inspectPastSession(s);
+                                  }}
+                                  className={cx("flex w-full items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
+                                >
+                                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                                    <span
+                                      className={cx(
+                                        "size-2 rounded-full shrink-0",
+                                        s.status === "running"
+                                          ? "bg-notification-success-foreground"
+                                          : "bg-text-tertiary"
+                                      )}
+                                    />
+                                    <span className="block font-mono text-caption-1-semibold text-text-primary">
+                                      {s.id}
+                                    </span>
+                                    <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                                      {sessionScopeLabel(s)}
+                                    </span>
+                                    <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
+                                      {s.created_at}
+                                    </span>
+                                  </span>
+                                  <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
+                                    <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
+                                      <AgentIcon runner={s.runner} size={14} />
+                                      <span>{agentLabel(s.runner)}</span>
+                                    </span>
+                                    <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
+                                      {!selectedItem.archived && s.status === "running" ? "Reattach →" : "View Logs"}
+                                    </span>
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {canStartAgent && (
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            leadingIcon={RiAddLine}
+                            className="self-start"
+                            aria-haspopup="dialog"
+                            onClick={() => chooseAgent(agentScope)}
+                          >
+                            New session
+                          </Button>
+                        )}
+
+                        {manifest && agentScope.kind === "stage" && (
+                          <div className="flex min-w-0 flex-col gap-3 border-t border-separator-border pt-4">
+                            <span className="brief-card-label">Stage Context Scope</span>
+                            <div className="grid grid-cols-2 gap-3.5">
+                              <div className="flex flex-col gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-caption-1-semibold text-notification-success-foreground">
+                                  <RiEyeLine className="size-3.5" />
+                                  Visible to Agent
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {manifest.mounted_files.map((f) => (
+                                    <button
+                                      key={f}
+                                      type="button"
+                                      onClick={() => openMountedFile(f)}
+                                      className="rounded-md border border-separator-border bg-notification-success-background px-2 py-1 font-mono text-caption-2-medium text-notification-success-foreground hover:opacity-85 cursor-pointer"
+                                    >
+                                      {f.split("/").slice(-2).join("/")}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="flex flex-col gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-caption-1-semibold text-text-tertiary">
+                                  <RiEyeOffLine className="size-3.5" />
+                                  Isolated / Restricted
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {manifest.excluded_contexts.map((ex) => (
+                                    <span
+                                      key={ex}
+                                      className="rounded-md border border-separator-border bg-background-secondary-default px-2 py-1 font-mono text-caption-2-medium text-text-secondary"
+                                    >
+                                      {ex}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="text-caption-2-medium text-text-tertiary">
+                              Click mounted files to inspect context scope
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <>
+                      <div role="group" aria-label="Session controls" className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-separator-border bg-background-primary-default px-3 py-2">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            leadingIcon={RiArrowLeftLine}
+                            aria-label="Back to sessions"
+                            title="Back to sessions"
+                            className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
+                            onClick={() => {
+                              detachPtySocket();
+                              setSelectedSessionId("home");
+                            }}
+                          >
+                            <span className="hidden @min-[34rem]/session:inline">Sessions</span>
+                          </Button>
+                          <Select
+                            size="sm"
+                            aria-label="Switch session"
+                            selectedKey={inspectedSess?.id ?? null}
+                            placeholder="Current session"
+                            isDisabled={sessions.length === 0}
+                            className="min-w-0"
+                            triggerClassName="min-h-8"
+                            renderValue={() => (
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                {inspectedSess && <AgentIcon runner={inspectedSess.runner} size={13} />}
+                                <span className="truncate font-mono">{inspectedSess?.id ?? "Current session"}</span>
+                                {inspectedSess && (
+                                  <span className="hidden text-text-secondary @min-[34rem]/session:inline">{sessionScopeLabel(inspectedSess)}</span>
+                                )}
+                              </span>
+                            )}
+                            onSelectionChange={(k) => {
+                              const found = sessions.find((x) => x.id === String(k));
+                              if (!found) return;
+                              if (!selectedItem.archived && found.status === "running") attachPtySession(found);
+                              else inspectPastSession(found);
+                            }}
+                          >
+                            {sessions.map((s) => (
+                              <SelectItem key={s.id} id={s.id} textValue={`${s.id} ${sessionScopeLabel(s)}`}>
+                                <span className="inline-flex items-center gap-2">
+                                  <AgentIcon runner={s.runner} size={13} />
+                                  <span className="font-mono">{s.id}</span>
+                                  <span className="text-text-tertiary">{sessionScopeLabel(s)}</span>
+                                </span>
+                              </SelectItem>
+                            ))}
+                          </Select>
+                        </div>
+
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {manifest && agentScope.kind === "stage" &&
+                            (!inspectedSess || (inspectedSess.stage === selectedItem.stage && !inspectedSess.ticket)) && (
+                            <PopoverTrigger>
+                              <Button
+                                variant="ghost"
+                                size="small"
+                                leadingIcon={RiShieldCheckLine}
+                                aria-label={`Stage context scope, ${manifest.mounted_files.length} mounted files`}
+                                title="Stage context scope"
+                                className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
+                              >
+                                <span className="hidden @min-[40rem]/session:inline">Scope</span>
+                              </Button>
+                              <Popover placement="bottom end" className="w-72 max-w-[calc(100vw-2rem)]" aria-label="Stage context scope">
+                                {({ close }) => (
+                                  <>
+                                    <PopoverHeader title="Stage Context Scope" description="Click mounted files to inspect" />
+                                    <div className="flex flex-col gap-1.5">
+                                      <span className="text-caption-1-semibold text-notification-success-foreground">
+                                        Visible to Agent
+                                      </span>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {manifest.mounted_files.map((f) => (
+                                          <button
+                                            key={f}
+                                            type="button"
+                                            onClick={() => {
+                                              openMountedFile(f);
+                                              close();
+                                            }}
+                                            className="rounded-md bg-notification-success-background px-2 py-0.5 font-mono text-caption-2-medium text-notification-success-foreground cursor-pointer"
+                                          >
+                                            {f.split("/").slice(-2).join("/")}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                    <div className="flex flex-col gap-1.5">
+                                      <span className="text-caption-1-semibold text-text-tertiary">
+                                        Isolated / Restricted
+                                      </span>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {manifest.excluded_contexts.map((ex) => (
+                                          <span
+                                            key={ex}
+                                            className="rounded-md border border-separator-border bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-secondary"
+                                          >
+                                            {ex}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </>
+                                )}
+                              </Popover>
+                            </PopoverTrigger>
+                          )}
+
+                          {canStartAgent && (
+                            <Button
+                              variant="primary"
+                              size="small"
+                              leadingIcon={RiAddLine}
+                              aria-label="New session"
+                              aria-haspopup="dialog"
+                              className="min-h-8 shrink-0"
+                              onClick={() => chooseAgent(agentScope)}
+                            >
+                              New
+                            </Button>
+                          )}
+                          {(ptyConnected || (sessionViewMode === "chat" && chatConnected)) && (
+                            <Button
+                              variant="secondary"
+                              size="small"
+                              leadingIcon={RiStopCircleLine}
+                              iconOnly
+                              aria-label="Stop session"
+                              title="Stop session"
+                              className="ms-1 min-h-8 min-w-8 shrink-0 text-text-error-primary"
+                              onClick={stopPtySession}
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      {selectedSessionId !== "live" && !selectedItem.archived && inspectedSess &&
+                        (!inspectedSess.ticket || ticketCards.some((ticket) => ticket.parent_id === selectedItem.id &&
+                          (ticket.file === inspectedSess.ticket || ticket.id === inspectedSess.ticket) &&
+                          (ticket.status === "in_progress" || ticket.status === "verification"))) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-medium text-status-yellow-text">
+                          <span>
+                            Closed session (<code>{selectedSessionId}</code>). Resume opens the runner’s latest conversation from its working directory.
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="small"
+                            onClick={() => {
+                              const s = sessions.find((x) => x.id === selectedSessionId);
+                              if (!s) return;
+                              const scope: AgentScope = s.ticket ? { kind: "ticket", file: s.ticket }
+                                : s.stage ? { kind: "stage" } : { kind: "work" };
+                              setRunner(s.runner);
+                              startPtySession(scope, s.runner, s);
+                            }}
+                          >
+                            Resume Session
+                          </Button>
+                        </div>
+                      )}
+
+                      {sessionViewMode === "chat" ? (
+                        <div className="flex flex-1 min-h-0 flex-col p-2">
+                          <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-sm">
+                            <div className="flex items-center justify-between border-b border-separator-border bg-background-secondary-default px-3.5 py-2 text-caption-1-medium text-text-secondary">
+                              <div className="flex items-center gap-2 min-w-0 truncate">
+                                <AgentIcon
+                                  runner={
+                                    selectedSessionId === "live"
+                                      ? runner
+                                      : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
+                                  }
+                                  size={14}
+                                />
+                                <span className="truncate">
+                                  {selectedSessionId === "live"
+                                    ? `${agentLabel(inspectedSess?.runner ?? runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
+                                    : `chat · ${selectedSessionId}`}
+                                </span>
+                              </div>
+                              <span
+                                className={cx(
+                                  "ms-2 shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
+                                  chatConnected
+                                    ? "bg-notification-success-background text-notification-success-foreground"
+                                    : "bg-background-tertiary-default text-text-tertiary"
+                                )}
+                              >
+                                {selectedSessionId !== "live" ? "closed" : chatConnected ? "connected" : "connecting"}
+                              </span>
+                            </div>
+                            <AgentChatView
+                              workspace={activeWs}
+                              branch={
+                                selectedTask?.work_branch ??
+                                workspaces.find((w) => w.id === activeWs)?.targets?.[0]?.base_branch ??
+                                "main"
+                              }
+                              itemId={selectedItem.id}
+                              theme={theme}
+                              messages={chatMessages}
+                              pendingApprovals={chatPendingApprovals}
+                              approvalLevel={chatApprovalLevel}
+                              currentModel={chatCurrentModel}
+                              availableModels={chatAvailableModels}
+                              activeTurn={chatActiveTurn}
+                              liveThinking={chatLiveThinking}
+                              liveText={chatLiveText}
+                              connected={chatConnected}
+                              readOnly={selectedSessionId !== "live"}
+                              onSendMessage={(text, attachments) => {
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "send_message", text, attachments })
+                                  );
+                                }
+                              }}
+                              onAnswerApproval={(requestId, decision, answers) => {
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({
+                                      type: "answer_approval",
+                                      request_id: requestId,
+                                      decision,
+                                      answers,
+                                    })
+                                  );
+                                }
+                              }}
+                              onChangeApprovalLevel={(level) => {
+                                setChatApprovalLevel(level);
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "set_approval_level", level })
+                                  );
+                                }
+                              }}
+                              onChangeModel={(model) => {
+                                setChatCurrentModel(model);
+                                const activeRunner = inspectedSess?.runner ?? runner;
+                                saveRunnerModel(activeRunner, model);
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "set_model", model })
+                                  );
+                                }
+                              }}
+                              onInterrupt={() => {
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(JSON.stringify({ type: "interrupt" }));
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                      <div className="flex flex-1 min-h-0 flex-col p-2">
+                        <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-(--color-terminal-border) bg-(--color-terminal-bg) shadow-sm">
+                          <div className="flex items-center justify-between border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption-1-medium text-(--color-terminal-text)">
+                            <div className="flex items-center gap-2 min-w-0 truncate">
+                              <AgentIcon
+                                runner={
+                                  selectedSessionId === "live"
+                                    ? runner
+                                    : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
+                                }
+                                size={14}
+                              />
+                              <span className="truncate">
+                                {selectedSessionId === "live"
+                                  ? `${agentLabel(inspectedSess?.runner ?? runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
+                                  : `transcript · ${selectedSessionId}`}
+                              </span>
+                            </div>
+                            <span
+                              className={cx(
+                                "ms-2 shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
+                                ptyConnected
+                                  ? "bg-notification-success-background text-notification-success-foreground"
+                                  : "bg-background-tertiary-default text-text-tertiary"
+                              )}
+                            >
+                              {ptyConnected ? "connected" : "idle"}
+                            </span>
+                          </div>
+                          <div className="flex-1 min-h-0 px-2.5 py-2 bg-(--color-terminal-bg)">
+                            {selectedSessionId === "live" ? (
+                              <div ref={termElRef} className="xterm-host" />
+                            ) : (
+                              <div ref={replayElRef} className="xterm-host" />
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      )}
+                    </>
+                  );
+                })()}
+                </div>
+              </section>}
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <AgentPickerModal
+        isOpen={drawerOpen && pendingAgentScope !== null}
+        onClose={() => setPendingAgentScope(null)}
+        preferredMode={preferredMode}
+        setPreferredMode={setPreferredMode}
+        visibleRunners={visibleRunners}
+        agentSettings={agentSettings}
+        supportsChatMode={supportsChatMode}
+        getSavedRunnerModel={getSavedRunnerModel}
+        agentLabel={agentLabel}
+        onSelectRunner={(option) => {
+          if (!pendingAgentScope) return;
+          setPendingAgentScope(null);
+          setRunner(option);
+          startPtySession(pendingAgentScope, option);
+        }}
+      />
+
+      <AddWorkspaceModal
+        isOpen={addWorkspaceOpen}
+        onOpenChange={setAddWorkspaceOpen}
+        onCreated={async (workspaceId) => {
+          await fetchWorkspaces();
+          setSelectedWorkspaces((prev) => (prev.includes(workspaceId) ? prev : [...prev, workspaceId]));
+        }}
+      />
+
+      <NewWorkItemModal
+        isOpen={newModalOpen}
+        onOpenChange={changeNewModal}
+        onSubmit={createNewItem}
+        creating={creating}
+        newKind={newKind}
+        setNewKind={setNewKind}
+        newId={newId}
+        setNewId={setNewId}
+        newIdRef={newIdRef}
+        newTitle={newTitle}
+        setNewTitle={setNewTitle}
+        newTitleRef={newTitleRef}
+        newDescription={newDescription}
+        setNewDescription={setNewDescription}
+        newDraft={newDraft}
+        setNewDraft={setNewDraft}
+        newTags={newTags}
+        setNewTags={setNewTags}
+        existingTags={existingTags}
+        workspaces={workspaces}
+        newWorkspace={newWorkspace}
+        setNewWorkspace={setNewWorkspace}
+        pendingFiles={pendingNewFiles}
+        setPendingFiles={setPendingNewFiles}
+        createAttempted={createAttempted}
+        createError={createError}
+        theme={theme}
+      />
+
+      <GcloudAuthModal
+        isOpen={gcloudModalOpen}
+        status={gcloudStatus}
+        checking={checkingGcloud}
+        disabling={disablingGcloud}
+        onRecheck={() => checkGcloudStatus(false)}
+        onStatusUpdated={(next) => setGcloudStatus(next)}
+        onProceed={() => setGcloudModalOpen(false)}
+        onDisableGcloud={disableGcloud}
+      />
+    </div>
+  );
+}
+
+function parseArtifactLine(line: string): {
+  kind: "done" | "warn" | "todo";
+  icon: string;
+  file: string;
+  status: string;
+} {
+  const m = line.match(/^-\s+\[(x|!| )\]\s+`([^`]+)`\s*[—-]\s*(.+)$/i);
+  if (!m) {
+    return { kind: "todo", icon: "○", file: line.replace(/^- /, ""), status: "" };
+  }
+  const mark = m[1].toLowerCase();
+  return {
+    kind: mark === "x" ? "done" : mark === "!" ? "warn" : "todo",
+    icon: mark === "x" ? "✓" : mark === "!" ? "!" : "○",
+    file: m[2],
+    status: m[3].trim(),
+  };
+}
+
+function parseRevisionLine(line: string): { time: string; tag: string; message: string } {
+  const m = line.match(/^-\s+`([^`]+)`\s+`([^`]+)`:\s*(.+)$/);
+  if (!m) {
+    return { time: "", tag: "", message: line.replace(/^- /, "") };
+  }
+  return { time: m[1], tag: m[2], message: m[3] };
+}

@@ -1,0 +1,647 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{EngineerError, Result};
+use crate::sql_mcp::SqlMcpConfig;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Global GCloud CLI configuration stored in `~/.engineer/config.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GcloudConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+}
+
+impl Default for GcloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            read_only: true,
+        }
+    }
+}
+
+/// Prompt rule appended when GCloud CLI is enabled in read-only mode.
+pub const GCLOUD_READ_ONLY_PROMPT_RULE: &str = "\n\nGCloud CLI Read-Only Rule:\n\
+- Only run read-only `gcloud` commands (for example `describe`, `list`, `get`, `logs read`, `info`, `config list`).\n\
+- Do NOT run any mutating, destructive, create, update, delete, deploy, or IAM/permission-modifying `gcloud` commands.";
+
+/// Appends the GCloud CLI read-only prompt rule when enabled and read-only mode is active.
+pub fn apply_gcloud_prompt_rule(prompt: &mut String, gcloud: &GcloudConfig) {
+    if gcloud.enabled && gcloud.read_only && !prompt.contains(GCLOUD_READ_ONLY_PROMPT_RULE.trim()) {
+        prompt.push_str(GCLOUD_READ_ONLY_PROMPT_RULE);
+    }
+}
+
+/// Global agent runner configuration stored in `~/.engineer/config.yaml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentsConfig {
+    #[serde(default)]
+    pub disabled: BTreeSet<String>,
+    #[serde(default)]
+    pub default_models: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default_thinking_levels: BTreeMap<String, String>,
+}
+
+impl AgentsConfig {
+    /// Returns true unless the given agent runner id is explicitly disabled.
+    pub fn is_enabled(&self, id: &str) -> bool {
+        !self.disabled.contains(id)
+    }
+
+    /// Enables or disables an agent runner id.
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
+        if enabled {
+            self.disabled.remove(id);
+        } else {
+            self.disabled.insert(id.to_string());
+        }
+    }
+
+    /// Returns the configured default model for an agent runner id, if any.
+    pub fn default_model(&self, id: &str) -> Option<&str> {
+        self.default_models
+            .get(id)
+            .map(String::as_str)
+            .filter(|m| !m.trim().is_empty())
+    }
+
+    /// Sets or clears the default model for an agent runner id.
+    pub fn set_default_model(&mut self, id: &str, model: Option<&str>) {
+        match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => {
+                self.default_models.insert(id.to_string(), m.to_string());
+            }
+            None => {
+                self.default_models.remove(id);
+            }
+        }
+    }
+
+    /// Returns the configured default thinking level for an agent runner id, if any.
+    pub fn default_thinking_level(&self, id: &str) -> Option<&str> {
+        self.default_thinking_levels
+            .get(id)
+            .map(String::as_str)
+            .filter(|l| !l.trim().is_empty())
+    }
+
+    /// Sets or clears the default thinking level for an agent runner id.
+    pub fn set_default_thinking_level(&mut self, id: &str, level: Option<&str>) {
+        match level.map(str::trim).filter(|l| !l.is_empty()) {
+            Some(l) => {
+                self.default_thinking_levels
+                    .insert(id.to_string(), l.to_string());
+            }
+            None => {
+                self.default_thinking_levels.remove(id);
+            }
+        }
+    }
+}
+
+/// Global registry stored at `~/.engineer/config.yaml` (or `$ENGINEER_CONFIG`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalConfig {
+    pub active_workspace: Option<String>,
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub github_issue_listener: bool,
+    #[serde(default)]
+    pub sql_mcp: SqlMcpConfig,
+    #[serde(default)]
+    pub gcloud: GcloudConfig,
+    #[serde(default)]
+    pub agents: AgentsConfig,
+}
+
+/// Target codebase bound to a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TargetRepo {
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
+    pub verify_cmd: Option<String>,
+}
+
+fn default_base_branch() -> String {
+    "main".to_string()
+}
+
+/// Optional delivery sync configuration for exporting permanent ADRs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliverySync {
+    pub enabled: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubRepository {
+    pub name: String,
+    pub connected_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubProject {
+    pub organization: String,
+    pub number: i32,
+    pub title: String,
+    pub connected_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl GitHubProject {
+    pub fn url(&self) -> String {
+        format!(
+            "https://github.com/orgs/{}/projects/{}",
+            self.organization, self.number
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStrategy {
+    #[default]
+    Squash,
+    RebaseFf,
+    Merge,
+}
+
+fn default_agent_name() -> String {
+    "claude".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentProfile {
+    #[serde(default = "default_agent_name")]
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+impl Default for AgentProfile {
+    fn default() -> Self {
+        Self {
+            agent: default_agent_name(),
+            model: None,
+            thinking_level: None,
+        }
+    }
+}
+
+fn default_max_parallel_tasks() -> usize {
+    2
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevExecutionConfig {
+    #[serde(default)]
+    pub default_agent: AgentProfile,
+    #[serde(default = "default_max_parallel_tasks")]
+    pub max_parallel_tasks: usize,
+    #[serde(default)]
+    pub merge_strategy: MergeStrategy,
+}
+
+impl Default for DevExecutionConfig {
+    fn default() -> Self {
+        Self {
+            default_agent: AgentProfile::default(),
+            max_parallel_tasks: default_max_parallel_tasks(),
+            merge_strategy: MergeStrategy::default(),
+        }
+    }
+}
+
+/// Per-project workspace manifest stored at `<artifacts_dir>/workspace.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    pub id: String,
+    pub artifacts_dir: PathBuf,
+    #[serde(default)]
+    pub targets: Vec<TargetRepo>,
+    pub delivery_sync: Option<DeliverySync>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_repositories: Vec<GitHubRepository>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub github_projects: Vec<GitHubProject>,
+    #[serde(default, rename = "github_repository", skip_serializing)]
+    legacy_github_repository: Option<GitHubRepository>,
+    #[serde(default, rename = "github_project", skip_serializing)]
+    legacy_github_project: Option<GitHubProject>,
+    #[serde(default)]
+    pub dev_execution: DevExecutionConfig,
+}
+
+impl GlobalConfig {
+    /// Returns the path to the global config file (`$ENGINEER_CONFIG` or `~/.engineer/config.yaml`).
+    pub fn default_path() -> Result<PathBuf> {
+        if let Ok(override_path) = std::env::var("ENGINEER_CONFIG") {
+            return Ok(PathBuf::from(override_path));
+        }
+        let home = dirs::home_dir().ok_or_else(|| EngineerError::CommandFailed {
+            cmd: "home_dir".to_string(),
+            reason: "could not determine user home directory".to_string(),
+        })?;
+        Ok(home.join(".engineer").join("config.yaml"))
+    }
+
+    /// Loads the global config, returning an empty default if the file does not exist yet.
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path).map_err(|source| EngineerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(serde_yaml::from_str(&raw)?)
+    }
+
+    /// Saves the global config, creating parent directories if needed.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| EngineerError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        save_yaml(path, self)
+    }
+}
+
+impl WorkspaceConfig {
+    /// Loads `workspace.yaml` from an `artifacts_dir`.
+    pub fn load_from_dir(artifacts_dir: &Path) -> Result<Self> {
+        let path = artifacts_dir.join("workspace.yaml");
+        let raw = std::fs::read_to_string(&path).map_err(|source| EngineerError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let mut workspace: Self = serde_yaml::from_str(&raw)?;
+        if let Some(repo) = workspace.legacy_github_repository.take() {
+            if !workspace
+                .github_repositories
+                .iter()
+                .any(|current| current.name == repo.name)
+            {
+                workspace.github_repositories.push(repo);
+            }
+        }
+        if let Some(project) = workspace.legacy_github_project.take() {
+            if !workspace.github_projects.iter().any(|current| {
+                current.organization == project.organization && current.number == project.number
+            }) {
+                workspace.github_projects.push(project);
+            }
+        }
+        Ok(workspace)
+    }
+
+    /// Saves `workspace.yaml` inside `self.artifacts_dir`.
+    pub fn save(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.artifacts_dir).map_err(|source| EngineerError::Io {
+            path: self.artifacts_dir.clone(),
+            source,
+        })?;
+        let path = self.artifacts_dir.join("workspace.yaml");
+        save_yaml(&path, self)
+    }
+
+    /// Returns the `active-work/` directory path.
+    pub fn active_work_dir(&self) -> PathBuf {
+        self.artifacts_dir.join("active-work")
+    }
+
+    /// Returns the `archive/` directory path.
+    pub fn archive_dir(&self) -> PathBuf {
+        self.artifacts_dir.join("archive")
+    }
+
+    /// Returns the optional `playbook/` override directory path.
+    pub fn playbook_dir(&self) -> PathBuf {
+        self.artifacts_dir.join("playbook")
+    }
+
+    /// Looks up a target repo by name.
+    pub fn target(&self, name: &str) -> Result<&TargetRepo> {
+        self.targets
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| EngineerError::TargetNotFound(name.to_string()))
+    }
+}
+
+/// Initializes a new workspace at `artifacts_dir`, binds `target`, and registers it globally.
+pub fn init_workspace(
+    id: &str,
+    artifacts_dir: &Path,
+    target_name: &str,
+    target_path: &Path,
+    base_branch: &str,
+    verify_cmd: Option<String>,
+    global_config_path: &Path,
+) -> Result<WorkspaceConfig> {
+    let abs_artifacts = absolutize(artifacts_dir)?;
+    let abs_target = absolutize(target_path)?;
+
+    let mut ws = if abs_artifacts.join("workspace.yaml").exists() {
+        WorkspaceConfig::load_from_dir(&abs_artifacts)?
+    } else {
+        WorkspaceConfig {
+            id: id.to_string(),
+            artifacts_dir: abs_artifacts.clone(),
+            targets: Vec::new(),
+            delivery_sync: None,
+            github_repositories: Vec::new(),
+            github_projects: Vec::new(),
+            legacy_github_repository: None,
+            legacy_github_project: None,
+            dev_execution: DevExecutionConfig::default(),
+        }
+    };
+
+    if let Some(existing) = ws.targets.iter_mut().find(|t| t.name == target_name) {
+        existing.path = abs_target;
+        existing.base_branch = base_branch.to_string();
+        existing.verify_cmd = verify_cmd;
+    } else {
+        ws.targets.push(TargetRepo {
+            name: target_name.to_string(),
+            path: abs_target,
+            base_branch: base_branch.to_string(),
+            verify_cmd,
+        });
+    }
+
+    ws.save()?;
+    std::fs::create_dir_all(ws.active_work_dir()).map_err(|source| EngineerError::Io {
+        path: ws.active_work_dir(),
+        source,
+    })?;
+    std::fs::create_dir_all(ws.archive_dir()).map_err(|source| EngineerError::Io {
+        path: ws.archive_dir(),
+        source,
+    })?;
+
+    let mut global = GlobalConfig::load(global_config_path)?;
+    global
+        .workspaces
+        .insert(ws.id.clone(), ws.artifacts_dir.clone());
+    global.active_workspace = Some(ws.id.clone());
+    global.save(global_config_path)?;
+
+    Ok(ws)
+}
+
+/// Initializes and registers a standalone workspace without binding a repository folder yet.
+pub fn init_standalone_workspace(
+    id: &str,
+    artifacts_dir: &Path,
+    global_config_path: &Path,
+) -> Result<WorkspaceConfig> {
+    let abs_artifacts = absolutize(artifacts_dir)?;
+    let ws = if abs_artifacts.join("workspace.yaml").exists() {
+        WorkspaceConfig::load_from_dir(&abs_artifacts)?
+    } else {
+        WorkspaceConfig {
+            id: id.to_string(),
+            artifacts_dir: abs_artifacts.clone(),
+            targets: Vec::new(),
+            delivery_sync: None,
+            github_repositories: Vec::new(),
+            github_projects: Vec::new(),
+            legacy_github_repository: None,
+            legacy_github_project: None,
+            dev_execution: DevExecutionConfig::default(),
+        }
+    };
+
+    ws.save()?;
+    std::fs::create_dir_all(ws.active_work_dir()).map_err(|source| EngineerError::Io {
+        path: ws.active_work_dir(),
+        source,
+    })?;
+    std::fs::create_dir_all(ws.archive_dir()).map_err(|source| EngineerError::Io {
+        path: ws.archive_dir(),
+        source,
+    })?;
+
+    let mut global = GlobalConfig::load(global_config_path)?;
+    global
+        .workspaces
+        .insert(ws.id.clone(), ws.artifacts_dir.clone());
+    global.active_workspace = Some(ws.id.clone());
+    global.save(global_config_path)?;
+
+    Ok(ws)
+}
+
+/// Resolves the active workspace from explicit name, current working directory, or active default.
+pub fn resolve_workspace(
+    explicit: Option<&str>,
+    cwd: &Path,
+    global_config_path: &Path,
+) -> Result<WorkspaceConfig> {
+    let global = GlobalConfig::load(global_config_path)?;
+
+    if let Some(name) = explicit {
+        let dir = global
+            .workspaces
+            .get(name)
+            .ok_or_else(|| EngineerError::WorkspaceNotFound(name.to_string()))?;
+        return WorkspaceConfig::load_from_dir(dir);
+    }
+
+    let abs_cwd = absolutize(cwd)?;
+    for dir in global.workspaces.values() {
+        if let Ok(ws) = WorkspaceConfig::load_from_dir(dir) {
+            if ws.targets.iter().any(|t| abs_cwd.starts_with(&t.path)) {
+                return Ok(ws);
+            }
+        }
+    }
+
+    if let Some(active) = &global.active_workspace {
+        if let Some(dir) = global.workspaces.get(active) {
+            return WorkspaceConfig::load_from_dir(dir);
+        }
+    }
+
+    Err(EngineerError::NoActiveWorkspace)
+}
+
+fn save_yaml(path: &Path, config: &impl Serialize) -> Result<()> {
+    let raw = serde_yaml::to_string(config)?;
+    write_atomic(path, raw.as_bytes())
+}
+
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let path = if path.is_symlink() {
+        path.canonicalize().map_err(|source| EngineerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            temp.as_file().set_permissions(metadata.permissions())?;
+        }
+        temp.write_all(content)?;
+        temp.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|source| EngineerError::Io { path, source })
+}
+
+fn absolutize(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        std::fs::canonicalize(path).map_err(|source| EngineerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    } else if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir().map_err(|source| EngineerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(cwd.join(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn loads_legacy_github_connections_as_lists() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("workspace.yaml");
+        let content = format!(
+            "id: demo\nartifacts_dir: {}\ngithub_repository:\n  name: demo/repo\n  connected_at: 2026-01-01T00:00:00Z\ngithub_project:\n  organization: demo\n  number: 12\n  title: Roadmap\n  connected_at: 2026-01-01T00:00:00Z\n",
+            tmp.path().display(),
+        );
+        std::fs::write(path, content).unwrap();
+        let workspace = WorkspaceConfig::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(workspace.github_repositories[0].name, "demo/repo");
+        assert_eq!(workspace.github_projects[0].number, 12);
+        workspace.save().unwrap();
+        assert_eq!(
+            WorkspaceConfig::load_from_dir(tmp.path()).unwrap(),
+            workspace
+        );
+    }
+
+    #[test]
+    fn init_and_auto_resolve_by_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts/acme");
+        let repo_api = tmp.path().join("repos/acme-api");
+        let repo_sub = repo_api.join("src");
+        std::fs::create_dir_all(&repo_sub).unwrap();
+
+        let ws = init_workspace(
+            "acme",
+            &artifacts,
+            "api",
+            &repo_api,
+            "main",
+            Some("cargo test".to_string()),
+            &global_cfg,
+        )
+        .unwrap();
+
+        assert_eq!(ws.id, "acme");
+        assert!(!artifacts.join("playbook").exists());
+
+        let resolved = resolve_workspace(None, &repo_sub, &global_cfg).unwrap();
+        assert_eq!(resolved.id, "acme");
+    }
+
+    #[test]
+    fn gcloud_config_defaults_to_disabled_and_read_only_and_appends_rule() {
+        let cfg = GcloudConfig::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.read_only);
+
+        let mut prompt = "Base prompt".to_string();
+        apply_gcloud_prompt_rule(&mut prompt, &cfg);
+        assert_eq!(prompt, "Base prompt");
+
+        let enabled_rw = GcloudConfig {
+            enabled: true,
+            read_only: false,
+        };
+        apply_gcloud_prompt_rule(&mut prompt, &enabled_rw);
+        assert_eq!(prompt, "Base prompt");
+
+        let enabled_ro = GcloudConfig {
+            enabled: true,
+            read_only: true,
+        };
+        apply_gcloud_prompt_rule(&mut prompt, &enabled_ro);
+        assert!(prompt.contains("GCloud CLI Read-Only Rule:"));
+        let once_len = prompt.len();
+        apply_gcloud_prompt_rule(&mut prompt, &enabled_ro);
+        assert_eq!(prompt.len(), once_len);
+    }
+
+    #[test]
+    fn workspace_dev_execution_defaults_and_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("workspace.yaml");
+        let legacy_yaml = format!(
+            "id: demo\nartifacts_dir: {}\ntargets: []\n",
+            tmp.path().display()
+        );
+        std::fs::write(&path, legacy_yaml).unwrap();
+
+        let ws = WorkspaceConfig::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(ws.dev_execution.max_parallel_tasks, 2);
+        assert_eq!(ws.dev_execution.merge_strategy, MergeStrategy::Squash);
+        assert_eq!(ws.dev_execution.default_agent.agent, "claude");
+        assert_eq!(ws.dev_execution.default_agent.model, None);
+        assert_eq!(ws.dev_execution.default_agent.thinking_level, None);
+
+        let mut updated = ws.clone();
+        updated.dev_execution = DevExecutionConfig {
+            default_agent: AgentProfile {
+                agent: "codex".to_string(),
+                model: Some("gpt-5".to_string()),
+                thinking_level: Some("high".to_string()),
+            },
+            max_parallel_tasks: 4,
+            merge_strategy: MergeStrategy::RebaseFf,
+        };
+        updated.save().unwrap();
+        let reloaded = WorkspaceConfig::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(reloaded.dev_execution, updated.dev_execution);
+    }
+}

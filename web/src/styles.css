@@ -1,0 +1,401 @@
+:root {
+  --font-inter: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono-source: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Safety Orange / Warm Coral Accent Ramp */
+  --color-accent-50:  #fff4ed;
+  --color-accent-100: #ffe6d5;
+  --color-accent-200: #fec8a9;
+  --color-accent-300: #fda474;
+  --color-accent-400: #F1804F;
+  --color-accent-500: #EA5B1C;
+  --color-accent-600: #a93612;
+  --color-accent-700: #942d0e;
+  --color-accent-800: #8b2c13;
+  --color-accent-900: #712713;
+  --color-accent-950: #3d1107;
+
+  /* Light Mode Surfaces, Text & Borders */
+  --color-background-full:              #F5F6F8;
+  --color-background-primary-default:   #FFFFFF;
+  --color-background-inner-default:     #FFFFFF;
+  --color-background-secondary-default: #F5F6F8;
+  --color-background-secondary-hover:   #EBEDF0;
+  --color-background-tertiary-default:  #EBEDF0;
+  --color-background-tertiary-hover:    #E1E4E8;
+  --color-text-primary:                 #1C1D20;
+  --color-text-secondary:               #4A515D;
+  --color-text-tertiary:                #59616C;
+  --color-text-placeholder:             #59616C;
+  --color-foreground-icon-primary:      #1C1D20;
+  --color-foreground-icon-secondary:    #59616C;
+  --color-foreground-icon-tertiary:     #68707B;
+  --color-separator-border:             #E2E4E9;
+  --color-separator-border-strong:      #D4D7DD;
+  --color-border-button-default:        #D4D7DD;
+  --color-border-button-hover:          #A4A8B0;
+  --color-border-table:                 #E2E4E9;
+  --color-border-button-group:          #D4D7DD;
+  --color-border-focus-ring:            #EA5B1C;
+  --color-button-ghost-background:      #fff4ed;
+  --color-button-ghost-hover:           #ffe6d5;
+  --color-button-ghost-active:          #fec8a9;
+  --color-button-ghost-foreground:      #8b2c13;
+
+  --color-text-error-primary: #a21b32;
+  --gradient-button-primary-default: linear-gradient(180deg, #b33d14, #a33413);
+  --gradient-button-primary-hover: linear-gradient(180deg, #a33413, #8b2c13);
+  --gradient-button-primary-active: linear-gradient(180deg, #8b2c13, #712713);
+
+  /* Sage Green Positive / Success Indicators */
+  --color-notification-success-background: color-mix(in srgb, #9DB38F 22%, #FFFFFF);
+  --color-notification-success-foreground: #546A46;
+  --color-status-yellow-background: #FFF0D1;
+  --color-status-yellow-text: #694313;
+
+  /* Terminal Surface (FleetX Dark Console Tokens) */
+  --color-terminal-bg:     #121316;
+  --color-terminal-bar:    #1C1E22;
+  --color-terminal-border: #26292E;
+  --color-terminal-text:   #9CA0A8;
+}
+
+.dark {
+  /* Dark Mode Safety Orange / Coral Accent */
+  --color-accent-50:  #3b231c;
+  --color-accent-400: #F58D5E;
+  --color-accent-500: #F26A2E;
+  --color-accent-600: #FFA986;
+  --color-accent-700: #d14810;
+
+  /* Dark Mode Surfaces, Text & Borders */
+  --color-background-full:              #121316;
+  --color-background-primary-default:   #1C1E22;
+  --color-background-inner-default:     #1C1E22;
+  --color-background-secondary-default: #26292E;
+  --color-background-secondary-hover:   #2E3238;
+  --color-background-tertiary-default:  #26292E;
+  --color-background-tertiary-hover:    #2E3238;
+  --color-text-primary:                 #F4F5F7;
+  --color-text-secondary:               #B5BBC4;
+  --color-text-tertiary:                #9CA0A8;
+  --color-text-placeholder:             #AAB0BA;
+  --color-foreground-icon-primary:      #F4F5F7;
+  --color-foreground-icon-secondary:    #9CA0A8;
+  --color-foreground-icon-tertiary:     #AAB0BA;
+  --color-separator-border:             #26292E;
+  --color-separator-border-strong:      #2E3238;
+  --color-border-button-default:        #2E3238;
+  --color-border-button-hover:          #4B4F58;
+  --color-border-table:                 #26292E;
+  --color-border-button-group:          #2E3238;
+  --color-border-focus-ring:            #F26A2E;
+  --color-button-ghost-background:      color-mix(in srgb, #F26A2E 16%, #1C1E22);
+  --color-button-ghost-hover:           color-mix(in srgb, #F26A2E 24%, #1C1E22);
+  --color-button-ghost-active:          color-mix(in srgb, #F26A2E 32%, #1C1E22);
+  --color-button-ghost-foreground:      #F58D5E;
+
+  --color-text-error-primary: #ff9ca8;
+
+  /* Dark Mode Sage Green */
+  --color-notification-success-background: color-mix(in srgb, #8AA67C 18%, #1C1E22);
+  --color-notification-success-foreground: #AAC59C;
+  --color-status-yellow-background: #443222;
+  --color-status-yellow-text: #F6CC8E;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--color-background-full);
+    color: var(--color-text-primary);
+  }
+}
+
+@container shell (width >= 57rem) {
+  .delivery-rail-label {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+  }
+}
+
+.xterm-host {
+  width: 100%;
+  height: 100%;
+  min-height: 240px;
+}
+
+/* GitHub-style Rich Markdown + Mermaid on BoardUI semantic tokens */
+.rich-md {
+  color: var(--color-text-primary);
+  font-size: 0.875rem;
+  line-height: 1.65;
+  word-wrap: break-word;
+}
+
+.rich-md > *:first-child {
+  margin-top: 0;
+}
+
+.rich-md > *:last-child {
+  margin-bottom: 0;
+}
+
+.rich-md h1,
+.rich-md h2,
+.rich-md h3,
+.rich-md h4 {
+  margin: 18px 0 8px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--color-text-primary);
+}
+
+.rich-md h1 {
+  font-size: 1.125rem;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--color-separator-border);
+}
+
+.rich-md h2 {
+  font-size: 0.975rem;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--color-separator-border);
+}
+
+.rich-md h3 {
+  font-size: 0.875rem;
+}
+
+.rich-md p {
+  margin: 0 0 10px;
+}
+
+.rich-md ul,
+.rich-md ol {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.rich-md ul {
+  list-style-type: disc;
+}
+
+.rich-md ol {
+  list-style-type: decimal;
+}
+
+.rich-md li + li {
+  margin-top: 4px;
+}
+
+.rich-md code {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--color-background-tertiary-default);
+  color: var(--color-text-primary);
+}
+
+.rich-md pre {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--color-background-secondary-default);
+  border: 1px solid var(--color-separator-border);
+  overflow-x: auto;
+}
+
+.rich-md pre code {
+  padding: 0;
+  background: transparent;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+}
+
+.rich-md blockquote {
+  margin: 10px 0;
+  padding: 6px 14px;
+  border-left: 3px solid var(--color-accent-500);
+  background: var(--color-background-secondary-default);
+  color: var(--color-text-secondary);
+  border-radius: 0 8px 8px 0;
+}
+
+.rich-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+  font-size: 0.8125rem;
+}
+
+.rich-md th,
+.rich-md td {
+  border: 1px solid var(--color-separator-border);
+  padding: 7px 10px;
+  text-align: left;
+}
+
+.rich-md th {
+  background: var(--color-background-secondary-default);
+  font-weight: 600;
+}
+
+.rich-md a {
+  color: var(--color-accent-600);
+  text-decoration: underline;
+}
+
+/* Scoped chat transcript markdown: tighter, calmer typography than document view */
+.chat-prose .rich-md {
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+
+.chat-prose .rich-md p,
+.chat-prose .rich-md ul,
+.chat-prose .rich-md ol {
+  margin-bottom: 8px;
+}
+
+.chat-prose .rich-md ul,
+.chat-prose .rich-md ol {
+  padding-left: 18px;
+}
+
+.chat-prose .rich-md h1 {
+  font-size: 1rem;
+  margin: 14px 0 6px;
+}
+
+.chat-prose .rich-md h2 {
+  font-size: 0.875rem;
+  margin: 12px 0 6px;
+}
+
+.chat-prose .rich-md h3 {
+  font-size: 0.8125rem;
+  margin: 10px 0 4px;
+}
+
+.chat-prose .rich-md code {
+  font-size: 0.875em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--color-background-secondary-default);
+}
+
+.chat-prose .rich-md pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+
+.chat-prose .rich-md pre code {
+  padding: 0;
+  background: transparent;
+  font-size: 0.75rem;
+}
+
+.mermaid-diagram {
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: 12px;
+  background: var(--color-background-secondary-default);
+  border: 1px solid var(--color-separator-border);
+  overflow-x: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mermaid-diagram > svg {
+  align-self: center;
+}
+
+.rich-md-empty {
+  padding: 24px 16px;
+  text-align: center;
+  font-size: 0.8125rem;
+  color: var(--color-text-tertiary);
+  border: 1px dashed var(--color-separator-border);
+  border-radius: 12px;
+  background: var(--color-background-secondary-default);
+}
+
+.md-search-hit {
+  background: var(--color-status-yellow-background);
+  color: var(--color-status-yellow-text);
+  border-radius: 2px;
+  padding: 0;
+}
+
+/* Brief vertical sections */
+.brief-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.brief-section {
+  background: var(--color-background-secondary-default);
+  border: 1px solid var(--color-separator-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.brief-section.scope-in {
+  border-left: 3px solid var(--color-notification-success-foreground);
+}
+
+.brief-section.scope-out {
+  border-left: 3px solid var(--color-text-tertiary);
+}
+
+.brief-card-label {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-tertiary);
+}
+
+.brief-scope-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.84375rem;
+}
+
+.brief-scope-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.scope-marker {
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.scope-marker.in {
+  color: var(--color-notification-success-foreground);
+}
+
+.scope-marker.out {
+  color: var(--color-text-tertiary);
+}

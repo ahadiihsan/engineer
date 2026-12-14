@@ -1,0 +1,515 @@
+export type Stage =
+  | "triage"
+  | "brief"
+  | "spec"
+  | "design"
+  | "tickets"
+  | "dev"
+  | "verification"
+  | "delivery";
+
+export type Gate =
+  | "pending"
+  | "awaiting_approval"
+  | "passed"
+  | "rewind_required"
+  | "bypassed";
+
+export type WorkType = "FEATURE" | "ISSUE";
+
+export interface TargetStatus {
+  name: string;
+  path: string;
+  base_branch: string;
+  verify_cmd: string | null;
+  exists: boolean;
+}
+
+export type MergeStrategy = "squash" | "rebase_ff" | "merge";
+
+export interface AgentProfile {
+  agent: string;
+  model?: string | null;
+  thinking_level?: string | null;
+}
+
+export interface DevExecutionConfig {
+  default_agent: AgentProfile;
+  max_parallel_tasks: number;
+  merge_strategy: MergeStrategy;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  artifacts_dir: string;
+  active: boolean;
+  targets: TargetStatus[];
+  github_projects: { title: string; url: string }[];
+  dev_execution?: DevExecutionConfig;
+}
+
+export interface WorkItemAttachment {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size: number;
+  is_image: boolean;
+}
+
+export interface WorkspaceFileItem {
+  work_item_id: string;
+  work_item_title: string;
+  archived: boolean;
+  id: string;
+  filename: string;
+  relative_path: string;
+  mime_type: string;
+  size: number;
+  is_image: boolean;
+  modified_at: string | null;
+  url: string;
+}
+
+export interface WorkspaceFilesResponse {
+  workspace: string;
+  artifacts_dir: string;
+  total_size: number;
+  files: WorkspaceFileItem[];
+}
+
+export interface WorkItemSummary {
+  id: string;
+  workspace?: string;
+  title: string;
+  type: WorkType;
+  stage: Stage;
+  gate: Gate;
+  rewind_target: Stage | null;
+  active_ticket: string | null;
+  archived: boolean;
+  draft: boolean;
+  tags?: string[];
+  github_linked: boolean;
+  sequence_active?: boolean;
+  artifacts: string[];
+  attachments?: WorkItemAttachment[];
+  tickets: string[];
+  ticket_errors?: string[];
+}
+
+export interface ContextManifest {
+  work_item_id: string;
+  stage: Stage;
+  gate: Gate;
+  active_ticket: string | null;
+  mounted_files: string[];
+  excluded_contexts: string[];
+  prompt_source: "embedded" | { ejected: string };
+  prompt: string;
+}
+
+export interface ReadmeView {
+  meta: {
+    id: string;
+    title: string;
+    type: WorkType;
+    stage: Stage;
+    gate: Gate;
+    rewind_target: Stage | null;
+    active_ticket: string | null;
+  };
+  description: string;
+  explanation: string;
+  artifact_index: string[];
+  revision_log: string[];
+}
+
+export type SessionMode = "terminal" | "chat";
+
+export interface SessionRecord {
+  id: string;
+  stage: Stage | null;
+  ticket?: string;
+  runner: string;
+  created_at: string;
+  status: "running" | "closed";
+  log_file: string;
+  mode?: SessionMode;
+  title?: string | null;
+  purpose?: string | null;
+  archived?: boolean;
+}
+
+export interface ProposedWorkItem {
+  id: string;
+  kind: WorkType;
+  title: string;
+  description: string;
+  tags?: string[];
+  depends_on?: string[];
+  suggested_mode?: "draft" | "brief";
+}
+
+export type ChatApprovalLevel = "ask" | "auto_edits" | "auto";
+
+export interface ChatModelOption {
+  id: string;
+  name: string;
+}
+
+export interface ChatAttachmentRef {
+  id: string;
+  filename: string;
+  mime_type: string;
+  is_image: boolean;
+  url: string;
+  path?: string;
+}
+
+export type ChatBlock =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; call_id: string; name: string; input: unknown }
+  | {
+      type: "tool_result";
+      call_id: string;
+      name: string;
+      output: string;
+      is_error: boolean;
+      images?: ChatAttachmentRef[];
+    }
+  | { type: "image"; attachment: ChatAttachmentRef };
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  blocks: ChatBlock[];
+  created_at: string;
+}
+
+export interface ApprovalQuestionOption {
+  label: string;
+  description: string;
+}
+
+export interface ApprovalQuestion {
+  id: string;
+  header: string;
+  question: string;
+  multi_select: boolean;
+  options: ApprovalQuestionOption[];
+}
+
+export interface PendingApproval {
+  request_id: string;
+  kind: "permission" | "question";
+  tool_name: string;
+  summary: string;
+  input: unknown;
+  questions: ApprovalQuestion[];
+}
+
+export type TicketStatus = "ready" | "in_progress" | "verification" | "done";
+
+export type TicketPriority = "urgent" | "high" | "medium" | "low";
+export type TicketSeverity = "critical" | "major" | "minor" | "trivial";
+export type TaskAgentMode = "default" | "custom";
+
+export interface TaskAgentConfig {
+  mode: TaskAgentMode;
+  agent?: string | null;
+  model?: string | null;
+  thinking_level?: string | null;
+}
+
+export type ExecState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "awaiting_review"
+  | "conflict"
+  | "merged"
+  | "failed"
+  | "interrupted";
+
+export interface DiffStats {
+  files_changed: number;
+  additions: number;
+  deletions: number;
+}
+
+export interface TicketExecutionState {
+  exec_state: ExecState;
+  work_branch?: string | null;
+  worktree_path?: string | null;
+  session_id?: string | null;
+  last_error?: string | null;
+  diff_stats?: DiffStats | null;
+}
+
+export interface WorkItemExecutionState {
+  sequence_active: boolean;
+  work_trunks: Record<string, string>;
+  tickets: Record<string, TicketExecutionState>;
+}
+
+export interface DiffHunk {
+  header: string;
+  lines: string[];
+}
+
+export interface DiffFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+}
+
+export interface TaskDiffResponse {
+  trunk_branch: string;
+  task_branch: string;
+  total_additions: number;
+  total_deletions: number;
+  files_changed: number;
+  uncommitted_changes: boolean;
+  commits: string[];
+  files: DiffFile[];
+}
+
+export interface TicketCard {
+  id: string;
+  workspace?: string;
+  file: string;
+  parent_id: string;
+  parent_title: string;
+  title: string;
+  status: TicketStatus;
+  board_stage: Stage;
+  target_repo: string;
+  target_paths: string[];
+  depends_on?: string[];
+  priority?: TicketPriority;
+  severity?: TicketSeverity;
+  order?: number | null;
+  auto_work?: boolean;
+  agent_config?: TaskAgentConfig;
+  exec_state?: ExecState;
+  has_worktree?: boolean;
+  work_branch?: string | null;
+  session_id?: string | null;
+  last_error?: string | null;
+  diff_stats?: DiffStats | null;
+}
+
+export type DbType = "postgres" | "mysql" | "sqlite";
+export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
+export type DbEnvironment = string;
+
+export interface DbCredentialView {
+  id: string;
+  name: string;
+  db_type: DbType;
+  host: string;
+  port: number | null;
+  database: string;
+  username: string;
+  ssl_mode: SslMode;
+  environment: DbEnvironment;
+  projects: string[];
+  extra_params: string | null;
+  has_password: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SqlMcpSettings {
+  enabled: boolean;
+  mcp_internal: boolean;
+  enable_write_operations: boolean;
+  credentials: DbCredentialView[];
+}
+
+export interface GcloudSettings {
+  enabled: boolean;
+  read_only: boolean;
+}
+
+export interface GcloudStatus {
+  installed: boolean;
+  authenticated: boolean;
+  active_account: string | null;
+  needs_reauth: boolean;
+  has_adc: boolean;
+  error: string | null;
+}
+
+export interface AgentSetting {
+  id: string;
+  label: string;
+  binary: string;
+  available: boolean;
+  path: string | null;
+  enabled: boolean;
+  default_model?: string | null;
+  default_thinking_level?: string | null;
+}
+
+export interface WorkspaceMetrics {
+  id: string;
+  active: boolean;
+  targets_count: number;
+  missing_targets_count: number;
+  work_items_total: number;
+  drafts_count: number;
+  archived_count: number;
+  awaiting_approval_count: number;
+  rewind_required_count: number;
+  tickets_total: number;
+  tickets_done: number;
+  tickets_in_progress: number;
+  tickets_awaiting_review: number;
+  tickets_blocked: number;
+  sessions_total: number;
+  sessions_running: number;
+  files_changed: number;
+  additions: number;
+  deletions: number;
+}
+
+export interface RunnerMetrics {
+  runner: string;
+  total_sessions: number;
+  running_sessions: number;
+  chat_sessions: number;
+  terminal_sessions: number;
+}
+
+export interface DashboardSession {
+  id: string;
+  workspace: string;
+  work_item_id: string;
+  work_item_title: string;
+  stage: Stage | null;
+  ticket: string | null;
+  runner: string;
+  mode: SessionMode;
+  status: "running" | "closed";
+  created_at: string;
+}
+
+export interface AiUsageTotals {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  total_sessions: number;
+  total_messages: number;
+  total_tool_calls: number;
+  has_estimated_sessions: boolean;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  sessions: number;
+  tokens: number;
+  cost_usd: number;
+}
+
+export interface RunnerUsage {
+  runner: string;
+  sessions: number;
+  messages: number;
+  tool_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface SessionUsageRow {
+  session_id: string;
+  workspace: string;
+  work_item_id: string;
+  work_item_title: string;
+  runner: string;
+  mode: SessionMode;
+  model: string | null;
+  messages: number;
+  tool_calls: number;
+  total_tokens: number;
+  cost_usd: number;
+  is_estimated: boolean;
+  created_at: string;
+}
+
+export interface AiUsageSummary {
+  totals: AiUsageTotals;
+  daily: DailyUsagePoint[];
+  by_runner: RunnerUsage[];
+  top_sessions: SessionUsageRow[];
+}
+
+export interface AgentQuotaWindow {
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: string | null;
+}
+
+export interface AgentLimit {
+  id: string;
+  label: string;
+  available: boolean;
+  enabled: boolean;
+  status: "ok" | "unavailable" | "error" | "unsupported";
+  plan: string | null;
+  windows: AgentQuotaWindow[];
+  note: string | null;
+}
+
+export interface AgentLimitsResponse {
+  fetched_at: string;
+  agents: AgentLimit[];
+}
+
+export interface DashboardAttention {
+  key: string;
+  kind: "gate" | "rewind" | "blocked" | "review";
+  title: string;
+  subtitle: string;
+  badge: string;
+  workspace: string;
+  item_id: string;
+}
+
+export interface DashboardSummary {
+  workspaces: WorkspaceMetrics[];
+  runners: RunnerMetrics[];
+  recent_sessions: DashboardSession[];
+  ai_usage: AiUsageSummary;
+  features_count: number;
+  issues_count: number;
+  delivered_count: number;
+  tickets_running: number;
+  tickets_merged: number;
+  stage_counts: Record<string, number>;
+  attention_queue: DashboardAttention[];
+}
+
+export const STAGES: Stage[] = [
+  "triage",
+  "brief",
+  "spec",
+  "design",
+  "tickets",
+  "dev",
+  "verification",
+  "delivery",
+];

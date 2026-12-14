@@ -1,0 +1,1246 @@
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::mpsc;
+
+use super::{
+    apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
+    ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
+    DriverCommand, ModelOption, PendingApproval,
+};
+
+async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing to codex stdin: {e}"))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|e| format!("Failed writing newline to codex stdin: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing codex stdin: {e}"))
+}
+
+fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value> {
+    let mut input = Vec::new();
+    let mut extra_refs = Vec::new();
+    for att in attachments {
+        if att.is_image {
+            input.push(json!({
+                "type": "localImage",
+                "path": att.path,
+            }));
+        } else {
+            extra_refs.push(format!("[Attachment ({}) : {}]", att.filename, att.path));
+        }
+    }
+    let full_text = if extra_refs.is_empty() {
+        text.to_string()
+    } else if text.trim().is_empty() {
+        extra_refs.join("\n")
+    } else {
+        format!("{text}\n\n{}", extra_refs.join("\n"))
+    };
+    if !full_text.is_empty() || input.is_empty() {
+        input.push(json!({
+            "type": "text",
+            "text": full_text,
+        }));
+    }
+    input
+}
+
+fn parse_codex_questions(params: &Value) -> Vec<ApprovalQuestion> {
+    let Some(arr) = params.get("questions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let options = q
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|opts| {
+                    opts.iter()
+                        .filter_map(|o| {
+                            let label = o.get("label")?.as_str()?.to_string();
+                            let description = o
+                                .get("description")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(ApprovalQuestionOption { label, description })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ApprovalQuestion {
+                id: q
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("q-{i}")),
+                header: q
+                    .get("header")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Question")
+                    .to_string(),
+                question: q
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                multi_select: q
+                    .get("multiSelect")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                options,
+            }
+        })
+        .collect()
+}
+
+struct ClassifiedServerRequest {
+    kind: &'static str,
+    tool_name: String,
+    summary: String,
+    questions: Vec<ApprovalQuestion>,
+    allow_auto_approve: bool,
+    auto_approve_key: String,
+}
+
+fn elicitation_tool_hint(params: &Value) -> Option<&str> {
+    params
+        .pointer("/_meta/tool_title")
+        .or_else(|| params.pointer("/_meta/tool_name"))
+        .or_else(|| params.pointer("/_meta/toolName"))
+        .or_else(|| params.pointer("/_meta/tool"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_mcp_elicitation_questions(params: &Value) -> Vec<ApprovalQuestion> {
+    let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(mode, "form" | "openai/form" | "openaiForm") {
+        return Vec::new();
+    }
+    if params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(|v| v.as_str())
+        == Some("mcp_tool_call")
+    {
+        return Vec::new();
+    }
+    let Some(props) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(|v| v.as_object())
+    else {
+        return Vec::new();
+    };
+    if props.is_empty() {
+        return Vec::new();
+    }
+
+    props
+        .iter()
+        .map(|(key, prop)| {
+            let header = prop
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or(key)
+                .to_string();
+            let question = prop
+                .get("description")
+                .or_else(|| prop.get("title"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(key)
+                .to_string();
+
+            let mut options = Vec::new();
+            let mut multi_select = false;
+            if let Some(arr) = prop.get("enum").and_then(|v| v.as_array()) {
+                let names = prop.get("enumNames").and_then(|v| v.as_array());
+                for (i, item) in arr.iter().enumerate() {
+                    if let Some(val) = item.as_str() {
+                        let desc = names
+                            .and_then(|n| n.get(i))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| *s != val)
+                            .unwrap_or("")
+                            .to_string();
+                        options.push(ApprovalQuestionOption {
+                            label: val.to_string(),
+                            description: desc,
+                        });
+                    }
+                }
+            } else if let Some(arr) = prop.get("oneOf").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(val) = item.get("const").and_then(|v| v.as_str()) {
+                        let desc = item
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| *s != val)
+                            .unwrap_or("")
+                            .to_string();
+                        options.push(ApprovalQuestionOption {
+                            label: val.to_string(),
+                            description: desc,
+                        });
+                    }
+                }
+            } else if prop.get("type").and_then(|v| v.as_str()) == Some("boolean") {
+                options.push(ApprovalQuestionOption {
+                    label: "true".to_string(),
+                    description: String::new(),
+                });
+                options.push(ApprovalQuestionOption {
+                    label: "false".to_string(),
+                    description: String::new(),
+                });
+            } else if prop.get("type").and_then(|v| v.as_str()) == Some("array") {
+                multi_select = true;
+                if let Some(arr) = prop.pointer("/items/enum").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(val) = item.as_str() {
+                            options.push(ApprovalQuestionOption {
+                                label: val.to_string(),
+                                description: String::new(),
+                            });
+                        }
+                    }
+                } else if let Some(arr) = prop.pointer("/items/anyOf").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(val) = item.get("const").and_then(|v| v.as_str()) {
+                            let desc = item
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| *s != val)
+                                .unwrap_or("")
+                                .to_string();
+                            options.push(ApprovalQuestionOption {
+                                label: val.to_string(),
+                                description: desc,
+                            });
+                        }
+                    }
+                }
+            }
+
+            ApprovalQuestion {
+                id: key.clone(),
+                header,
+                question,
+                multi_select,
+                options,
+            }
+        })
+        .collect()
+}
+
+fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServerRequest {
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            ClassifiedServerRequest {
+                kind: "permission",
+                tool_name: "shell".to_string(),
+                summary: params
+                    .get("command")
+                    .or_else(|| params.get("reason"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Allow shell command?".to_string()),
+                questions: Vec::new(),
+                allow_auto_approve: true,
+                auto_approve_key: "shell".to_string(),
+            }
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => ClassifiedServerRequest {
+            kind: "permission",
+            tool_name: "edit".to_string(),
+            summary: params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "Allow file change?".to_string()),
+            questions: Vec::new(),
+            allow_auto_approve: true,
+            auto_approve_key: "edit".to_string(),
+        },
+        "item/permissions/requestApproval" => ClassifiedServerRequest {
+            kind: "permission",
+            tool_name: "permissions".to_string(),
+            summary: params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "Allow additional sandbox or network permissions?".to_string()),
+            questions: Vec::new(),
+            allow_auto_approve: true,
+            auto_approve_key: "permissions".to_string(),
+        },
+        "item/tool/requestUserInput" => ClassifiedServerRequest {
+            kind: "question",
+            tool_name: "AskUserQuestion".to_string(),
+            summary: "Allow AskUserQuestion?".to_string(),
+            questions: parse_codex_questions(params),
+            allow_auto_approve: false,
+            auto_approve_key: "AskUserQuestion".to_string(),
+        },
+        "mcpServer/elicitation/request" => {
+            let server_name = params
+                .get("serverName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp");
+            let tool_hint = elicitation_tool_hint(params);
+            let tool_name = match tool_hint {
+                Some(t) => format!("mcp:{server_name}/{t}"),
+                None => format!("mcp:{server_name}"),
+            };
+            let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            let questions = parse_mcp_elicitation_questions(params);
+            let is_question = !questions.is_empty();
+            let mut summary = params
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Allow {tool_name}?"));
+            if mode == "url" {
+                if let Some(url) = params.get("url").and_then(|v| v.as_str()) {
+                    if !url.trim().is_empty() {
+                        summary = format!("{summary}\n{url}");
+                    }
+                }
+            }
+            let allow_auto = !is_question && mode != "url";
+            let auto_key = tool_hint.unwrap_or(&tool_name).to_string();
+            ClassifiedServerRequest {
+                kind: if is_question { "question" } else { "permission" },
+                tool_name,
+                summary,
+                questions,
+                allow_auto_approve: allow_auto,
+                auto_approve_key: auto_key,
+            }
+        }
+        _ => ClassifiedServerRequest {
+            kind: "permission",
+            tool_name: method.to_string(),
+            summary: params
+                .get("message")
+                .or_else(|| params.get("command"))
+                .or_else(|| params.get("reason"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Allow {method}?")),
+            questions: Vec::new(),
+            allow_auto_approve: false,
+            auto_approve_key: method.to_string(),
+        },
+    }
+}
+
+fn can_auto_approve_codex_request(level: ChatApprovalLevel, info: &ClassifiedServerRequest) -> bool {
+    info.allow_auto_approve && should_auto_approve(level, &info.auto_approve_key)
+}
+
+fn normalize_codex_user_input_answers(params: &Value, answers: Option<&Value>) -> Value {
+    let Some(raw) = answers.and_then(|v| v.as_object()) else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(questions) = params.get("questions").and_then(|v| v.as_array()) {
+        for (i, q) in questions.iter().enumerate() {
+            let qid = q
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("q-{i}"));
+            let qtext = q.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            let multi = q
+                .get("multiSelect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let val = raw.get(&qid).or_else(|| {
+                if qtext.is_empty() {
+                    None
+                } else {
+                    raw.get(qtext)
+                }
+            });
+            let Some(v) = val else {
+                continue;
+            };
+            if v.get("answers").and_then(|a| a.as_array()).is_some() {
+                out.insert(qid, v.clone());
+            } else if let Some(arr) = v.as_array() {
+                let items: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| json!(s)))
+                    .collect();
+                out.insert(qid, json!({ "answers": items }));
+            } else if let Some(s) = v.as_str() {
+                let items: Vec<String> = if multi {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s.to_string()]
+                };
+                out.insert(qid, json!({ "answers": items }));
+            }
+        }
+    }
+    if out.is_empty() {
+        for (k, v) in raw {
+            if v.get("answers").and_then(|a| a.as_array()).is_some() {
+                out.insert(k.clone(), v.clone());
+            } else if let Some(s) = v.as_str() {
+                out.insert(k.clone(), json!({ "answers": [s] }));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn coerce_elicitation_field(prop_schema: &Value, raw_str: &str) -> Value {
+    match prop_schema.get("type").and_then(|v| v.as_str()) {
+        Some("boolean") => json!(matches!(
+            raw_str.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "1"
+        )),
+        Some("integer") => raw_str
+            .trim()
+            .parse::<i64>()
+            .map(|n| json!(n))
+            .unwrap_or_else(|_| json!(raw_str)),
+        Some("number") => raw_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|n| serde_json::Number::from_f64(n).map(Value::Number))
+            .unwrap_or_else(|| json!(raw_str)),
+        Some("array") => {
+            let items: Vec<Value> = raw_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| json!(s))
+                .collect();
+            Value::Array(items)
+        }
+        _ => json!(raw_str),
+    }
+}
+
+fn build_elicitation_content(params: &Value, answers: Option<&Value>) -> Option<Value> {
+    let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(mode, "form" | "openai/form" | "openaiForm") {
+        return None;
+    }
+    if params
+        .pointer("/_meta/codex_approval_kind")
+        .and_then(|v| v.as_str())
+        == Some("mcp_tool_call")
+    {
+        return None;
+    }
+    let Some(props) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(|v| v.as_object())
+    else {
+        return None;
+    };
+    let mut content = serde_json::Map::new();
+    let ans_obj = answers.and_then(|v| v.as_object());
+    for (key, prop) in props {
+        let lookup_key_desc = prop
+            .get("description")
+            .or_else(|| prop.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(key);
+        let raw_val = ans_obj.and_then(|m| {
+            m.get(key)
+                .or_else(|| m.get(lookup_key_desc))
+                .or_else(|| {
+                    prop.get("title")
+                        .and_then(|t| t.as_str())
+                        .and_then(|t| m.get(t))
+                })
+        });
+        if let Some(v) = raw_val {
+            if let Some(s) = v.as_str() {
+                content.insert(key.clone(), coerce_elicitation_field(prop, s));
+            } else {
+                content.insert(key.clone(), v.clone());
+            }
+        } else if let Some(def) = prop.get("default") {
+            if !def.is_null() {
+                content.insert(key.clone(), def.clone());
+            }
+        }
+    }
+    Some(Value::Object(content))
+}
+
+fn build_codex_server_response(
+    method: &str,
+    params: &Value,
+    decision: &str,
+    answers: Option<&Value>,
+) -> Result<Value, (i64, String)> {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let d = match decision {
+                "deny" => "decline",
+                "cancel" => "cancel",
+                "allow_session" => "acceptForSession",
+                _ => "accept",
+            };
+            Ok(json!({ "decision": d }))
+        }
+        "applyPatchApproval" | "execCommandApproval" => {
+            let d = if matches!(decision, "deny" | "cancel") {
+                "denied"
+            } else {
+                "approved"
+            };
+            Ok(json!({ "decision": d }))
+        }
+        "item/permissions/requestApproval" => {
+            if matches!(decision, "deny" | "cancel") {
+                Ok(json!({ "permissions": {}, "scope": "turn" }))
+            } else {
+                let perms = params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let scope = if decision == "allow_session" {
+                    "session"
+                } else {
+                    "turn"
+                };
+                Ok(json!({ "permissions": perms, "scope": scope }))
+            }
+        }
+        "item/tool/requestUserInput" => {
+            let normalized = if matches!(decision, "deny" | "cancel") {
+                json!({})
+            } else {
+                normalize_codex_user_input_answers(params, answers)
+            };
+            Ok(json!({ "answers": normalized }))
+        }
+        "mcpServer/elicitation/request" => match decision {
+            "deny" => Ok(json!({ "action": "decline" })),
+            "cancel" => Ok(json!({ "action": "cancel" })),
+            _ => {
+                if let Some(content) = build_elicitation_content(params, answers) {
+                    Ok(json!({ "action": "accept", "content": content }))
+                } else {
+                    Ok(json!({ "action": "accept" }))
+                }
+            }
+        },
+        "item/tool/call" => Ok(json!({
+            "contentItems": [{
+                "type": "inputText",
+                "text": "Dynamic tool calls are not supported by this client."
+            }],
+            "success": false
+        })),
+        other => Err((
+            -32601,
+            format!("Unsupported Codex server request method: {other}"),
+        )),
+    }
+}
+
+pub async fn run_codex_driver(
+    cfg: ChatLaunchConfig,
+    emitter: ChatEmitter,
+    mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+) -> Result<(), String> {
+    let mut cmd = Command::new("codex");
+    cmd.args(["app-server", "--stdio"]);
+    if let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        cmd.args([
+            "-c",
+            &format!("mcp_servers.engineer.command=\"{exe_str}\""),
+            "-c",
+            "mcp_servers.engineer.args=[\"mcp\"]",
+        ]);
+    }
+    apply_common_env(&mut cmd, &cfg);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `codex app-server`: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to capture codex stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture codex stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    if let Some(stderr) = stderr {
+        let emitter_err = emitter.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
+                    emitter_err.push_error(format!("[codex stderr] {trimmed}")).await;
+                }
+            }
+        });
+    }
+
+    let next_id = AtomicU64::new(1);
+    let init_id = next_id.fetch_add(1, Ordering::Relaxed);
+    write_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "engineer", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await?;
+
+    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut thread_id: Option<String> = None;
+    let mut active_turn_id: Option<String> = None;
+    let mut thread_start_req_id: Option<u64> = None;
+    let mut model_list_req_id: Option<u64> = None;
+    let mut selected_model: Option<String> = cfg.model.clone();
+    let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
+    let mut buffered_text = String::new();
+    let mut buffered_thinking = String::new();
+    let mut sent_seed = false;
+    let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
+
+    loop {
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else { break; };
+                match cmd {
+                    DriverCommand::SendPrompt { text, attachments } => {
+                        let mut blocks = Vec::new();
+                        for att in &attachments {
+                            blocks.push(ChatBlock::Image { attachment: att.clone() });
+                        }
+                        if !text.trim().is_empty() {
+                            blocks.push(ChatBlock::Text { text: text.clone() });
+                        }
+                        emitter.push_user_message(ChatMessage {
+                            id: format!("user-{}", chrono::Local::now().timestamp_millis()),
+                            role: "user".to_string(),
+                            blocks,
+                            created_at: now_timestamp(),
+                        }).await;
+                        let Some(tid) = &thread_id else {
+                            pending_prompts.push((text, attachments));
+                            emitter.set_turn_active(true, "starting").await;
+                            continue;
+                        };
+                        buffered_text.clear();
+                        buffered_thinking.clear();
+                        let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                        let mut turn_params = json!({
+                            "threadId": tid,
+                            "input": build_codex_input(&text, &attachments),
+                        });
+                        if let Some(m) = &selected_model {
+                            if let Some(obj) = turn_params.as_object_mut() {
+                                obj.insert("model".to_string(), json!(m));
+                            }
+                        }
+                        write_rpc(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "turn/start",
+                                "params": turn_params,
+                            }),
+                        ).await?;
+                    }
+                    DriverCommand::AnswerApproval { request_id, decision, answers } => {
+                        if let Some((rpc_id, method, req_params)) = pending_server_reqs.remove(&request_id) {
+                            let rpc_payload = match build_codex_server_response(
+                                &method,
+                                &req_params,
+                                &decision,
+                                answers.as_ref(),
+                            ) {
+                                Ok(result) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": result,
+                                }),
+                                Err((code, message)) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": { "code": code, "message": message },
+                                }),
+                            };
+                            write_rpc(&mut stdin, &rpc_payload).await?;
+                            emitter.resolve_approval(&request_id, &decision).await;
+                        }
+                    }
+                    DriverCommand::SetModel { model } => {
+                        selected_model = Some(model.clone());
+                        emitter.set_current_model(Some(model)).await;
+                    }
+                    DriverCommand::Interrupt => {
+                        if let (Some(tid), Some(turn_id)) = (&thread_id, &active_turn_id) {
+                            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                            let _ = write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "turn/interrupt",
+                                    "params": { "threadId": tid, "turnId": turn_id }
+                                }),
+                            ).await;
+                        } else {
+                            emitter.set_turn_active(false, "interrupted").await;
+                        }
+                    }
+                    DriverCommand::Shutdown => {
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
+            }
+            maybe_line = stdout_lines.next_line() => {
+                let line = match maybe_line {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break,
+                    Err(e) => {
+                        emitter.push_error(format!("Codex stdout read error: {e}")).await;
+                        break;
+                    }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // Response to our requests
+                if let Some(id) = val.get("id") {
+                    if val.get("method").is_none() {
+                        if id.as_u64() == Some(init_id) {
+                            if let Some(err) = val.get("error") {
+                                return Err(format!("Codex initialize failed: {err}"));
+                            }
+                            write_rpc(
+                                &mut stdin,
+                                &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+                            ).await?;
+                            let list_id = next_id.fetch_add(1, Ordering::Relaxed);
+                            model_list_req_id = Some(list_id);
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": list_id,
+                                    "method": "model/list",
+                                    "params": { "limit": 50 }
+                                }),
+                            ).await?;
+                            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                            thread_start_req_id = Some(req_id);
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": "thread/start",
+                                    "params": {
+                                        "cwd": cfg.cwd,
+                                        "approvalPolicy": "on-request",
+                                    }
+                                }),
+                            ).await?;
+                        } else if id.as_u64() == model_list_req_id {
+                            if let Some(arr) = val
+                                .pointer("/result/data")
+                                .or_else(|| val.pointer("/result/models"))
+                                .and_then(|v| v.as_array())
+                            {
+                                let models: Vec<ModelOption> = arr
+                                    .iter()
+                                    .filter_map(|m| {
+                                        let id = m
+                                            .get("model")
+                                            .or_else(|| m.get("id"))
+                                            .and_then(|v| v.as_str())?
+                                            .to_string();
+                                        let name = m
+                                            .get("displayName")
+                                            .or_else(|| m.get("name"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(&id)
+                                            .to_string();
+                                        Some(ModelOption { id, name })
+                                    })
+                                    .collect();
+                                let default_model = arr
+                                    .iter()
+                                    .find(|m| m.get("isDefault").and_then(|v| v.as_bool()) == Some(true))
+                                    .and_then(|m| m.get("model").or_else(|| m.get("id")).and_then(|v| v.as_str()))
+                                    .map(str::to_string)
+                                    .or_else(|| models.first().map(|m| m.id.clone()));
+                                if selected_model.is_none() {
+                                    selected_model = default_model.clone();
+                                }
+                                emitter.set_models(selected_model.clone(), models).await;
+                            }
+                        } else if id.as_u64() == thread_start_req_id {
+                            if let Some(err) = val.get("error") {
+                                return Err(format!("Codex thread/start failed: {err}"));
+                            }
+                            if selected_model.is_none() {
+                                if let Some(m) = val
+                                    .pointer("/result/model")
+                                    .or_else(|| val.pointer("/result/thread/model"))
+                                    .and_then(|v| v.as_str())
+                                {
+                                    selected_model = Some(m.to_string());
+                                    emitter.set_current_model(Some(m.to_string())).await;
+                                }
+                            }
+                            let tid = val
+                                .pointer("/result/thread/id")
+                                .or_else(|| val.pointer("/result/threadId"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            thread_id = tid.clone();
+                            if !sent_seed {
+                                sent_seed = true;
+                                if let (Some(tid_val), Some(seed)) = (tid.as_deref(), &cfg.seed_prompt) {
+                                    emitter.push_user_message(ChatMessage {
+                                        id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
+                                        role: "user".to_string(),
+                                        blocks: vec![ChatBlock::Text { text: seed.clone() }],
+                                        created_at: now_timestamp(),
+                                    }).await;
+                                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                    let mut params = json!({
+                                        "threadId": tid_val,
+                                        "input": build_codex_input(seed, &[]),
+                                    });
+                                    if let Some(m) = &selected_model {
+                                        params["model"] = json!(m);
+                                    }
+                                    write_rpc(
+                                        &mut stdin,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_id,
+                                            "method": "turn/start",
+                                            "params": params
+                                        }),
+                                    ).await?;
+                                } else if let (Some(tid_val), false) = (tid.as_deref(), pending_prompts.is_empty()) {
+                                    for (queued_text, queued_atts) in pending_prompts.drain(..) {
+                                        buffered_text.clear();
+                                        buffered_thinking.clear();
+                                        let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                        let mut params = json!({
+                                            "threadId": tid_val,
+                                            "input": build_codex_input(&queued_text, &queued_atts),
+                                        });
+                                        if let Some(m) = &selected_model {
+                                            params["model"] = json!(m);
+                                        }
+                                        write_rpc(
+                                            &mut stdin,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "method": "turn/start",
+                                                "params": params
+                                            }),
+                                        ).await?;
+                                    }
+                                } else {
+                                    emitter.set_turn_active(false, "idle").await;
+                                }
+                            } else {
+                                emitter.set_turn_active(false, "idle").await;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // Server-initiated request or notification
+                let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                if let Some(rpc_id) = val.get("id").cloned() {
+                    let level = emitter.approval_level().await;
+                    let info = classify_codex_server_request(method, &params);
+                    if can_auto_approve_codex_request(level, &info) {
+                        if let Ok(result) = build_codex_server_response(method, &params, "allow_once", None) {
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": result,
+                                }),
+                            ).await?;
+                            continue;
+                        }
+                    }
+                    if matches!(method, "account/chatgptAuthTokens/refresh" | "attestation/generate") {
+                        write_rpc(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": format!("Unsupported Codex server request method: {method}")
+                                },
+                            }),
+                        ).await?;
+                        continue;
+                    }
+                    let req_key = format!("codex-{rpc_id}");
+                    pending_server_reqs.insert(req_key.clone(), (rpc_id, method.to_string(), params.clone()));
+                    emitter
+                        .push_approval_request(PendingApproval {
+                            request_id: req_key,
+                            kind: info.kind.to_string(),
+                            tool_name: info.tool_name,
+                            summary: info.summary,
+                            input: params,
+                            questions: info.questions,
+                        })
+                        .await;
+                    continue;
+                }
+
+                match method {
+                    "turn/started" => {
+                        active_turn_id = params
+                            .pointer("/turn/id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        emitter.set_turn_active(true, "running").await;
+                    }
+                    "item/agentMessage/delta" => {
+                        if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
+                            buffered_text.push_str(d);
+                            emitter.push_delta("text", d).await;
+                        }
+                    }
+                    "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                        if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
+                            buffered_thinking.push_str(d);
+                            emitter.push_delta("reasoning", d).await;
+                        }
+                    }
+                    "item/started" => {
+                        if let Some(item) = params.get("item") {
+                            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
+                                let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                emitter.push_tool_call(call_id, kind.to_string(), item.clone()).await;
+                            }
+                        }
+                    }
+                    "item/completed" => {
+                        if let Some(item) = params.get("item") {
+                            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            match kind {
+                                "agentMessage" => {
+                                    let text = item
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| std::mem::take(&mut buffered_text));
+                                    let thinking = std::mem::take(&mut buffered_thinking);
+                                    let mut blocks = Vec::new();
+                                    if !thinking.trim().is_empty() {
+                                        blocks.push(ChatBlock::Reasoning { text: thinking });
+                                    }
+                                    if !text.trim().is_empty() {
+                                        blocks.push(ChatBlock::Text { text });
+                                    }
+                                    if !blocks.is_empty() {
+                                        emitter
+                                            .push_assistant_message(ChatMessage {
+                                                id: item
+                                                    .get("id")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(str::to_string)
+                                                    .unwrap_or_else(|| format!("asst-{}", chrono::Local::now().timestamp_millis())),
+                                                role: "assistant".to_string(),
+                                                blocks,
+                                                created_at: now_timestamp(),
+                                            })
+                                            .await;
+                                    }
+                                    buffered_text.clear();
+                                }
+                                "commandExecution" | "fileChange" | "mcpToolCall" => {
+                                    let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let output = item
+                                        .get("aggregatedOutput")
+                                        .or_else(|| item.get("output"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let is_error = item.get("status").and_then(|v| v.as_str()) == Some("failed");
+                                    emitter.push_tool_result(call_id, kind.to_string(), output, is_error, Vec::new()).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "thread/tokenUsage/updated" => {
+                        if let Some(last) = params.pointer("/tokenUsage/last") {
+                            let input_tokens = last.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let cache_read_tokens = last.get("cachedInputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let output_tokens = last.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let reasoning_tokens = last.get("reasoningOutputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if input_tokens + output_tokens + cache_read_tokens + reasoning_tokens > 0 {
+                                emitter
+                                    .record_usage(crate::usage::StoredSessionUsage {
+                                        model: selected_model.clone(),
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens: 0,
+                                        reasoning_tokens,
+                                        cost_usd: 0.0,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    "turn/completed" => {
+                        if !buffered_text.trim().is_empty() || !buffered_thinking.trim().is_empty() {
+                            let mut blocks = Vec::new();
+                            let thinking = std::mem::take(&mut buffered_thinking);
+                            let text = std::mem::take(&mut buffered_text);
+                            if !thinking.trim().is_empty() {
+                                blocks.push(ChatBlock::Reasoning { text: thinking });
+                            }
+                            if !text.trim().is_empty() {
+                                blocks.push(ChatBlock::Text { text });
+                            }
+                            emitter
+                                .push_assistant_message(ChatMessage {
+                                    id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
+                                    role: "assistant".to_string(),
+                                    blocks,
+                                    created_at: now_timestamp(),
+                                })
+                                .await;
+                        }
+                        active_turn_id = None;
+                        emitter.set_turn_active(false, "idle").await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = child.wait().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_elicitation_mcp_tool_call_serializes_action_field() {
+        let params = json!({
+            "serverName": "engineer",
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "mode": "form",
+            "message": "Allow engineer to call list_work_items?",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": {
+                "codex_approval_kind": "mcp_tool_call",
+                "tool_name": "list_work_items"
+            }
+        });
+
+        let info = classify_codex_server_request("mcpServer/elicitation/request", &params);
+        assert_eq!(info.kind, "permission");
+        assert_eq!(info.tool_name, "mcp:engineer/list_work_items");
+        assert_eq!(info.summary, "Allow engineer to call list_work_items?");
+        assert!(can_auto_approve_codex_request(ChatApprovalLevel::Auto, &info));
+        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Ask, &info));
+
+        let accept = build_codex_server_response(
+            "mcpServer/elicitation/request",
+            &params,
+            "allow_once",
+            None,
+        )
+        .unwrap();
+        assert_eq!(accept, json!({ "action": "accept" }));
+
+        let decline = build_codex_server_response(
+            "mcpServer/elicitation/request",
+            &params,
+            "deny",
+            None,
+        )
+        .unwrap();
+        assert_eq!(decline, json!({ "action": "decline" }));
+    }
+
+    #[test]
+    fn mcp_elicitation_form_and_url_modes_handle_questions_and_content() {
+        let form_params = json!({
+            "serverName": "custom",
+            "threadId": "thr_1",
+            "mode": "form",
+            "message": "Provide connection details",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "env": {
+                        "type": "string",
+                        "title": "Environment",
+                        "description": "Target environment",
+                        "enum": ["staging", "prod"]
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "Confirm write?"
+                    }
+                }
+            }
+        });
+
+        let info = classify_codex_server_request("mcpServer/elicitation/request", &form_params);
+        assert_eq!(info.kind, "question");
+        assert_eq!(info.questions.len(), 2);
+        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Auto, &info));
+
+        let answers = json!({
+            "Target environment": "staging",
+            "Confirm write?": "true"
+        });
+        let resp = build_codex_server_response(
+            "mcpServer/elicitation/request",
+            &form_params,
+            "allow_once",
+            Some(&answers),
+        )
+        .unwrap();
+        assert_eq!(
+            resp,
+            json!({
+                "action": "accept",
+                "content": { "env": "staging", "confirm": true }
+            })
+        );
+
+        let url_params = json!({
+            "serverName": "oauth",
+            "threadId": "thr_1",
+            "mode": "url",
+            "elicitationId": "el_1",
+            "message": "Sign in to continue",
+            "url": "https://example.com/auth"
+        });
+        let url_info = classify_codex_server_request("mcpServer/elicitation/request", &url_params);
+        assert_eq!(url_info.kind, "permission");
+        assert!(url_info.summary.contains("https://example.com/auth"));
+        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Auto, &url_info));
+    }
+
+    #[test]
+    fn codex_request_user_input_and_permissions_responses_match_protocol() {
+        let q_params = json!({
+            "questions": [
+                {
+                    "id": "scope_choice",
+                    "header": "Scope",
+                    "question": "Which scope should we use?",
+                    "multiSelect": false
+                }
+            ]
+        });
+        let ui_answers = json!({ "Which scope should we use?": "Workspace" });
+        let q_resp = build_codex_server_response(
+            "item/tool/requestUserInput",
+            &q_params,
+            "allow_once",
+            Some(&ui_answers),
+        )
+        .unwrap();
+        assert_eq!(
+            q_resp,
+            json!({
+                "answers": {
+                    "scope_choice": { "answers": ["Workspace"] }
+                }
+            })
+        );
+
+        let perm_params = json!({
+            "reason": "Need write access",
+            "permissions": { "fileSystem": { "write": ["/tmp"] } }
+        });
+        let perm_resp = build_codex_server_response(
+            "item/permissions/requestApproval",
+            &perm_params,
+            "allow_session",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            perm_resp,
+            json!({
+                "permissions": { "fileSystem": { "write": ["/tmp"] } },
+                "scope": "session"
+            })
+        );
+    }
+}

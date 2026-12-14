@@ -1,0 +1,1004 @@
+use std::path::{Component, Path, PathBuf};
+
+use engineer_core::config::{resolve_workspace, GlobalConfig, WorkspaceConfig};
+use engineer_core::execution::{load_execution_state, save_execution_state, ExecState};
+use engineer_core::manifest::build_context_manifest;
+use engineer_core::rewind::request_rewind;
+use engineer_core::state::{
+    advance_work_item, append_revision_log, list_work_items, load_work_item,
+    request_human_approval, sync_brief_additional_notes, transition_ticket, Stage, TicketStatus,
+    EVIDENCE_DIR,
+};
+use engineer_core::verify::run_layer1_verify;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+mod sql_bridge;
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+/// Runs the MCP server over stdio (newline-delimited JSON-RPC 2.0).
+pub async fn serve_stdio(global_config_path: PathBuf, cwd: PathBuf) -> std::io::Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_line(trimmed, &global_config_path, &cwd) {
+            let mut out = serde_json::to_string(&resp).unwrap_or_default();
+            out.push('\n');
+            stdout.write_all(out.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Processes a single JSON-RPC request line, returning `None` for notifications.
+pub fn handle_line(
+    raw: &str,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Option<JsonRpcResponse> {
+    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            return Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32700,
+                    message: format!("Parse error: {e}"),
+                }),
+            });
+        }
+    };
+
+    // Notifications have no `id` and expect no response.
+    let id = req.id?;
+
+    let result = match req.method.as_str() {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "engineer-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions(global_config_path) })),
+        "tools/call" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Ok(call_tool(name, &args, global_config_path, cwd))
+        }
+        other => Err(JsonRpcError {
+            code: -32601,
+            message: format!("Method not found: {other}"),
+        }),
+    };
+
+    match result {
+        Ok(val) => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(val),
+            error: None,
+        }),
+        Err(err) => Some(JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(err),
+        }),
+    }
+}
+
+fn tool_definitions(global_config_path: &Path) -> Value {
+    let mut tools = json!([
+        {
+            "name": "list_work_items",
+            "description": "List all active work items (stage, gate, title) in the resolved workspace.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Optional workspace name override." }
+                }
+            }
+        },
+        {
+            "name": "get_stage_context",
+            "description": "Mount the bounded ICM context manifest (mounted files, excluded contexts, target repos, and stage prompt) for a work item.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Work item ID (e.g. FEAT-204)." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "submit_stage_artifact",
+            "description": "Write a stage artifact (e.g. brief.md, spec.md, design.md, tickets/ticket-01.md) and optionally advance or request human approval. Returns a session_boundary reminder.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "file", "content"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "file": { "type": "string", "description": "Relative artifact path inside the work item folder." },
+                    "content": { "type": "string" },
+                    "await_approval": { "type": "boolean", "description": "Set gate to awaiting_approval (Needs Human) after writing. Cannot be combined with advance=true." },
+                    "advance": { "type": "boolean", "description": "Advance to the next stage after writing." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "request_human_approval",
+            "description": "Pause the current stage and set gate to awaiting_approval (Needs Human) when human sign-off, confirmation, or input is required.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "reason"],
+                "properties": {
+                    "id": { "type": "string", "description": "Work item ID (e.g. FEAT-204)." },
+                    "reason": { "type": "string", "description": "What the human needs to review, confirm, or approve." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "request_rewind",
+            "description": "Halt the current stage, write rewind-request.md, and set gate to rewind_required.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "target_stage", "reason"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "target_stage": { "type": "string", "enum": ["triage", "brief", "spec", "design", "tickets"] },
+                    "reason": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "run_verification",
+            "description": "Run Layer 1 verify_cmd in the active target repo, collect git diff --stat, and write verification-report.md.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "advance_stage",
+            "description": "Advance a work item to its next stage after checking required artifacts and gates.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "fail_ticket_verification",
+            "description": "Mark a ticket as failing verification and send it back to in_progress for re-implementation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "ticket", "reason"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "ticket": { "type": "string", "description": "Ticket ID or filename (e.g. ISSUE-002-01 or ISSUE-002-01.md)" },
+                    "reason": { "type": "string", "description": "Verification failure details and what needs to be fixed" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "propose_work_items",
+            "description": "Propose one or more atomic work items for human review and confirmation before creating them on disk. Never writes files itself.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "source_summary": { "type": "string", "description": "Optional short summary of the source PRD or request (e.g. PINT-075)" },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["id", "kind", "title", "description"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["FEATURE", "ISSUE"] },
+                                "title": { "type": "string" },
+                                "description": { "type": "string" },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "depends_on": { "type": "array", "items": { "type": "string" } },
+                                "suggested_mode": { "type": "string", "enum": ["draft", "brief"] }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ]);
+
+    if let Ok(global) = GlobalConfig::load(global_config_path) {
+        if global.sql_mcp.enabled && global.sql_mcp.mcp_internal {
+            if let Some(arr) = tools.as_array_mut() {
+                arr.extend(sql_bridge::sql_tool_definitions());
+            }
+        }
+    }
+
+    tools
+}
+
+fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) -> Value {
+    let ws_override = args.get("workspace").and_then(|v| v.as_str());
+    let result = match name {
+        "list_work_items" => handle_list(ws_override, global_config_path, cwd),
+        "get_stage_context" => handle_get_context(args, ws_override, global_config_path, cwd),
+        "submit_stage_artifact" => handle_submit_artifact(args, ws_override, global_config_path, cwd),
+        "request_human_approval" => {
+            handle_request_human_approval(args, ws_override, global_config_path, cwd)
+        }
+        "request_rewind" => handle_request_rewind(args, ws_override, global_config_path, cwd),
+        "run_verification" => handle_run_verification(args, ws_override, global_config_path, cwd),
+        "advance_stage" => handle_advance(args, ws_override, global_config_path, cwd),
+        "fail_ticket_verification" => {
+            handle_fail_ticket_verification(args, ws_override, global_config_path, cwd)
+        }
+        "propose_work_items" => handle_propose_work_items(args),
+        sql_name if sql_name.starts_with("sql_") => {
+            sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
+        }
+        unknown => Err(format!("Unknown tool: {unknown}")),
+    };
+
+    match result {
+        Ok(payload) => json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+            "isError": false
+        }),
+        Err(err) => json!({
+            "content": [{ "type": "text", "text": err }],
+            "isError": true
+        }),
+    }
+}
+
+fn resolve_ws(
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<WorkspaceConfig, String> {
+    resolve_workspace(ws_override, cwd, global_config_path).map_err(|e| e.to_string())
+}
+
+fn handle_list(
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let items = list_work_items(&ws).map_err(|e| e.to_string())?;
+    let list: Vec<Value> = items
+        .into_iter()
+        .map(|i| {
+            json!({
+                "id": i.readme.meta.id,
+                "title": i.readme.meta.title,
+                "type": i.readme.meta.work_type,
+                "stage": i.readme.meta.stage,
+                "gate": i.readme.meta.gate,
+                "active_ticket": i.readme.meta.active_ticket
+            })
+        })
+        .collect();
+    Ok(json!({ "workspace": ws.id, "items": list }))
+}
+
+fn handle_get_context(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    let mut manifest = build_context_manifest(&ws, &item).map_err(|e| e.to_string())?;
+    let global = engineer_core::config::GlobalConfig::load(global_config_path).unwrap_or_default();
+    let mut gcloud_cfg = global.gcloud.clone();
+    if manifest.stage == Stage::Triage {
+        gcloud_cfg.read_only = true;
+    }
+    engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud_cfg);
+    Ok(json!({
+        "manifest": manifest,
+        "session_boundary": {
+            "rule": "Operate strictly within mounted_files and targets. Do not pull excluded_contexts into this session."
+        }
+    }))
+}
+
+fn handle_submit_artifact(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let file = req_str(args, "file")?;
+    let content = req_str(args, "content")?;
+    let await_approval = args
+        .get("await_approval")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let advance = args
+        .get("advance")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if await_approval && advance {
+        return Err("Cannot set both `await_approval: true` and `advance: true`".to_string());
+    }
+
+    let rel = sanitize_relative_path(file)?;
+    if is_protected_control_plane_path(&rel) {
+        return Err(format!(
+            "Cannot overwrite protected control-plane file `{file}` via submit_stage_artifact"
+        ));
+    }
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let mut item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+
+    let dest = item.dir.join(&rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&dest, content).map_err(|e| e.to_string())?;
+
+    if rel == Path::new("brief.md") || rel.starts_with(EVIDENCE_DIR) {
+        sync_brief_additional_notes(&item).map_err(|e| e.to_string())?;
+    }
+
+    if await_approval {
+        request_human_approval(&mut item, Some(&format!("Submitted `{file}` for human approval.")))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut next_stage = None;
+    if advance {
+        let s = advance_work_item(&ws, &mut item).map_err(|e| e.to_string())?;
+        next_stage = Some(s);
+    }
+
+    let instruction = if next_stage.is_some() {
+        format!("Stage transitioned. Start a FRESH agent session and call get_stage_context(id=\"{id}\") before continuing.")
+    } else if await_approval {
+        "Artifact saved and gate set to awaiting_approval (Needs Human). Exit or pause and wait for human sign-off.".to_string()
+    } else {
+        "Artifact saved. Keep context bounded to current stage.".to_string()
+    };
+
+    Ok(json!({
+        "saved": file,
+        "stage": item.readme.meta.stage,
+        "gate": item.readme.meta.gate,
+        "session_boundary": {
+            "start_new_session": next_stage.is_some() || await_approval,
+            "next_stage": next_stage,
+            "instruction": instruction
+        }
+    }))
+}
+
+fn handle_request_human_approval(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let reason = req_str(args, "reason")?;
+
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let mut item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    request_human_approval(&mut item, Some(reason)).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "id": id,
+        "stage": item.readme.meta.stage,
+        "gate": "awaiting_approval",
+        "reason": reason,
+        "session_boundary": {
+            "start_new_session": true,
+            "instruction": "Execution paused for human approval (Needs Human). Exit or pause and wait for human sign-off."
+        }
+    }))
+}
+
+fn handle_request_rewind(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let target_str = req_str(args, "target_stage")?;
+    let reason = req_str(args, "reason")?;
+
+    let target = match target_str {
+        "triage" => Stage::Triage,
+        "brief" => Stage::Brief,
+        "spec" => Stage::Spec,
+        "design" => Stage::Design,
+        "tickets" => Stage::Tickets,
+        other => return Err(format!("Invalid rewind target stage: {other}")),
+    };
+
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let mut item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    request_rewind(&mut item, target, reason).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "id": id,
+        "gate": "rewind_required",
+        "rewind_target": target,
+        "session_boundary": {
+            "start_new_session": true,
+            "instruction": "Execution halted for human rewind approval. Exit this session."
+        }
+    }))
+}
+
+fn handle_run_verification(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    let report = run_layer1_verify(&ws, &item).map_err(|e| e.to_string())?;
+    Ok(json!({ "report": report }))
+}
+
+fn handle_propose_work_items(args: &Value) -> Result<Value, String> {
+    let raw_items = args
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing required `items` array".to_string())?;
+    if raw_items.is_empty() {
+        return Err("`items` must contain at least one proposed work item".to_string());
+    }
+    let mut normalized_items = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("items[{idx}].id is required"))?;
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| s == "FEATURE" || s == "ISSUE")
+            .ok_or_else(|| format!("items[{idx}].kind must be FEATURE or ISSUE"))?;
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("items[{idx}].title is required"))?;
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("items[{idx}].description is required"))?;
+        let raw_tags: Vec<String> = item
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags = engineer_core::state::normalize_tags(&raw_tags);
+        let depends_on: Vec<String> = item
+            .get("depends_on")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let suggested_mode = item
+            .get("suggested_mode")
+            .and_then(|v| v.as_str())
+            .filter(|s| *s == "draft" || *s == "brief")
+            .unwrap_or("draft");
+
+        normalized_items.push(json!({
+            "id": id,
+            "kind": kind,
+            "title": title,
+            "description": description,
+            "tags": tags,
+            "depends_on": depends_on,
+            "suggested_mode": suggested_mode,
+        }));
+    }
+
+    Ok(json!({
+        "status": "awaiting_human_confirmation",
+        "source_summary": args.get("source_summary").and_then(|v| v.as_str()),
+        "items": normalized_items,
+        "message": "Proposed work items ready for human review. Wait for the user to confirm before assuming they exist on disk.",
+    }))
+}
+
+fn handle_fail_ticket_verification(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let ticket = req_str(args, "ticket")?;
+    let reason = req_str(args, "reason")?;
+
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let mut item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    let (file, doc) = item
+        .load_tickets()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|(f, d)| d.meta.id == ticket || f == ticket)
+        .ok_or_else(|| format!("Ticket `{ticket}` not found in `{id}`"))?;
+
+    transition_ticket(&mut item, &file, TicketStatus::InProgress).map_err(|e| e.to_string())?;
+    append_revision_log(
+        &mut item.readme.body,
+        &format!("[ticket:{file} verification_failed]"),
+        reason,
+    );
+    item.save_readme().map_err(|e| e.to_string())?;
+
+    let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
+    let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
+    entry.exec_state = ExecState::Failed;
+    entry.last_error = Some(reason.to_string());
+    save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "id": id,
+        "ticket": doc.meta.id,
+        "file": file,
+        "status": "in_progress",
+        "exec_state": "failed",
+        "reason": reason,
+    }))
+}
+
+fn handle_advance(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let id = req_str(args, "id")?;
+    let ws = resolve_ws(ws_override, global_config_path, cwd)?;
+    let mut item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
+    let next = advance_work_item(&ws, &mut item).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "id": id,
+        "stage": next,
+        "session_boundary": {
+            "start_new_session": true,
+            "next_stage": next,
+            "instruction": format!("Advanced to `{next}`. Start a FRESH agent session and call get_stage_context(id=\"{id}\").")
+        }
+    }))
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("Missing required string argument `{key}`"))
+}
+
+fn is_protected_control_plane_path(rel: &Path) -> bool {
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return true;
+    };
+    let lower = first.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "readme.md" | "execution_state.yaml" | "rewind-request.md" | "sessions" | "attachments"
+    )
+}
+
+fn sanitize_relative_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("Invalid relative artifact path".to_string());
+    }
+    let p = Path::new(raw);
+    let mut count = 0usize;
+    for comp in p.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("Invalid relative artifact path".to_string());
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("Invalid relative artifact path".to_string());
+    }
+    Ok(p.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engineer_core::config::init_workspace;
+    use engineer_core::state::{create_work_item, WorkType};
+    use tempfile::TempDir;
+
+    #[test]
+    fn mcp_initialize_tools_list_and_context_roundtrip() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        create_work_item(&ws, "FEAT-7", "MCP test", WorkType::Feature).unwrap();
+
+        let init_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        assert!(init_resp.error.is_none());
+
+        let list_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
+        assert_eq!(tools, 9);
+
+        let ctx_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_stage_context","arguments":{"id":"FEAT-7"}}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let text = ctx_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("FEAT-7"));
+        assert!(text.contains("session_boundary"));
+    }
+
+    #[test]
+    fn sql_mcp_tools_respect_enabled_and_internal_flags_and_project_binding() {
+        use chrono::Utc;
+        use engineer_core::sql_mcp::{
+            encrypt_secret, load_or_create_master_key, DbCredentialRecord, DbType, SslMode,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+
+        let key = load_or_create_master_key(&global_cfg).unwrap();
+        let enc = encrypt_secret(&key, "supersecret").unwrap();
+
+        let mut global = GlobalConfig::load(&global_cfg).unwrap();
+        global.sql_mcp.enabled = true;
+        global.sql_mcp.mcp_internal = true;
+        global.sql_mcp.credentials.push(DbCredentialRecord {
+            id: "db_demo".to_string(),
+            name: "Demo DB".to_string(),
+            db_type: DbType::Postgres,
+            host: "localhost".to_string(),
+            port: Some(5432),
+            database: "demo_dev".to_string(),
+            username: "postgres".to_string(),
+            ssl_mode: SslMode::Prefer,
+            environment: "development".to_string(),
+            projects: vec!["demo".to_string()],
+            extra_params: None,
+            encrypted_password: Some(enc.clone()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        global.sql_mcp.credentials.push(DbCredentialRecord {
+            id: "db_other".to_string(),
+            name: "Other Project DB".to_string(),
+            db_type: DbType::Postgres,
+            host: "localhost".to_string(),
+            port: Some(5432),
+            database: "other_prod".to_string(),
+            username: "postgres".to_string(),
+            ssl_mode: SslMode::Require,
+            environment: "production".to_string(),
+            projects: vec!["other".to_string()],
+            extra_params: None,
+            encrypted_password: Some(enc),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        global.save(&global_cfg).unwrap();
+
+        // Both enabled + mcp_internal => 14 tools
+        let list_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
+        assert_eq!(tools, 15);
+
+        // sql_list_databases filters to "demo" workspace and hides password
+        let db_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql_list_databases","arguments":{}}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let text = db_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("db_demo"));
+        assert!(!text.contains("db_other"));
+        assert!(!text.contains("supersecret"));
+
+        // Disable mcp_internal => back to 7 tools
+        global.sql_mcp.mcp_internal = false;
+        global.save(&global_cfg).unwrap();
+        let list_resp2 = handle_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let tools2 = list_resp2.result.unwrap()["tools"].as_array().unwrap().len();
+        assert_eq!(tools2, 9);
+    }
+
+    #[test]
+    fn triage_evidence_auto_lists_in_brief_and_enforces_read_only() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let item = create_work_item(&ws, "BUG-10", "DB timeout", WorkType::Issue).unwrap();
+
+        let mut global = GlobalConfig::load(&global_cfg).unwrap();
+        global.gcloud.enabled = true;
+        global.gcloud.read_only = false;
+        global.sql_mcp.enabled = true;
+        global.sql_mcp.mcp_internal = true;
+        global.sql_mcp.enable_write_operations = true;
+        global.save(&global_cfg).unwrap();
+
+        // Triage stage always enforces GCloud read-only rule even if gcloud.read_only is false.
+        let ctx_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_stage_context","arguments":{"id":"BUG-10"}}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let ctx_text = ctx_resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(ctx_text.contains("GCloud CLI Read-Only Rule:"));
+
+        // Submit evidence before brief.md, then brief.md, then another evidence file.
+        for (id, file, content) in [
+            (2, "evidence/01-logs.md", "# Logs\n\nError at 10:00Z"),
+            (3, "evidence/02-timeline.md", "# Timeline\n\n- 10:00Z timeout"),
+            (4, "brief.md", "# Brief\n\n## Hypothesis\nPool exhaustion.\n"),
+            (5, "evidence/03-db-orders.md", "# DB Snapshot\n\n10 rows"),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_stage_artifact",
+                    "arguments": {
+                        "id": "BUG-10",
+                        "file": file,
+                        "content": content
+                    }
+                }
+            })
+            .to_string();
+            let resp = handle_line(&req, &global_cfg, &repo).unwrap();
+            assert_eq!(resp.result.unwrap()["isError"], false);
+        }
+
+        let brief = std::fs::read_to_string(item.dir.join("brief.md")).unwrap();
+        assert!(brief.contains("## Additional Notes"));
+        assert!(brief.contains("- [evidence/01-logs.md](evidence/01-logs.md)"));
+        assert!(brief.contains("- [evidence/02-timeline.md](evidence/02-timeline.md)"));
+        assert!(brief.contains("- [evidence/03-db-orders.md](evidence/03-db-orders.md)"));
+
+        // Mutating SQL is rejected at triage stage even when enable_write_operations is true.
+        let sql_resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sql_execute_query","arguments":{"work_item_id":"BUG-10","db_type":"sqlite","connection_string":":memory:","query":"DELETE FROM orders"}}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let sql_result = sql_resp.result.unwrap();
+        assert_eq!(sql_result["isError"], true);
+        assert!(sql_result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("strictly read-only"));
+    }
+
+    #[test]
+    fn request_human_approval_and_submit_await_approval_set_gate() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        create_work_item(&ws, "FEAT-8", "Needs human test", WorkType::Feature).unwrap();
+
+        // 1. Standalone request_human_approval sets gate = awaiting_approval.
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_human_approval","arguments":{"id":"FEAT-8","reason":"Need human to confirm scope"}}}"#;
+        let resp = handle_line(req, &global_cfg, &repo).unwrap();
+        let res = resp.result.unwrap();
+        assert_eq!(res["isError"], false);
+        let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["gate"], "awaiting_approval");
+        assert_eq!(payload["session_boundary"]["start_new_session"], true);
+
+        let loaded = load_work_item(&ws, "FEAT-8").unwrap();
+        assert_eq!(loaded.readme.meta.gate, engineer_core::state::Gate::AwaitingApproval);
+        assert!(loaded.readme.body.contains("Need human to confirm scope"));
+
+        // 2. submit_stage_artifact with await_approval=true and advance=true is rejected.
+        let bad_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"submit_stage_artifact","arguments":{"id":"FEAT-8","file":"brief.md","content":"hello","await_approval":true,"advance":true}}}"#;
+        let bad_resp = handle_line(bad_req, &global_cfg, &repo).unwrap();
+        assert_eq!(bad_resp.result.unwrap()["isError"], true);
+
+        // 3. submit_stage_artifact with await_approval=true syncs artifact index and sets gate.
+        let ok_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit_stage_artifact","arguments":{"id":"FEAT-8","file":"brief.md","content":"hello","await_approval":true}}}"#;
+        let ok_resp = handle_line(ok_req, &global_cfg, &repo).unwrap();
+        let ok_res = ok_resp.result.unwrap();
+        assert_eq!(ok_res["isError"], false);
+        let loaded = load_work_item(&ws, "FEAT-8").unwrap();
+        assert!(loaded.readme.body.contains("`brief.md` — Awaiting approval"));
+    }
+
+    #[test]
+    fn fail_ticket_verification_tool_moves_ticket_to_in_progress_and_records_error() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let mut item =
+            create_work_item(&ws, "ISSUE-2", "Verify failure", WorkType::Issue).unwrap();
+        std::fs::create_dir_all(item.dir.join("tickets")).unwrap();
+        std::fs::write(
+            item.dir.join("tickets/ISSUE-2-01.md"),
+            "---\nid: ISSUE-2-01\nparent: ISSUE-2\nstatus: verification\ntarget_repo: app\n---\n\n# ISSUE-2-01: Validate\n",
+        )
+        .unwrap();
+
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fail_ticket_verification","arguments":{"id":"ISSUE-2","ticket":"ISSUE-2-01","reason":"409 Conflict missing on stale If-Match"}}}"#;
+        let resp = handle_line(req, &global_cfg, &repo).unwrap();
+        assert!(resp.result.is_some());
+        assert_eq!(resp.result.unwrap()["isError"], json!(false));
+
+        item = load_work_item(&ws, "ISSUE-2").unwrap();
+        let tickets = item.load_tickets().unwrap();
+        assert_eq!(tickets[0].1.meta.status, TicketStatus::InProgress);
+
+        let st = load_execution_state(&item.dir).unwrap();
+        assert_eq!(st.tickets["ISSUE-2-01"].exec_state, ExecState::Failed);
+        assert_eq!(
+            st.tickets["ISSUE-2-01"].last_error.as_deref(),
+            Some("409 Conflict missing on stale If-Match")
+        );
+    }
+}

@@ -1,0 +1,1081 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  RiAddLine,
+  RiArchiveLine,
+  RiArrowLeftLine,
+  RiArrowRightSLine,
+  RiChat3Line,
+  RiDeleteBinLine,
+  RiFileList3Line,
+  RiFolder3Line,
+  RiFolderOpenLine,
+  RiInboxUnarchiveLine,
+  RiMore2Line,
+  RiSettings3Line,
+  RiSparklingLine,
+} from "@remixicon/react";
+import { Button } from "@/components/base/buttons/button";
+import { Chip } from "@/components/base/badges/chip";
+import { StatusDot } from "@/components/base/badges/status-dot";
+import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
+import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
+import { SearchField } from "@/components/base/search-field/search-field";
+import { cx } from "@/utils/cx";
+import { AgentChatView } from "./AgentChatView";
+import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
+import { WorkspaceFilesView } from "./WorkspaceFilesView";
+import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
+import type {
+  ChatApprovalLevel,
+  ChatMessage,
+  ChatModelOption,
+  PendingApproval,
+  SessionRecord,
+  WorkItemSummary,
+  WorkspaceSummary,
+} from "../types";
+
+export interface WorkspaceChatLaunch {
+  nonce: number;
+  workspace: string;
+  runner: string;
+  purpose: "general" | "intake";
+  model?: string | null;
+  thinkingLevel?: string | null;
+  initialPrompt?: string;
+  attachmentFilenames?: string[];
+  title?: string;
+}
+
+const WORKSPACE_ITEM_KEY = "__workspace__";
+
+function shortSessionTitle(session: SessionRecord): string {
+  if (session.title && session.title.trim()) return session.title.trim();
+  if (session.purpose === "intake") return "PRD intake";
+  return session.id;
+}
+
+function shortTime(createdAt: string): string {
+  const parts = createdAt.split(" ");
+  if (parts.length === 2) return parts[1].slice(0, 5);
+  return createdAt.slice(0, 10);
+}
+
+export function WorkspaceChatView({
+  workspaces,
+  activeWorkspace,
+  defaultRunner,
+  existingTags = [],
+  pendingLaunch,
+  onConsumeLaunch,
+  onWorkspacesChanged,
+  onWorkItemsCreated,
+  onSelectWorkItem,
+  onAddWorkspace,
+  theme = "light",
+}: {
+  workspaces: WorkspaceSummary[];
+  activeWorkspace: string;
+  defaultRunner: string;
+  existingTags?: string[];
+  pendingLaunch?: WorkspaceChatLaunch | null;
+  onConsumeLaunch?: () => void;
+  onWorkspacesChanged: () => Promise<void>;
+  onWorkItemsCreated?: (items: WorkItemSummary[]) => void;
+  onSelectWorkItem?: (itemId: string, workspaceId: string) => void;
+  onAddWorkspace?: () => void;
+  theme?: "light" | "dark";
+}) {
+  const [selectedWs, setSelectedWs] = useState<string>(activeWorkspace || workspaces[0]?.id || "");
+  const [panelMode, setPanelMode] = useState<{ kind: "chat" } | { kind: "settings"; wsId: string } | { kind: "files"; wsId: string }>({ kind: "chat" });
+  const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionRecord[]>>({});
+  const [loadingWs, setLoadingWs] = useState<Record<string, boolean>>({});
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activePurpose, setActivePurpose] = useState<"general" | "intake">("general");
+  const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
+
+  const [newChatPicker, setNewChatPicker] = useState<{ open: boolean; purpose: "general" | "intake" }>({ open: false, purpose: "general" });
+  const [pickerQuery, setPickerQuery] = useState("");
+  const [menuOpenWs, setMenuOpenWs] = useState<string | null>(null);
+  const [showArchivedByWs, setShowArchivedByWs] = useState<Record<string, boolean>>({});
+  const [deleteTargetWs, setDeleteTargetWs] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [actionError, setActionError] = useState("");
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [approvalLevel, setApprovalLevel] = useState<ChatApprovalLevel>("ask");
+  const [currentModel, setCurrentModel] = useState<string | null>(null);
+  const [availableModels, setAvailableModels] = useState<ChatModelOption[]>([]);
+  const [thinkingLevel, setThinkingLevel] = useState<string | null>(null);
+  const [activeTurn, setActiveTurn] = useState(false);
+  const [liveThinking, setLiveThinking] = useState("");
+  const [liveText, setLiveText] = useState("");
+  const [connected, setConnected] = useState(false);
+  const [wsError, setWsError] = useState("");
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const initialPayloadRef = useRef<{ text: string; attachments: string[] } | null>(null);
+  const consumedNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!selectedWs && (activeWorkspace || workspaces[0]?.id)) {
+      setSelectedWs(activeWorkspace || workspaces[0].id);
+    }
+  }, [activeWorkspace, workspaces, selectedWs]);
+
+  const fetchSessions = useCallback(async (wsId: string) => {
+    if (!wsId) return;
+    setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`);
+      if (!res.ok) return;
+      const data = (await res.json()) as SessionRecord[];
+      setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
+    } catch {
+      // ignore transient network errors
+    } finally {
+      setLoadingWs((prev) => ({ ...prev, [wsId]: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    for (const ws of workspaces) {
+      void fetchSessions(ws.id);
+    }
+  }, [workspaces, fetchSessions]);
+
+  const closeSocket = useCallback(() => {
+    if (socketRef.current) {
+      try {
+        socketRef.current.close();
+      } catch {
+        // ignore
+      }
+      socketRef.current = null;
+    }
+    setConnected(false);
+  }, []);
+
+  useEffect(() => closeSocket, [closeSocket]);
+
+  const connectWorkspaceSocket = useCallback(
+    (opts: {
+      wsId: string;
+      runner: string;
+      purpose: "general" | "intake";
+      resumeSession?: string | null;
+      model?: string | null;
+      thinkingLevel?: string | null;
+      title?: string;
+    }) => {
+      closeSocket();
+      setWsError("");
+      setPanelMode({ kind: "chat" });
+      setSelectedWs(opts.wsId);
+      setActiveRunner(opts.runner);
+      setActivePurpose(opts.purpose);
+
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const params = new URLSearchParams({
+        scope: "workspace",
+        workspace: opts.wsId,
+        runner: opts.runner,
+        purpose: opts.purpose,
+      });
+      if (opts.resumeSession) params.set("resume_session", opts.resumeSession);
+      if (opts.model) params.set("model", opts.model);
+      if (opts.thinkingLevel) params.set("thinking_level", opts.thinkingLevel);
+      if (opts.title) params.set("title", opts.title);
+
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
+      socketRef.current = ws;
+
+      ws.onopen = () => setConnected(true);
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          switch (msg.type) {
+            case "snapshot": {
+              const sid = typeof msg.session_id === "string" ? msg.session_id : null;
+              if (sid) setActiveSessionId(sid);
+              setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
+              setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
+              setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
+              setMessages(Array.isArray(msg.messages) ? (msg.messages as ChatMessage[]) : []);
+              setPendingApprovals(Array.isArray(msg.pending_approvals) ? (msg.pending_approvals as PendingApproval[]) : []);
+              setActiveTurn(Boolean(msg.active_turn));
+              setLiveThinking(typeof msg.live_thinking === "string" ? msg.live_thinking : "");
+              setLiveText(typeof msg.live_text === "string" ? msg.live_text : "");
+              void fetchSessions(opts.wsId);
+
+              if (initialPayloadRef.current && ws.readyState === WebSocket.OPEN) {
+                const payload = initialPayloadRef.current;
+                initialPayloadRef.current = null;
+                if (payload.text.trim() || payload.attachments.length > 0) {
+                  ws.send(
+                    JSON.stringify({
+                      type: "send_message",
+                      text: payload.text,
+                      attachments: payload.attachments,
+                    }),
+                  );
+                }
+              }
+              break;
+            }
+            case "models_updated":
+              setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
+              setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
+              break;
+            case "user_message": {
+              const userMsg = msg.message as ChatMessage | undefined;
+              if (userMsg) setMessages((prev) => [...prev, userMsg]);
+              setLiveThinking("");
+              setLiveText("");
+              break;
+            }
+            case "assistant_delta": {
+              const delta = typeof msg.delta === "string" ? msg.delta : "";
+              if (msg.kind === "reasoning") {
+                setLiveThinking((prev) => prev + delta);
+              } else {
+                setLiveText((prev) => prev + delta);
+              }
+              break;
+            }
+            case "assistant_message": {
+              const assistantMsg = msg.message as ChatMessage | undefined;
+              if (assistantMsg) setMessages((prev) => [...prev, assistantMsg]);
+              setLiveThinking("");
+              setLiveText("");
+              break;
+            }
+            case "tool_call": {
+              const callId = typeof msg.call_id === "string" ? msg.call_id : String(Date.now());
+              const name = typeof msg.name === "string" ? msg.name : "tool";
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `tool-${callId}`,
+                  role: "assistant",
+                  blocks: [{ type: "tool_call", call_id: callId, name, input: msg.input }],
+                  created_at: "",
+                },
+              ]);
+              break;
+            }
+            case "tool_result": {
+              const callId = typeof msg.call_id === "string" ? msg.call_id : String(Date.now());
+              const name = typeof msg.name === "string" ? msg.name : "tool";
+              const output = typeof msg.output === "string" ? msg.output : "";
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `toolres-${callId}`,
+                  role: "assistant",
+                  blocks: [
+                    {
+                      type: "tool_result",
+                      call_id: callId,
+                      name,
+                      output,
+                      is_error: Boolean(msg.is_error),
+                      images: Array.isArray(msg.images) ? (msg.images as []) : [],
+                    },
+                  ],
+                  created_at: "",
+                },
+              ]);
+              break;
+            }
+            case "approval_request": {
+              const req = msg.approval as PendingApproval | undefined;
+              if (req) setPendingApprovals((prev) => [...prev, req]);
+              break;
+            }
+            case "approval_resolved": {
+              const reqId = typeof msg.request_id === "string" ? msg.request_id : "";
+              setPendingApprovals((prev) => prev.filter((a) => a.request_id !== reqId));
+              break;
+            }
+            case "turn_state": {
+              const running = Boolean(msg.active_turn);
+              setActiveTurn(running);
+              if (!running) {
+                setLiveThinking("");
+                setLiveText("");
+              }
+              break;
+            }
+            case "error": {
+              const message = typeof msg.message === "string" ? msg.message : "Chat session error.";
+              setWsError(message);
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `err-${Date.now()}`,
+                  role: "system",
+                  blocks: [{ type: "text", text: message }],
+                  created_at: "",
+                },
+              ]);
+              setActiveTurn(false);
+              break;
+            }
+            default:
+              break;
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        setConnected(false);
+        setActiveTurn(false);
+        void fetchSessions(opts.wsId);
+      };
+
+      ws.onerror = () => {
+        setWsError("Could not connect to workspace chat session.");
+      };
+    },
+    [closeSocket, fetchSessions],
+  );
+
+  const openExistingSession = useCallback(
+    async (wsId: string, session: SessionRecord) => {
+      closeSocket();
+      setPanelMode({ kind: "chat" });
+      setSelectedWs(wsId);
+      setActiveSessionId(session.id);
+      setActiveRunner(session.runner);
+      setActivePurpose(session.purpose === "intake" ? "intake" : "general");
+      setWsError("");
+
+      try {
+        const res = await fetch(
+          `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(session.id)}/chat`,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { messages?: ChatMessage[] };
+          setMessages(Array.isArray(data.messages) ? data.messages : []);
+        }
+      } catch {
+        setMessages([]);
+      }
+
+      connectWorkspaceSocket({
+        wsId,
+        runner: session.runner,
+        purpose: session.purpose === "intake" ? "intake" : "general",
+        resumeSession: session.id,
+      });
+    },
+    [closeSocket, connectWorkspaceSocket],
+  );
+
+  useEffect(() => {
+    if (!pendingLaunch) return;
+    if (consumedNonceRef.current === pendingLaunch.nonce) return;
+    consumedNonceRef.current = pendingLaunch.nonce;
+
+    const text = pendingLaunch.initialPrompt?.trim() ?? "";
+    const title =
+      pendingLaunch.title ||
+      (text ? text.slice(0, 48) : pendingLaunch.purpose === "intake" ? "PRD intake" : "New chat");
+
+    if (text || (pendingLaunch.attachmentFilenames?.length ?? 0) > 0) {
+      initialPayloadRef.current = {
+        text,
+        attachments: pendingLaunch.attachmentFilenames ?? [],
+      };
+    }
+
+    setMessages([]);
+    setPendingApprovals([]);
+    setActiveSessionId(null);
+    connectWorkspaceSocket({
+      wsId: pendingLaunch.workspace,
+      runner: pendingLaunch.runner,
+      purpose: pendingLaunch.purpose,
+      model: pendingLaunch.model,
+      thinkingLevel: pendingLaunch.thinkingLevel,
+      title,
+    });
+    onConsumeLaunch?.();
+  }, [pendingLaunch, connectWorkspaceSocket, onConsumeLaunch]);
+
+  const sendMessage = useCallback(
+    (text: string, attachmentFilenames: string[]) => {
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (!selectedWs) return;
+        initialPayloadRef.current = { text, attachments: attachmentFilenames };
+        connectWorkspaceSocket({
+          wsId: selectedWs,
+          runner: activeRunner,
+          purpose: activePurpose,
+          resumeSession: activeSessionId,
+          model: currentModel,
+          thinkingLevel,
+          title: text.trim().slice(0, 48) || undefined,
+        });
+        return;
+      }
+
+      if (activeSessionId && text.trim()) {
+        const current = (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId);
+        if (current && !current.title) {
+          const derived = text.trim().slice(0, 48);
+          void fetch(
+            `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/title`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: derived }),
+            },
+          ).then(() => fetchSessions(selectedWs));
+        }
+      }
+
+      ws.send(
+        JSON.stringify({
+          type: "send_message",
+          text,
+          attachments: attachmentFilenames,
+        }),
+      );
+    },
+    [
+      selectedWs,
+      activeRunner,
+      activePurpose,
+      activeSessionId,
+      currentModel,
+      thinkingLevel,
+      sessionsByWs,
+      connectWorkspaceSocket,
+      fetchSessions,
+    ],
+  );
+
+  const startFreshChat = (purpose: "general" | "intake", wsId: string) => {
+    if (!wsId) return;
+    setNewChatPicker({ open: false, purpose: "general" });
+    setPickerQuery("");
+    setMessages([]);
+    setPendingApprovals([]);
+    setActiveSessionId(null);
+    connectWorkspaceSocket({
+      wsId,
+      runner: defaultRunner || "claude",
+      purpose,
+      model: currentModel,
+      thinkingLevel,
+      title: purpose === "intake" ? "PRD intake" : undefined,
+    });
+  };
+
+  const handleOpenNewChat = (purpose: "general" | "intake") => {
+    if (workspaces.length === 0) return;
+    if (workspaces.length === 1) {
+      startFreshChat(purpose, workspaces[0].id);
+      return;
+    }
+    setPickerQuery("");
+    setNewChatPicker({ open: true, purpose });
+  };
+
+  const toggleSessionArchived = async (wsId: string, sess: SessionRecord, nextArchived: boolean) => {
+    setActionError("");
+    try {
+      const res = await fetch(
+        `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(sess.id)}/archive`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ archived: nextArchived }),
+        },
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || "Could not update session archive state.");
+      }
+      if (nextArchived && selectedWs === wsId && activeSessionId === sess.id) {
+        closeSocket();
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+      await fetchSessions(wsId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not archive session.");
+    }
+  };
+
+  const openFolderInManager = async (wsId: string) => {
+    setMenuOpenWs(null);
+    setActionError("");
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/open-folder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        setActionError(body?.error || `Could not open folder for ${wsId}.`);
+      }
+    } catch {
+      setActionError(`Could not open folder for ${wsId}.`);
+    }
+  };
+
+  const confirmDeleteWorkspace = async () => {
+    if (!deleteTargetWs || deleting) return;
+    setDeleting(true);
+    setActionError("");
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(deleteTargetWs)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || `Could not remove ${deleteTargetWs}.`);
+      }
+      if (selectedWs === deleteTargetWs) {
+        closeSocket();
+        setActiveSessionId(null);
+        setMessages([]);
+        setSelectedWs("");
+      }
+      if (panelMode.kind !== "chat" && panelMode.wsId === deleteTargetWs) {
+        setPanelMode({ kind: "chat" });
+      }
+      setDeleteTargetWs(null);
+      await onWorkspacesChanged();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not remove workspace.");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const activeSession = useMemo(
+    () => (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId) ?? null,
+    [sessionsByWs, selectedWs, activeSessionId],
+  );
+
+  const settingsTarget = panelMode.kind === "settings"
+    ? workspaces.find((w) => w.id === panelMode.wsId) ?? null
+    : null;
+
+  const filteredPickerWorkspaces = useMemo(
+    () => workspaces.filter((ws) => ws.id.toLowerCase().includes(pickerQuery.trim().toLowerCase())),
+    [workspaces, pickerQuery],
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden bg-background-full">
+      <aside className="flex w-64 shrink-0 flex-col border-e border-separator-border bg-background-secondary-default">
+        <div className="flex flex-col gap-1.5 border-b border-separator-border p-3">
+          <PopoverTrigger
+            isOpen={newChatPicker.open}
+            onOpenChange={(open) => {
+              setNewChatPicker((prev) => ({ ...prev, open }));
+              if (!open) setPickerQuery("");
+            }}
+          >
+            <Button
+              variant="secondary"
+              size="small"
+              leadingIcon={RiAddLine}
+              className="w-full justify-start"
+              disabled={workspaces.length === 0}
+              onClick={() => handleOpenNewChat("general")}
+            >
+              New chat
+            </Button>
+            <Popover placement="bottom start" className="w-60 p-1.5">
+              <div className="flex flex-col gap-1.5">
+                <span className="px-1.5 pt-0.5 text-caption-1-semibold text-text-secondary">
+                  {newChatPicker.purpose === "intake" ? "PRD intake workspace" : "New chat workspace"}
+                </span>
+                <SearchField
+                  size="small"
+                  shape="rounded"
+                  aria-label="Filter workspaces"
+                  placeholder="Filter workspaces…"
+                  value={pickerQuery}
+                  onChange={setPickerQuery}
+                />
+                <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+                  {filteredPickerWorkspaces.map((ws) => (
+                    <li key={ws.id}>
+                      <button
+                        type="button"
+                        onClick={() => startFreshChat(newChatPicker.purpose, ws.id)}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                      >
+                        <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                        <span className="truncate">{ws.id}</span>
+                      </button>
+                    </li>
+                  ))}
+                  {filteredPickerWorkspaces.length === 0 && (
+                    <li className="px-2 py-2 text-caption-1-regular text-text-tertiary">No matching workspaces</li>
+                  )}
+                </ul>
+              </div>
+            </Popover>
+          </PopoverTrigger>
+
+          <Button
+            variant="ghost"
+            size="small"
+            leadingIcon={RiSparklingLine}
+            className="w-full justify-start text-text-secondary hover:text-text-primary"
+            disabled={workspaces.length === 0}
+            onClick={() => handleOpenNewChat("intake")}
+          >
+            New PRD intake
+          </Button>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2.5">
+          {actionError && (
+            <p role="alert" className="rounded-lg bg-status-rose-background px-2.5 py-1.5 text-caption-2-regular text-status-rose-text">
+              {actionError}
+            </p>
+          )}
+          {workspaces.length === 0 ? (
+            <p className="px-2 py-4 text-caption-1-regular text-text-tertiary">
+              No workspaces configured yet.
+            </p>
+          ) : (
+            workspaces.map((ws) => {
+              const sessions = sessionsByWs[ws.id] ?? [];
+              const isSelectedWs = ws.id === selectedWs && panelMode.kind === "chat";
+              const isMenuOpen = menuOpenWs === ws.id;
+
+              return (
+                <div key={ws.id} className="flex flex-col gap-0.5">
+                  <div
+                    className={cx(
+                      "group flex items-center gap-0.5 rounded-lg px-2 py-1.5 transition-colors duration-150",
+                      isSelectedWs
+                        ? "text-text-primary"
+                        : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPanelMode({ kind: "chat" });
+                        setSelectedWs(ws.id);
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                    >
+                      <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                      <span className="truncate text-body-2-medium">{ws.id}</span>
+                    </button>
+
+                    <div
+                      className={cx(
+                        "flex shrink-0 items-center gap-0.5 transition-opacity duration-150",
+                        isMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                      )}
+                    >
+                      <PopoverTrigger
+                        isOpen={isMenuOpen}
+                        onOpenChange={(open) => setMenuOpenWs(open ? ws.id : null)}
+                      >
+                        <button
+                          type="button"
+                          aria-label={`Actions for ${ws.id}`}
+                          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-primary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        >
+                          <RiMore2Line aria-hidden className="size-3.5" />
+                        </button>
+                        <Popover placement="bottom start" className="w-52 p-1.5">
+                          <div className="flex flex-col gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMenuOpenWs(null);
+                                setSelectedWs(ws.id);
+                                setPanelMode({ kind: "settings", wsId: ws.id });
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              <RiSettings3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                              <span>Settings</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMenuOpenWs(null);
+                                setSelectedWs(ws.id);
+                                setPanelMode({ kind: "files", wsId: ws.id });
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              <RiFileList3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                              <span>Manage files</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void openFolderInManager(ws.id)}
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              <RiFolderOpenLine aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                              <span>Open in file manager</span>
+                            </button>
+                            <div className="my-1 border-t border-separator-border" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMenuOpenWs(null);
+                                setDeleteTargetWs(ws.id);
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-error-primary outline-none transition-colors duration-150 hover:bg-status-rose-background focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              <RiDeleteBinLine aria-hidden className="size-4 shrink-0" />
+                              <span>Delete from Engineer</span>
+                            </button>
+                          </div>
+                        </Popover>
+                      </PopoverTrigger>
+
+                      <button
+                        type="button"
+                        aria-label={`New chat in ${ws.id}`}
+                        title={`New chat in ${ws.id}`}
+                        onClick={() => startFreshChat("general", ws.id)}
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-primary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                      >
+                        <RiAddLine aria-hidden className="size-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-0.5 ps-4">
+                    {(() => {
+                      const activeSessions = sessions.filter((s) => !s.archived);
+                      const archivedSessions = sessions.filter((s) => s.archived);
+                      const showArchived = Boolean(showArchivedByWs[ws.id]);
+
+                      const renderSessionRow = (sess: SessionRecord) => {
+                        const active = panelMode.kind === "chat" && selectedWs === ws.id && activeSessionId === sess.id;
+                        const isArchived = Boolean(sess.archived);
+                        return (
+                          <div
+                            key={sess.id}
+                            className={cx(
+                              "group/sess flex min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 transition-colors duration-150",
+                              active
+                                ? "bg-background-primary-default text-text-primary shadow-2xs"
+                                : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void openExistingSession(ws.id, sess)}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              {sess.status === "running" ? (
+                                <StatusDot color="green" halo={false} />
+                              ) : (
+                                <RiChat3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                              )}
+                              <span className={cx("min-w-0 flex-1 truncate text-caption-1-medium", isArchived && "text-text-tertiary")}>
+                                {shortSessionTitle(sess)}
+                              </span>
+                            </button>
+                            <span className="shrink-0 text-caption-2-regular text-text-tertiary group-hover/sess:hidden group-focus-within/sess:hidden">
+                              {shortTime(sess.created_at)}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={isArchived ? `Unarchive ${shortSessionTitle(sess)}` : `Archive ${shortSessionTitle(sess)}`}
+                              title={isArchived ? "Unarchive session" : "Archive session"}
+                              onClick={() => void toggleSessionArchived(ws.id, sess, !isArchived)}
+                              className="hidden size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-primary-hover hover:text-text-primary focus-visible:inline-flex focus-visible:ring-2 focus-visible:ring-border-focus-ring group-hover/sess:inline-flex group-focus-within/sess:inline-flex"
+                            >
+                              {isArchived ? (
+                                <RiInboxUnarchiveLine aria-hidden className="size-3.5" />
+                              ) : (
+                                <RiArchiveLine aria-hidden className="size-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        );
+                      };
+
+                      if (loadingWs[ws.id] && sessions.length === 0) {
+                        return <span className="px-2 py-1 text-caption-2-regular text-text-tertiary">Loading…</span>;
+                      }
+
+                      if (activeSessions.length === 0 && archivedSessions.length === 0) {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => startFreshChat("general", ws.id)}
+                            className="rounded-md px-2 py-1 text-start text-caption-2-regular text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-secondary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          >
+                            Start a chat…
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <>
+                          {activeSessions.map(renderSessionRow)}
+                          {archivedSessions.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowArchivedByWs((prev) => ({ ...prev, [ws.id]: !prev[ws.id] }))
+                              }
+                              className="mt-0.5 flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-start text-caption-2-medium text-text-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-secondary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            >
+                              <RiArchiveLine aria-hidden className="size-3 shrink-0" />
+                              <span>
+                                {showArchived ? "Hide archived" : `Archived (${archivedSessions.length})`}
+                              </span>
+                            </button>
+                          )}
+                          {showArchived && archivedSessions.map(renderSessionRow)}
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+        {onAddWorkspace && (
+          <div className="border-t border-separator-border p-2.5">
+            <Button
+              variant="ghost"
+              size="small"
+              leadingIcon={RiAddLine}
+              className="w-full justify-start text-text-secondary hover:text-text-primary"
+              onClick={onAddWorkspace}
+            >
+              Add workspace
+            </Button>
+          </div>
+        )}
+      </aside>
+
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default">
+        {panelMode.kind === "settings" && settingsTarget ? (
+          <>
+            <div className="flex shrink-0 items-center gap-2 border-b border-separator-border px-4 py-2.5">
+              <Button
+                variant="ghost"
+                size="small"
+                leadingIcon={RiArrowLeftLine}
+                onClick={() => setPanelMode({ kind: "chat" })}
+              >
+                Back to chat
+              </Button>
+              <RiArrowRightSLine aria-hidden className="size-4 text-foreground-icon-tertiary" />
+              <span className="text-body-2-medium text-text-primary">{settingsTarget.id} settings</span>
+            </div>
+            <WorkspaceSettingsPanel
+              workspace={settingsTarget}
+              onChanged={onWorkspacesChanged}
+              onManageFiles={(wsId) => setPanelMode({ kind: "files", wsId })}
+              onClose={() => setPanelMode({ kind: "chat" })}
+            />
+          </>
+        ) : panelMode.kind === "files" ? (
+          <WorkspaceFilesView
+            workspaces={workspaces}
+            initialWorkspace={panelMode.wsId}
+            onBack={() => setPanelMode({ kind: "chat" })}
+            onSelectWorkItem={(itemId, wsId) => {
+              setPanelMode({ kind: "chat" });
+              onSelectWorkItem?.(itemId, wsId);
+            }}
+          />
+        ) : (
+          <>
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-1.5 text-body-2-medium">
+                <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                <span className="truncate text-text-secondary">{selectedWs || "Workspace"}</span>
+                {activeSession && (
+                  <>
+                    <RiArrowRightSLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                    <span className="truncate text-text-primary">{shortSessionTitle(activeSession)}</span>
+                  </>
+                )}
+                {activePurpose === "intake" && (
+                  <Chip variant="caption" color="blue" className="ms-1">
+                    PRD intake
+                  </Chip>
+                )}
+              </div>
+              {wsError && (
+                <span role="alert" className="truncate text-caption-1-regular text-text-error-primary">
+                  {wsError}
+                </span>
+              )}
+            </div>
+
+            {activePurpose === "intake" && (activeSessionId || connected) && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2 text-caption-1-regular text-text-secondary">
+                <RiSparklingLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />
+                <span>
+                  Paste your PRD or attach files below. Proposed atomic work items always require your confirmation before anything is created.
+                </span>
+              </div>
+            )}
+
+            {!activeSessionId && messages.length === 0 && !connected ? (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6">
+                <div className="flex max-w-md flex-col gap-1 text-center">
+                  <h2 className="text-title-3-semibold text-text-primary">
+                    {selectedWs ? `Workspace chat · ${selectedWs}` : "Select a workspace"}
+                  </h2>
+                  <p className="text-body-2-regular text-text-secondary">
+                    Choose how you want to start.
+                  </p>
+                </div>
+                <div className="grid w-full max-w-lg grid-cols-1 gap-3 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={!selectedWs}
+                    onClick={() => startFreshChat("intake", selectedWs)}
+                    className="flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-border-button-default bg-background-secondary-default p-4 text-start outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
+                  >
+                    <span className="inline-flex size-8 items-center justify-center rounded-xl bg-accent-50 text-accent-600">
+                      <RiSparklingLine aria-hidden className="size-4" />
+                    </span>
+                    <span className="text-body-medium text-text-primary">Break down a PRD</span>
+                    <span className="text-caption-1-regular text-text-secondary">
+                      Split a large request into atomic work items with tags and confirmation.
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!selectedWs}
+                    onClick={() => startFreshChat("general", selectedWs)}
+                    className="flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-border-button-default bg-background-secondary-default p-4 text-start outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
+                  >
+                    <span className="inline-flex size-8 items-center justify-center rounded-xl bg-background-primary-default text-foreground-icon-secondary">
+                      <RiChat3Line aria-hidden className="size-4" />
+                    </span>
+                    <span className="text-body-medium text-text-primary">General chat</span>
+                    <span className="text-caption-1-regular text-text-secondary">
+                      Ask questions, inspect repos, or explore the workspace.
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <AgentChatView
+                workspace={selectedWs}
+                itemId={WORKSPACE_ITEM_KEY}
+                theme={theme}
+                messages={messages}
+                pendingApprovals={pendingApprovals}
+                approvalLevel={approvalLevel}
+                currentModel={currentModel}
+                availableModels={availableModels}
+                thinkingLevel={thinkingLevel}
+                activeTurn={activeTurn}
+                liveThinking={liveThinking}
+                liveText={liveText}
+                connected={connected}
+                attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
+                onSendMessage={sendMessage}
+                onAnswerApproval={(requestId, decision, answers) => {
+                  socketRef.current?.send(
+                    JSON.stringify({
+                      type: "answer_approval",
+                      request_id: requestId,
+                      decision,
+                      answers,
+                    }),
+                  );
+                }}
+                onChangeApprovalLevel={(level) => {
+                  setApprovalLevel(level);
+                  socketRef.current?.send(
+                    JSON.stringify({ type: "set_approval_level", level }),
+                  );
+                }}
+                onChangeModel={(model) => {
+                  setCurrentModel(model);
+                  socketRef.current?.send(JSON.stringify({ type: "set_model", model }));
+                }}
+                onChangeThinkingLevel={(level) => {
+                  setThinkingLevel(level);
+                  socketRef.current?.send(
+                    JSON.stringify({ type: "set_thinking_level", level }),
+                  );
+                }}
+                onInterrupt={() => {
+                  socketRef.current?.send(JSON.stringify({ type: "interrupt" }));
+                }}
+                renderToolCall={(call) => {
+                  if (call.name !== "propose_work_items") return null;
+                  const parsed = parseProposedWorkItems(call.input);
+                  if (!parsed) return null;
+                  return (
+                    <ProposedWorkItemsCard
+                      workspace={selectedWs}
+                      sourceSummary={parsed.sourceSummary}
+                      initialItems={parsed.items}
+                      existingTags={existingTags}
+                      onCreated={onWorkItemsCreated}
+                      onSelectWorkItem={onSelectWorkItem}
+                    />
+                  );
+                }}
+              />
+            )}
+          </>
+        )}
+      </section>
+
+      <Modal
+        isOpen={Boolean(deleteTargetWs)}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteTargetWs(null);
+        }}
+        size="sm"
+      >
+        <ModalHeader
+          title={`Remove "${deleteTargetWs ?? ""}" from Engineer?`}
+          description="Your repositories and files on disk will not be deleted."
+        />
+        <ModalBody>
+          <p className="text-body-2-regular text-text-secondary">
+            This only unregisters the workspace from Engineer&apos;s configuration. You can re-add it anytime.
+          </p>
+        </ModalBody>
+        <ModalFooter>
+          <Button variant="secondary" disabled={deleting} onClick={() => setDeleteTargetWs(null)}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            disabled={deleting}
+            className="bg-text-error-primary hover:brightness-95"
+            onClick={() => void confirmDeleteWorkspace()}
+          >
+            {deleting ? "Removing…" : "Remove from Engineer"}
+          </Button>
+        </ModalFooter>
+      </Modal>
+    </div>
+  );
+}
