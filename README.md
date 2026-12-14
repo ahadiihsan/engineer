@@ -161,19 +161,52 @@ engineer advance FEAT-101
 engineer verify FEAT-101
 ```
 
-<details>
+<details open>
 <summary><strong>Build from source (for contributors)</strong></summary>
 
-> The Web UI (`web/dist/`) is embedded into `engineer-server` at compile time via `rust-embed`, so build `web/` before installing the Rust binary.
+> **Important:** `web/dist/` is gitignored and embedded into `engineer-server` at compile time via `rust-embed`. Running `git pull && cargo run -p engineer-cli -- ui` alone only rebuilds Rust and silently keeps serving the old `web/dist/` bundle.
 
 Prerequisites: Rust (`stable`), Node.js 22+, `git`.
 
+**Bundled command (recommended):**
+
+`./scripts/dev.sh` installs `web/node_modules` if missing, always rebuilds `web/dist/`, and then builds/runs/installs `engineer-cli`:
+
 ```sh
+# 1. Clone and enter the repo (first time only)
 git clone https://github.com/ahadiihsan/engineer.git
 cd engineer
-npm --prefix web ci && npm --prefix web run build
+
+# 2. Rebuild Web UI + run locally (use this after every `git pull`)
+./scripts/dev.sh            # same as: ./scripts/dev.sh ui
+./scripts/dev.sh ui --port 4322
+
+# Or rebuild Web UI + compile only
+./scripts/dev.sh build
+
+# Or rebuild Web UI + install `engineer` to PATH
+./scripts/dev.sh install
+```
+
+**Manual step-by-step:**
+
+```sh
+# 1. Pull latest changes
+git pull
+
+# 2. Install frontend deps (first time or when package-lock.json changes)
+npm --prefix web ci
+
+# 3. Rebuild the embedded Web UI bundle
+npm --prefix web run build
+
+# 4. Run or install the Rust binary
+cargo run -p engineer-cli -- ui
+# or:
 cargo install --path crates/engineer-cli --locked
 ```
+
+After restarting `engineer ui`, hard-refresh the browser (`Cmd+Shift+R` / `Ctrl+Shift+R`) if cached assets persist.
 
 </details>
 
