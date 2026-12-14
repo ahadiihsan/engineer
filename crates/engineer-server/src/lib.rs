@@ -48,6 +48,7 @@ mod chat;
 mod git_worktree;
 mod github;
 mod github_project;
+mod instance;
 mod orchestrator;
 mod pty;
 mod settings;
@@ -522,12 +523,16 @@ async fn origin_guard(
 }
 
 /// Starts the local Control Plane HTTP + WebSocket server.
+/// If another `engineer ui` instance is already listening on `addr`, it is stopped gracefully
+/// so the latest terminal takes over cleanly.
 pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), std::io::Error> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let (listener, _pid_guard) = instance::bind_with_takeover(&global_config_path, addr).await?;
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
     let github_listener = tokio::spawn(github::listen(state.clone()));
-    let result = axum::serve(listener, router(state)).await;
+    let result = axum::serve(listener, router(state))
+        .with_graceful_shutdown(instance::shutdown_signal())
+        .await;
     github_listener.abort();
     result
 }
