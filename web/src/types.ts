@@ -156,6 +156,13 @@ export type ChatApprovalLevel = "ask" | "auto_edits" | "auto";
 export interface ChatModelOption {
   id: string;
   name: string;
+  efforts?: EffortOption[];
+}
+
+export interface EffortOption {
+  value: string;
+  label?: string;
+  order?: number;
 }
 
 export interface ChatAttachmentRef {

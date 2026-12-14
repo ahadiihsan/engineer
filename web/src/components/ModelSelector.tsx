@@ -4,38 +4,91 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { cx } from "@/utils/cx";
 import type { ChatModelOption } from "../types";
 
-export type EffortKey = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+/** Open-ended: runners may advertise tiers outside this list (e.g. "ultra"). */
+export type EffortKey =
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | (string & {});
 
 interface EffortMeta {
-  key: EffortKey;
+  key: string;
   label: string;
   order: number;
 }
 
-const EFFORT_CATALOG: Record<EffortKey, EffortMeta> = {
-  minimal: { key: "minimal", label: "Minimal", order: 0 },
-  low: { key: "low", label: "Low", order: 1 },
-  medium: { key: "medium", label: "Medium", order: 2 },
-  high: { key: "high", label: "High", order: 3 },
-  xhigh: { key: "xhigh", label: "xHigh", order: 4 },
-  max: { key: "max", label: "Max", order: 5 },
+const EFFORT_CATALOG: Record<string, EffortMeta> = {
+  none: { key: "none", label: "None", order: 0 },
+  minimal: { key: "minimal", label: "Minimal", order: 1 },
+  low: { key: "low", label: "Low", order: 2 },
+  medium: { key: "medium", label: "Medium", order: 3 },
+  high: { key: "high", label: "High", order: 4 },
+  xhigh: { key: "xhigh", label: "xHigh", order: 5 },
+  max: { key: "max", label: "Max", order: 6 },
 };
 
+/** Last-resort stops when nothing is advertised or parseable. */
 const DEFAULT_EFFORT_STOPS: EffortMeta[] = [
   EFFORT_CATALOG.low,
   EFFORT_CATALOG.medium,
   EFFORT_CATALOG.high,
   EFFORT_CATALOG.xhigh,
+  EFFORT_CATALOG.max,
 ];
 
+// Single-segment tokens only, so provider prefixes and versions don't match.
 const NAME_EFFORT_RE =
-  /^(.*?)(?:\s*\((minimal|low|medium|high|xhigh|max)\)|\s*[·|]\s*(minimal|low|medium|high|xhigh|max))\s*$/i;
-const ID_EFFORT_RE = /[-_/](minimal|low|medium|high|xhigh|max)$/i;
+  /^(.*?)(?:\s*\(([\w]+)\)|\s*[·|]\s*([\w]+))\s*$/;
+const ID_EFFORT_RE = /[-_]([\w]+)$/;
 
-function normalizeEffortKey(raw: string): EffortKey | null {
-  const lower = raw.trim().toLowerCase();
-  if (lower in EFFORT_CATALOG) return lower as EffortKey;
-  return null;
+function normalizeEffortKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[\s/\\]/.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+/** Known tier, or a single alphabetic word (≥3 letters) — rejects version fragments. */
+function isPlausibleTierToken(raw: string): boolean {
+  const key = normalizeEffortKey(raw);
+  if (!key) return false;
+  if (key in EFFORT_CATALOG) return true;
+  return /^[a-z]{3,}$/.test(key);
+}
+
+function prettifyEffortValue(value: string): string {
+  const words = value
+    .trim()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+  return words.length ? words.join(" ") : value;
+}
+
+/** Catalog tiers keep their rank; unknown tiers sort after and prettify. */
+function resolveEffortMeta(
+  rawValue: string,
+  labelHint?: string,
+  orderHint?: number
+): EffortMeta | null {
+  const key = normalizeEffortKey(rawValue);
+  if (!key) return null;
+  const known = EFFORT_CATALOG[key];
+  if (known) {
+    return {
+      key: known.key,
+      label: labelHint?.trim() || known.label,
+      order: orderHint ?? known.order,
+    };
+  }
+  return {
+    key,
+    label: labelHint?.trim() || prettifyEffortValue(key),
+    order: orderHint ?? 100,
+  };
 }
 
 interface ParsedModelVariant {
@@ -45,26 +98,52 @@ interface ParsedModelVariant {
 }
 
 function parseModelOption(option: ChatModelOption): ParsedModelVariant {
+  const advertised = option.efforts
+    ?.map((e) => resolveEffortMeta(e.value, e.label, e.order))
+    .filter((e): e is EffortMeta => e !== null)
+    .sort((a, b) => a.order - b.order);
+  const advertisedEffort =
+    advertised && advertised.length > 0 ? advertised[0] : null;
+
   const nameMatch = option.name.match(NAME_EFFORT_RE);
   if (nameMatch) {
     const rawEffort = nameMatch[2] ?? nameMatch[3] ?? "";
-    const effortKey = normalizeEffortKey(rawEffort);
-    if (effortKey) {
-      return {
-        baseName: nameMatch[1].trim(),
-        effort: EFFORT_CATALOG[effortKey],
-        option,
-      };
+    if (isPlausibleTierToken(rawEffort)) {
+      const effort = resolveEffortMeta(rawEffort);
+      if (effort) {
+        return {
+          baseName: nameMatch[1].trim(),
+          effort,
+          option,
+        };
+      }
     }
   }
 
-  const idMatch = option.id.match(ID_EFFORT_RE);
+  const idLeaf = option.id.split("/").pop() ?? option.id;
+  const idMatch = idLeaf.match(ID_EFFORT_RE);
   if (idMatch) {
-    const effortKey = normalizeEffortKey(idMatch[1] ?? "");
-    if (effortKey) {
+    const rawEffort = idMatch[1] ?? "";
+    const effort = resolveEffortMeta(rawEffort);
+    // Require a known tier or name corroboration, so version/provider
+    // suffixes (opus-5-5, gpt-x, big-pickle) aren't read as efforts.
+    const tokenKey = normalizeEffortKey(rawEffort);
+    const nameSegments = option.name
+      .trim()
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+    const nameEndsWithToken =
+      tokenKey !== null &&
+      nameSegments[nameSegments.length - 1] === tokenKey;
+    const knownTier = tokenKey !== null && tokenKey in EFFORT_CATALOG;
+    if (
+      effort &&
+      (knownTier || (nameEndsWithToken && isPlausibleTierToken(rawEffort)))
+    ) {
       return {
         baseName: option.name.trim(),
-        effort: EFFORT_CATALOG[effortKey],
+        effort,
         option,
       };
     }
@@ -72,7 +151,7 @@ function parseModelOption(option: ChatModelOption): ParsedModelVariant {
 
   return {
     baseName: option.name.trim(),
-    effort: null,
+    effort: advertisedEffort,
     option,
   };
 }
@@ -110,6 +189,10 @@ function groupModels(models: ChatModelOption[]): ModelGroup[] {
   }
 
   for (const group of groups) {
+    // Lone variants have no slider; drop heuristically parsed tiers.
+    if (group.variants.length === 1) {
+      group.variants[0].effort = null;
+    }
     group.variants.sort((a, b) => (a.effort?.order ?? 99) - (b.effort?.order ?? 99));
   }
 
@@ -207,23 +290,49 @@ export function ModelSelector({
     return variants.length > 1 && variants.every((v) => v.effort !== null);
   }, [activeSelection]);
 
+  // Advertised stops take precedence over variant-derived ones.
+  const advertisedStops: EffortMeta[] = useMemo(() => {
+    const option = activeSelection?.variant?.option;
+    if (!option?.efforts || option.efforts.length === 0) return [];
+    return option.efforts
+      .map((e) => resolveEffortMeta(e.value, e.label, e.order))
+      .filter((e): e is EffortMeta => e !== null)
+      .sort((a, b) => a.order - b.order);
+  }, [activeSelection]);
+
+  const hasAdvertisedEfforts = advertisedStops.length > 0;
+
   const effortStops: EffortMeta[] = useMemo(() => {
+    if (hasAdvertisedEfforts) {
+      return advertisedStops;
+    }
     if (hasVariantEfforts && activeSelection) {
       return activeSelection.group.variants
         .map((v) => v.effort)
         .filter((e): e is EffortMeta => e !== null);
     }
     return DEFAULT_EFFORT_STOPS;
-  }, [hasVariantEfforts, activeSelection]);
+  }, [hasAdvertisedEfforts, advertisedStops, hasVariantEfforts, activeSelection]);
 
   const activeEffort: EffortMeta = useMemo(() => {
-    if (hasVariantEfforts && activeSelection?.variant?.effort) {
+    if (hasVariantEfforts && !hasAdvertisedEfforts && activeSelection?.variant?.effort) {
       return activeSelection.variant.effort;
     }
-    const propKey = thinkingLevel ? normalizeEffortKey(thinkingLevel) : null;
-    const key = propKey ?? localEffort;
-    return effortStops.find((s) => s.key === key) ?? effortStops[0] ?? EFFORT_CATALOG.medium;
-  }, [hasVariantEfforts, activeSelection, thinkingLevel, localEffort, effortStops]);
+    const rawLevel = thinkingLevel ?? localEffort;
+    const propMeta = rawLevel ? resolveEffortMeta(rawLevel) : null;
+    if (propMeta) {
+      // Non-stop values (e.g. custom tiers from settings) display as-is.
+      return effortStops.find((s) => s.key === propMeta.key) ?? propMeta;
+    }
+    return effortStops[0] ?? EFFORT_CATALOG.medium;
+  }, [
+    hasVariantEfforts,
+    hasAdvertisedEfforts,
+    activeSelection,
+    thinkingLevel,
+    localEffort,
+    effortStops,
+  ]);
 
   const handleSelectGroup = (group: ModelGroup) => {
     if (group.variants.length === 1) {
@@ -240,15 +349,13 @@ export function ModelSelector({
   };
 
   const handleSelectEffort = (stop: EffortMeta) => {
-    if (hasVariantEfforts && activeSelection) {
+    if (!hasAdvertisedEfforts && hasVariantEfforts && activeSelection) {
       const matching = activeSelection.group.variants.find(
         (v) => v.effort?.key === stop.key
       );
       if (matching) {
         onChangeModel(matching.option.id);
       }
-      onChangeThinkingLevel?.(stop.key);
-      return;
     }
     setLocalEffort(stop.key);
     onChangeThinkingLevel?.(stop.key);
@@ -260,7 +367,8 @@ export function ModelSelector({
 
   const showEffortSection =
     Boolean(onChangeThinkingLevel) ||
-    (hasVariantEfforts && activeSelection !== null);
+    (hasVariantEfforts && activeSelection !== null) ||
+    hasAdvertisedEfforts;
 
   const triggerLabel = activeSelection
     ? activeSelection.group.baseName
@@ -271,13 +379,9 @@ export function ModelSelector({
         : (defaultLabel ?? "Select model");
 
   const triggerEffortLabel =
-    activeSelection && (hasVariantEfforts || thinkingLevel || (onChangeThinkingLevel && !defaultLabel && localEffort))
+    Boolean(thinkingLevel || localEffort) && (showEffortSection || activeSelection)
       ? activeEffort.label
-      : thinkingLevel
-        ? activeEffort.label
-        : !defaultLabel && onChangeThinkingLevel && localEffort
-          ? activeEffort.label
-          : null;
+      : null;
 
   const activeStopIndex = Math.max(
     0,
