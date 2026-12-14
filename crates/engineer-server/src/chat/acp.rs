@@ -399,6 +399,9 @@ pub async fn run_acp_driver(
                                 }
                             }
                             acp_session_id = sid.clone();
+                            if let Some(sid_val) = &sid {
+                                emitter.set_agent_session_id(sid_val.clone()).await;
+                            }
                             let needs_model_switch = matches!(
                                 (&sid, &selected_model),
                                 (Some(_), Some(pref)) if current_model_id.as_deref() != Some(pref.as_str())

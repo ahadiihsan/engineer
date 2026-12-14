@@ -516,6 +516,7 @@ dependencies = [
  "axum",
  "base64",
  "chrono",
+ "dirs",
  "engineer-core",
  "futures-util",
  "mime_guess",

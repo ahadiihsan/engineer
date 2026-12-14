@@ -1,4 +1,5 @@
 mod acp;
+pub mod agent_title;
 mod claude;
 mod codex;
 pub mod handoff;
@@ -13,8 +14,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use axum::extract::ws::{Message, WebSocket};
 use engineer_core::sessions::{
     detect_attachment_mime, get_session_record, mark_session_closed, resolve_attachment_path,
-    safe_session_chat_path, session_chat_path, session_handoff_path, update_session_approval_level,
-    update_session_model, update_session_runner,
+    safe_session_chat_path, session_chat_path, session_handoff_path, update_session_agent_id,
+    update_session_approval_level, update_session_model, update_session_runner,
+    update_session_title_agent,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -147,6 +149,10 @@ pub enum ChatServerEvent {
         current_model: Option<String>,
         available_models: Vec<ModelOption>,
     },
+    TitleUpdated {
+        session_id: String,
+        title: String,
+    },
     UserMessage {
         message: ChatMessage,
     },
@@ -249,6 +255,9 @@ pub struct ChatLaunchConfig {
     pub thinking_level: Option<String>,
     pub sql_mcp_enabled: bool,
     pub sql_mcp_internal: bool,
+    /// Upstream agent session/thread ID persisted from a previous run, used
+    /// to resolve the agent's real title. Captured live by drivers on new runs.
+    pub agent_session_id: Option<String>,
 }
 
 struct ActiveDriver {
@@ -269,6 +278,8 @@ struct ChatRuntimeState {
     live_thinking: String,
     live_text: String,
     status: String,
+    agent_session_id: Option<String>,
+    title_sync_started: bool,
 }
 
 pub struct RunningChat {
@@ -823,6 +834,10 @@ impl ChatEmitter {
             status: status.to_string(),
         });
         let _ = self.running.turn_tx.send((active_turn, status.to_string()));
+        if !active_turn {
+            // A finished turn is when agents typically finalize their title.
+            self.spawn_title_sync();
+        }
     }
 
     pub async fn push_error(&self, message: impl Into<String>) {
@@ -865,6 +880,76 @@ impl ChatEmitter {
         self.broadcast(&ChatServerEvent::ModelsUpdated {
             current_model: cur,
             available_models: avail,
+        });
+    }
+
+    /// Persists the upstream agent session/thread ID once a driver reports it,
+    /// then kicks off background resolution of the agent's real title.
+    pub async fn set_agent_session_id(&self, agent_id: impl Into<String>) {
+        let agent_id = agent_id.into();
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return;
+        }
+        let should_start = {
+            let mut st = self.running.state.lock().await;
+            st.agent_session_id = Some(agent_id.to_string());
+            if st.title_sync_started {
+                false
+            } else {
+                st.title_sync_started = true;
+                true
+            }
+        };
+        let _ = update_session_agent_id(
+            &self.running.item_dir,
+            &self.running.session_id,
+            agent_id,
+        );
+        if should_start {
+            self.spawn_title_sync();
+        }
+    }
+
+    /// Starts (once) the background poll that resolves the agent's real title
+    /// from its local store and pushes it to the session record + clients.
+    /// Safe to call repeatedly; subsequent calls are no-ops while a poll runs.
+    pub fn spawn_title_sync(&self) {
+        let running = Arc::clone(&self.running);
+        tokio::spawn(async move {
+            // Agents generate titles asynchronously (often after the first
+            // turn); poll for a bounded window, then stop.
+            for _ in 0..12 {
+                let (runner, agent_id, cwd) = {
+                    let st = running.state.lock().await;
+                    (
+                        st.runner.clone(),
+                        st.agent_session_id.clone(),
+                        running.base_cfg.cwd.clone(),
+                    )
+                };
+                let Some(agent_id) = agent_id else {
+                    return;
+                };
+                if let Some(title) =
+                    agent_title::lookup_agent_title(&runner, &agent_id, &cwd)
+                {
+                    let _ = update_session_title_agent(
+                        &running.item_dir,
+                        &running.session_id,
+                        &title,
+                    );
+                    let evt = ChatServerEvent::TitleUpdated {
+                        session_id: running.session_id.clone(),
+                        title,
+                    };
+                    if let Ok(json) = serde_json::to_string(&evt) {
+                        let _ = running.tx.send(json);
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
         });
     }
 
@@ -1024,6 +1109,8 @@ pub fn launch_headless_chat_with_turns(
             live_thinking: String::new(),
             live_text: String::new(),
             status: "running".to_string(),
+            agent_session_id: cfg.agent_session_id.clone(),
+            title_sync_started: false,
         }),
         alive: AtomicBool::new(true),
         chat_path,
@@ -1466,6 +1553,7 @@ mod tests {
             thinking_level: None,
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
+            agent_session_id: None,
         };
         let (tx, _rx) = broadcast::channel::<String>(32);
         let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(8);
@@ -1495,6 +1583,8 @@ mod tests {
                 live_thinking: "thinking".to_string(),
                 live_text: "draft".to_string(),
                 status: "running".to_string(),
+                agent_session_id: None,
+                title_sync_started: false,
             }),
             alive: AtomicBool::new(true),
             chat_path: session_chat_path(item_dir, session_id),

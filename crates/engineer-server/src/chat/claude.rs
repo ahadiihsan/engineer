@@ -209,6 +209,7 @@ pub async fn run_claude_driver(
     }
 
     let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut agent_session_reported = false;
     let mut pending_permissions: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut selected_model: Option<String> = cfg.model.clone();
@@ -330,6 +331,12 @@ pub async fn run_claude_driver(
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                if !agent_session_reported {
+                    if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+                        agent_session_reported = true;
+                        emitter.set_agent_session_id(sid.to_string()).await;
+                    }
+                }
                 let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match kind {
                     "control_response" => {

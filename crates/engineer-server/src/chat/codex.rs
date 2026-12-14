@@ -845,6 +845,9 @@ pub async fn run_codex_driver(
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string);
                             thread_id = tid.clone();
+                            if let Some(tid_val) = &tid {
+                                emitter.set_agent_session_id(tid_val.clone()).await;
+                            }
                             if !sent_seed {
                                 sent_seed = true;
                                 if let (Some(tid_val), Some(seed)) = (tid.as_deref(), &cfg.seed_prompt) {
