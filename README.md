@@ -1,24 +1,48 @@
-# Engineer
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/public/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="web/public/logo-light.png" />
+    <img alt="Engineer" src="web/public/logo-light.png" height="56" />
+  </picture>
 
-**Engineer** is an agent-ready, ICM-grounded Engineering Control Plane. It ships as a **single binary** (`engineer`) bundling the CLI, stdio MCP server, and an embedded local Web Control Plane UI—with zero runtime dependencies.
+  <h1>Engineer</h1>
+  <p><strong>Agent-ready, ICM-grounded Engineering Control Plane.</strong></p>
+  <p>One ~16 MB binary bundling the CLI, stdio MCP server, and local Web Control Plane UI — zero Electron, zero runtime dependencies.</p>
 
-## 1-Line Install (Zero Overhead)
+  <p>
+    <a href="https://github.com/ahadiihsan/engineer/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/ahadiihsan/engineer?style=flat-square" /></a>
+    <a href="https://github.com/ahadiihsan/engineer/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ahadiihsan/engineer/ci.yml?branch=main&style=flat-square&label=CI" /></a>
+    <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square" /></a>
+    <img alt="Binary ~16 MB" src="https://img.shields.io/badge/binary-~16%20MB-2ea44f?style=flat-square" />
+    <img alt="RAM ~17 MB" src="https://img.shields.io/badge/RAM-~17%20MB-2ea44f?style=flat-square" />
+  </p>
+</div>
+
+<br />
+
+<p align="center">
+  <img src="docs/screenshots/board.png" alt="Engineer Control Plane — Kanban Board" width="100%" />
+</p>
+
+---
+
+## ⚡ 1-Line Install (Zero Overhead)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ahadiihsan/engineer/main/scripts/install.sh | sh
 ```
 
-Or hand this single prompt to your AI coding agent (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **OpenCode**):
+Or paste this single prompt into your AI coding agent (**Claude Code**, **Codex**, **Cursor**, **Antigravity**, **OpenCode**):
 
 > *"Install and set up https://github.com/ahadiihsan/engineer on this machine, register `engineer mcp`, and initialize a workspace for this repo."*
 
 ---
 
-## For AI Agents (Automated Setup)
+## 🤖 For AI Agents (Automated Setup)
 
-If you are an AI agent setting up `engineer` for the user, run these non-interactive steps in order:
+If you are an AI agent configuring `engineer` for the user, run these non-interactive steps in order:
 
-### 1. Install and verify the binary
+### 1. Install & verify the binary
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ahadiihsan/engineer/main/scripts/install.sh | sh
@@ -26,13 +50,11 @@ export PATH="$HOME/.local/bin:$PATH"
 engineer --version
 ```
 
-Optional environment overrides for `install.sh`:
+Optional overrides:
 - `ENGINEER_VERSION=v0.1.0` — pin a specific release tag (defaults to `latest`)
 - `ENGINEER_INSTALL_DIR=/usr/local/bin` — override install directory (defaults to `$HOME/.local/bin`)
 
 ### 2. Register `engineer mcp` (stdio JSON-RPC)
-
-Configure the user's agent runtime with the `engineer mcp` stdio server:
 
 - **Claude Code:**
   ```sh
@@ -54,7 +76,7 @@ Configure the user's agent runtime with the `engineer mcp` stdio server:
   }
   ```
 
-Optional: load or copy [skill/SKILL.md](skill/SKILL.md) as the agent's control-plane skill shim.
+Optional: load [skill/SKILL.md](skill/SKILL.md) as the agent's control-plane skill shim.
 
 ### 3. Initialize a workspace for the target repository
 
@@ -69,11 +91,9 @@ engineer init "$WS_NAME" \
   --base-branch main
 ```
 
-Add `--verify "<command>"` (for example `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification.
+Add `--verify "<command>"` (e.g. `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification.
 
 ### 4. Agent Execution Loop (MCP Tools)
-
-Once connected to `engineer mcp`, execute work items using this bounded-context loop:
 
 1. `list_work_items` — discover active work items, stages, and gates.
 2. `get_stage_context(id)` — load **only** the mounted files, target repo paths, and stage prompt (never read `excluded_contexts`).
@@ -83,12 +103,51 @@ Once connected to `engineer mcp`, execute work items using this bounded-context 
 
 ---
 
-## Human Quick Start
+## 🖼️ Product Tour
 
-Launch the local Control Plane Web UI (binds strictly to `127.0.0.1:4321`):
+### Analytics & Pipeline Dashboard
+Track active work items, playbook pipeline distribution, ticket execution, and AI token/cost usage across workspaces.
+
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" alt="Engineer Control Plane — Dashboard" width="100%" />
+</p>
+
+### Workspace Chat & PRD Intake
+Break down raw PRDs into atomic, vertically shippable work items or run multi-agent workspace chats directly alongside your repositories.
+
+<p align="center">
+  <img src="docs/screenshots/workspaces.png" alt="Engineer Control Plane — Workspace Chat & PRD Intake" width="100%" />
+</p>
+
+---
+
+## ✨ Key Capabilities
+
+| Capability | What it does |
+| --- | --- |
+| **Externalized Artifact Store** | Keeps briefs, specs, designs, tickets, evidence, and session logs in `~/.engineer/` + `artifacts_dir` — zero clutter in your target repo. |
+| **Stage & Gate State Machine** | `triage → brief → spec → design → tickets → dev → verification → delivery`, with human approval gates, stage parity checks, and upstream rewind. |
+| **Orchestrated Dev Execution** | Per-task git worktrees, work-trunk branching (`work/<item-id>`), DAG scheduling, in-app diff review, and live agent session jump-in. |
+| **Local Web Control Plane** | `engineer ui` serves an embedded React 19 UI on `127.0.0.1:4321` with Kanban board, interactive PTY terminals, chat mode, and file manager. |
+| **Stdio MCP Server** | `engineer mcp` exposes bounded stage context, artifact submission, verification, PRD proposals, and AES-256-GCM encrypted SQL MCP tooling. |
+
+### Footprint
+
+| Surface | Footprint |
+| --- | --- |
+| **Installed binary (SSD)** | **~16 MB** (includes embedded Web UI; no `node_modules` or Rust toolchain needed) |
+| **Runtime memory (`engineer ui`)** | **~17 MB RSS** |
+| **Supported prebuilt targets** | `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
+
+---
+
+## 🚀 Human Quick Start
+
+Launch the local Control Plane Web UI:
 
 ```sh
 engineer ui
+# http://127.0.0.1:4321 (use --port to override)
 ```
 
 Common CLI commands:
@@ -102,26 +161,8 @@ engineer advance FEAT-101
 engineer verify FEAT-101
 ```
 
-## Key Capabilities
-
-- **Externalized Artifact Store:** Keeps briefs, specs, designs, tickets, evidence, and session logs outside target repositories (`~/.engineer/` + workspace `artifacts_dir`).
-- **Stage & Gate State Machine:** `triage → brief → spec → design → tickets → dev → verification → delivery`, with human approval gates, stage parity checks, and upstream rewind support.
-- **Orchestrated Dev Execution:** Per-task git worktrees, work-trunk branching (`work/<item-id>`), DAG scheduling, in-app diff preview/review, and live agent session jump-in.
-- **Local Web Control Plane (`engineer ui`):** Embedded React 19 UI with Kanban board, interactive PTY terminals, multi-agent chat mode (Claude, Codex, OpenCode, Antigravity), and workspace file management.
-- **MCP Server (`engineer mcp`):** Exposes bounded stage context, artifact submission, verification, PRD work item proposals, and AES-256-GCM encrypted SQL MCP credential tooling over stdio.
-
----
-
-## Alternative Installation Methods
-
-### Supported Prebuilt Targets ([GitHub Releases](https://github.com/ahadiihsan/engineer/releases))
-
-- `aarch64-apple-darwin` (macOS Apple Silicon)
-- `x86_64-apple-darwin` (macOS Intel)
-- `x86_64-unknown-linux-gnu` (Linux x86_64)
-- `aarch64-unknown-linux-gnu` (Linux ARM64)
-
-### Build from Source
+<details>
+<summary><strong>Build from source (for contributors)</strong></summary>
 
 > The Web UI (`web/dist/`) is embedded into `engineer-server` at compile time via `rust-embed`, so build `web/` before installing the Rust binary.
 
@@ -134,21 +175,19 @@ npm --prefix web ci && npm --prefix web run build
 cargo install --path crates/engineer-cli --locked
 ```
 
+</details>
+
 ---
 
-## Security & Privacy
+## 🔒 Security & Privacy
 
-- `engineer ui` binds only to `127.0.0.1` and enforces a localhost `Origin` guard on HTTP and WebSocket routes.
+- `engineer ui` binds strictly to `127.0.0.1` and enforces a localhost `Origin` guard on HTTP and WebSocket routes.
 - Database credentials configured for SQL MCP are encrypted at rest with AES-256-GCM using a `0o600` master key (`master.key`, or `ENGINEER_MASTER_KEY`).
 - Uploaded attachments are served with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forced `attachment` disposition for non-raster/SVG content.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and scope.
 
-## Contributing & Releasing
+## 🤝 Contributing & License
 
-- Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Release workflow: bump `version` in [Cargo.toml](Cargo.toml), push `main`, and push a matching `vX.Y.Z` tag to trigger [.github/workflows/release.yml](.github/workflows/release.yml).
-
-## License
-
-[MIT](LICENSE)
+- Contribution guide: [CONTRIBUTING.md](CONTRIBUTING.md) · Changelog: [CHANGELOG.md](CHANGELOG.md)
+- Release workflow: bump `version` in [Cargo.toml](Cargo.toml), merge to `main`, and push a matching `vX.Y.Z` tag to trigger [.github/workflows/release.yml](.github/workflows/release.yml).
+- Licensed under the [MIT License](LICENSE).
