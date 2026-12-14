@@ -23,6 +23,8 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
 import { AgentChatView } from "./AgentChatView";
+import { AgentIcon, agentLabel } from "./AgentIcon";
+import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
 import { WorkspaceFilesView } from "./WorkspaceFilesView";
 import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
@@ -97,6 +99,7 @@ export function WorkspaceChatView({
   const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
 
   const [newChatPicker, setNewChatPicker] = useState<{ open: boolean; purpose: "general" | "intake" }>({ open: false, purpose: "general" });
+  const [agentPickTarget, setAgentPickTarget] = useState<{ purpose: "general" | "intake"; wsId: string } | null>(null);
   const [pickerQuery, setPickerQuery] = useState("");
   const [menuOpenWs, setMenuOpenWs] = useState<string | null>(null);
   const [showArchivedByWs, setShowArchivedByWs] = useState<Record<string, boolean>>({});
@@ -646,15 +649,21 @@ export function WorkspaceChatView({
     if (!wsId) return;
     setNewChatPicker({ open: false, purpose: "general" });
     setPickerQuery("");
+    setAgentPickTarget({ purpose, wsId });
+  };
+
+  const launchFreshChatWithRunner = (purpose: "general" | "intake", wsId: string, runner: string) => {
+    if (!wsId) return;
+    setAgentPickTarget(null);
     setMessages([]);
     setPendingApprovals([]);
     setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId,
-      runner: defaultRunner || "claude",
+      runner,
       purpose,
-      model: currentModel,
-      thinkingLevel,
+      model: null,
+      thinkingLevel: null,
       title: purpose === "intake" ? "PRD intake" : undefined,
     });
   };
@@ -1292,6 +1301,53 @@ export function WorkspaceChatView({
           </div>
         )}
       </section>
+
+      <Modal
+        isOpen={Boolean(agentPickTarget)}
+        size="sm"
+        onOpenChange={(open) => {
+          if (!open) setAgentPickTarget(null);
+        }}
+      >
+        <ModalHeader
+          title={
+            agentPickTarget?.purpose === "intake"
+              ? "Choose an agent for PRD intake"
+              : "Choose an agent for new chat"
+          }
+        />
+        <ModalBody className="flex flex-col gap-3">
+          <p className="text-caption-1-regular text-text-secondary">
+            {agentPickTarget?.wsId
+              ? `Starting in ${agentPickTarget.wsId}. You can switch agents anytime mid-session.`
+              : "You can switch agents anytime mid-session."}
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            {DEFAULT_CHAT_RUNNERS.map((runner) => {
+              const isDefault = runner === (defaultRunner || "claude");
+              return (
+                <Button
+                  key={runner}
+                  variant="secondary"
+                  size="medium"
+                  className={cx(
+                    "min-h-11 justify-start",
+                    isDefault && "border-accent-500/60",
+                  )}
+                  onClick={() => {
+                    if (agentPickTarget) {
+                      launchFreshChatWithRunner(agentPickTarget.purpose, agentPickTarget.wsId, runner);
+                    }
+                  }}
+                >
+                  <AgentIcon runner={runner} size={16} />
+                  <span>{agentLabel(runner)}</span>
+                </Button>
+              );
+            })}
+          </div>
+        </ModalBody>
+      </Modal>
 
       <Modal
         isOpen={Boolean(deleteTargetWs)}
