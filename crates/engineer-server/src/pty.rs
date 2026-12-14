@@ -351,6 +351,19 @@ fn build_runner_command(cfg: &PtyLaunchConfig) -> RunnerWrapper {
             }
             c
         }
+        "commandcode" => {
+            let mut c = CommandBuilder::new("command-code");
+            if cfg.resume {
+                c.arg("--continue");
+            }
+            add_context_dirs(&mut c, cfg);
+            if !cfg.resume {
+                if let Some(prompt) = &cfg.seed_prompt {
+                    c.arg(prompt);
+                }
+            }
+            c
+        }
         _ => {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
             CommandBuilder::new(shell)
@@ -431,6 +444,18 @@ mod tests {
         assert_eq!(
             argv(&base_cfg("deepseek", true)),
             vec!["deepseek", "--continue"]
+        );
+    }
+
+    #[test]
+    fn commandcode_fresh_and_resume_commands() {
+        assert_eq!(
+            argv(&base_cfg("commandcode", false)),
+            vec!["command-code", "--add-dir", "/tmp/item", "hello world"]
+        );
+        assert_eq!(
+            argv(&base_cfg("commandcode", true)),
+            vec!["command-code", "--continue", "--add-dir", "/tmp/item"]
         );
     }
 

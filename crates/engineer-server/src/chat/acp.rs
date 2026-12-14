@@ -65,7 +65,7 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
     blocks
 }
 
-fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
+pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
     if let Some(models_obj) = container.get("models").filter(|v| !v.is_null()) {
         let cur = models_obj
             .get("currentModelId")
@@ -144,6 +144,10 @@ pub async fn run_acp_driver(
         let mut c = Command::new("opencode");
         c.arg("acp");
         c
+    } else if cfg.runner == "commandcode" {
+        let mut c = Command::new("command-code");
+        c.arg("acp");
+        c
     } else {
         let mut c = Command::new("agy");
         c.args(["acp", "--stdio"]);
@@ -175,19 +179,7 @@ pub async fn run_acp_driver(
     let stderr = child.stderr.take();
 
     if let Some(stderr) = stderr {
-        let emitter_err = emitter.clone();
-        let runner_name = cfg.runner.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
-                    emitter_err
-                        .push_error(format!("[{runner_name} stderr] {trimmed}"))
-                        .await;
-                }
-            }
-        });
+        super::forward_stderr_errors(stderr, emitter.clone(), cfg.runner.clone());
     }
 
     let next_id = AtomicU64::new(1);

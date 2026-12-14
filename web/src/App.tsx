@@ -105,8 +105,8 @@ type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file:
 
 const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
 
-const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "deepseek"] as const;
-const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode"]);
+const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "deepseek", "commandcode"] as const;
+const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode", "commandcode"]);
 const supportsChatMode = (r: string) => CHAT_CAPABLE_RUNNERS.has(r);
 const getSavedRunnerModel = (r: string): string | null => {
   try {
@@ -3766,6 +3766,7 @@ export function App() {
                                     <option value="codex">Codex</option>
                                     <option value="agy">Antigravity</option>
                                     <option value="opencode">OpenCode</option>
+                                    <option value="commandcode">Command Code</option>
                                   </select>
                                   <input
                                     key={`model-${selectedTask.file}-${selectedTask.agent_config.model ?? ""}`}

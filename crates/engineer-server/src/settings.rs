@@ -72,6 +72,7 @@ const KNOWN_AGENTS: &[(&str, &str, &str)] = &[
     ("agy", "Antigravity", "agy"),
     ("opencode", "OpenCode", "opencode"),
     ("deepseek", "DeepSeek", "deepseek"),
+    ("commandcode", "Command Code", "command-code"),
 ];
 
 fn is_executable_file(path: &std::path::Path) -> bool {

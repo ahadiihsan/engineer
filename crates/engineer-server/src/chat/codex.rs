@@ -608,16 +608,7 @@ pub async fn run_codex_driver(
     let stderr = child.stderr.take();
 
     if let Some(stderr) = stderr {
-        let emitter_err = emitter.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
-                    emitter_err.push_error(format!("[codex stderr] {trimmed}")).await;
-                }
-            }
-        });
+        super::forward_stderr_errors(stderr, emitter.clone(), "codex".to_string());
     }
 
     let next_id = AtomicU64::new(1);

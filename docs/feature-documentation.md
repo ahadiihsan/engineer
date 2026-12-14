@@ -38,7 +38,7 @@ flowchart TB
     subgraph Disk["Local Filesystem & External CLIs"]
         FS["~/.engineer/ + artifacts_dir/"]
         REPO["Target Git Repos + .worktrees/"]
-        AGENTS["CLIs: claude, codex, agy, opencode, deepseek, gcloud, sql-mcp"]
+        AGENTS["CLIs: claude, codex, agy, opencode, deepseek, command-code, gcloud, sql-mcp"]
     end
 
     WEB --> API & SSE & CHUB & PHUB
@@ -230,7 +230,7 @@ sequenceDiagram
 
 | Aspect | Chat Mode (`/api/chat` WS) | Terminal / PTY Mode (`/api/pty` WS) |
 | :--- | :--- | :--- |
-| **Supported Runners** | `claude`, `codex`, `agy`, `opencode` | `claude`, `codex`, `agy`, `opencode`, `deepseek`, `shell` |
+| **Supported Runners** | `claude`, `codex`, `agy`, `opencode`, `commandcode` | `claude`, `codex`, `agy`, `opencode`, `deepseek`, `commandcode`, `shell` |
 | **Driver Protocol** | `claude` (`stream-json`), `codex` (`app-server` JSON-RPC), `agy` & `opencode` (`acp` JSON-RPC) | `portable-pty` + `xterm.js` |
 | **MCP Registration** | Auto-registers `engineer mcp` stdio server (`--mcp-config` for Claude, `-c mcp_servers.engineer` for Codex, `mcpServers` in ACP `session/new`) | Depends on CLI config |
 | **Transcript Persistence** | `<item>/sessions/sess-NNN.chat.jsonl` or `<ws>/.workspace/sessions/sess-NNN.chat.jsonl` | `<item>/sessions/sess-NNN.log` |
@@ -256,7 +256,7 @@ sequenceDiagram
 
 ### 6.2 Global Settings (`GET`/`PUT /api/settings`)
 Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **GitHub**, **SQL Databases**, **Google Cloud**):
-1. **AI Agents**: Scans `PATH` for `codex`, `claude`, `agy`, `opencode`, `deepseek`; enables/disables runners and configures `default_model` and `default_thinking_level` via `ModelSelector`.
+1. **AI Agents**: Scans `PATH` for `codex`, `claude`, `agy`, `opencode`, `deepseek`, `command-code`; enables/disables runners and configures `default_model` and `default_thinking_level` via `ModelSelector`.
 2. **GitHub**: Toggles 60s background polling of connected repos and GitHub Projects into Draft work items.
 3. **SQL Databases (SQL MCP)**: Enables SQL tools in `engineer-mcp`, read-only toggle (with hardened read-only SQL filtering), encrypted DB credentials (AES-256-GCM via `~/.engineer/master.key`), per-workspace scoping (delisted automatically on workspace removal), and live connection testing (`SELECT 1`).
 4. **Google Cloud (GCloud CLI)**: Enable toggle, read-only mode, live auth check (`gcloud auth list` + ADC), and modal login flow.

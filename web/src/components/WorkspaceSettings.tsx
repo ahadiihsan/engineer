@@ -458,6 +458,7 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
                   <SelectItem id="codex" textValue="Codex">Codex</SelectItem>
                   <SelectItem id="agy" textValue="Antigravity (agy)">Antigravity (agy)</SelectItem>
                   <SelectItem id="opencode" textValue="OpenCode">OpenCode</SelectItem>
+                  <SelectItem id="commandcode" textValue="Command Code">Command Code</SelectItem>
                 </Select>
 
                 <div className="flex flex-col gap-1">
