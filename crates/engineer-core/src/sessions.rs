@@ -502,28 +502,26 @@ pub fn save_attachment(item_dir: &Path, original_name: &str, bytes: &[u8]) -> Re
     })
 }
 
-/// Resolves an attachment filename safely inside `<item_dir>/attachments/`.
-pub fn resolve_attachment_path(item_dir: &Path, filename: &str) -> Result<PathBuf> {
+fn resolve_file_in_dir(dir: &Path, filename: &str, cmd: &str, label: &str) -> Result<PathBuf> {
     if filename.is_empty()
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
     {
         return Err(EngineerError::CommandFailed {
-            cmd: "resolve_attachment".to_string(),
-            reason: "Invalid attachment filename".to_string(),
+            cmd: cmd.to_string(),
+            reason: format!("Invalid {label} filename"),
         });
     }
-    let dir = item_dir.join("attachments");
     let path = dir.join(filename);
     if !path.is_file() {
         return Err(EngineerError::CommandFailed {
-            cmd: "resolve_attachment".to_string(),
-            reason: format!("Attachment `{filename}` not found"),
+            cmd: cmd.to_string(),
+            reason: format!("{label} `{filename}` not found"),
         });
     }
     let canon_dir = dir.canonicalize().map_err(|source| EngineerError::Io {
-        path: dir,
+        path: dir.to_path_buf(),
         source,
     })?;
     let canon_path = path.canonicalize().map_err(|source| EngineerError::Io {
@@ -532,17 +530,15 @@ pub fn resolve_attachment_path(item_dir: &Path, filename: &str) -> Result<PathBu
     })?;
     if !canon_path.starts_with(&canon_dir) {
         return Err(EngineerError::CommandFailed {
-            cmd: "resolve_attachment".to_string(),
-            reason: "Attachment path escapes item directory".to_string(),
+            cmd: cmd.to_string(),
+            reason: format!("{label} path escapes directory"),
         });
     }
     Ok(canon_path)
 }
 
-/// Lists all attachment files stored under `<item_dir>/attachments/`, sorted by filename.
-pub fn list_attachments(item_dir: &Path) -> Vec<AttachmentMeta> {
-    let dir = item_dir.join("attachments");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+fn list_files_in_dir(dir: &Path, id_from_filename: impl Fn(&str) -> String) -> Vec<AttachmentMeta> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut items: Vec<AttachmentMeta> = entries
@@ -562,11 +558,7 @@ pub fn list_attachments(item_dir: &Path) -> Vec<AttachmentMeta> {
                 .and_then(|mut f| std::io::Read::read(&mut f, &mut prefix))
                 .unwrap_or(0);
             let (mime_type, is_image) = detect_attachment_mime(&filename, &prefix[..read_len]);
-            let id = filename
-                .strip_prefix("att-")
-                .and_then(|rest| rest.split('-').next())
-                .map(|ts| format!("att-{ts}"))
-                .unwrap_or_else(|| filename.clone());
+            let id = id_from_filename(&filename);
             Some(AttachmentMeta {
                 id,
                 filename,
@@ -581,9 +573,57 @@ pub fn list_attachments(item_dir: &Path) -> Vec<AttachmentMeta> {
     items
 }
 
+/// Resolves an attachment filename safely inside `<item_dir>/attachments/`.
+pub fn resolve_attachment_path(item_dir: &Path, filename: &str) -> Result<PathBuf> {
+    resolve_file_in_dir(
+        &item_dir.join("attachments"),
+        filename,
+        "resolve_attachment",
+        "Attachment",
+    )
+}
+
+/// Resolves a direct workspace file safely inside `<ws_root>` (e.g. `.workspace/<filename>`).
+/// Rejects dotfiles and subdirectories such as `sessions/` and `attachments/`.
+pub fn resolve_workspace_file_path(ws_root: &Path, filename: &str) -> Result<PathBuf> {
+    if filename.starts_with('.') {
+        return Err(EngineerError::CommandFailed {
+            cmd: "resolve_workspace_file".to_string(),
+            reason: "Invalid workspace file filename".to_string(),
+        });
+    }
+    resolve_file_in_dir(ws_root, filename, "resolve_workspace_file", "Workspace file")
+}
+
+/// Lists all attachment files stored under `<item_dir>/attachments/`, sorted by filename.
+pub fn list_attachments(item_dir: &Path) -> Vec<AttachmentMeta> {
+    list_files_in_dir(&item_dir.join("attachments"), |filename| {
+        filename
+            .strip_prefix("att-")
+            .and_then(|rest| rest.split('-').next())
+            .map(|ts| format!("att-{ts}"))
+            .unwrap_or_else(|| filename.to_string())
+    })
+}
+
+/// Lists direct files stored under `<ws_root>` (e.g. `.workspace/*.md`), excluding dotfiles
+/// and subdirectories (`sessions/`, `attachments/`), sorted by filename.
+pub fn list_workspace_files(ws_root: &Path) -> Vec<AttachmentMeta> {
+    list_files_in_dir(ws_root, |filename| format!("ws-file-{filename}"))
+}
+
 /// Deletes an attachment file safely inside `<item_dir>/attachments/`.
 pub fn delete_attachment(item_dir: &Path, filename: &str) -> Result<()> {
     let canon_path = resolve_attachment_path(item_dir, filename)?;
+    std::fs::remove_file(&canon_path).map_err(|source| EngineerError::Io {
+        path: canon_path,
+        source,
+    })
+}
+
+/// Deletes a direct workspace file safely inside `<ws_root>`.
+pub fn delete_workspace_file(ws_root: &Path, filename: &str) -> Result<()> {
+    let canon_path = resolve_workspace_file_path(ws_root, filename)?;
     std::fs::remove_file(&canon_path).map_err(|source| EngineerError::Io {
         path: canon_path,
         source,
