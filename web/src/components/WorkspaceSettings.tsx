@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
 import { cx } from "@/utils/cx";
 import { Button } from "@/components/base/buttons/button";
@@ -149,6 +149,29 @@ function folderName(path: string) {
   return path.split(/[/\\]/).filter(Boolean).at(-1) ?? path;
 }
 
+function RepositoryLink({ repository }: { repository?: string | null }) {
+  const [failed, setFailed] = useState(false);
+  if (!repository || failed) return null;
+  const owner = repository.split("/")[0];
+  return (
+    <a
+      href={`https://github.com/${repository}`}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={repository}
+      aria-label={`Open ${repository} on GitHub`}
+      className="shrink-0 rounded-full outline-focus-ring focus-visible:outline-2"
+    >
+      <img
+        src={`https://github.com/${owner}.png?size=40`}
+        alt=""
+        className="size-5 rounded-full"
+        onError={() => setFailed(true)}
+      />
+    </a>
+  );
+}
+
 export function WorkspaceSettingsPanel({ workspace, onChanged, onManageFiles, onClose }: {
   workspace: WorkspaceSummary;
   onChanged: () => Promise<void>;
@@ -166,6 +189,7 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
   asPanel?: boolean;
 }) {
   const [folders, setFolders] = useState(() => workspace.targets.map((target) => target.path));
+  const [repositories, setRepositories] = useState<Record<string, string | null>>({});
   const [projects, setProjects] = useState(() => workspace.github_projects ?? []);
   const savedDevExec: DevExecutionConfig = workspace.dev_execution ?? {
     default_agent: { agent: "claude", model: null, thinking_level: null },
@@ -197,6 +221,18 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
     || projects.some((project, index) => project.url !== savedProjects[index]?.url)
     || folders.length !== workspace.targets.length
     || folders.some((path, index) => path !== workspace.targets[index]?.path);
+
+  const requestedRepositories = useRef(new Set<string>());
+  useEffect(() => {
+    for (const path of folders) {
+      if (requestedRepositories.current.has(path)) continue;
+      requestedRepositories.current.add(path);
+      request(`${endpoint}/folder-repository`, "POST", { path })
+        .then((response) => response.json() as Promise<string | null>)
+        .catch(() => null)
+        .then((repository) => setRepositories((current) => ({ ...current, [path]: repository })));
+    }
+  }, [folders, endpoint]);
 
   const pickFolder = async () => {
     if (busy) return;
@@ -338,6 +374,7 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
                           <span className="truncate text-body-medium text-text-primary">{name}</span>
                           <span title={path} className="truncate text-caption-1-regular text-text-secondary">{path}</span>
                         </div>
+                        <RepositoryLink key={repositories[path] ?? ""} repository={repositories[path]} />
                         {index === 0 && (
                           <span className="rounded-full border border-separator-border px-2 py-0.5 text-caption-1-medium text-text-secondary">Primary</span>
                         )}

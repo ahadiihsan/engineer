@@ -81,34 +81,46 @@ fn repository_name(remote: &str) -> Option<String> {
     Some(path.to_ascii_lowercase())
 }
 
+/// GitHub remotes of `path` as `(remote name, "owner/repo")`, in `git remote -v` order.
+async fn github_remotes(path: &std::path::Path) -> Vec<(String, String)> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["remote", "-v"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (remote, rest) = line.split_once('\t')?;
+            let repository = repository_name(rest.strip_suffix(" (fetch)")?)?;
+            Some((remote.to_string(), repository))
+        })
+        .collect()
+}
+
 pub async fn derive_repositories(
     targets: &[TargetRepo],
     existing: &[GitHubRepository],
 ) -> Vec<GitHubRepository> {
     let mut names = BTreeSet::new();
     for target in targets {
-        let output = tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new("git")
-                .arg("-C")
-                .arg(&target.path)
-                .args(["remote", "-v"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(output)) = output {
-            if output.status.success() {
-                names.extend(
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .filter_map(|line| {
-                            let (_, url) = line.split_once('\t')?;
-                            repository_name(url.strip_suffix(" (fetch)")?)
-                        }),
-                );
-            }
-        }
+        names.extend(
+            github_remotes(&target.path)
+                .await
+                .into_iter()
+                .map(|(_, repository)| repository),
+        );
     }
     names
         .into_iter()
@@ -123,6 +135,30 @@ pub async fn derive_repositories(
                 })
         })
         .collect()
+}
+
+/// The GitHub repository a folder belongs to: its `origin`, else its first GitHub remote.
+async fn folder_repository_name(path: &std::path::Path) -> Option<String> {
+    let remotes = github_remotes(path).await;
+    remotes
+        .iter()
+        .find(|(remote, _)| remote == "origin")
+        .or_else(|| remotes.first())
+        .map(|(_, repository)| repository.clone())
+}
+
+#[derive(Deserialize)]
+pub struct FolderRepositoryRequest {
+    path: std::path::PathBuf,
+}
+
+pub async fn folder_repository(
+    State(state): State<Arc<AppState>>,
+    Path(workspace): Path<String>,
+    Json(request): Json<FolderRepositoryRequest>,
+) -> Result<Json<Option<String>>, ApiErr> {
+    load_ws(&state, &workspace)?;
+    Ok(Json(folder_repository_name(&request.path).await))
 }
 
 pub fn valid_owner(owner: &str) -> bool {
@@ -618,5 +654,31 @@ mod tests {
         ] {
             assert_eq!(repository_name(remote), None);
         }
+    }
+    #[tokio::test]
+    async fn folder_repository_prefers_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        assert_eq!(folder_repository_name(dir.path()).await, None);
+        git(&["init", "-q"]);
+        assert_eq!(folder_repository_name(dir.path()).await, None);
+        git(&["remote", "add", "upstream", "git@github.com:Org/Boilerplate.git"]);
+        assert_eq!(
+            folder_repository_name(dir.path()).await,
+            Some("org/boilerplate".to_string())
+        );
+        git(&["remote", "add", "origin", "git@github.com:Org/Service.git"]);
+        assert_eq!(
+            folder_repository_name(dir.path()).await,
+            Some("org/service".to_string())
+        );
     }
 }

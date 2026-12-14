@@ -438,6 +438,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/settings", put(settings::put_workspace_settings))
         .route("/api/workspaces/{workspace}/pick-folder", post(settings::pick_folder))
         .route("/api/workspaces/{workspace}/open-folder", post(settings::open_workspace_folder))
+        .route("/api/workspaces/{workspace}/folder-repository", post(github::folder_repository))
         .route("/api/workspaces/{workspace}/files", get(get_workspace_files))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
