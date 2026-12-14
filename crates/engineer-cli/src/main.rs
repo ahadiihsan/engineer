@@ -430,16 +430,16 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
         },
         Commands::Ui { port } => {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
-            println!("Control Plane UI running at http://{addr}");
             let rt = tokio::runtime::Runtime::new().map_err(|e| EngineerError::CommandFailed {
                 cmd: "tokio runtime".to_string(),
                 reason: e.to_string(),
             })?;
-            rt.block_on(engineer_server::serve(global_cfg, addr))
-                .map_err(|e| EngineerError::CommandFailed {
-                    cmd: "engineer ui".to_string(),
-                    reason: e.to_string(),
-                })?;
+            let result = rt.block_on(engineer_server::serve(global_cfg, addr));
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+            result.map_err(|e| EngineerError::CommandFailed {
+                cmd: "engineer ui".to_string(),
+                reason: e.to_string(),
+            })?;
         }
         Commands::Mcp => {
             let rt = tokio::runtime::Runtime::new().map_err(|e| EngineerError::CommandFailed {

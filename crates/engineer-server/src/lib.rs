@@ -527,12 +527,38 @@ async fn origin_guard(
 /// so the latest terminal takes over cleanly.
 pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), std::io::Error> {
     let (listener, _pid_guard) = instance::bind_with_takeover(&global_config_path, addr).await?;
+    println!("Control Plane UI running at http://{addr}");
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
     let github_listener = tokio::spawn(github::listen(state.clone()));
-    let result = axum::serve(listener, router(state))
-        .with_graceful_shutdown(instance::shutdown_signal())
-        .await;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut server = tokio::spawn(async move {
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let result = tokio::select! {
+        res = &mut server => {
+            res.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+        }
+        () = instance::shutdown_signal() => {
+            let _ = shutdown_tx.send(());
+            // Give in-flight requests a short window to finish, then force-close
+            // long-lived SSE (/api/events) and WebSocket (/api/pty, /api/chat) connections.
+            match tokio::time::timeout(Duration::from_millis(400), &mut server).await {
+                Ok(res) => res.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()))),
+                Err(_) => {
+                    server.abort();
+                    Ok(())
+                }
+            }
+        }
+    };
+
     github_listener.abort();
     result
 }
