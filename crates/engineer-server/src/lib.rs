@@ -47,6 +47,7 @@ use tokio::sync::broadcast;
 
 mod chat;
 mod git_worktree;
+mod mentions;
 mod github;
 mod github_project;
 mod instance;
@@ -270,6 +271,16 @@ struct WorkspaceFilesResponse {
     files: Vec<WorkspaceFileDto>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MentionFilesQuery {
+    q: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MentionFilesResponse {
+    files: Vec<mentions::MentionFileItem>,
+}
+
 #[derive(Debug, Serialize)]
 struct TicketCardDto {
     id: String,
@@ -441,6 +452,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/open-folder", post(settings::open_workspace_folder))
         .route("/api/workspaces/{workspace}/folder-repository", post(github::folder_repository))
         .route("/api/workspaces/{workspace}/files", get(get_workspace_files))
+        .route("/api/workspaces/{workspace}/mention-files", get(get_workspace_mention_files))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
         .route("/api/workspaces/{workspace}/sessions/{sid}/title", put(put_workspace_session_title))
@@ -2120,6 +2132,26 @@ async fn get_workspace_files(
     }))
 }
 
+/// Files/dirs inside the workspace's source folders, for `@file:`/`@dir:`
+/// chat mention autocomplete.
+async fn get_workspace_mention_files(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+    Query(q): Query<MentionFilesQuery>,
+) -> Result<Json<MentionFilesResponse>, ApiErr> {
+    let ws = load_ws(&state, &workspace)?;
+    let targets: Vec<(String, PathBuf)> = ws
+        .targets
+        .iter()
+        .map(|t| (t.name.clone(), t.path.clone()))
+        .collect();
+    let query = q.q.unwrap_or_default();
+    let files = tokio::task::spawn_blocking(move || mentions::search_mentions(&targets, &query))
+        .await
+        .unwrap_or_default();
+    Ok(Json(MentionFilesResponse { files }))
+}
+
 async fn sse_events(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceQuery>,
@@ -2540,6 +2572,11 @@ async fn ws_chat(
             item_dir: root,
             artifacts_dir: ws.artifacts_dir.clone(),
             extra_source_dirs: ws.targets.iter().map(|t| t.path.clone()).collect(),
+            mention_targets: ws
+                .targets
+                .iter()
+                .map(|t| (t.name.clone(), t.path.clone()))
+                .collect(),
             seed_prompt,
             resume: is_resume,
             model: q.model.clone(),
@@ -2589,6 +2626,11 @@ async fn ws_chat(
         item_dir: prep.item_dir,
         artifacts_dir: prep.artifacts_dir,
         extra_source_dirs: prep.extra_source_dirs,
+        mention_targets: ws
+            .targets
+            .iter()
+            .map(|t| (t.name.clone(), t.path.clone()))
+            .collect(),
         seed_prompt: Some(prep.seed_prompt),
         resume: prep.resume,
         model: prep.effective_model,

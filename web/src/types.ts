@@ -78,6 +78,17 @@ export interface WorkspaceFilesResponse {
   files: WorkspaceFileItem[];
 }
 
+export interface MentionFileItem {
+  target: string;
+  /** Path relative to the target root, `/`-separated. Empty for the root dir itself. */
+  path: string;
+  kind: "file" | "dir";
+}
+
+export interface MentionFilesResponse {
+  files: MentionFileItem[];
+}
+
 export interface WorkItemSummary {
   id: string;
   workspace?: string;
