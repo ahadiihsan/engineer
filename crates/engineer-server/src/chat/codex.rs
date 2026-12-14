@@ -652,7 +652,11 @@ pub async fn run_codex_driver(
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
-                    DriverCommand::SendPrompt { text, attachments } => {
+                    DriverCommand::SendPrompt {
+                        text,
+                        wire_text,
+                        attachments,
+                    } => {
                         let mut blocks = Vec::new();
                         for att in &attachments {
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
@@ -666,8 +670,9 @@ pub async fn run_codex_driver(
                             blocks,
                             created_at: now_timestamp(),
                         }).await;
+                        let prompt_text = wire_text.unwrap_or(text);
                         let Some(tid) = &thread_id else {
-                            pending_prompts.push((text, attachments));
+                            pending_prompts.push((prompt_text, attachments));
                             emitter.set_turn_active(true, "starting").await;
                             continue;
                         };
@@ -676,7 +681,7 @@ pub async fn run_codex_driver(
                         let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                         let mut turn_params = json!({
                             "threadId": tid,
-                            "input": build_codex_input(&text, &attachments),
+                            "input": build_codex_input(&prompt_text, &attachments),
                         });
                         if let Some(m) = &selected_model {
                             if let Some(obj) = turn_params.as_object_mut() {

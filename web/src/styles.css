@@ -41,6 +41,8 @@
   --color-button-ghost-hover:           #ffe6d5;
   --color-button-ghost-active:          #fec8a9;
   --color-button-ghost-foreground:      #8b2c13;
+  --color-button-ghost-disabled:        #F5F6F8;
+  --color-button-ghost-disabled-foreground: #9CA3AF;
 
   --color-text-error-primary: #a21b32;
   --gradient-button-primary-default: linear-gradient(180deg, #b33d14, #a33413);

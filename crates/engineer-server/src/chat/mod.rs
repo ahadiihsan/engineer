@@ -1,18 +1,20 @@
 mod acp;
 mod claude;
 mod codex;
+pub mod handoff;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use engineer_core::sessions::{
-    detect_attachment_mime, mark_session_closed, resolve_attachment_path, safe_session_chat_path,
-    session_chat_path,
+    detect_attachment_mime, get_session_record, mark_session_closed, resolve_attachment_path,
+    safe_session_chat_path, session_chat_path, session_handoff_path, update_session_approval_level,
+    update_session_model, update_session_runner,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,24 @@ pub enum ChatApprovalLevel {
     Ask,
     AutoEdits,
     Auto,
+}
+
+impl ChatApprovalLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoEdits => "auto_edits",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim() {
+            "auto_edits" => Self::AutoEdits,
+            "auto" => Self::Auto,
+            _ => Self::Ask,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +127,7 @@ pub struct PendingApproval {
 pub enum ChatServerEvent {
     Snapshot {
         session_id: String,
+        runner: String,
         status: String,
         approval_level: ChatApprovalLevel,
         current_model: Option<String>,
@@ -116,6 +137,11 @@ pub enum ChatServerEvent {
         active_turn: bool,
         live_thinking: String,
         live_text: String,
+    },
+    RunnerSwitched {
+        from_runner: String,
+        runner: String,
+        message: ChatMessage,
     },
     ModelsUpdated {
         current_model: Option<String>,
@@ -179,6 +205,11 @@ enum ChatClientMsg {
     SetModel {
         model: String,
     },
+    SwitchRunner {
+        runner: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
     Interrupt,
 }
 
@@ -186,6 +217,7 @@ enum ChatClientMsg {
 pub enum DriverCommand {
     SendPrompt {
         text: String,
+        wire_text: Option<String>,
         attachments: Vec<ChatAttachmentRef>,
     },
     AnswerApproval {
@@ -200,6 +232,7 @@ pub enum DriverCommand {
     Shutdown,
 }
 
+#[derive(Clone)]
 pub struct ChatLaunchConfig {
     pub workspace: String,
     pub cwd: PathBuf,
@@ -218,7 +251,15 @@ pub struct ChatLaunchConfig {
     pub sql_mcp_internal: bool,
 }
 
+struct ActiveDriver {
+    generation: u64,
+    cmd_tx: mpsc::UnboundedSender<DriverCommand>,
+}
+
 struct ChatRuntimeState {
+    runner: String,
+    pending_handoff: bool,
+    handoff_from: Option<String>,
     messages: Vec<ChatMessage>,
     pending_approvals: Vec<PendingApproval>,
     approval_level: ChatApprovalLevel,
@@ -233,7 +274,11 @@ struct ChatRuntimeState {
 pub struct RunningChat {
     pub session_id: String,
     pub item_dir: PathBuf,
-    cmd_tx: mpsc::UnboundedSender<DriverCommand>,
+    base_cfg: ChatLaunchConfig,
+    hub: Arc<ChatHub>,
+    key: String,
+    driver: StdMutex<Option<ActiveDriver>>,
+    generation: AtomicU64,
     tx: broadcast::Sender<String>,
     turn_tx: broadcast::Sender<(bool, String)>,
     state: Mutex<ChatRuntimeState>,
@@ -246,13 +291,255 @@ impl RunningChat {
         self.turn_tx.subscribe()
     }
 
-    pub fn send_prompt(&self, text: impl Into<String>) -> bool {
-        self.cmd_tx
+    fn send_driver_cmd(&self, cmd: DriverCommand) -> bool {
+        let tx = self
+            .driver
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
+        tx.map(|t| t.send(cmd).is_ok()).unwrap_or(false)
+    }
+
+    fn spawn_driver(self: &Arc<Self>, cfg: ChatLaunchConfig, generation: u64) -> mpsc::UnboundedSender<DriverCommand> {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DriverCommand>();
+        if let Ok(mut guard) = self.driver.lock() {
+            *guard = Some(ActiveDriver {
+                generation,
+                cmd_tx: cmd_tx.clone(),
+            });
+        }
+        let emitter = ChatEmitter {
+            running: Arc::clone(self),
+        };
+        let running_clone = Arc::clone(self);
+        let hub_clone = Arc::clone(&self.hub);
+        let key = self.key.clone();
+        let item_dir = cfg.item_dir.clone();
+        let session_id = cfg.session_id.clone();
+
+        tokio::spawn(async move {
+            let runner = cfg.runner.clone();
+            let res = match runner.as_str() {
+                "claude" => claude::run_claude_driver(cfg, emitter.clone(), cmd_rx).await,
+                "codex" => codex::run_codex_driver(cfg, emitter.clone(), cmd_rx).await,
+                "agy" | "opencode" => acp::run_acp_driver(cfg, emitter.clone(), cmd_rx).await,
+                other => Err(format!("Runner `{other}` does not support Chat Mode")),
+            };
+            // If a newer driver generation was started (via switch_runner), exit silently
+            // without marking the session closed or removing it from ChatHub.
+            if running_clone.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if let Ok(mut guard) = running_clone.driver.lock() {
+                if guard.as_ref().is_some_and(|d| d.generation == generation) {
+                    *guard = None;
+                }
+            }
+            match res {
+                Err(err) => {
+                    emitter.push_error(err.clone()).await;
+                    emitter.set_turn_active(false, &format!("error:{err}")).await;
+                }
+                Ok(()) => {
+                    emitter.set_turn_active(false, "closed").await;
+                }
+            }
+            running_clone.alive.store(false, Ordering::SeqCst);
+            let _ = mark_session_closed(&item_dir, &session_id);
+            hub_clone.remove(&key);
+        });
+
+        cmd_tx
+    }
+
+    fn spawn_model_probe(self: &Arc<Self>, runner: String, generation: u64) {
+        let running = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(models) = probe_runner_models(&runner).await else {
+                return;
+            };
+            if running.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let emitter = ChatEmitter { running };
+            emitter.set_models(None, models).await;
+        });
+    }
+
+    /// Switches the active runner in-place without closing the session or WebSocket.
+    /// Shuts down the current driver, persists the new runner + system divider, probes
+    /// the new runner's models, and defers spawning until the next user message.
+    pub async fn switch_runner(
+        self: &Arc<Self>,
+        new_runner: String,
+        model: Option<String>,
+    ) -> Result<(), String> {
+        if !supports_chat_mode(&new_runner) {
+            let msg = format!("Runner `{new_runner}` does not support Chat Mode");
+            let emitter = ChatEmitter {
+                running: Arc::clone(self),
+            };
+            emitter.push_error(msg.clone()).await;
+            return Err(msg);
+        }
+
+        let (from_runner, divider_msg, new_gen, current_model) = {
+            let mut st = self.state.lock().await;
+            if st.runner == new_runner {
+                return Ok(());
+            }
+            let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let prev_driver = self.driver.lock().ok().and_then(|mut g| g.take());
+            if let Some(driver) = prev_driver {
+                let _ = driver.cmd_tx.send(DriverCommand::Shutdown);
+            }
+
+            let from_runner = std::mem::replace(&mut st.runner, new_runner.clone());
+            if !st.pending_handoff {
+                st.handoff_from = Some(from_runner.clone());
+            }
+            st.pending_handoff = true;
+            st.current_model = model;
+            st.available_models.clear();
+            st.pending_approvals.clear();
+            st.active_turn = false;
+            st.live_thinking.clear();
+            st.live_text.clear();
+
+            let divider_msg = ChatMessage {
+                id: format!("switch-{}", chrono::Local::now().timestamp_millis()),
+                role: "system".to_string(),
+                blocks: vec![ChatBlock::Text {
+                    text: handoff::switch_divider_text(&from_runner, &new_runner),
+                }],
+                created_at: now_timestamp(),
+            };
+            st.messages.push(divider_msg.clone());
+            (from_runner, divider_msg, new_gen, st.current_model.clone())
+        };
+
+        let _ = update_session_runner(&self.item_dir, &self.session_id, &new_runner);
+        let _ = update_session_model(&self.item_dir, &self.session_id, current_model.as_deref());
+        let emitter = ChatEmitter {
+            running: Arc::clone(self),
+        };
+        emitter.persist_message(&divider_msg);
+        emitter.broadcast(&ChatServerEvent::RunnerSwitched {
+            from_runner,
+            runner: new_runner.clone(),
+            message: divider_msg,
+        });
+        emitter.broadcast(&ChatServerEvent::ModelsUpdated {
+            current_model,
+            available_models: Vec::new(),
+        });
+
+        self.spawn_model_probe(new_runner, new_gen);
+        Ok(())
+    }
+
+    pub async fn send_user_prompt(
+        self: &Arc<Self>,
+        text: String,
+        attachments: Vec<ChatAttachmentRef>,
+    ) -> bool {
+        let existing_tx = self
+            .driver
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
+        if let Some(tx) = existing_tx {
+            return tx
+                .send(DriverCommand::SendPrompt {
+                    text,
+                    wire_text: None,
+                    attachments,
+                })
+                .is_ok();
+        }
+
+        // Lazy spawn after an in-place runner switch (or cold resume onto a switched session).
+        let (runner, model, pending_handoff, handoff_from, messages_snapshot) = {
+            let mut st = self.state.lock().await;
+            let pending = st.pending_handoff;
+            let from = st.handoff_from.take();
+            st.pending_handoff = false;
+            st.active_turn = true;
+            st.status = "starting".to_string();
+            (
+                st.runner.clone(),
+                st.current_model.clone(),
+                pending,
+                from,
+                st.messages.clone(),
+            )
+        };
+
+        let wire_text = if pending_handoff {
+            let overflow_path = session_handoff_path(&self.item_dir, &self.session_id);
+            let bundle = handoff::build_handoff_preamble(
+                &messages_snapshot,
+                handoff_from.as_deref(),
+                &runner,
+                handoff::DEFAULT_HANDOFF_MAX_CHARS,
+                Some(&overflow_path),
+            );
+            if bundle.truncated {
+                let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
+            }
+            Some(format!("{}\n\n## User Message\n{}", bundle.preamble, text))
+        } else {
+            None
+        };
+
+        let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut cfg = self.base_cfg.clone();
+        cfg.runner = runner;
+        cfg.resume = false;
+        cfg.seed_prompt = None;
+        cfg.model = model;
+        let cmd_tx = self.spawn_driver(cfg, new_gen);
+        let sent = cmd_tx
             .send(DriverCommand::SendPrompt {
-                text: text.into(),
-                attachments: Vec::new(),
+                text,
+                wire_text,
+                attachments,
             })
-            .is_ok()
+            .is_ok();
+        if !sent && pending_handoff {
+            let mut st = self.state.lock().await;
+            st.pending_handoff = true;
+            st.handoff_from = handoff_from;
+            st.active_turn = false;
+        }
+        sent
+    }
+
+    /// Updates the selected model immediately in session state (even when the driver
+    /// is deferred after `switch_runner`) and forwards `SetModel` to the active driver.
+    pub async fn set_model(&self, model: String) {
+        let (cur, avail) = {
+            let mut st = self.state.lock().await;
+            st.current_model = Some(model.clone());
+            (st.current_model.clone(), st.available_models.clone())
+        };
+        let _ = update_session_model(&self.item_dir, &self.session_id, Some(&model));
+        let evt = ChatServerEvent::ModelsUpdated {
+            current_model: cur,
+            available_models: avail,
+        };
+        if let Ok(json) = serde_json::to_string(&evt) {
+            let _ = self.tx.send(json);
+        }
+        self.send_driver_cmd(DriverCommand::SetModel { model });
+    }
+
+    pub fn send_prompt(&self, text: impl Into<String>) -> bool {
+        self.send_driver_cmd(DriverCommand::SendPrompt {
+            text: text.into(),
+            wire_text: None,
+            attachments: Vec::new(),
+        })
     }
 }
 
@@ -300,7 +587,7 @@ impl ChatHub {
         if let Some(running) = entry {
             running.alive.store(false, Ordering::SeqCst);
             let _ = running.turn_tx.send((false, "killed".to_string()));
-            let _ = running.cmd_tx.send(DriverCommand::Shutdown);
+            running.send_driver_cmd(DriverCommand::Shutdown);
             return true;
         }
         false
@@ -652,7 +939,6 @@ pub fn launch_headless_chat_with_turns(
     let chat_path = session_chat_path(&cfg.item_dir, &cfg.session_id);
     let (tx, _rx) = broadcast::channel::<String>(256);
     let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(32);
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DriverCommand>();
     let key = ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
 
     let initial_messages = if cfg.resume {
@@ -661,19 +947,37 @@ pub fn launch_headless_chat_with_turns(
         Vec::new()
     };
 
+    let cold_handoff_from = if cfg.resume {
+        handoff::should_handoff_on_cold_resume(&initial_messages)
+    } else {
+        None
+    };
+    let start_deferred = cold_handoff_from.is_some();
+
+    let mut base_cfg = cfg.clone();
+    base_cfg.seed_prompt = None;
+    base_cfg.resume = false;
+
     let running = Arc::new(RunningChat {
         session_id: cfg.session_id.clone(),
         item_dir: cfg.item_dir.clone(),
-        cmd_tx,
+        base_cfg,
+        hub: Arc::clone(&hub),
+        key: key.clone(),
+        driver: StdMutex::new(None),
+        generation: AtomicU64::new(1),
         tx,
         turn_tx,
         state: Mutex::new(ChatRuntimeState {
+            runner: cfg.runner.clone(),
+            pending_handoff: start_deferred,
+            handoff_from: cold_handoff_from,
             messages: initial_messages,
             pending_approvals: Vec::new(),
             approval_level,
             current_model: cfg.model.clone(),
             available_models: Vec::new(),
-            active_turn: cfg.seed_prompt.is_some(),
+            active_turn: !start_deferred && cfg.seed_prompt.is_some(),
             live_thinking: String::new(),
             live_text: String::new(),
             status: "running".to_string(),
@@ -683,46 +987,37 @@ pub fn launch_headless_chat_with_turns(
     });
 
     let turn_rx = running.subscribe_turns();
-    hub.insert(key.clone(), Arc::clone(&running));
+    hub.insert(key, Arc::clone(&running));
 
-    let emitter = ChatEmitter {
-        running: Arc::clone(&running),
-    };
-    let hub_clone = Arc::clone(&hub);
-    let running_clone = Arc::clone(&running);
-    let item_dir = cfg.item_dir.clone();
-    let session_id = cfg.session_id.clone();
-
-    tokio::spawn(async move {
-        let runner = cfg.runner.clone();
-        let res = match runner.as_str() {
-            "claude" => claude::run_claude_driver(cfg, emitter.clone(), cmd_rx).await,
-            "codex" => codex::run_codex_driver(cfg, emitter.clone(), cmd_rx).await,
-            "agy" | "opencode" => acp::run_acp_driver(cfg, emitter.clone(), cmd_rx).await,
-            other => Err(format!("Runner `{other}` does not support Chat Mode")),
-        };
-        match res {
-            Err(err) => {
-                emitter.push_error(err.clone()).await;
-                emitter.set_turn_active(false, &format!("error:{err}")).await;
-            }
-            Ok(()) => {
-                emitter.set_turn_active(false, "closed").await;
-            }
-        }
-        running_clone.alive.store(false, Ordering::SeqCst);
-        let _ = mark_session_closed(&item_dir, &session_id);
-        hub_clone.remove(&key);
-    });
+    if start_deferred {
+        // Session was switched before restart and hasn't sent a message to the new runner yet.
+        // Probe models now and defer spawning until the user's next message.
+        running.spawn_model_probe(cfg.runner.clone(), 1);
+    } else {
+        running.spawn_driver(cfg, 1);
+    }
 
     (running, turn_rx)
 }
 
 /// Starts a new structured Chat Mode session and connects the WebSocket.
-pub async fn handle_chat_socket(socket: WebSocket, cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
+pub async fn handle_chat_socket(socket: WebSocket, mut cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
     let workspace = cfg.workspace.clone();
     let item_id = cfg.item_id.clone();
-    let running = launch_headless_chat(cfg, hub, ChatApprovalLevel::Ask);
+    let mut approval_level = ChatApprovalLevel::Ask;
+    if cfg.resume {
+        if let Some(rec) = get_session_record(&cfg.item_dir, &cfg.session_id) {
+            if cfg.model.is_none() {
+                cfg.model = rec.model;
+            }
+            if let Some(level) = rec.approval_level.as_deref() {
+                approval_level = ChatApprovalLevel::from_str_lossy(level);
+            }
+        }
+    } else if let Some(m) = cfg.model.as_deref() {
+        let _ = update_session_model(&cfg.item_dir, &cfg.session_id, Some(m));
+    }
+    let running = launch_headless_chat(cfg, hub, approval_level);
     attach_chat_socket(socket, running, workspace, item_id).await;
 }
 
@@ -740,6 +1035,7 @@ pub async fn attach_chat_socket(
         let st = running.state.lock().await;
         ChatServerEvent::Snapshot {
             session_id: running.session_id.clone(),
+            runner: st.runner.clone(),
             status: st.status.clone(),
             approval_level: st.approval_level,
             current_model: st.current_model.clone(),
@@ -803,33 +1099,38 @@ pub async fn attach_chat_socket(
                             });
                         }
                     }
-                    let _ = running_recv.cmd_tx.send(DriverCommand::SendPrompt {
-                        text,
-                        attachments: resolved,
-                    });
+                    running_recv.send_user_prompt(text, resolved).await;
                 }
                 ChatClientMsg::AnswerApproval {
                     request_id,
                     decision,
                     answers,
                 } => {
-                    let _ = running_recv.cmd_tx.send(DriverCommand::AnswerApproval {
+                    running_recv.send_driver_cmd(DriverCommand::AnswerApproval {
                         request_id,
                         decision,
                         answers,
                     });
                 }
                 ChatClientMsg::SetApprovalLevel { level } => {
-                    let mut st = running_recv.state.lock().await;
-                    st.approval_level = level;
+                    {
+                        let mut st = running_recv.state.lock().await;
+                        st.approval_level = level;
+                    }
+                    let _ = update_session_approval_level(
+                        &running_recv.item_dir,
+                        &running_recv.session_id,
+                        level.as_str(),
+                    );
                 }
                 ChatClientMsg::SetModel { model } => {
-                    let _ = running_recv
-                        .cmd_tx
-                        .send(DriverCommand::SetModel { model });
+                    running_recv.set_model(model).await;
+                }
+                ChatClientMsg::SwitchRunner { runner, model } => {
+                    let _ = running_recv.switch_runner(runner, model).await;
                 }
                 ChatClientMsg::Interrupt => {
-                    let _ = running_recv.cmd_tx.send(DriverCommand::Interrupt);
+                    running_recv.send_driver_cmd(DriverCommand::Interrupt);
                 }
             }
         }
@@ -1106,4 +1407,124 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
 
     let _ = child.kill().await;
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engineer_core::sessions::{create_session_with_mode, list_sessions, SessionMode};
+    use tempfile::TempDir;
+
+    fn test_running_chat(item_dir: &Path, session_id: &str, runner: &str) -> Arc<RunningChat> {
+        let hub = Arc::new(ChatHub::default());
+        let key = ChatHub::key("ws", "item", session_id);
+        let cfg = ChatLaunchConfig {
+            workspace: "ws".to_string(),
+            cwd: item_dir.to_path_buf(),
+            runner: runner.to_string(),
+            session_id: session_id.to_string(),
+            item_id: "item".to_string(),
+            stage: None,
+            item_dir: item_dir.to_path_buf(),
+            artifacts_dir: item_dir.to_path_buf(),
+            extra_source_dirs: Vec::new(),
+            seed_prompt: None,
+            resume: false,
+            model: None,
+            thinking_level: None,
+            sql_mcp_enabled: false,
+            sql_mcp_internal: false,
+        };
+        let (tx, _rx) = broadcast::channel::<String>(32);
+        let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(8);
+        let running = Arc::new(RunningChat {
+            session_id: session_id.to_string(),
+            item_dir: item_dir.to_path_buf(),
+            base_cfg: cfg,
+            hub: Arc::clone(&hub),
+            key: key.clone(),
+            driver: StdMutex::new(None),
+            generation: AtomicU64::new(1),
+            tx,
+            turn_tx,
+            state: Mutex::new(ChatRuntimeState {
+                runner: runner.to_string(),
+                pending_handoff: false,
+                handoff_from: None,
+                messages: Vec::new(),
+                pending_approvals: Vec::new(),
+                approval_level: ChatApprovalLevel::Ask,
+                current_model: Some("old-model".to_string()),
+                available_models: vec![ModelOption {
+                    id: "old-model".to_string(),
+                    name: "Old".to_string(),
+                }],
+                active_turn: true,
+                live_thinking: "thinking".to_string(),
+                live_text: "draft".to_string(),
+                status: "running".to_string(),
+            }),
+            alive: AtomicBool::new(true),
+            chat_path: session_chat_path(item_dir, session_id),
+        });
+        hub.insert(key, Arc::clone(&running));
+        running
+    }
+
+    #[tokio::test]
+    async fn switch_runner_persists_divider_and_preserves_original_handoff_from_on_double_switch() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+
+        running.switch_runner("codex".to_string(), None).await.unwrap();
+        running.switch_runner("opencode".to_string(), None).await.unwrap();
+
+        let st = running.state.lock().await;
+        assert_eq!(st.runner, "opencode");
+        assert!(st.pending_handoff);
+        assert_eq!(st.handoff_from.as_deref(), Some("claude"));
+        assert!(!st.active_turn);
+        assert!(st.live_thinking.is_empty());
+        assert!(st.live_text.is_empty());
+        assert!(st.available_models.is_empty());
+        assert_eq!(st.messages.len(), 2);
+        assert_eq!(st.messages[0].role, "system");
+        assert_eq!(st.messages[1].role, "system");
+        drop(st);
+
+        let sessions = list_sessions(tmp.path()).unwrap();
+        assert_eq!(sessions[0].runner, "opencode");
+        assert!(running.hub.is_alive(&running.key));
+    }
+
+    #[tokio::test]
+    async fn set_model_persists_when_driver_is_deferred() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        running.switch_runner("codex".to_string(), None).await.unwrap();
+        running.set_model("o3".to_string()).await;
+
+        let st = running.state.lock().await;
+        assert_eq!(st.current_model.as_deref(), Some("o3"));
+        drop(st);
+        let rec = get_session_record(tmp.path(), &rec.id).unwrap();
+        assert_eq!(rec.model.as_deref(), Some("o3"));
+    }
+
+    #[tokio::test]
+    async fn switch_runner_rejects_unsupported_runner() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        let res = running.switch_runner("unknown-agent".to_string(), None).await;
+        assert!(res.is_err());
+        let st = running.state.lock().await;
+        assert_eq!(st.runner, "claude");
+        assert!(!st.pending_handoff);
+    }
 }

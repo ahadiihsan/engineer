@@ -61,6 +61,7 @@ struct WebAssets;
 struct AppState {
     pub global_config_path: PathBuf,
     pub hub: Arc<pty::SessionHub>,
+    pub terminal_hub: Arc<pty::TerminalHub>,
     pub chat_hub: Arc<chat::ChatHub>,
     pub orchestrator: Arc<orchestrator::Orchestrator>,
     pub model_cache: tokio::sync::Mutex<std::collections::HashMap<String, Vec<chat::ModelOption>>>,
@@ -77,8 +78,54 @@ struct TargetStatusDto {
     name: String,
     path: PathBuf,
     base_branch: String,
+    current_branch: Option<String>,
     verify_cmd: Option<String>,
     exists: bool,
+}
+
+/// Reads the currently checked-out git branch for a repo or worktree directory.
+fn detect_git_branch(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let dot_git = path.join(".git");
+    if dot_git.is_dir() {
+        if let Ok(head) = std::fs::read_to_string(dot_git.join("HEAD")) {
+            let trimmed = head.trim();
+            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+                if !branch.is_empty() {
+                    return Some(branch.to_string());
+                }
+            }
+            if trimmed.len() >= 7 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(trimmed[..7].to_string());
+            }
+        }
+    }
+    let output = std::process::Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if branch.is_empty() {
+        return None;
+    }
+    if branch == "HEAD" {
+        let short = std::process::Command::new("git")
+            .args(["-C", &path.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()?;
+        if short.status.success() {
+            let sha = String::from_utf8_lossy(&short.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return Some(sha);
+            }
+        }
+    }
+    Some(branch)
 }
 
 #[derive(Debug, Serialize)]
@@ -355,6 +402,7 @@ fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
     Arc::new(AppState {
         global_config_path,
         hub: Arc::new(pty::SessionHub::default()),
+        terminal_hub: Arc::new(pty::TerminalHub::default()),
         chat_hub,
         orchestrator,
         model_cache: tokio::sync::Mutex::default(),
@@ -479,6 +527,12 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/events", get(sse_events))
         .route("/api/pty", get(ws_pty))
+        .route("/api/terminal", get(ws_terminal))
+        .route("/api/workspaces/{workspace}/terminals", get(list_terminals))
+        .route(
+            "/api/workspaces/{workspace}/terminals/{id}",
+            axum::routing::delete(delete_terminal),
+        )
         .route("/api/chat", get(ws_chat))
         .layer(axum::middleware::from_fn(origin_guard))
         .fallback(serve_static)
@@ -577,6 +631,7 @@ async fn get_workspaces(
                     name: t.name.clone(),
                     path: t.path.clone(),
                     base_branch: t.base_branch.clone(),
+                    current_branch: detect_git_branch(&t.path),
                     verify_cmd: t.verify_cmd.clone(),
                     exists: t.path.exists(),
                 })
@@ -2213,6 +2268,95 @@ async fn ws_pty(
     let hub = Arc::clone(&state.hub);
 
     Ok(ws_upgrade.on_upgrade(move |socket| pty::handle_pty_socket(socket, cfg, hub)))
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalQuery {
+    workspace: String,
+    id: Option<String>,
+    title: Option<String>,
+    cwd: Option<String>,
+    attach: Option<String>,
+}
+
+async fn list_terminals(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(workspace): axum::extract::Path<String>,
+) -> Result<Json<Vec<pty::TerminalInfo>>, ApiErr> {
+    let _ws = load_ws(&state, &workspace)?;
+    Ok(Json(state.terminal_hub.list_for_workspace(&workspace)))
+}
+
+async fn delete_terminal(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path((workspace, id)): axum::extract::Path<(String, String)>,
+) -> Result<StatusCode, ApiErr> {
+    let _ws = load_ws(&state, &workspace)?;
+    let _ = state.terminal_hub.kill(&workspace, &id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ws_terminal(
+    ws_upgrade: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<TerminalQuery>,
+) -> Result<Response, ApiErr> {
+    let ws = load_ws(&state, &q.workspace)?;
+    if let Some(attach_id) = q.attach.as_deref() {
+        if let Some(running) = state.terminal_hub.get(&q.workspace, attach_id) {
+            return Ok(ws_upgrade
+                .on_upgrade(move |socket| pty::attach_terminal_socket(socket, running)));
+        }
+        return Err(ApiErr(
+            StatusCode::NOT_FOUND,
+            format!("Terminal `{attach_id}` is no longer active"),
+        ));
+    }
+
+    let id = q
+        .id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("term-{}", chrono::Utc::now().timestamp_millis()));
+
+    if let Some(existing) = state.terminal_hub.get(&q.workspace, &id) {
+        return Ok(
+            ws_upgrade.on_upgrade(move |socket| pty::attach_terminal_socket(socket, existing))
+        );
+    }
+
+    let cwd = q
+        .cwd
+        .as_deref()
+        .and_then(|requested| {
+            let trimmed = requested.trim();
+            ws.targets
+                .iter()
+                .find(|t| t.name == trimmed || t.path.to_string_lossy() == trimmed)
+                .map(|t| t.path.clone())
+        })
+        .or_else(|| ws.targets.first().map(|t| t.path.clone()))
+        .unwrap_or_else(|| ws.artifacts_dir.clone());
+
+    let default_title = cwd
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Terminal".to_string());
+    let title = q
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_title);
+
+    let cfg = pty::TerminalLaunchConfig {
+        workspace: q.workspace,
+        id,
+        title,
+        cwd,
+    };
+    let hub = Arc::clone(&state.terminal_hub);
+    Ok(ws_upgrade.on_upgrade(move |socket| pty::handle_terminal_socket(socket, cfg, hub)))
 }
 
 async fn ws_chat(

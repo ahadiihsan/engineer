@@ -26,6 +26,7 @@ import { Button } from "@/components/base/buttons/button";
 import { Select, SelectItem } from "@/components/base/select/select";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import { cx } from "@/utils/cx";
+import { AgentSelector } from "./AgentSelector";
 import { ModelSelector } from "./ModelSelector";
 import { RichMarkdown } from "./RichMarkdown";
 import type {
@@ -58,6 +59,8 @@ interface AgentChatViewProps {
   approvalLevel: ChatApprovalLevel;
   currentModel: string | null;
   availableModels: ChatModelOption[];
+  currentRunner?: string;
+  availableRunners?: string[];
   thinkingLevel?: string | null;
   activeTurn: boolean;
   liveThinking: string;
@@ -68,6 +71,7 @@ interface AgentChatViewProps {
   onAnswerApproval: (requestId: string, decision: string, answers?: Record<string, string>) => void;
   onChangeApprovalLevel: (level: ChatApprovalLevel) => void;
   onChangeModel: (model: string) => void;
+  onChangeRunner?: (runner: string) => void;
   onChangeThinkingLevel?: (level: string) => void;
   onInterrupt: () => void;
   attachmentUploadUrl?: string;
@@ -457,6 +461,8 @@ export function AgentChatView({
   approvalLevel,
   currentModel,
   availableModels,
+  currentRunner,
+  availableRunners,
   thinkingLevel,
   activeTurn,
   liveThinking,
@@ -467,6 +473,7 @@ export function AgentChatView({
   onAnswerApproval,
   onChangeApprovalLevel,
   onChangeModel,
+  onChangeRunner,
   onChangeThinkingLevel,
   onInterrupt,
   attachmentUploadUrl,
@@ -732,6 +739,21 @@ export function AgentChatView({
                     : "mt-5";
 
               if (msg.role === "system") {
+                const systemText = msg.blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+                if (msg.id.startsWith("switch-")) {
+                  return (
+                    <div
+                      key={msg.id}
+                      className={cx(spacingClass, "flex items-center gap-3 py-1")}
+                    >
+                      <span className="h-px flex-1 bg-separator-border" />
+                      <span className="shrink-0 text-caption-2-medium text-text-tertiary">
+                        {systemText}
+                      </span>
+                      <span className="h-px flex-1 bg-separator-border" />
+                    </div>
+                  );
+                }
                 return (
                   <div
                     key={msg.id}
@@ -742,7 +764,7 @@ export function AgentChatView({
                   >
                     <RiErrorWarningLine aria-hidden className="size-4 shrink-0 mt-0.5" />
                     <span className="whitespace-pre-wrap wrap-anywhere">
-                      {msg.blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n")}
+                      {systemText}
                     </span>
                   </div>
                 );
@@ -890,10 +912,12 @@ export function AgentChatView({
           {/* Context bar tucked behind the composer card */}
           <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-separator-border bg-background-secondary-default px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-text-secondary">
             <div className="flex min-w-0 items-center gap-3">
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
-                <span className="truncate">{branch || "main"}</span>
-              </span>
+              {branch && (
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+                  <span className="truncate">{branch}</span>
+                </span>
+              )}
               <span className="inline-flex min-w-0 items-center gap-1.5">
                 <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
                 <span className="truncate">{workspace}</span>
@@ -1118,6 +1142,14 @@ export function AgentChatView({
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {currentRunner && onChangeRunner && (
+                    <AgentSelector
+                      currentRunner={currentRunner}
+                      availableRunners={availableRunners}
+                      onChangeRunner={onChangeRunner}
+                      disabled={!connected || Boolean(readOnly)}
+                    />
+                  )}
                   <ModelSelector
                     currentModel={currentModel}
                     availableModels={availableModels}

@@ -164,12 +164,17 @@ export function ModelSelector({
         }
       }
     }
-    if (defaultLabel) return null;
-    const fallbackGroup = groups[0] ?? null;
-    return fallbackGroup
-      ? { group: fallbackGroup, variant: fallbackGroup.variants[0] ?? null }
-      : null;
-  }, [groups, activeModelId, defaultLabel]);
+    const lowerActive = activeModelId.toLowerCase();
+    for (const group of groups) {
+      for (const variant of group.variants) {
+        const lowerId = variant.option.id.toLowerCase();
+        if (lowerId !== "default" && lowerActive.includes(lowerId)) {
+          return { group, variant };
+        }
+      }
+    }
+    return null;
+  }, [groups, activeModelId]);
 
   const hasVariantEfforts = useMemo(() => {
     const variants = activeSelection?.group.variants ?? [];
