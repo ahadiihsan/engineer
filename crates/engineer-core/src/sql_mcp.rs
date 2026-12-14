@@ -7,7 +7,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use rand::RngCore;
+use rand::{RngCore, TryRngCore};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineerError, Result};
@@ -295,7 +295,12 @@ pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> 
     }
 
     let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut key)
+        .map_err(|e| EngineerError::CommandFailed {
+            cmd: "generate_master_key".to_string(),
+            reason: format!("OS RNG failed: {e}"),
+        })?;
     let encoded = B64.encode(key);
 
     let mut opts = OpenOptions::new();
@@ -332,10 +337,15 @@ pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> Result<EncryptedSecret
         reason: e.to_string(),
     })?;
     let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|e| EngineerError::CommandFailed {
+            cmd: "encrypt_secret".to_string(),
+            reason: format!("OS RNG failed: {e}"),
+        })?;
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|e| EngineerError::CommandFailed {
             cmd: "encrypt_secret".to_string(),
             reason: format!("Encryption failed: {e}"),
@@ -356,18 +366,17 @@ pub fn decrypt_secret(key: &[u8; 32], secret: &EncryptedSecret) -> Result<String
         cmd: "decrypt_secret".to_string(),
         reason: format!("Invalid nonce: {e}"),
     })?;
-    if nonce_bytes.len() != 12 {
-        return Err(EngineerError::CommandFailed {
-            cmd: "decrypt_secret".to_string(),
-            reason: "Invalid nonce length".to_string(),
-        });
-    }
+    let nonce_arr: [u8; 12] = nonce_bytes.try_into().map_err(|_| EngineerError::CommandFailed {
+        cmd: "decrypt_secret".to_string(),
+        reason: "Invalid nonce length".to_string(),
+    })?;
+    let nonce = Nonce::from(nonce_arr);
     let ciphertext = B64.decode(&secret.ciphertext).map_err(|e| EngineerError::CommandFailed {
         cmd: "decrypt_secret".to_string(),
         reason: format!("Invalid ciphertext: {e}"),
     })?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+        .decrypt(&nonce, ciphertext.as_ref())
         .map_err(|e| EngineerError::CommandFailed {
             cmd: "decrypt_secret".to_string(),
             reason: format!("Decryption failed: {e}"),
@@ -381,7 +390,7 @@ pub fn decrypt_secret(key: &[u8; 32], secret: &EncryptedSecret) -> Result<String
 /// Generates a unique credential ID.
 pub fn new_credential_id() -> String {
     let mut bytes = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("db_{hex}")
 }
