@@ -313,6 +313,7 @@ export function App() {
   const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
   const [chatCurrentRunner, setChatCurrentRunner] = useState<string>("claude");
+  const [chatThinkingLevel, setChatThinkingLevel] = useState<string | null>(null);
   const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
   const [chatActiveTurn, setChatActiveTurn] = useState(false);
   const [chatLiveThinking, setChatLiveThinking] = useState("");
@@ -915,6 +916,7 @@ export function App() {
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           setChatApprovalLevel(data.approval_level ?? "ask");
           setChatCurrentModel(data.current_model ?? null);
+          setChatThinkingLevel(typeof data.current_thinking_level === "string" ? data.current_thinking_level : null);
           setChatAvailableModels(data.available_models ?? []);
           {
             const r = params.get("runner");
@@ -987,6 +989,17 @@ export function App() {
         case "approval_resolved":
           setChatPendingApprovals((prev) => prev.filter((p) => p.request_id !== data.request_id));
           break;
+        case "title_updated": {
+          const title =
+            typeof data.title === "string" && data.title.trim() ? data.title.trim() : null;
+          const sid = typeof data.session_id === "string" ? data.session_id : null;
+          if (title && sid) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sid ? { ...s, title } : s)),
+            );
+          }
+          break;
+        }
         case "models_updated":
           setChatCurrentModel(data.current_model ?? null);
           if (Array.isArray(data.available_models)) {
@@ -3795,9 +3808,20 @@ export function App() {
                                     className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
                                   >
                                     <option value="">Default thinking</option>
+                                    <option value="minimal">Minimal</option>
                                     <option value="low">Low</option>
                                     <option value="medium">Medium</option>
                                     <option value="high">High</option>
+                                    <option value="xhigh">xHigh</option>
+                                    <option value="max">Max</option>
+                                    {selectedTask.agent_config.thinking_level &&
+                                      !["minimal", "low", "medium", "high", "xhigh", "max"].includes(
+                                        selectedTask.agent_config.thinking_level
+                                      ) && (
+                                        <option value={selectedTask.agent_config.thinking_level}>
+                                          {selectedTask.agent_config.thinking_level}
+                                        </option>
+                                      )}
                                   </select>
                                 </>
                               )}
@@ -4570,6 +4594,7 @@ export function App() {
                               currentModel={chatCurrentModel}
                               availableModels={chatAvailableModels}
                               currentRunner={chatCurrentRunner}
+                              thinkingLevel={chatThinkingLevel}
                               activeTurn={chatActiveTurn}
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
@@ -4616,6 +4641,14 @@ export function App() {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
                                   chatWsRef.current.send(
                                     JSON.stringify({ type: "set_model", model })
+                                  );
+                                }
+                              }}
+                              onChangeThinkingLevel={(level) => {
+                                setChatThinkingLevel(level);
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "set_thinking_level", level })
                                   );
                                 }
                               }}

@@ -41,10 +41,20 @@ pub struct SessionRecord {
     pub mode: SessionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Where `title` came from: `"agent"` (upstream agent's own session title)
+    /// or `"user"` (derived from the first user message). Agent titles win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<String>,
+    /// Upstream agent session/thread ID (Claude session UUID, Codex thread ID,
+    /// ACP session ID) used to resolve the agent's real title from its store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_level: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -136,8 +146,11 @@ pub fn create_session_with_metadata(
         log_file: log_file.clone(),
         mode,
         title,
+        title_source: None,
+        agent_session_id: None,
         purpose,
         model: None,
+        thinking_level: None,
         approval_level: None,
         archived: false,
     };
@@ -154,7 +167,35 @@ pub fn create_session_with_metadata(
 }
 
 /// Updates the display title of a recorded session if it exists.
+/// Ignored once an agent-derived title is set, so a stale first-message
+/// fallback cannot overwrite the agent's real title.
 pub fn update_session_title(item_dir: &Path, session_id: &str, title: &str) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for rec in &mut records {
+        if rec.id == session_id && rec.title_source.as_deref() != Some("agent") {
+            rec.title = Some(trimmed.to_string());
+            rec.title_source = Some("user".to_string());
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Sets the title from the upstream agent's own session store. Always wins
+/// over a user-derived fallback.
+pub fn update_session_title_agent(item_dir: &Path, session_id: &str, title: &str) -> Result<()> {
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
     let index_path = item_dir.join("sessions").join("index.json");
     if !index_path.exists() {
@@ -172,6 +213,31 @@ pub fn update_session_title(item_dir: &Path, session_id: &str, title: &str) -> R
     for rec in &mut records {
         if rec.id == session_id {
             rec.title = Some(trimmed.to_string());
+            rec.title_source = Some("agent".to_string());
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Persists the upstream agent session/thread ID for a recorded session.
+pub fn update_session_agent_id(item_dir: &Path, session_id: &str, agent_id: &str) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let trimmed = agent_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.agent_session_id = Some(trimmed.to_string());
         }
     }
     write_index(&index_path, &records)
@@ -226,6 +292,34 @@ pub fn update_session_model(item_dir: &Path, session_id: &str, model: Option<&st
     for rec in &mut records {
         if rec.id == session_id {
             rec.model = cleaned.clone();
+        }
+    }
+    write_index(&index_path, &records)
+}
+
+/// Updates the persisted thinking level (effort) for a recorded session.
+pub fn update_session_thinking_level(
+    item_dir: &Path,
+    session_id: &str,
+    thinking_level: Option<&str>,
+) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = item_dir.join("sessions").join("index.json");
+    if !index_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
+        path: index_path.clone(),
+        source,
+    })?;
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
+    let cleaned = thinking_level
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    for rec in &mut records {
+        if rec.id == session_id {
+            rec.thinking_level = cleaned.clone();
         }
     }
     write_index(&index_path, &records)

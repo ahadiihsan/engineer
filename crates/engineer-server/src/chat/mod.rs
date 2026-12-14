@@ -1,4 +1,5 @@
 mod acp;
+pub mod agent_title;
 mod claude;
 mod codex;
 pub mod handoff;
@@ -13,18 +14,75 @@ use std::sync::{Arc, Mutex as StdMutex};
 use axum::extract::ws::{Message, WebSocket};
 use engineer_core::sessions::{
     detect_attachment_mime, get_session_record, mark_session_closed, resolve_attachment_path,
-    safe_session_chat_path, session_chat_path, session_handoff_path, update_session_approval_level,
-    update_session_model, update_session_runner,
+    safe_session_chat_path, session_chat_path, session_handoff_path, update_session_agent_id,
+    update_session_approval_level, update_session_model, update_session_runner,
+    update_session_thinking_level, update_session_title_agent,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EffortOption {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub order: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+pub(crate) fn effort_rank(value: &str) -> i32 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" | "extra-high" | "extra_high" => 5,
+        "max" => 6,
+        _ => 100,
+    }
+}
+
+// Known tiers sort by rank, unknown tiers keep advertised order after them.
+pub(crate) fn normalize_efforts(mut efforts: Vec<EffortOption>) -> Vec<EffortOption> {
+    efforts.retain(|e| !e.value.trim().is_empty());
+    efforts.sort_by_key(|e| effort_rank(&e.value));
+    for (i, e) in efforts.iter_mut().enumerate() {
+        e.order = i as i32 + 1;
+    }
+    efforts
+}
 
 /// Approval policy for Chat Mode tool calls.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelOption {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<EffortOption>,
+}
+
+impl ModelOption {
+    pub fn new(id: String, name: String) -> Self {
+        Self {
+            id,
+            name,
+            efforts: Vec::new(),
+        }
+    }
+
+    pub fn with_efforts(id: String, name: String, efforts: Vec<EffortOption>) -> Self {
+        Self {
+            id,
+            name,
+            efforts: normalize_efforts(efforts),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +189,8 @@ pub enum ChatServerEvent {
         status: String,
         approval_level: ChatApprovalLevel,
         current_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_thinking_level: Option<String>,
         available_models: Vec<ModelOption>,
         messages: Vec<ChatMessage>,
         pending_approvals: Vec<PendingApproval>,
@@ -146,6 +206,10 @@ pub enum ChatServerEvent {
     ModelsUpdated {
         current_model: Option<String>,
         available_models: Vec<ModelOption>,
+    },
+    TitleUpdated {
+        session_id: String,
+        title: String,
     },
     UserMessage {
         message: ChatMessage,
@@ -210,6 +274,10 @@ enum ChatClientMsg {
         #[serde(default)]
         model: Option<String>,
     },
+    SetThinkingLevel {
+        #[serde(default)]
+        level: Option<String>,
+    },
     Interrupt,
 }
 
@@ -227,6 +295,9 @@ pub enum DriverCommand {
     },
     SetModel {
         model: String,
+    },
+    SetThinkingLevel {
+        level: Option<String>,
     },
     Interrupt,
     Shutdown,
@@ -249,6 +320,9 @@ pub struct ChatLaunchConfig {
     pub thinking_level: Option<String>,
     pub sql_mcp_enabled: bool,
     pub sql_mcp_internal: bool,
+    /// Upstream agent session/thread ID persisted from a previous run, used
+    /// to resolve the agent's real title. Captured live by drivers on new runs.
+    pub agent_session_id: Option<String>,
 }
 
 struct ActiveDriver {
@@ -264,11 +338,14 @@ struct ChatRuntimeState {
     pending_approvals: Vec<PendingApproval>,
     approval_level: ChatApprovalLevel,
     current_model: Option<String>,
+    current_thinking_level: Option<String>,
     available_models: Vec<ModelOption>,
     active_turn: bool,
     live_thinking: String,
     live_text: String,
     status: String,
+    agent_session_id: Option<String>,
+    title_sync_started: bool,
 }
 
 pub struct RunningChat {
@@ -459,7 +536,7 @@ impl RunningChat {
         }
 
         // Lazy spawn after an in-place runner switch (or cold resume onto a switched session).
-        let (runner, model, pending_handoff, handoff_from, messages_snapshot) = {
+        let (runner, model, thinking_level, pending_handoff, handoff_from, messages_snapshot) = {
             let mut st = self.state.lock().await;
             let pending = st.pending_handoff;
             let from = st.handoff_from.take();
@@ -469,6 +546,7 @@ impl RunningChat {
             (
                 st.runner.clone(),
                 st.current_model.clone(),
+                st.current_thinking_level.clone(),
                 pending,
                 from,
                 st.messages.clone(),
@@ -498,6 +576,7 @@ impl RunningChat {
         cfg.resume = false;
         cfg.seed_prompt = None;
         cfg.model = model;
+        cfg.thinking_level = thinking_level;
         let cmd_tx = self.spawn_driver(cfg, new_gen);
         let sent = cmd_tx
             .send(DriverCommand::SendPrompt {
@@ -532,6 +611,20 @@ impl RunningChat {
             let _ = self.tx.send(json);
         }
         self.send_driver_cmd(DriverCommand::SetModel { model });
+    }
+
+    pub async fn set_thinking_level(&self, level: Option<String>) {
+        let cleaned = sanitize_thinking_level(level.as_deref());
+        {
+            let mut st = self.state.lock().await;
+            st.current_thinking_level = cleaned.clone();
+        }
+        let _ = update_session_thinking_level(
+            &self.item_dir,
+            &self.session_id,
+            cleaned.as_deref(),
+        );
+        self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
     pub fn send_prompt(&self, text: impl Into<String>) -> bool {
@@ -823,6 +916,10 @@ impl ChatEmitter {
             status: status.to_string(),
         });
         let _ = self.running.turn_tx.send((active_turn, status.to_string()));
+        if !active_turn {
+            // A finished turn is when agents typically finalize their title.
+            self.spawn_title_sync();
+        }
     }
 
     pub async fn push_error(&self, message: impl Into<String>) {
@@ -868,6 +965,76 @@ impl ChatEmitter {
         });
     }
 
+    /// Persists the upstream agent session/thread ID once a driver reports it,
+    /// then kicks off background resolution of the agent's real title.
+    pub async fn set_agent_session_id(&self, agent_id: impl Into<String>) {
+        let agent_id = agent_id.into();
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
+            return;
+        }
+        let should_start = {
+            let mut st = self.running.state.lock().await;
+            st.agent_session_id = Some(agent_id.to_string());
+            if st.title_sync_started {
+                false
+            } else {
+                st.title_sync_started = true;
+                true
+            }
+        };
+        let _ = update_session_agent_id(
+            &self.running.item_dir,
+            &self.running.session_id,
+            agent_id,
+        );
+        if should_start {
+            self.spawn_title_sync();
+        }
+    }
+
+    /// Starts (once) the background poll that resolves the agent's real title
+    /// from its local store and pushes it to the session record + clients.
+    /// Safe to call repeatedly; subsequent calls are no-ops while a poll runs.
+    pub fn spawn_title_sync(&self) {
+        let running = Arc::clone(&self.running);
+        tokio::spawn(async move {
+            // Agents generate titles asynchronously (often after the first
+            // turn); poll for a bounded window, then stop.
+            for _ in 0..12 {
+                let (runner, agent_id, cwd) = {
+                    let st = running.state.lock().await;
+                    (
+                        st.runner.clone(),
+                        st.agent_session_id.clone(),
+                        running.base_cfg.cwd.clone(),
+                    )
+                };
+                let Some(agent_id) = agent_id else {
+                    return;
+                };
+                if let Some(title) =
+                    agent_title::lookup_agent_title(&runner, &agent_id, &cwd)
+                {
+                    let _ = update_session_title_agent(
+                        &running.item_dir,
+                        &running.session_id,
+                        &title,
+                    );
+                    let evt = ChatServerEvent::TitleUpdated {
+                        session_id: running.session_id.clone(),
+                        title,
+                    };
+                    if let Ok(json) = serde_json::to_string(&evt) {
+                        let _ = running.tx.send(json);
+                    }
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
+
     pub async fn set_current_model(&self, current_model: Option<String>) {
         let (cur, avail) = {
             let mut st = self.running.state.lock().await;
@@ -903,6 +1070,13 @@ impl ChatEmitter {
 
 pub(crate) fn now_timestamp() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+pub(crate) fn sanitize_thinking_level(level: Option<&str>) -> Option<String> {
+    level
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub(crate) fn apply_common_env(cmd: &mut tokio::process::Command, cfg: &ChatLaunchConfig) {
@@ -1019,11 +1193,14 @@ pub fn launch_headless_chat_with_turns(
             pending_approvals: Vec::new(),
             approval_level,
             current_model: cfg.model.clone(),
+            current_thinking_level: sanitize_thinking_level(cfg.thinking_level.as_deref()),
             available_models: Vec::new(),
             active_turn: !start_deferred && cfg.seed_prompt.is_some(),
             live_thinking: String::new(),
             live_text: String::new(),
             status: "running".to_string(),
+            agent_session_id: cfg.agent_session_id.clone(),
+            title_sync_started: false,
         }),
         alive: AtomicBool::new(true),
         chat_path,
@@ -1053,12 +1230,23 @@ pub async fn handle_chat_socket(socket: WebSocket, mut cfg: ChatLaunchConfig, hu
             if cfg.model.is_none() {
                 cfg.model = rec.model;
             }
+            if cfg.thinking_level.is_none() {
+                cfg.thinking_level = rec.thinking_level;
+            }
             if let Some(level) = rec.approval_level.as_deref() {
                 approval_level = ChatApprovalLevel::from_str_lossy(level);
             }
         }
     } else if let Some(m) = cfg.model.as_deref() {
         let _ = update_session_model(&cfg.item_dir, &cfg.session_id, Some(m));
+    }
+    if let Some(level) = sanitize_thinking_level(cfg.thinking_level.as_deref()) {
+        cfg.thinking_level = Some(level);
+        let _ = update_session_thinking_level(
+            &cfg.item_dir,
+            &cfg.session_id,
+            cfg.thinking_level.as_deref(),
+        );
     }
     let running = launch_headless_chat(cfg, hub, approval_level);
     attach_chat_socket(socket, running, workspace, item_id).await;
@@ -1082,6 +1270,7 @@ pub async fn attach_chat_socket(
             status: st.status.clone(),
             approval_level: st.approval_level,
             current_model: st.current_model.clone(),
+            current_thinking_level: st.current_thinking_level.clone(),
             available_models: st.available_models.clone(),
             messages: st.messages.clone(),
             pending_approvals: st.pending_approvals.clone(),
@@ -1172,6 +1361,9 @@ pub async fn attach_chat_socket(
                 ChatClientMsg::SwitchRunner { runner, model } => {
                     let _ = running_recv.switch_runner(runner, model).await;
                 }
+                ChatClientMsg::SetThinkingLevel { level } => {
+                    running_recv.set_thinking_level(level).await;
+                }
                 ChatClientMsg::Interrupt => {
                     running_recv.send_driver_cmd(DriverCommand::Interrupt);
                 }
@@ -1215,10 +1407,7 @@ pub async fn list_opencode_models() -> Vec<ModelOption> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && line.contains('/'))
-        .map(|line| ModelOption {
-            id: line.to_string(),
-            name: line.to_string(),
-        })
+        .map(|line| ModelOption::new(line.to_string(), line.to_string()))
         .collect()
 }
 
@@ -1326,25 +1515,7 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
                     let models = payload
                         .get("models")
                         .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    let id = m
-                                        .get("value")
-                                        .or_else(|| m.get("id"))
-                                        .or_else(|| m.get("model"))
-                                        .and_then(|v| v.as_str())?
-                                        .to_string();
-                                    let name = m
-                                        .get("displayName")
-                                        .or_else(|| m.get("name"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&id)
-                                        .to_string();
-                                    Some(ModelOption { id, name })
-                                })
-                                .collect()
-                        })
+                        .map(|arr| claude::parse_claude_models(arr))
                         .unwrap_or_default();
                     let _ = child.kill().await;
                     return Ok(models);
@@ -1374,24 +1545,7 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
                         .pointer("/result/data")
                         .or_else(|| val.pointer("/result/models"))
                         .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    let id = m
-                                        .get("model")
-                                        .or_else(|| m.get("id"))
-                                        .and_then(|v| v.as_str())?
-                                        .to_string();
-                                    let name = m
-                                        .get("displayName")
-                                        .or_else(|| m.get("name"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&id)
-                                        .to_string();
-                                    Some(ModelOption { id, name })
-                                })
-                                .collect()
-                        })
+                        .map(|arr| codex::parse_codex_models(arr).0)
                         .unwrap_or_default();
                     let _ = child.kill().await;
                     return Ok(models);
@@ -1466,6 +1620,7 @@ mod tests {
             thinking_level: None,
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
+            agent_session_id: None,
         };
         let (tx, _rx) = broadcast::channel::<String>(32);
         let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(8);
@@ -1487,14 +1642,17 @@ mod tests {
                 pending_approvals: Vec::new(),
                 approval_level: ChatApprovalLevel::Ask,
                 current_model: Some("old-model".to_string()),
-                available_models: vec![ModelOption {
-                    id: "old-model".to_string(),
-                    name: "Old".to_string(),
-                }],
+                current_thinking_level: None,
+                available_models: vec![ModelOption::new(
+                    "old-model".to_string(),
+                    "Old".to_string(),
+                )],
                 active_turn: true,
                 live_thinking: "thinking".to_string(),
                 live_text: "draft".to_string(),
                 status: "running".to_string(),
+                agent_session_id: None,
+                title_sync_started: false,
             }),
             alive: AtomicBool::new(true),
             chat_path: session_chat_path(item_dir, session_id),
@@ -1570,5 +1728,70 @@ mod tests {
     fn strip_ansi_leaves_plain_text_untouched() {
         assert_eq!(strip_ansi("plain [2m text"), "plain [2m text");
         assert_eq!(strip_ansi("héllo ✓"), "héllo ✓");
+    }
+
+    #[test]
+    fn sanitize_thinking_level_trims_and_rejects_empty() {
+        assert_eq!(sanitize_thinking_level(Some(" high ")).as_deref(), Some("high"));
+        assert_eq!(sanitize_thinking_level(Some("ultra")).as_deref(), Some("ultra"));
+        assert_eq!(sanitize_thinking_level(Some("   ")), None);
+        assert_eq!(sanitize_thinking_level(Some("")), None);
+        assert_eq!(sanitize_thinking_level(None), None);
+    }
+
+    #[test]
+    fn normalize_efforts_orders_known_tiers_and_keeps_unknown_last() {
+        let efforts = normalize_efforts(vec![
+            EffortOption { value: "max".into(), label: String::new(), order: 0 },
+            EffortOption { value: "low".into(), label: String::new(), order: 0 },
+            EffortOption { value: "ultra".into(), label: String::new(), order: 0 },
+            EffortOption { value: "medium".into(), label: String::new(), order: 0 },
+            EffortOption { value: "  ".into(), label: String::new(), order: 0 },
+        ]);
+        let values: Vec<&str> = efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, vec!["low", "medium", "max", "ultra"]);
+        assert_eq!(efforts[0].order, 1);
+        assert_eq!(efforts[3].order, 4);
+    }
+
+    #[test]
+    fn set_thinking_level_client_msg_deserializes() {
+        // Regression: this message was silently dropped before the variant existed.
+        let parsed: ChatClientMsg =
+            serde_json::from_str(r#"{"type":"set_thinking_level","level":"ultra"}"#).unwrap();
+        match parsed {
+            ChatClientMsg::SetThinkingLevel { level } => {
+                assert_eq!(level.as_deref(), Some("ultra"));
+            }
+            _ => panic!("expected SetThinkingLevel"),
+        }
+        let parsed: ChatClientMsg =
+            serde_json::from_str(r#"{"type":"set_thinking_level","level":null}"#).unwrap();
+        match parsed {
+            ChatClientMsg::SetThinkingLevel { level } => assert_eq!(level, None),
+            _ => panic!("expected SetThinkingLevel"),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_thinking_level_persists_when_driver_is_deferred() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        running.switch_runner("codex".to_string(), None).await.unwrap();
+        running
+            .set_thinking_level(Some(" ultra ".to_string()))
+            .await;
+
+        let st = running.state.lock().await;
+        assert_eq!(st.current_thinking_level.as_deref(), Some("ultra"));
+        drop(st);
+        let rec = get_session_record(tmp.path(), &rec.id).unwrap();
+        assert_eq!(rec.thinking_level.as_deref(), Some("ultra"));
+
+        running.set_thinking_level(Some("  ".to_string())).await;
+        let rec = get_session_record(tmp.path(), &rec.id).unwrap();
+        assert_eq!(rec.thinking_level, None);
     }
 }

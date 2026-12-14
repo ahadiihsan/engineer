@@ -284,6 +284,8 @@ export interface SessionRecord {
   log_file: string;
   mode?: SessionMode;
   title?: string | null;
+  title_source?: string | null;
+  agent_session_id?: string | null;
   purpose?: string | null;
   archived?: boolean;
 }
@@ -303,6 +305,13 @@ export type ChatApprovalLevel = "ask" | "auto_edits" | "auto";
 export interface ChatModelOption {
   id: string;
   name: string;
+  efforts?: EffortOption[];
+}
+
+export interface EffortOption {
+  value: string;
+  label?: string;
+  order?: number;
 }
 
 export interface ChatAttachmentRef {

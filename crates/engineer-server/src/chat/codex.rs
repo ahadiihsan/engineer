@@ -10,8 +10,65 @@ use tokio::sync::mpsc;
 use super::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
     ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
-    DriverCommand, ModelOption, PendingApproval,
+    DriverCommand, EffortOption, ModelOption, PendingApproval,
 };
+
+pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<String, String>) {
+    let mut defaults: HashMap<String, String> = HashMap::new();
+    let models = arr
+        .iter()
+        .filter_map(|m| {
+            let id = m
+                .get("model")
+                .or_else(|| m.get("id"))
+                .and_then(|v| v.as_str())?
+                .to_string();
+            let name = m
+                .get("displayName")
+                .or_else(|| m.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            if let Some(def) = m
+                .get("defaultReasoningEffort")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                defaults.insert(id.clone(), def.to_string());
+            }
+            let efforts: Vec<EffortOption> = m
+                .get("supportedReasoningEfforts")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let value = item
+                                .get("reasoningEffort")
+                                .or_else(|| item.get("value"))
+                                .and_then(|v| v.as_str())?
+                                .to_string();
+                            let label = item
+                                .get("description")
+                                .or_else(|| item.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(EffortOption {
+                                value,
+                                label,
+                                order: 0,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ModelOption::with_efforts(id, name, efforts))
+        })
+        .collect();
+    (models, defaults)
+}
 
 async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
     let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
@@ -632,6 +689,9 @@ pub async fn run_codex_driver(
     let mut thread_start_req_id: Option<u64> = None;
     let mut model_list_req_id: Option<u64> = None;
     let mut selected_model: Option<String> = cfg.model.clone();
+    let mut selected_effort: Option<String> =
+        super::sanitize_thinking_level(cfg.thinking_level.as_deref());
+    let mut effort_explicit = selected_effort.is_some();
     let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
     let mut buffered_text = String::new();
     let mut buffered_thinking = String::new();
@@ -679,6 +739,11 @@ pub async fn run_codex_driver(
                                 obj.insert("model".to_string(), json!(m));
                             }
                         }
+                        if let Some(e) = &selected_effort {
+                            if let Some(obj) = turn_params.as_object_mut() {
+                                obj.insert("effort".to_string(), json!(e));
+                            }
+                        }
                         write_rpc(
                             &mut stdin,
                             &json!({
@@ -715,6 +780,10 @@ pub async fn run_codex_driver(
                     DriverCommand::SetModel { model } => {
                         selected_model = Some(model.clone());
                         emitter.set_current_model(Some(model)).await;
+                    }
+                    DriverCommand::SetThinkingLevel { level } => {
+                        effort_explicit = level.is_some();
+                        selected_effort = level;
                     }
                     DriverCommand::Interrupt => {
                         if let (Some(tid), Some(turn_id)) = (&thread_id, &active_turn_id) {
@@ -797,23 +866,7 @@ pub async fn run_codex_driver(
                                 .or_else(|| val.pointer("/result/models"))
                                 .and_then(|v| v.as_array())
                             {
-                                let models: Vec<ModelOption> = arr
-                                    .iter()
-                                    .filter_map(|m| {
-                                        let id = m
-                                            .get("model")
-                                            .or_else(|| m.get("id"))
-                                            .and_then(|v| v.as_str())?
-                                            .to_string();
-                                        let name = m
-                                            .get("displayName")
-                                            .or_else(|| m.get("name"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or(&id)
-                                            .to_string();
-                                        Some(ModelOption { id, name })
-                                    })
-                                    .collect();
+                                let (models, effort_defaults) = parse_codex_models(arr);
                                 let default_model = arr
                                     .iter()
                                     .find(|m| m.get("isDefault").and_then(|v| v.as_bool()) == Some(true))
@@ -822,6 +875,14 @@ pub async fn run_codex_driver(
                                     .or_else(|| models.first().map(|m| m.id.clone()));
                                 if selected_model.is_none() {
                                     selected_model = default_model.clone();
+                                }
+                                if !effort_explicit {
+                                    if let Some(def) = selected_model
+                                        .as_deref()
+                                        .and_then(|id| effort_defaults.get(id))
+                                    {
+                                        selected_effort = Some(def.clone());
+                                    }
                                 }
                                 emitter.set_models(selected_model.clone(), models).await;
                             }
@@ -845,6 +906,9 @@ pub async fn run_codex_driver(
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string);
                             thread_id = tid.clone();
+                            if let Some(tid_val) = &tid {
+                                emitter.set_agent_session_id(tid_val.clone()).await;
+                            }
                             if !sent_seed {
                                 sent_seed = true;
                                 if let (Some(tid_val), Some(seed)) = (tid.as_deref(), &cfg.seed_prompt) {
@@ -861,6 +925,9 @@ pub async fn run_codex_driver(
                                     });
                                     if let Some(m) = &selected_model {
                                         params["model"] = json!(m);
+                                    }
+                                    if let Some(e) = &selected_effort {
+                                        params["effort"] = json!(e);
                                     }
                                     write_rpc(
                                         &mut stdin,
@@ -882,6 +949,9 @@ pub async fn run_codex_driver(
                                         });
                                         if let Some(m) = &selected_model {
                                             params["model"] = json!(m);
+                                        }
+                                        if let Some(e) = &selected_effort {
+                                            params["effort"] = json!(e);
                                         }
                                         write_rpc(
                                             &mut stdin,
@@ -1238,5 +1308,38 @@ mod tests {
                 "scope": "session"
             })
         );
+    }
+
+    #[test]
+    fn parse_codex_models_carries_advertised_efforts_and_default() {
+        let arr = json!([
+            {
+                "model": "gpt-x",
+                "displayName": "GPT X",
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": [
+                    { "reasoningEffort": "max", "description": "Maximum" },
+                    { "reasoningEffort": "low", "description": "Fastest" },
+                    { "reasoningEffort": "ultra", "description": "Deepest" },
+                    { "reasoningEffort": "medium", "description": "Balanced" },
+                    { "reasoningEffort": "high", "description": "Thorough" },
+                    { "reasoningEffort": "xhigh", "description": "Very thorough" }
+                ]
+            },
+            { "id": "gpt-y", "name": "GPT Y" }
+        ]);
+        let (models, defaults) = parse_codex_models(arr.as_array().unwrap());
+        assert_eq!(models.len(), 2);
+
+        let x = &models[0];
+        assert_eq!(x.id, "gpt-x");
+        let values: Vec<&str> = x.efforts.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, vec!["low", "medium", "high", "xhigh", "max", "ultra"]);
+        assert_eq!(x.efforts[0].label, "Fastest");
+        assert_eq!(x.efforts[0].order, 1);
+        assert_eq!(defaults.get("gpt-x").map(String::as_str), Some("high"));
+
+        assert!(models[1].efforts.is_empty());
+        assert!(!defaults.contains_key("gpt-y"));
     }
 }
