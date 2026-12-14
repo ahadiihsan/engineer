@@ -10,6 +10,8 @@ export function agentLabel(runner: string): string {
       return "OpenCode";
     case "deepseek":
       return "DeepSeek";
+    case "commandcode":
+      return "Command Code";
     case "shell":
       return "Shell";
     default:
@@ -30,6 +32,7 @@ export function AgentIcon({
     runner === "agy" ? "antigravity-color" :
     runner === "opencode" ? "opencode-color" :
     runner === "deepseek" ? "deepseek-color" :
+    runner === "commandcode" ? "commandcode" :
     null;
 
   if (mark) {

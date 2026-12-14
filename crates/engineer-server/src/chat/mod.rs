@@ -322,7 +322,7 @@ impl RunningChat {
             let res = match runner.as_str() {
                 "claude" => claude::run_claude_driver(cfg, emitter.clone(), cmd_rx).await,
                 "codex" => codex::run_codex_driver(cfg, emitter.clone(), cmd_rx).await,
-                "agy" | "opencode" => acp::run_acp_driver(cfg, emitter.clone(), cmd_rx).await,
+                "agy" | "opencode" | "commandcode" => acp::run_acp_driver(cfg, emitter.clone(), cmd_rx).await,
                 other => Err(format!("Runner `{other}` does not support Chat Mode")),
             };
             // If a newer driver generation was started (via switch_runner), exit silently
@@ -594,9 +594,52 @@ impl ChatHub {
     }
 }
 
+/// Removes ANSI escape sequences (colors, cursor movement) from CLI output so they
+/// render as plain text in chat.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_some() {
+            // CSI: parameter/intermediate bytes, then one final byte in 0x40..=0x7E.
+            for n in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&n) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Forwards error lines from a runner's stderr into the chat as system messages.
+fn forward_stderr_errors(
+    stderr: tokio::process::ChildStderr,
+    emitter: ChatEmitter,
+    runner: String,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let clean = strip_ansi(&line);
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
+                emitter
+                    .push_error(format!("[{runner} stderr] {trimmed}"))
+                    .await;
+            }
+        }
+    });
+}
+
 /// Returns true if the given runner has a structured Chat Mode driver.
 pub fn supports_chat_mode(runner: &str) -> bool {
-    matches!(runner, "claude" | "codex" | "agy" | "opencode")
+    matches!(runner, "claude" | "codex" | "agy" | "opencode" | "commandcode")
 }
 
 /// Reads persisted chat messages from `<item_dir>/sessions/<sid>.chat.jsonl`.
@@ -1179,7 +1222,7 @@ pub async fn list_opencode_models() -> Vec<ModelOption> {
         .collect()
 }
 
-/// Probes a chat-capable runner (`claude`, `codex`, `agy`, `opencode`) for its available models.
+/// Probes a chat-capable runner (`claude`, `codex`, `agy`, `opencode`, `commandcode`) for its available models.
 pub async fn probe_runner_models(runner: &str) -> Result<Vec<ModelOption>, String> {
     if !supports_chat_mode(runner) {
         return Ok(Vec::new());
@@ -1231,6 +1274,11 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
         }
         "opencode" => {
             let mut c = Command::new("opencode");
+            c.arg("acp");
+            c
+        }
+        "commandcode" => {
+            let mut c = Command::new("command-code");
             c.arg("acp");
             c
         }
@@ -1350,7 +1398,7 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
                 }
             }
         }
-        "agy" | "opencode" => {
+        "agy" | "opencode" | "commandcode" => {
             let init = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -1377,25 +1425,9 @@ async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, Str
                     let _ = stdin.flush().await;
                 } else if val.get("id").and_then(|v| v.as_u64()) == Some(2) {
                     let models = val
-                        .pointer("/result/models/availableModels")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|m| {
-                                    let id = m
-                                        .get("modelId")
-                                        .or_else(|| m.get("id"))
-                                        .and_then(|v| v.as_str())?
-                                        .to_string();
-                                    let name = m
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(&id)
-                                        .to_string();
-                                    Some(ModelOption { id, name })
-                                })
-                                .collect()
-                        })
+                        .get("result")
+                        .and_then(acp::extract_acp_models)
+                        .map(|(_, models)| models)
                         .unwrap_or_default();
                     let _ = child.kill().await;
                     return Ok(models);
@@ -1526,5 +1558,17 @@ mod tests {
         let st = running.state.lock().await;
         assert_eq!(st.runner, "claude");
         assert!(!st.pending_handoff);
+    }
+
+    #[test]
+    fn strip_ansi_removes_color_codes() {
+        let raw = "\u{1b}[2m2026-12-14T06:38:58Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}[2mcodex_app_server\u{1b}[0m\u{1b}[2m:\u{1b}[0m boom";
+        assert_eq!(strip_ansi(raw), "2026-12-14T06:38:58Z ERROR codex_app_server: boom");
+    }
+
+    #[test]
+    fn strip_ansi_leaves_plain_text_untouched() {
+        assert_eq!(strip_ansi("plain [2m text"), "plain [2m text");
+        assert_eq!(strip_ansi("héllo ✓"), "héllo ✓");
     }
 }

@@ -637,6 +637,146 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
     Ok((windows, plan))
 }
 
+const COMMANDCODE_API: &str = "https://api.commandcode.ai";
+
+/// Command Code plans: id prefix, display name, monthly credits (USD). Longest prefix first,
+/// so `individual-pro-v1` wins over `individual-pro`.
+const COMMANDCODE_PLANS: &[(&str, &str, f64)] = &[
+    ("individual-provider", "Provider", 15.0),
+    ("individual-pro-v1", "Pro", 80.0),
+    ("individual-goat", "GOAT", 70.0),
+    ("individual-ultra", "Ultra", 300.0),
+    ("individual-go-v1", "Go", 10.0),
+    ("individual-max", "Max", 150.0),
+    ("individual-pro", "Pro", 30.0),
+    ("individual-go", "Go", 10.0),
+    ("teams-pro", "Teams Pro", 40.0),
+];
+
+fn commandcode_plan(plan_id: &str) -> Option<(&'static str, f64)> {
+    let norm = plan_id.to_ascii_lowercase().replace('_', "-");
+    COMMANDCODE_PLANS
+        .iter()
+        .find(|(prefix, _, _)| norm.starts_with(prefix))
+        .map(|(_, name, monthly)| (*name, *monthly))
+}
+
+fn commandcode_plan_label(plan_id: &str) -> String {
+    commandcode_plan(plan_id).map_or_else(|| plan_id.to_string(), |(name, _)| name.to_string())
+}
+
+/// Monthly credit pool for an active subscription. The credits API reports only what remains,
+/// so the pool is the plan's monthly allowance (or the remainder if that is somehow larger).
+fn commandcode_monthly_window(credits: &Value, subscription: &Value) -> Option<AgentQuotaWindowDto> {
+    let sub = subscription.get("data")?;
+    if sub.get("status").and_then(|v| v.as_str()) != Some("active") {
+        return None;
+    }
+    let (_, allowance) = commandcode_plan(sub.get("planId").and_then(|v| v.as_str())?)?;
+    let remaining = credits.pointer("/credits/monthlyCredits").and_then(|v| v.as_f64())?.max(0.0);
+    let total = allowance.max(remaining);
+    let used_percent = ((total - remaining) / total * 100.0).clamp(0.0, 100.0);
+    Some(AgentQuotaWindowDto {
+        label: "Monthly".to_string(),
+        used_percent,
+        remaining_percent: 100.0 - used_percent,
+        resets_at: sub.get("currentPeriodEnd").and_then(|v| v.as_str()).map(str::to_string),
+    })
+}
+
+/// Maps the `windowLimits` of `/v1/billing/credits` (5-hour and weekly spend caps) to quota windows.
+fn commandcode_quota_windows(credits: &Value) -> Vec<AgentQuotaWindowDto> {
+    let mut windows = Vec::new();
+    for (field, label) in [("fiveHour", "Session (5h)"), ("weekly", "Weekly (7d)")] {
+        let Some(w) = credits.pointer(&format!("/windowLimits/{field}")) else {
+            continue;
+        };
+        let (Some(used), Some(cap)) = (
+            w.get("used").and_then(|v| v.as_f64()),
+            w.get("cap").and_then(|v| v.as_f64()),
+        ) else {
+            continue;
+        };
+        if cap <= 0.0 {
+            continue;
+        }
+        let used_percent = (used / cap * 100.0).clamp(0.0, 100.0);
+        windows.push(AgentQuotaWindowDto {
+            label: label.to_string(),
+            used_percent,
+            remaining_percent: 100.0 - used_percent,
+            resets_at: w
+                .get("resetAt")
+                .and_then(|v| v.as_i64())
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|dt| dt.to_rfc3339()),
+        });
+    }
+    windows
+}
+
+async fn commandcode_get(path: &str, api_key: &str) -> Result<Value, String> {
+    let auth_header = format!("Bearer {api_key}");
+    let (code, body) = run_curl_with_headers(
+        &format!("{COMMANDCODE_API}{path}"),
+        &[("Authorization", &auth_header), ("Accept", "application/json")],
+    )
+    .await
+    .map_err(|_| "Command Code quota request failed".to_string())?;
+    if code == 401 || code == 403 {
+        return Err("Command Code login expired; run `command-code login`".to_string());
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!("Command Code quota HTTP {code}"));
+    }
+    serde_json::from_str(&body).map_err(|_| "Invalid Command Code quota JSON".to_string())
+}
+
+async fn fetch_commandcode_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String>), String> {
+    let auth_path = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join(".commandcode")
+        .join("auth.json");
+    let raw = tokio::fs::read_to_string(&auth_path)
+        .await
+        .map_err(|_| "Command Code auth.json not found; run `command-code login`".to_string())?;
+    let auth: Value = serde_json::from_str(&raw).map_err(|_| "Invalid Command Code auth.json".to_string())?;
+    let api_key = auth
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| "Command Code API key missing; run `command-code login`".to_string())?;
+
+    // Team accounts scope billing by org id; personal accounts have none.
+    let whoami = commandcode_get("/v1/whoami?limits=1", api_key).await?;
+    let query = whoami
+        .pointer("/org/id")
+        .and_then(|v| v.as_str())
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .map(|id| format!("?orgId={id}"))
+        .unwrap_or_default();
+
+    let credits_path = format!("/v1/billing/credits{query}");
+    let subscription_path = format!("/v1/billing/subscriptions{query}");
+    let (credits, subscription) = tokio::join!(
+        commandcode_get(&credits_path, api_key),
+        commandcode_get(&subscription_path, api_key),
+    );
+    let credits = credits?;
+    let subscription = subscription.ok();
+    let mut windows = commandcode_quota_windows(&credits);
+    windows.extend(
+        subscription
+            .as_ref()
+            .and_then(|s| commandcode_monthly_window(&credits, s)),
+    );
+    let plan = subscription
+        .as_ref()
+        .and_then(|s| s.pointer("/data/planId").and_then(|v| v.as_str()).map(commandcode_plan_label));
+    Ok((windows, plan))
+}
+
 async fn fetch_agy_limits(binary: &str) -> Result<(Vec<AgentQuotaWindowDto>, Option<String>), String> {
     let bin = if binary.is_empty() { "agy" } else { binary };
     let fut = tokio::process::Command::new(bin)
@@ -722,13 +862,14 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
     let agents_cfg = build_agents_dto(global);
     let mut results = Vec::with_capacity(agents_cfg.len());
 
-    // Fetch Claude, Codex, and Antigravity quotas concurrently
+    // Fetch Claude, Codex, Antigravity, and Command Code quotas concurrently
     let has_claude = agents_cfg.iter().any(|a| a.id == "claude" && a.available);
     let has_codex = agents_cfg.iter().any(|a| a.id == "codex" && a.available);
     let agy_cfg = agents_cfg.iter().find(|a| a.id == "agy" && a.available);
     let agy_bin = agy_cfg.map(|a| a.binary.clone());
+    let has_commandcode = agents_cfg.iter().any(|a| a.id == "commandcode" && a.available);
 
-    let (claude_res, codex_res, agy_res) = tokio::join!(
+    let (claude_res, codex_res, agy_res, commandcode_res) = tokio::join!(
         async {
             if has_claude {
                 Some(fetch_claude_limits().await)
@@ -749,6 +890,13 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
             } else {
                 None
             }
+        },
+        async {
+            if has_commandcode {
+                Some(fetch_commandcode_limits().await)
+            } else {
+                None
+            }
         }
     );
 
@@ -762,6 +910,9 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
     }
     if let Some(res) = agy_res {
         quota_map.insert("agy", res);
+    }
+    if let Some(res) = commandcode_res {
+        quota_map.insert("commandcode", res);
     }
 
     for agent in agents_cfg {
@@ -841,7 +992,78 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
 
 #[cfg(test)]
 mod tests {
-    use super::format_curl_header_config;
+    use super::{
+        commandcode_monthly_window, commandcode_plan_label, commandcode_quota_windows,
+        format_curl_header_config,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn commandcode_windows_map_spend_caps_to_percentages() {
+        let credits = json!({
+            "credits": { "monthlyCredits": 0.77 },
+            "windowLimits": {
+                "limited": true,
+                "fiveHour": { "used": 0.75, "cap": 3, "exceeded": false, "resetAt": 1797231658620_i64 },
+                "weekly": { "used": 7.0, "cap": 6, "exceeded": true, "resetAt": 1797328850874_i64 }
+            }
+        });
+        let w = commandcode_quota_windows(&credits);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].label, "Session (5h)");
+        assert!((w[0].used_percent - 25.0).abs() < 1e-9);
+        assert!((w[0].remaining_percent - 75.0).abs() < 1e-9);
+        assert!(w[0].resets_at.as_deref().unwrap().starts_with("2026-"));
+        // Overspend clamps to 100% used.
+        assert_eq!(w[1].used_percent, 100.0);
+        assert_eq!(w[1].remaining_percent, 0.0);
+    }
+
+    #[test]
+    fn commandcode_windows_skip_missing_or_zero_cap() {
+        assert!(commandcode_quota_windows(&json!({ "credits": {} })).is_empty());
+        let zero = json!({ "windowLimits": { "fiveHour": { "used": 1.0, "cap": 0 } } });
+        assert!(commandcode_quota_windows(&zero).is_empty());
+    }
+
+    #[test]
+    fn commandcode_monthly_window_uses_plan_allowance() {
+        let credits = json!({ "credits": { "monthlyCredits": 2.5 } });
+        let sub = json!({ "data": { "status": "active", "planId": "individual-go-v1", "currentPeriodEnd": "2027-01-01T00:00:00Z" } });
+        let w = commandcode_monthly_window(&credits, &sub).unwrap();
+        assert_eq!(w.label, "Monthly");
+        assert!((w.used_percent - 75.0).abs() < 1e-9);
+        assert!((w.remaining_percent - 25.0).abs() < 1e-9);
+        assert_eq!(w.resets_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+
+        // pro-v1 has a larger allowance than pro.
+        let v1 = json!({ "data": { "status": "active", "planId": "individual-pro-v1" } });
+        let big = json!({ "credits": { "monthlyCredits": 40.0 } });
+        assert!((commandcode_monthly_window(&big, &v1).unwrap().used_percent - 50.0).abs() < 1e-9);
+
+        // A remainder above the allowance never yields negative usage.
+        let over = json!({ "credits": { "monthlyCredits": 12.0 } });
+        assert_eq!(commandcode_monthly_window(&over, &sub).unwrap().used_percent, 0.0);
+    }
+
+    #[test]
+    fn commandcode_monthly_window_requires_active_known_plan() {
+        let credits = json!({ "credits": { "monthlyCredits": 2.5 } });
+        let canceled = json!({ "data": { "status": "canceled", "planId": "individual-go-v1" } });
+        let unknown = json!({ "data": { "status": "active", "planId": "mystery" } });
+        assert!(commandcode_monthly_window(&credits, &canceled).is_none());
+        assert!(commandcode_monthly_window(&credits, &unknown).is_none());
+        assert!(commandcode_monthly_window(&credits, &json!({})).is_none());
+    }
+
+    #[test]
+    fn commandcode_plan_label_maps_known_ids() {
+        assert_eq!(commandcode_plan_label("individual-go-v1"), "Go");
+        assert_eq!(commandcode_plan_label("individual-pro-v1"), "Pro");
+        assert_eq!(commandcode_plan_label("individual_pro"), "Pro");
+        assert_eq!(commandcode_plan_label("teams-pro-annual"), "Teams Pro");
+        assert_eq!(commandcode_plan_label("mystery-plan"), "mystery-plan");
+    }
 
     #[test]
     fn curl_header_config_escapes_quotes_and_rejects_newlines() {

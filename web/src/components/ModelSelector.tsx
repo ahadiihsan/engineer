@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { RiArrowDownSLine } from "@remixicon/react";
+import { useEffect, useMemo, useState } from "react";
+import { RiArrowDownSLine, RiSearchLine } from "@remixicon/react";
 import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { cx } from "@/utils/cx";
 import type { ChatModelOption } from "../types";
@@ -116,6 +116,21 @@ function groupModels(models: ChatModelOption[]): ModelGroup[] {
   return groups;
 }
 
+/** Show the search field once the list is long enough to need it. */
+const SEARCH_MIN_GROUPS = 8;
+
+function filterGroups(groups: ModelGroup[], query: string): ModelGroup[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return groups;
+  return groups.filter(
+    (g) =>
+      g.baseName.toLowerCase().includes(q) ||
+      g.variants.some(
+        (v) => v.option.id.toLowerCase().includes(q) || v.option.name.toLowerCase().includes(q)
+      )
+  );
+}
+
 export interface ModelSelectorProps {
   currentModel: string | null;
   availableModels: ChatModelOption[];
@@ -151,7 +166,18 @@ export function ModelSelector({
   const [isOpen, setIsOpen] = useState(false);
   const [localEffort, setLocalEffort] = useState<EffortKey>("medium");
 
+  const [query, setQuery] = useState("");
+
   const groups = useMemo(() => groupModels(availableModels), [availableModels]);
+  const showSearch = groups.length >= SEARCH_MIN_GROUPS;
+  const visibleGroups = useMemo(
+    () => (showSearch ? filterGroups(groups, query) : groups),
+    [groups, query, showSearch]
+  );
+
+  useEffect(() => {
+    if (!isOpen) setQuery("");
+  }, [isOpen]);
 
   const activeModelId = currentModel ?? (defaultLabel ? "" : (availableModels[0]?.id ?? ""));
 
@@ -302,12 +328,30 @@ export function ModelSelector({
           Models
         </div>
 
+        {showSearch && (
+          <div className="relative px-1 pb-1.5">
+            <RiSearchLine
+              aria-hidden
+              className="pointer-events-none absolute start-3.5 top-1/2 size-3.5 -translate-y-1/2 text-foreground-icon-secondary"
+            />
+            <input
+              type="search"
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search models…"
+              aria-label="Search models"
+              className="h-8 w-full rounded-xl border border-border-button-default bg-background-primary-default ps-8 pe-2.5 text-body-medium text-text-primary outline-none placeholder:text-text-tertiary focus:border-border-focus-ring"
+            />
+          </div>
+        )}
+
         <div
           role="radiogroup"
           aria-label="Model"
           className="flex max-h-56 flex-col gap-0.5 overflow-y-auto"
         >
-          {defaultLabel && (
+          {defaultLabel && !query.trim() && (
             <button
               type="button"
               role="radio"
@@ -340,7 +384,7 @@ export function ModelSelector({
               </span>
             </button>
           )}
-          {groups.map((group) => {
+          {visibleGroups.map((group) => {
             const isSelected = activeSelection?.group.key === group.key;
             return (
               <button
@@ -374,6 +418,11 @@ export function ModelSelector({
               </button>
             );
           })}
+          {visibleGroups.length === 0 && (
+            <div className="px-2.5 py-2 text-body-medium text-text-tertiary">
+              No models match “{query.trim()}”
+            </div>
+          )}
         </div>
 
         {showEffortSection && (
