@@ -21,6 +21,7 @@ pub fn runner_display_name(runner: &str) -> &'static str {
         "codex" => "Codex",
         "agy" => "Antigravity",
         "opencode" => "OpenCode",
+        "commandcode" => "Command Code",
         _ => "Agent",
     }
 }
@@ -33,6 +34,7 @@ fn runner_id_from_label(label: &str) -> Option<String> {
         "codex" => Some("codex".to_string()),
         "antigravity" | "agy" => Some("agy".to_string()),
         "opencode" => Some("opencode".to_string()),
+        "command code" | "commandcode" => Some("commandcode".to_string()),
         _ => None,
     }
 }

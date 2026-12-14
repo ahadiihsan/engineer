@@ -4,7 +4,7 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { cx } from "@/utils/cx";
 import { AgentIcon, agentLabel } from "./AgentIcon";
 
-export const DEFAULT_CHAT_RUNNERS = ["claude", "codex", "agy", "opencode"] as const;
+export const DEFAULT_CHAT_RUNNERS = ["claude", "codex", "agy", "opencode", "commandcode"] as const;
 
 export interface AgentSelectorProps {
   currentRunner: string;
