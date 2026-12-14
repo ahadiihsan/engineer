@@ -445,7 +445,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/sessions/{sid}/archive", put(put_workspace_session_archive))
         .route("/api/workspaces/{workspace}/sessions/{sid}/kill", post(post_kill_workspace_session))
         .route("/api/workspaces/{workspace}/attachments", post(post_workspace_attachment))
-        .route("/api/workspaces/{workspace}/attachments/{filename}", get(get_workspace_attachment))
+        .route(
+            "/api/workspaces/{workspace}/attachments/{filename}",
+            get(get_workspace_attachment).delete(delete_workspace_attachment),
+        )
         .route("/api/workspaces/{workspace}/work-items/batch", post(post_work_items_batch))
         .route("/api/workspaces/{workspace}/drafts/refresh", post(github::refresh))
         .route("/api/work-items/{id}/plan", post(post_plan))
@@ -1546,6 +1549,17 @@ async fn get_workspace_attachment(
     Ok(attachment_response(&filename, bytes))
 }
 
+async fn delete_workspace_attachment(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, filename)): AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiErr> {
+    let _guard = state.mutations.lock().unwrap();
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    delete_attachment(&root, &filename)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn post_plan(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -1961,6 +1975,28 @@ async fn get_workspace_files(
 
     let mut total_size = 0u64;
     let mut files = Vec::new();
+    let ws_root = workspace_sessions_root(&ws);
+    for att in list_attachments(&ws_root) {
+        total_size = total_size.saturating_add(att.size);
+        let modified_at = std::fs::metadata(&att.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
+        let url = format!("/api/workspaces/{}/attachments/{}", ws.id, att.filename);
+        files.push(WorkspaceFileDto {
+            work_item_id: WORKSPACE_SESSION_KEY.to_string(),
+            work_item_title: "Workspace chat".to_string(),
+            archived: false,
+            id: att.id,
+            relative_path: format!(".workspace/attachments/{}", att.filename),
+            filename: att.filename,
+            mime_type: att.mime_type,
+            size: att.size,
+            is_image: att.is_image,
+            modified_at,
+            url,
+        });
+    }
     for (item, is_archived) in active.chain(archived) {
         let work_item_id = item.readme.meta.id.clone();
         let work_item_title = item.readme.meta.title.clone();
@@ -2898,14 +2934,42 @@ mod api_tests {
         .unwrap();
         let saved_name = uploaded.0["filename"].as_str().unwrap().to_string();
 
-        // Workspace files list includes it
+        // Upload a workspace chat / PRD intake attachment
+        let prd_payload = base64::engine::general_purpose::STANDARD.encode(b"# PRD");
+        let prd_uploaded = post_workspace_attachment(
+            State(Arc::clone(&state)),
+            AxumPath("demo".to_string()),
+            Json(UploadAttachmentBody {
+                filename: "prd.md".to_string(),
+                data_base64: prd_payload,
+            }),
+        )
+        .await
+        .unwrap();
+        let prd_name = prd_uploaded.0["filename"].as_str().unwrap().to_string();
+
+        // Workspace files list includes both work item and workspace chat attachments
         let files = get_workspace_files(State(Arc::clone(&state)), AxumPath("demo".to_string()))
             .await
             .unwrap();
-        assert_eq!(files.0.files.len(), 1);
-        assert_eq!(files.0.files[0].work_item_id, "FEAT-3");
-        assert_eq!(files.0.files[0].filename, saved_name);
-        assert_eq!(files.0.total_size, 11);
+        assert_eq!(files.0.files.len(), 2);
+        assert!(files.0.files.iter().any(|f| f.work_item_id == "FEAT-3" && f.filename == saved_name));
+        assert!(files.0.files.iter().any(|f| {
+            f.work_item_id == WORKSPACE_SESSION_KEY
+                && f.filename == prd_name
+                && f.relative_path == format!(".workspace/attachments/{prd_name}")
+                && f.url == format!("/api/workspaces/demo/attachments/{prd_name}")
+        }));
+        assert_eq!(files.0.total_size, 16);
+
+        // Delete workspace chat attachment removes it
+        let del_ws_status = delete_workspace_attachment(
+            State(Arc::clone(&state)),
+            AxumPath(("demo".to_string(), prd_name.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(del_ws_status, StatusCode::NO_CONTENT);
 
         // Safe open target resolves artifacts dir and rejects traversal
         assert!(settings::resolve_workspace_open_target(&ws.artifacts_dir, None).is_ok());

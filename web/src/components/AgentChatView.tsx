@@ -1040,10 +1040,11 @@ export function AgentChatView({
                                 prev.filter((x) => x.localId !== att.localId)
                               );
                               if (att.uploaded?.filename) {
-                                void fetch(
-                                  `/api/work-items/${encodeURIComponent(itemId)}/attachments/${encodeURIComponent(att.uploaded.filename)}?workspace=${encodeURIComponent(workspace)}`,
-                                  { method: "DELETE" }
-                                );
+                                const delUrl =
+                                  itemId === "__workspace__"
+                                    ? `/api/workspaces/${encodeURIComponent(workspace)}/attachments/${encodeURIComponent(att.uploaded.filename)}`
+                                    : `/api/work-items/${encodeURIComponent(itemId)}/attachments/${encodeURIComponent(att.uploaded.filename)}?workspace=${encodeURIComponent(workspace)}`;
+                                void fetch(delUrl, { method: "DELETE" });
                               }
                             }}
                             className={cx(
