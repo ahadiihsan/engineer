@@ -1,13 +1,17 @@
 import {
   RiAddLine,
   RiCloseLine,
+  RiFileTextLine,
+  RiGitCommitLine,
   RiLayoutRightLine,
   RiTerminalBoxLine,
 } from "@remixicon/react";
 import { cx } from "@/utils/cx";
+import { DiffReviewPane } from "./DiffReviewPane";
+import { FilePreviewPane } from "./FilePreviewPane";
 import { TerminalPane } from "./TerminalPane";
 
-export type RightPanelTabKind = "terminal";
+export type RightPanelTabKind = "terminal" | "file" | "diff";
 
 export interface RightPanelTab {
   id: string;
@@ -15,6 +19,9 @@ export interface RightPanelTab {
   title: string;
   workspace: string;
   cwd?: string;
+  fileRef?: string;
+  line?: number;
+  focusFileKey?: string;
 }
 
 export interface WorkspaceRightPanelProps {
@@ -25,6 +32,7 @@ export interface WorkspaceRightPanelProps {
   onCloseTab: (id: string) => void;
   onNewTerminal: () => void;
   onCollapse: () => void;
+  onOpenInDirectory?: (target: { targetId: string; path: string; line?: number }) => void;
 }
 
 export function WorkspaceRightPanel({
@@ -35,6 +43,7 @@ export function WorkspaceRightPanel({
   onCloseTab,
   onNewTerminal,
   onCollapse,
+  onOpenInDirectory,
 }: WorkspaceRightPanelProps) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-s border-separator-border bg-background-primary-default">
@@ -56,15 +65,37 @@ export function WorkspaceRightPanel({
                 )}
                 onClick={() => onSelectTab(tab.id)}
               >
-                <RiTerminalBoxLine
-                  aria-hidden
-                  className={cx(
-                    "size-3.5 shrink-0",
-                    isActive
-                      ? "text-foreground-icon-primary"
-                      : "text-foreground-icon-tertiary",
-                  )}
-                />
+                {tab.kind === "file" ? (
+                  <RiFileTextLine
+                    aria-hidden
+                    className={cx(
+                      "size-3.5 shrink-0",
+                      isActive
+                        ? "text-foreground-icon-primary"
+                        : "text-foreground-icon-tertiary",
+                    )}
+                  />
+                ) : tab.kind === "diff" ? (
+                  <RiGitCommitLine
+                    aria-hidden
+                    className={cx(
+                      "size-3.5 shrink-0",
+                      isActive
+                        ? "text-foreground-icon-primary"
+                        : "text-foreground-icon-tertiary",
+                    )}
+                  />
+                ) : (
+                  <RiTerminalBoxLine
+                    aria-hidden
+                    className={cx(
+                      "size-3.5 shrink-0",
+                      isActive
+                        ? "text-foreground-icon-primary"
+                        : "text-foreground-icon-tertiary",
+                    )}
+                  />
+                )}
                 <span className="min-w-0 truncate">{tab.title}</span>
                 <button
                   type="button"
@@ -142,6 +173,43 @@ export function WorkspaceRightPanel({
                     cwd={tab.cwd}
                     active={isActive}
                     theme={theme}
+                  />
+                </div>
+              );
+            }
+            if (tab.kind === "file" && tab.fileRef) {
+              return (
+                <div
+                  key={tab.id}
+                  className={cx(
+                    "h-full min-h-0 w-full flex-1",
+                    isActive ? "flex" : "hidden",
+                  )}
+                >
+                  <FilePreviewPane
+                    workspace={tab.workspace}
+                    fileRef={tab.fileRef}
+                    line={tab.line}
+                    active={isActive}
+                    theme={theme}
+                    onOpenInDirectory={onOpenInDirectory}
+                  />
+                </div>
+              );
+            }
+            if (tab.kind === "diff") {
+              return (
+                <div
+                  key={tab.id}
+                  className={cx(
+                    "h-full min-h-0 w-full flex-1",
+                    isActive ? "flex" : "hidden",
+                  )}
+                >
+                  <DiffReviewPane
+                    workspace={tab.workspace}
+                    focusFileKey={tab.focusFileKey}
+                    active={isActive}
                   />
                 </div>
               );

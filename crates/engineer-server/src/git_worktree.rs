@@ -220,6 +220,96 @@ pub fn compute_task_diff(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceDiffFile {
+    pub target_id: String,
+    pub path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceDiffResponse {
+    pub workspace: String,
+    pub files_changed: u32,
+    pub total_additions: u32,
+    pub total_deletions: u32,
+    pub files: Vec<WorkspaceDiffFile>,
+}
+
+/// Computes uncommitted working-tree + untracked diffs across all target repos in a workspace.
+pub fn compute_workspace_diff(
+    ws: &engineer_core::config::WorkspaceConfig,
+) -> WorkspaceDiffResponse {
+    let mut all_files: Vec<WorkspaceDiffFile> = Vec::new();
+
+    for target in &ws.targets {
+        if !target.path.is_dir() {
+            continue;
+        }
+        let raw_diff = run_git(&target.path, &["diff", "--no-color", "-U3", "HEAD"])
+            .or_else(|_| run_git(&target.path, &["diff", "--no-color", "-U3"]))
+            .unwrap_or_default();
+        let mut repo_files = parse_unified_diff(&raw_diff);
+
+        if let Ok(untracked) = run_git(
+            &target.path,
+            &["ls-files", "--others", "--exclude-standard"],
+        ) {
+            for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if repo_files.iter().any(|f| f.path == rel) {
+                    continue;
+                }
+                let full = target.path.join(rel);
+                let lines: Vec<String> = std::fs::read_to_string(&full)
+                    .map(|c| c.lines().take(500).map(|l| format!("+{l}")).collect())
+                    .unwrap_or_default();
+                let additions = lines.len() as u32;
+                let hunks = if lines.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![DiffHunk {
+                        header: format!("@@ -0,0 +1,{additions} @@"),
+                        lines,
+                    }]
+                };
+                repo_files.push(DiffFile {
+                    path: rel.to_string(),
+                    status: "added".to_string(),
+                    additions,
+                    deletions: 0,
+                    hunks,
+                });
+            }
+        }
+
+        for f in repo_files {
+            all_files.push(WorkspaceDiffFile {
+                target_id: target.name.clone(),
+                path: f.path,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                hunks: f.hunks,
+            });
+        }
+    }
+
+    let total_additions: u32 = all_files.iter().map(|f| f.additions).sum();
+    let total_deletions: u32 = all_files.iter().map(|f| f.deletions).sum();
+    let files_changed = all_files.len() as u32;
+
+    WorkspaceDiffResponse {
+        workspace: ws.id.clone(),
+        files_changed,
+        total_additions,
+        total_deletions,
+        files: all_files,
+    }
+}
+
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current_file: Option<DiffFile> = None;

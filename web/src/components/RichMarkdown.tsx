@@ -52,6 +52,53 @@ export function extractMarkdownHeadings(raw: string, stripLeadingH1 = true): Mar
   return headings;
 }
 
+export interface LocalFileCitation {
+  ref: string;
+  line?: number;
+}
+
+/**
+ * Detects agent-cited local file paths (`file:///...`, `/abs/path:42`, `repo/src/foo.ts#L12`, etc.)
+ * and extracts an optional 1-based line number. Returns `null` for web/mail/anchor/API links.
+ */
+export function parseLocalFileHref(rawHref: string): LocalFileCitation | null {
+  const href = rawHref.trim();
+  if (!href) return null;
+  if (
+    href.startsWith("#") ||
+    href.startsWith("http://") ||
+    href.startsWith("https://") ||
+    href.startsWith("mailto:") ||
+    href.startsWith("tel:") ||
+    href.startsWith("data:") ||
+    href.startsWith("/api/")
+  ) {
+    return null;
+  }
+
+  let line: number | undefined;
+  const hashMatch = href.match(/#L(\d+)(?:-L?\d+)?$/i);
+  if (hashMatch) {
+    line = Number.parseInt(hashMatch[1], 10);
+  } else {
+    const colonMatch = href.match(/:(\d+)(?::\d+)?$/);
+    if (colonMatch) {
+      line = Number.parseInt(colonMatch[1], 10);
+    }
+  }
+
+  const isFileUri = href.startsWith("file://");
+  const isAbsPath = href.startsWith("/");
+  const isRelFile =
+    !href.includes("://") &&
+    (/\.[a-zA-Z0-9]{1,10}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/.test(href) || line != null);
+
+  if (isFileUri || isAbsPath || isRelFile) {
+    return { ref: href, line: line && Number.isFinite(line) && line > 0 ? line : undefined };
+  }
+  return null;
+}
+
 interface RichMarkdownProps {
   content: string;
   theme?: "light" | "dark";
@@ -60,6 +107,7 @@ interface RichMarkdownProps {
   searchQuery?: string;
   idPrefix?: string;
   onSelectArtifact?: (file: string) => void;
+  onOpenLocalFile?: (citation: LocalFileCitation) => void;
 }
 
 export function RichMarkdown({
@@ -70,6 +118,7 @@ export function RichMarkdown({
   searchQuery = "",
   idPrefix,
   onSelectArtifact,
+  onOpenLocalFile,
 }: RichMarkdownProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const renderIdPrefix = useId().replace(/:/g, "");
@@ -206,15 +255,22 @@ export function RichMarkdown({
       ref={containerRef}
       className="rich-md"
       onClick={(e) => {
-        if (!onSelectArtifact) return;
         const anchor = (e.target as HTMLElement | null)?.closest("a");
         if (!anchor) return;
         const href = anchor.getAttribute("href")?.trim();
         if (!href) return;
         const normalized = href.replace(/^\.\//, "");
-        if (normalized.startsWith("evidence/") && normalized.endsWith(".md")) {
+        if (onSelectArtifact && normalized.startsWith("evidence/") && normalized.endsWith(".md")) {
           e.preventDefault();
           onSelectArtifact(normalized);
+          return;
+        }
+        if (onOpenLocalFile) {
+          const citation = parseLocalFileHref(href);
+          if (citation) {
+            e.preventDefault();
+            onOpenLocalFile(citation);
+          }
         }
       }}
       dangerouslySetInnerHTML={{ __html: safeHtml }}

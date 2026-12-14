@@ -28,7 +28,7 @@ import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/
 import { cx } from "@/utils/cx";
 import { AgentSelector } from "./AgentSelector";
 import { ModelSelector } from "./ModelSelector";
-import { RichMarkdown } from "./RichMarkdown";
+import { RichMarkdown, type LocalFileCitation } from "./RichMarkdown";
 import type {
   ChatApprovalLevel,
   ChatAttachmentRef,
@@ -76,6 +76,9 @@ interface AgentChatViewProps {
   onInterrupt: () => void;
   attachmentUploadUrl?: string;
   branchControl?: ReactNode;
+  resourcesControl?: ReactNode;
+  footerSlot?: ReactNode;
+  onOpenLocalFile?: (citation: LocalFileCitation) => void;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
 }
 
@@ -479,6 +482,9 @@ export function AgentChatView({
   onInterrupt,
   attachmentUploadUrl,
   branchControl,
+  resourcesControl,
+  footerSlot,
+  onOpenLocalFile,
   renderToolCall,
 }: AgentChatViewProps) {
   const [draft, setDraft] = useState("");
@@ -851,7 +857,11 @@ export function AgentChatView({
                             afterMeta && "mt-1.5"
                           )}
                         >
-                          <RichMarkdown content={block.text} theme={theme} />
+                          <RichMarkdown
+                            content={block.text}
+                            theme={theme}
+                            onOpenLocalFile={onOpenLocalFile}
+                          />
                         </div>
                       );
                     }
@@ -885,7 +895,11 @@ export function AgentChatView({
                 {liveThinking && <ReasoningBlock text={liveThinking} />}
                 {liveText ? (
                   <div className={cx("chat-prose min-w-0 text-text-primary", liveThinking && "mt-1.5")}>
-                    <RichMarkdown content={liveText} theme={theme} />
+                    <RichMarkdown
+                      content={liveText}
+                      theme={theme}
+                      onOpenLocalFile={onOpenLocalFile}
+                    />
                   </div>
                 ) : (
                   <AgentThinking variant="wave" label="Working" showTimer />
@@ -902,6 +916,8 @@ export function AgentChatView({
                 />
               </div>
             ))}
+
+            {footerSlot}
           </div>
         </div>
         <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
@@ -924,6 +940,7 @@ export function AgentChatView({
                 <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
                 <span className="truncate">{workspace}</span>
               </span>
+              {resourcesControl}
             </div>
             {typeof contextPercent === "number" && (
               <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">

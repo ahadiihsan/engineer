@@ -318,6 +318,14 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 gcloud.read_only = true;
             }
             engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud);
+            let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
+                .map(|r| r.counts().synced)
+                .unwrap_or(0);
+            engineer_core::config::apply_context_resources_prompt_rule(
+                &mut manifest.prompt,
+                true,
+                synced_resources,
+            );
             if json {
                 let rendered = serde_json::to_string_pretty(&manifest).map_err(|e| {
                     EngineerError::CommandFailed {
