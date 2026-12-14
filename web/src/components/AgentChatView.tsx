@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode } from "react";
+import type { DragEvent, ReactNode } from "react";
 import {
   RiAddLine,
   RiArrowDownSLine,
@@ -37,6 +37,15 @@ import type {
   ChatModelOption,
   PendingApproval,
 } from "../types";
+import { MentionEditor } from "./MentionEditor";
+import type { MentionEditorHandle, Segment } from "./MentionEditor";
+import { MentionPopup } from "./MentionPopup";
+import {
+  mentionIcon,
+  mentionLabel,
+  parseMentions,
+  serializeMentions,
+} from "../utils/mentions";
 
 export interface ComposerAttachmentItem {
   localId: string;
@@ -288,6 +297,8 @@ function ReasoningBlock({ text }: { text: string }) {
 function UserTextBubble({ text }: { text: string }) {
   const isLong = text.length > 420 || text.split("\n").length > 8;
   const [expanded, setExpanded] = useState(false);
+  const segments = parseMentions(text);
+  const hasMentions = segments.some((s) => s.type === "mention");
 
   return (
     <div className="flex max-w-[72%] flex-col items-end gap-1">
@@ -298,7 +309,26 @@ function UserTextBubble({ text }: { text: string }) {
             isLong && !expanded && "line-clamp-4"
           )}
         >
-          {text}
+          {hasMentions
+            ? segments.map((seg, i) => {
+                if (seg.type === "text") return <span key={i}>{seg.text}</span>;
+                const Icon = mentionIcon(seg);
+                return (
+                  <span
+                    key={i}
+                    title={`@${seg.kind}:${mentionLabel(seg)}`}
+                    className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-separator-border bg-background-tertiary-default px-1.5 py-px align-baseline text-caption-1-medium text-text-primary"
+                  >
+                    <span aria-hidden className="shrink-0 text-text-tertiary">@</span>
+                    <Icon aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                    <span className="truncate">
+                      <span className="text-text-tertiary">{seg.target}/</span>
+                      {seg.path}
+                    </span>
+                  </span>
+                );
+              })
+            : text}
         </div>
         {isLong && (
           <button
@@ -481,7 +511,9 @@ export function AgentChatView({
   branchControl,
   renderToolCall,
 }: AgentChatViewProps) {
-  const [draft, setDraft] = useState("");
+  const [draftText, setDraftText] = useState("");
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const mentionEditorRef = useRef<MentionEditorHandle>(null);
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [dragging, setDragging] = useState(false);
   const [listening, setListening] = useState(false);
@@ -489,7 +521,6 @@ export function AgentChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const fade = useScrollFade();
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const speechSupported =
@@ -536,7 +567,7 @@ export function AgentChatView({
       }
       const spoken = parts.join(" ").trim();
       if (spoken) {
-        setDraft((prev) => (prev ? `${prev.trimEnd()} ${spoken}` : spoken));
+        mentionEditorRef.current?.appendText(spoken);
       }
     };
     rec.onerror = () => setListening(false);
@@ -629,19 +660,8 @@ export function AgentChatView({
     [itemId, workspace]
   );
 
-  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const files: File[] = [];
-    for (const item of items) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (files.length > 0) {
-      e.preventDefault();
-      void uploadFiles(files);
-    }
+  const handlePasteFiles = (files: File[]) => {
+    if (files.length > 0) void uploadFiles(files);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -657,29 +677,25 @@ export function AgentChatView({
   const uploadingAny = attachments.some((a) => a.uploading);
   const readyAttachments = attachments.filter((a) => a.uploaded).map((a) => a.uploaded!);
   const canSend =
-    !readOnly && connected && !uploadingAny && (draft.trim().length > 0 || readyAttachments.length > 0);
+    !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
   const submitMessage = () => {
     if (!canSend) return;
     onSendMessage(
-      draft.trim(),
+      draftText.trim(),
       readyAttachments.map((a) => a.filename)
     );
-    setDraft("");
+    mentionEditorRef.current?.clear();
+    setDraftText("");
+    setMentionQuery(null);
     for (const a of attachments) {
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
     setAttachments([]);
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
-    }
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      submitMessage();
-    }
+  const handleEditorChange = (segments: Segment[]) => {
+    setDraftText(serializeMentions(segments));
   };
 
   return (
@@ -1074,24 +1090,29 @@ export function AgentChatView({
                 </div>
               )}
 
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={draft}
-                onPaste={handlePaste}
-                onKeyDown={handleKeyDown}
-                onChange={(e) => {
-                  setDraft(e.target.value);
-                  e.target.style.height = "auto";
-                  e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
-                }}
-                placeholder={
-                  connected
-                    ? "Hi, what do you need today?"
-                    : "Connecting to agent…"
-                }
-                className="w-full resize-none bg-transparent px-1 py-0.5 text-body-2-regular text-text-primary placeholder:text-text-placeholder outline-none"
-              />
+              <div className="relative">
+                <MentionEditor
+                  ref={mentionEditorRef}
+                  onChange={handleEditorChange}
+                  onMentionQuery={setMentionQuery}
+                  onSubmit={submitMessage}
+                  onPasteFiles={handlePasteFiles}
+                  placeholder={
+                    connected
+                      ? "Hi, what do you need today?"
+                      : "Connecting to agent…"
+                  }
+                />
+                <MentionPopup
+                  workspace={workspace}
+                  query={mentionQuery}
+                  onClose={() => setMentionQuery(null)}
+                  onSelect={(item) => {
+                    mentionEditorRef.current?.insertMention(item);
+                    setMentionQuery(null);
+                  }}
+                />
+              </div>
 
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">

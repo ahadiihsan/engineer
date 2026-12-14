@@ -431,6 +431,11 @@ impl Orchestrator {
             item_dir: item.dir.clone(),
             artifacts_dir: ws.artifacts_dir.clone(),
             extra_source_dirs: Vec::new(),
+            mention_targets: ws
+                .targets
+                .iter()
+                .map(|t| (t.name.clone(), t.path.clone()))
+                .collect(),
             seed_prompt: Some(prompt),
             resume: false,
             model,
@@ -783,6 +788,11 @@ impl Orchestrator {
             item_dir: item.dir.clone(),
             artifacts_dir: ws.artifacts_dir.clone(),
             extra_source_dirs: Vec::new(),
+            mention_targets: ws
+                .targets
+                .iter()
+                .map(|t| (t.name.clone(), t.path.clone()))
+                .collect(),
             seed_prompt: Some(prompt),
             resume: false,
             model,
@@ -917,6 +927,11 @@ impl Orchestrator {
                 item_dir: item.dir.clone(),
                 artifacts_dir: ws.artifacts_dir.clone(),
                 extra_source_dirs: Vec::new(),
+            mention_targets: ws
+                .targets
+                .iter()
+                .map(|t| (t.name.clone(), t.path.clone()))
+                .collect(),
                 seed_prompt: Some(prompt),
                 resume: false,
                 model,
