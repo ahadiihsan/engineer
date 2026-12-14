@@ -989,6 +989,17 @@ export function App() {
         case "approval_resolved":
           setChatPendingApprovals((prev) => prev.filter((p) => p.request_id !== data.request_id));
           break;
+        case "title_updated": {
+          const title =
+            typeof data.title === "string" && data.title.trim() ? data.title.trim() : null;
+          const sid = typeof data.session_id === "string" ? data.session_id : null;
+          if (title && sid) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === sid ? { ...s, title } : s)),
+            );
+          }
+          break;
+        }
         case "models_updated":
           setChatCurrentModel(data.current_model ?? null);
           if (Array.isArray(data.available_models)) {

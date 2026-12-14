@@ -404,6 +404,23 @@ export function WorkspaceChatView({
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
               break;
+            case "title_updated": {
+              const title =
+                typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : null;
+              if (title) {
+                const sid =
+                  typeof msg.session_id === "string" ? msg.session_id : activeSessionId;
+                if (sid) {
+                  setSessionsByWs((prev) => ({
+                    ...prev,
+                    [opts.wsId]: (prev[opts.wsId] ?? []).map((s) =>
+                      s.id === sid ? { ...s, title } : s,
+                    ),
+                  }));
+                }
+              }
+              break;
+            }
             case "runner_switched": {
               if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               const dividerMsg = msg.message as ChatMessage | undefined;

@@ -437,6 +437,7 @@ impl Orchestrator {
             thinking_level,
             sql_mcp_enabled: global.sql_mcp.enabled,
             sql_mcp_internal: global.sql_mcp.mcp_internal,
+            agent_session_id: None,
         };
 
         let (_running, turn_rx) = chat::launch_headless_chat_with_turns(
@@ -789,6 +790,7 @@ impl Orchestrator {
             thinking_level,
             sql_mcp_enabled: global.sql_mcp.enabled,
             sql_mcp_internal: global.sql_mcp.mcp_internal,
+            agent_session_id: None,
         };
         let (_running, turn_rx) =
             chat::launch_headless_chat_with_turns(cfg, Arc::clone(&self.chat_hub), ChatApprovalLevel::Auto);
@@ -907,6 +909,9 @@ impl Orchestrator {
                 running.subscribe_turns(),
             );
         } else {
+            let existing_agent_id =
+                engineer_core::sessions::get_session_record(&item.dir, &existing_sid)
+                    .and_then(|r| r.agent_session_id);
             let cfg = ChatLaunchConfig {
                 workspace: workspace.to_string(),
                 cwd: wt_path,
@@ -923,6 +928,7 @@ impl Orchestrator {
                 thinking_level,
                 sql_mcp_enabled: global.sql_mcp.enabled,
                 sql_mcp_internal: global.sql_mcp.mcp_internal,
+                agent_session_id: existing_agent_id,
             };
             let (_running, turn_rx) =
                 chat::launch_headless_chat_with_turns(cfg, Arc::clone(&self.chat_hub), ChatApprovalLevel::Auto);

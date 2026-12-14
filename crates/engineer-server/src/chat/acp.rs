@@ -498,6 +498,9 @@ pub async fn run_acp_driver(
                                 }
                             }
                             acp_session_id = sid.clone();
+                            if let Some(sid_val) = &sid {
+                                emitter.set_agent_session_id(sid_val.clone()).await;
+                            }
                             if let Some(result) = val.get("result") {
                                 if let Some(opt) = extract_acp_thinking_option(result) {
                                     if !thinking_explicit {

@@ -137,6 +137,8 @@ export interface SessionRecord {
   log_file: string;
   mode?: SessionMode;
   title?: string | null;
+  title_source?: string | null;
+  agent_session_id?: string | null;
   purpose?: string | null;
   archived?: boolean;
 }

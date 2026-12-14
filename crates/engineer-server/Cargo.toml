@@ -10,6 +10,7 @@ async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+dirs.workspace = true
 engineer-core = { path = "../engineer-core" }
 futures-util.workspace = true
 mime_guess.workspace = true
