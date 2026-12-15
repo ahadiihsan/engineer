@@ -318,6 +318,8 @@ pub struct ChatLaunchConfig {
     /// to absolute paths in the prompt sent to the runner.
     pub mention_targets: Vec<(String, PathBuf)>,
     pub seed_prompt: Option<String>,
+    /// Sent once with the user's first message, wrapped in `<system_instruction>`.
+    pub system_instruction: Option<String>,
     pub resume: bool,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
@@ -358,6 +360,8 @@ pub struct RunningChat {
     hub: Arc<ChatHub>,
     key: String,
     driver: StdMutex<Option<ActiveDriver>>,
+    pending_system_instruction: StdMutex<Option<String>>,
+    session_instruction: Option<String>,
     generation: AtomicU64,
     tx: broadcast::Sender<String>,
     turn_tx: broadcast::Sender<(bool, String)>,
@@ -378,6 +382,24 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         tx.map(|t| t.send(cmd).is_ok()).unwrap_or(false)
+    }
+
+    fn take_system_instruction(&self) -> Option<String> {
+        self.pending_system_instruction
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+    }
+
+    fn restore_system_instruction(&self, instruction: Option<String>) {
+        let Some(instruction) = instruction else {
+            return;
+        };
+        if let Ok(mut pending) = self.pending_system_instruction.lock() {
+            if pending.is_none() {
+                *pending = Some(instruction);
+            }
+        }
     }
 
     fn spawn_driver(self: &Arc<Self>, cfg: ChatLaunchConfig, generation: u64) -> mpsc::UnboundedSender<DriverCommand> {
@@ -529,14 +551,20 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         if let Some(tx) = existing_tx {
+            let instruction = self.take_system_instruction();
             let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
-            return tx
+            let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
+            let sent = tx
                 .send(DriverCommand::SendPrompt {
                     text,
                     wire_text,
                     attachments,
                 })
                 .is_ok();
+            if !sent {
+                self.restore_system_instruction(instruction);
+            }
+            return sent;
         }
 
         // Lazy spawn after an in-place runner switch (or cold resume onto a switched session).
@@ -557,6 +585,7 @@ impl RunningChat {
             )
         };
 
+        let instruction = self.take_system_instruction();
         let wire_text = if pending_handoff {
             let overflow_path = session_handoff_path(&self.item_dir, &self.session_id);
             let bundle = handoff::build_handoff_preamble(
@@ -574,12 +603,21 @@ impl RunningChat {
         } else {
             expand_wire_text(&text, &self.base_cfg.mention_targets, None)
         };
+        let instruction = instruction.or_else(|| {
+            if pending_handoff {
+                self.session_instruction.clone()
+            } else {
+                None
+            }
+        });
+        let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
 
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut cfg = self.base_cfg.clone();
         cfg.runner = runner;
         cfg.resume = false;
         cfg.seed_prompt = None;
+        cfg.system_instruction = None;
         cfg.model = model;
         cfg.thinking_level = thinking_level;
         let cmd_tx = self.spawn_driver(cfg, new_gen);
@@ -590,11 +628,14 @@ impl RunningChat {
                 attachments,
             })
             .is_ok();
-        if !sent && pending_handoff {
-            let mut st = self.state.lock().await;
-            st.pending_handoff = true;
-            st.handoff_from = handoff_from;
-            st.active_turn = false;
+        if !sent {
+            self.restore_system_instruction(instruction);
+            if pending_handoff {
+                let mut st = self.state.lock().await;
+                st.pending_handoff = true;
+                st.handoff_from = handoff_from;
+                st.active_turn = false;
+            }
         }
         sent
     }
@@ -658,6 +699,24 @@ fn expand_wire_text(
         (None, true) => None,
         (None, false) => Some(expanded),
     }
+}
+
+fn wrap_system_instruction(instruction: &str, body: &str) -> String {
+    format!(
+        "<system_instruction>\n{}\n</system_instruction>\n{}",
+        instruction.trim(),
+        body
+    )
+}
+
+fn prepend_system_instruction(
+    wire_text: Option<String>,
+    raw_text: &str,
+    instruction: Option<String>,
+) -> Option<String> {
+    let instruction = instruction.filter(|value| !value.trim().is_empty())?;
+    let body = wire_text.as_deref().unwrap_or(raw_text);
+    Some(wrap_system_instruction(&instruction, body))
 }
 
 #[derive(Default)]
@@ -1173,7 +1232,7 @@ pub fn launch_headless_chat(
 /// Launches a headless Chat Mode session and returns a `turn_tx` receiver subscribed *before*
 /// spawning the driver task so callers never miss an immediate failure or fast completion.
 pub fn launch_headless_chat_with_turns(
-    cfg: ChatLaunchConfig,
+    mut cfg: ChatLaunchConfig,
     hub: Arc<ChatHub>,
     approval_level: ChatApprovalLevel,
 ) -> (Arc<RunningChat>, broadcast::Receiver<(bool, String)>) {
@@ -1188,6 +1247,13 @@ pub fn launch_headless_chat_with_turns(
         Vec::new()
     };
 
+    let system_instruction = cfg.system_instruction.take();
+    let pending_system_instruction = if cfg.resume && !initial_messages.is_empty() {
+        None
+    } else {
+        system_instruction.clone()
+    };
+
     let cold_handoff_from = if cfg.resume {
         handoff::should_handoff_on_cold_resume(&initial_messages)
     } else {
@@ -1197,6 +1263,7 @@ pub fn launch_headless_chat_with_turns(
 
     let mut base_cfg = cfg.clone();
     base_cfg.seed_prompt = None;
+    base_cfg.system_instruction = None;
     base_cfg.resume = false;
 
     let running = Arc::new(RunningChat {
@@ -1206,6 +1273,8 @@ pub fn launch_headless_chat_with_turns(
         hub: Arc::clone(&hub),
         key: key.clone(),
         driver: StdMutex::new(None),
+        pending_system_instruction: StdMutex::new(pending_system_instruction),
+        session_instruction: system_instruction,
         generation: AtomicU64::new(1),
         tx,
         turn_tx,
@@ -1640,6 +1709,7 @@ mod tests {
             extra_source_dirs: Vec::new(),
             mention_targets: Vec::new(),
             seed_prompt: None,
+            system_instruction: None,
             resume: false,
             model: None,
             thinking_level: None,
@@ -1656,6 +1726,8 @@ mod tests {
             hub: Arc::clone(&hub),
             key: key.clone(),
             driver: StdMutex::new(None),
+            pending_system_instruction: StdMutex::new(None),
+            session_instruction: None,
             generation: AtomicU64::new(1),
             tx,
             turn_tx,
@@ -1741,6 +1813,74 @@ mod tests {
         let st = running.state.lock().await;
         assert_eq!(st.runner, "claude");
         assert!(!st.pending_handoff);
+    }
+
+    #[test]
+    fn wrap_system_instruction_formats_tags_and_trims() {
+        assert_eq!(
+            wrap_system_instruction("  rule one\nrule two  ", "hello"),
+            "<system_instruction>\nrule one\nrule two\n</system_instruction>\nhello"
+        );
+    }
+
+    #[test]
+    fn prepend_system_instruction_wraps_expanded_wire_text() {
+        let wire = expand_wire_text("hello", &[], Some("PREAMBLE\n\n".to_string()));
+        let wrapped = prepend_system_instruction(wire, "hello", Some("RULES".to_string()));
+        assert_eq!(
+            wrapped.as_deref(),
+            Some("<system_instruction>\nRULES\n</system_instruction>\nPREAMBLE\n\nhello")
+        );
+        assert_eq!(
+            prepend_system_instruction(None, "hello", Some("   ".to_string())),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn send_user_prompt_prepends_system_instruction_only_on_first_message() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        *running.pending_system_instruction.lock().unwrap() =
+            Some("Workspace Context Resources:\n- use tools".to_string());
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 1,
+            cmd_tx,
+        });
+
+        assert!(running
+            .send_user_prompt("first question".to_string(), Vec::new())
+            .await);
+        match cmd_rx.recv().await.unwrap() {
+            DriverCommand::SendPrompt {
+                text, wire_text, ..
+            } => {
+                assert_eq!(text, "first question");
+                assert_eq!(
+                    wire_text.as_deref(),
+                    Some(
+                        "<system_instruction>\nWorkspace Context Resources:\n- use tools\n</system_instruction>\nfirst question"
+                    )
+                );
+            }
+            _ => panic!("expected SendPrompt"),
+        }
+
+        assert!(running
+            .send_user_prompt("second question".to_string(), Vec::new())
+            .await);
+        match cmd_rx.recv().await.unwrap() {
+            DriverCommand::SendPrompt {
+                text, wire_text, ..
+            } => {
+                assert_eq!(text, "second question");
+                assert_eq!(wire_text, None);
+            }
+            _ => panic!("expected SendPrompt"),
+        }
     }
 
     #[test]

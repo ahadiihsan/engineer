@@ -437,6 +437,7 @@ impl Orchestrator {
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
             seed_prompt: Some(prompt),
+            system_instruction: None,
             resume: false,
             model,
             thinking_level,
@@ -795,6 +796,7 @@ impl Orchestrator {
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
             seed_prompt: Some(prompt),
+            system_instruction: None,
             resume: false,
             model,
             thinking_level,
@@ -938,6 +940,7 @@ impl Orchestrator {
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
                 seed_prompt: Some(prompt),
+                system_instruction: None,
                 resume: false,
                 model,
                 thinking_level,

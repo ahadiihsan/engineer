@@ -2689,25 +2689,17 @@ async fn ws_chat(
         let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
             .map(|r| r.counts().synced)
             .unwrap_or(0);
-        let seed_prompt = if !is_resume {
-            let mut prompt = if purpose == "intake" {
-                intake_prompt().to_string()
-            } else {
-                String::new()
-            };
-            engineer_core::config::apply_context_resources_prompt_rule(
-                &mut prompt,
-                true,
-                synced_resources,
-            );
-            if prompt.trim().is_empty() {
-                None
-            } else {
-                Some(prompt)
-            }
+        let mut instruction = if purpose == "intake" {
+            intake_prompt().to_string()
         } else {
-            None
+            String::new()
         };
+        engineer_core::config::apply_context_resources_prompt_rule(
+            &mut instruction,
+            true,
+            synced_resources,
+        );
+        let system_instruction = (!instruction.trim().is_empty()).then_some(instruction);
         let cfg = chat::ChatLaunchConfig {
             workspace: workspace_name,
             cwd,
@@ -2723,7 +2715,8 @@ async fn ws_chat(
                 .iter()
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
-            seed_prompt,
+            seed_prompt: None,
+            system_instruction,
             resume: is_resume,
             model: q.model.clone(),
             thinking_level: q.thinking_level.clone(),
@@ -2777,7 +2770,8 @@ async fn ws_chat(
             .iter()
             .map(|t| (t.name.clone(), t.path.clone()))
             .collect(),
-        seed_prompt: Some(prep.seed_prompt),
+        seed_prompt: None,
+        system_instruction: Some(prep.seed_prompt),
         resume: prep.resume,
         model: prep.effective_model,
         thinking_level: prep.effective_thinking_level,
