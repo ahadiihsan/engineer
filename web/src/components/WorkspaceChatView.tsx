@@ -27,7 +27,6 @@ import { AgentIcon, agentLabel } from "./AgentIcon";
 import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
-import { ChangedFilesCard } from "./ChangedFilesCard";
 import { ContextResourcesPicker } from "./ContextResourcesPicker";
 import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
 import { WorkspaceFilesView, type FilesSubTab } from "./WorkspaceFilesView";
@@ -41,7 +40,6 @@ import type {
   PendingApproval,
   SessionRecord,
   WorkItemSummary,
-  WorkspaceDiffResponse,
   WorkspaceSummary,
 } from "../types";
 
@@ -118,32 +116,7 @@ export function WorkspaceChatView({
   const [actionError, setActionError] = useState("");
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [workspaceDiff, setWorkspaceDiff] = useState<WorkspaceDiffResponse | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
-
-  const loadWorkspaceDiff = useCallback(async (wsId: string) => {
-    if (!wsId) {
-      setWorkspaceDiff(null);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/git/diff`);
-      if (res.ok) {
-        const json: WorkspaceDiffResponse = await res.json();
-        setWorkspaceDiff(json);
-      }
-    } catch {
-      // Non-blocking diff summary.
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!selectedWs) {
-      setWorkspaceDiff(null);
-      return;
-    }
-    void loadWorkspaceDiff(selectedWs);
-  }, [selectedWs, messages.length, loadWorkspaceDiff]);
 
   const openDiffReviewTab = useCallback(
     (focusFileKey?: string) => {
@@ -464,9 +437,13 @@ export function WorkspaceChatView({
       const ws = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
       socketRef.current = ws;
 
-      ws.onopen = () => setConnected(true);
+      ws.onopen = () => {
+        if (socketRef.current !== ws) return;
+        setConnected(true);
+      };
 
       ws.onmessage = (event) => {
+        if (socketRef.current !== ws) return;
         try {
           const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
           switch (msg.type) {
@@ -636,12 +613,14 @@ export function WorkspaceChatView({
       };
 
       ws.onclose = () => {
+        if (socketRef.current !== ws) return;
         setConnected(false);
         setActiveTurn(false);
         void fetchSessions(opts.wsId);
       };
 
       ws.onerror = () => {
+        if (socketRef.current !== ws) return;
         setWsError("Could not connect to workspace chat session.");
       };
     },
@@ -1344,17 +1323,7 @@ export function WorkspaceChatView({
                   ) : undefined
                 }
                 onOpenLocalFile={selectedWs ? openFilePreviewTab : undefined}
-                footerSlot={
-                  workspaceDiff && workspaceDiff.files_changed > 0 && messages.length > 0 ? (
-                    <ChangedFilesCard
-                      diff={workspaceDiff}
-                      onReview={openDiffReviewTab}
-                      onSelectFile={(file) =>
-                        openDiffReviewTab(`${file.target_id}::${file.path}`)
-                      }
-                    />
-                  ) : undefined
-                }
+                onReviewChanges={openDiffReviewTab}
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
                 messages={messages}

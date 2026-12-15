@@ -2689,6 +2689,12 @@ async fn ws_chat(
         let purpose = q.purpose.clone().unwrap_or_else(|| "general".to_string());
         let mut agent_session_id: Option<String> = None;
         let (session_id, is_resume) = if let Some(sid) = q.resume_session.clone() {
+            let key = chat::ChatHub::key(&workspace_name, &item_id, &sid);
+            if let Some(running) = state.chat_hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    chat::attach_chat_socket(socket, running, workspace_name, item_id)
+                }));
+            }
             let _ = reopen_session(&root, &sid);
             agent_session_id =
                 get_session_record(&root, &sid).and_then(|r| r.agent_session_id);
@@ -2777,6 +2783,16 @@ async fn ws_chat(
             StatusCode::NOT_FOUND,
             format!("Running chat session `{attach_sid}` is no longer active"),
         ));
+    }
+
+    if let Some(resume_sid) = q.resume_session.as_deref() {
+        let workspace_name = q.workspace.clone();
+        let key = chat::ChatHub::key(&workspace_name, &item_id, resume_sid);
+        if let Some(running) = state.chat_hub.get(&key) {
+            return Ok(ws_upgrade.on_upgrade(move |socket| {
+                chat::attach_chat_socket(socket, running, workspace_name, item_id)
+            }));
+        }
     }
 
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Chat, "claude")?;

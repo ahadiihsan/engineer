@@ -177,7 +177,9 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                             parts.push(format!("- [Tool: {name} `{arg}` -> {status}]"));
                         }
                     }
-                    ChatBlock::ToolResult { .. } | ChatBlock::Image { .. } => {}
+                    ChatBlock::ToolResult { .. }
+                    | ChatBlock::Image { .. }
+                    | ChatBlock::FileChanges { .. } => {}
                 }
             }
             (!parts.is_empty()).then(|| format!("### Assistant\n{}", parts.join("\n")))

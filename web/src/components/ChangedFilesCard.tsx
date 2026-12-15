@@ -6,7 +6,14 @@ import {
   RiGitCommitLine,
 } from "@remixicon/react";
 import { Button } from "@/components/base/buttons/button";
-import type { WorkspaceDiffFile, WorkspaceDiffResponse } from "../types";
+import type { TurnFileChange } from "../types";
+
+export interface ChangedFilesSummary {
+  files_changed: number;
+  total_additions: number;
+  total_deletions: number;
+  files: TurnFileChange[];
+}
 
 function splitFilePath(path: string): { name: string; dir: string } {
   const idx = path.lastIndexOf("/");
@@ -18,17 +25,19 @@ export function ChangedFilesCard({
   diff,
   onReview,
   onSelectFile,
+  defaultExpanded = false,
 }: {
-  diff: WorkspaceDiffResponse;
+  diff: ChangedFilesSummary;
   onReview: (focusKey?: string) => void;
-  onSelectFile: (file: WorkspaceDiffFile) => void;
+  onSelectFile: (file: TurnFileChange) => void;
+  defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(defaultExpanded);
 
   if (diff.files_changed === 0) return null;
 
   return (
-    <div className="mx-auto mt-3 w-full max-w-3xl overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default">
+    <div className="mt-2 w-full overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default">
       <div className="flex items-center justify-between gap-2 bg-background-secondary-default px-3.5 py-2">
         <button
           type="button"
