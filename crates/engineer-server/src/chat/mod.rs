@@ -380,6 +380,11 @@ pub struct RunningChat {
 }
 
 impl RunningChat {
+    pub async fn active_turn(&self) -> bool {
+        let state = self.state.lock().await;
+        self.alive.load(Ordering::SeqCst) && state.active_turn
+    }
+
     pub fn subscribe_turns(&self) -> broadcast::Receiver<(bool, String)> {
         self.turn_tx.subscribe()
     }

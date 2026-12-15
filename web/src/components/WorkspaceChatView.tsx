@@ -15,6 +15,7 @@ import {
   RiSparklingLine,
   RiTerminalBoxLine,
 } from "@remixicon/react";
+import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/badges/chip";
 import { StatusDot } from "@/components/base/badges/status-dot";
@@ -370,18 +371,29 @@ export function WorkspaceChatView({
     }
   }, [activeWorkspace, workspaces, selectedWs]);
 
-  const fetchSessions = useCallback(async (wsId: string) => {
+  const sessionRequests = useRef(new Map<string, AbortController>());
+  const fetchSessions = useCallback(async (wsId: string, background = false) => {
     if (!wsId) return;
-    setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
+    const previous = sessionRequests.current.get(wsId);
+    if (background && previous) return;
+    previous?.abort();
+    const request = new AbortController();
+    sessionRequests.current.set(wsId, request);
+    if (!background) setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
     try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`);
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`, {
+        signal: request.signal,
+      });
       if (!res.ok) return;
       const data = (await res.json()) as SessionRecord[];
-      setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
+      if (!request.signal.aborted) setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
     } catch {
       // ignore transient network errors
     } finally {
-      setLoadingWs((prev) => ({ ...prev, [wsId]: false }));
+      if (sessionRequests.current.get(wsId) === request) {
+        sessionRequests.current.delete(wsId);
+        if (!background) setLoadingWs((prev) => ({ ...prev, [wsId]: false }));
+      }
     }
   }, []);
 
@@ -389,6 +401,11 @@ export function WorkspaceChatView({
     for (const ws of workspaces) {
       void fetchSessions(ws.id);
     }
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      for (const ws of workspaces) void fetchSessions(ws.id, true);
+    }, 1000);
+    return () => window.clearInterval(timer);
   }, [workspaces, fetchSessions]);
 
   const closeSocket = useCallback(() => {
@@ -401,6 +418,7 @@ export function WorkspaceChatView({
       socketRef.current = null;
     }
     setConnected(false);
+    setActiveTurn(false);
   }, []);
 
   useEffect(() => closeSocket, [closeSocket]);
@@ -1058,6 +1076,7 @@ export function WorkspaceChatView({
                       const renderSessionRow = (sess: SessionRecord) => {
                         const active = panelMode.kind === "chat" && selectedWs === ws.id && activeSessionId === sess.id;
                         const isArchived = Boolean(sess.archived);
+                        const isWorking = !isArchived && (active && connected ? activeTurn : sess.active_turn);
                         return (
                           <div
                             key={sess.id}
@@ -1082,9 +1101,19 @@ export function WorkspaceChatView({
                                 {shortSessionTitle(sess)}
                               </span>
                             </button>
-                            <span className="shrink-0 text-caption-2-regular text-text-tertiary group-hover/sess:hidden group-focus-within/sess:hidden">
-                              {shortTime(sess.created_at)}
-                            </span>
+                            {isWorking ? (
+                              <AgentThinking
+                                variant="spin"
+                                label={`${shortSessionTitle(sess)} is working`}
+                                hideLabel
+                                showTimer={false}
+                                className="shrink-0"
+                              />
+                            ) : (
+                              <span className="shrink-0 text-caption-2-regular text-text-tertiary group-hover/sess:hidden group-focus-within/sess:hidden">
+                                {shortTime(sess.created_at)}
+                              </span>
+                            )}
                             <button
                               type="button"
                               aria-label={isArchived ? `Unarchive ${shortSessionTitle(sess)}` : `Archive ${shortSessionTitle(sess)}`}

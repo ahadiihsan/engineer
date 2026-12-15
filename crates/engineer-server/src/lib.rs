@@ -1500,23 +1500,33 @@ async fn post_work_items_batch(
     Ok(Json(created))
 }
 
+#[derive(Serialize)]
+struct WorkspaceSessionDto {
+    #[serde(flatten)]
+    record: SessionRecord,
+    active_turn: bool,
+}
+
 async fn get_workspace_sessions(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<Vec<SessionRecord>>, ApiErr> {
+) -> Result<Json<Vec<WorkspaceSessionDto>>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
-    let mut records = list_sessions(&root)?;
-    for rec in &mut records {
-        let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &rec.id);
-        let live = state.chat_hub.get(&key).is_some();
-        if live {
-            rec.status = SessionStatus::Running;
-        } else if rec.status == SessionStatus::Running {
-            rec.status = SessionStatus::Closed;
-        }
+    let records = list_sessions(&root)?;
+    let mut sessions = Vec::with_capacity(records.len());
+    for mut record in records {
+        let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &record.id);
+        let active_turn = if let Some(chat) = state.chat_hub.get(&key) {
+            record.status = SessionStatus::Running;
+            chat.active_turn().await
+        } else {
+            record.status = SessionStatus::Closed;
+            false
+        };
+        sessions.push(WorkspaceSessionDto { record, active_turn });
     }
-    Ok(Json(records))
+    Ok(Json(sessions))
 }
 
 async fn post_workspace_session(
