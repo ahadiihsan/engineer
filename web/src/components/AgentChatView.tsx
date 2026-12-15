@@ -27,6 +27,7 @@ import { Select, SelectItem } from "@/components/base/select/select";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import { cx } from "@/utils/cx";
 import { AgentSelector } from "./AgentSelector";
+import { ChangedFilesCard } from "./ChangedFilesCard";
 import { ModelSelector } from "./ModelSelector";
 import { RichMarkdown, type LocalFileCitation } from "./RichMarkdown";
 import type {
@@ -88,6 +89,7 @@ interface AgentChatViewProps {
   resourcesControl?: ReactNode;
   footerSlot?: ReactNode;
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
+  onReviewChanges?: (focusKey?: string) => void;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
 }
 
@@ -524,6 +526,7 @@ export function AgentChatView({
   resourcesControl,
   footerSlot,
   onOpenLocalFile,
+  onReviewChanges,
   renderToolCall,
 }: AgentChatViewProps) {
   const [draftText, setDraftText] = useState("");
@@ -888,6 +891,18 @@ export function AgentChatView({
                             onOpenLocalFile={onOpenLocalFile}
                           />
                         </div>
+                      );
+                    }
+                    if (block.type === "file_changes") {
+                      return (
+                        <ChangedFilesCard
+                          key={idx}
+                          diff={block}
+                          onReview={(focusKey) => onReviewChanges?.(focusKey)}
+                          onSelectFile={(file) =>
+                            onReviewChanges?.(`${file.target_id}::${file.path}`)
+                          }
+                        />
                       );
                     }
                     if (block.type === "image") {

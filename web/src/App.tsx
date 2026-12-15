@@ -2600,6 +2600,38 @@ export function App() {
         </header>
 
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label={sectionTitle}>
+        {workspaces.length > 0 && (
+          <div
+            className={
+              activeSection === "workspaces"
+                ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+                : "hidden"
+            }
+          >
+            <WorkspaceChatView
+              workspaces={workspaces}
+              activeWorkspace={activeWs}
+              defaultRunner={visibleCommandRunners[0] ?? commandRunner}
+              existingTags={existingTags}
+              pendingLaunch={pendingChatLaunch}
+              onConsumeLaunch={() => setPendingChatLaunch(null)}
+              onWorkspacesChanged={fetchWorkspaces}
+              onWorkItemsCreated={() => {
+                if (activeWs) void fetchItems(activeWs);
+              }}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onSelectWorkItem={(itemId, wsId) => {
+                if (wsId && !selectedWorkspaces.includes(wsId)) {
+                  setSelectedWorkspaces((prev) => [...prev, wsId]);
+                }
+                setActiveSection("board");
+                setActiveView("board");
+                setSelectedId(itemId);
+              }}
+              theme={theme}
+            />
+          </div>
+        )}
         {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
             section={activeSection}
@@ -2625,30 +2657,7 @@ export function App() {
             }}
             onToggleWorkspace={toggleWorkspace}
           />
-        ) : activeSection === "workspaces" ? (
-          <WorkspaceChatView
-            workspaces={workspaces}
-            activeWorkspace={activeWs}
-            defaultRunner={visibleCommandRunners[0] ?? commandRunner}
-            existingTags={existingTags}
-            pendingLaunch={pendingChatLaunch}
-            onConsumeLaunch={() => setPendingChatLaunch(null)}
-            onWorkspacesChanged={fetchWorkspaces}
-            onWorkItemsCreated={() => {
-              if (activeWs) void fetchItems(activeWs);
-            }}
-            onAddWorkspace={() => setAddWorkspaceOpen(true)}
-            onSelectWorkItem={(itemId, wsId) => {
-              if (wsId && !selectedWorkspaces.includes(wsId)) {
-                setSelectedWorkspaces((prev) => [...prev, wsId]);
-              }
-              setActiveSection("board");
-              setActiveView("board");
-              setSelectedId(itemId);
-            }}
-            theme={theme}
-          />
-        ) : activeSection === "settings" ? (
+        ) : activeSection === "workspaces" ? null : activeSection === "settings" ? (
           <EngineerSettings
             workspaces={workspaces}
             gcloudStatus={gcloudStatus}

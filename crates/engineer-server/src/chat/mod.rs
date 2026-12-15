@@ -141,6 +141,12 @@ pub enum ChatBlock {
         images: Vec<ChatAttachmentRef>,
     },
     Image { attachment: ChatAttachmentRef },
+    FileChanges {
+        files_changed: u32,
+        total_additions: u32,
+        total_deletions: u32,
+        files: Vec<crate::git_worktree::TurnFileChange>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +359,7 @@ struct ChatRuntimeState {
     status: String,
     agent_session_id: Option<String>,
     title_sync_started: bool,
+    turn_diff_baseline: Option<Vec<crate::git_worktree::TurnFileSnapshot>>,
 }
 
 pub struct RunningChat {
@@ -891,12 +898,21 @@ impl ChatEmitter {
     }
 
     pub async fn push_user_message(&self, msg: ChatMessage) {
+        let targets = self.running.base_cfg.mention_targets.clone();
+        let baseline = if targets.is_empty() {
+            None
+        } else {
+            tokio::task::spawn_blocking(move || crate::git_worktree::snapshot_targets_diff(&targets))
+                .await
+                .ok()
+        };
         {
             let mut st = self.running.state.lock().await;
             st.messages.push(msg.clone());
             st.active_turn = true;
             st.live_thinking.clear();
             st.live_text.clear();
+            st.turn_diff_baseline = baseline;
         }
         self.persist_message(&msg);
         self.broadcast(&ChatServerEvent::UserMessage { message: msg });
@@ -1041,6 +1057,41 @@ impl ChatEmitter {
     }
 
     pub async fn set_turn_active(&self, active_turn: bool, status: &str) {
+        let baseline = if !active_turn {
+            let mut st = self.running.state.lock().await;
+            st.turn_diff_baseline.take()
+        } else {
+            None
+        };
+        if let Some(before) = baseline {
+            let targets = self.running.base_cfg.mention_targets.clone();
+            if !targets.is_empty() {
+                if let Ok(after) = tokio::task::spawn_blocking(move || {
+                    crate::git_worktree::snapshot_targets_diff(&targets)
+                })
+                .await
+                {
+                    let changed = crate::git_worktree::diff_turn_snapshots(&before, &after);
+                    if !changed.is_empty() {
+                        let total_additions: u32 = changed.iter().map(|f| f.additions).sum();
+                        let total_deletions: u32 = changed.iter().map(|f| f.deletions).sum();
+                        let files_changed = changed.len() as u32;
+                        let changes_msg = ChatMessage {
+                            id: format!("changes-{}", chrono::Local::now().timestamp_millis()),
+                            role: "assistant".to_string(),
+                            blocks: vec![ChatBlock::FileChanges {
+                                files_changed,
+                                total_additions,
+                                total_deletions,
+                                files: changed,
+                            }],
+                            created_at: now_timestamp(),
+                        };
+                        self.push_assistant_message(changes_msg).await;
+                    }
+                }
+            }
+        }
         {
             let mut st = self.running.state.lock().await;
             st.active_turn = active_turn;
@@ -1220,6 +1271,7 @@ pub(crate) fn sanitize_thinking_level(level: Option<&str>) -> Option<String> {
 
 pub(crate) fn apply_common_env(cmd: &mut tokio::process::Command, cfg: &ChatLaunchConfig) {
     cmd.current_dir(&cfg.cwd);
+    cmd.env("ENGINEER_WORKSPACE", &cfg.workspace);
     cmd.env("ENGINEER_ARTIFACTS_DIR", &cfg.artifacts_dir);
     cmd.env("ENGINEER_ITEM", &cfg.item_id);
     if let Some(stage) = &cfg.stage {
@@ -1350,6 +1402,7 @@ pub fn launch_headless_chat_with_turns(
             status: "running".to_string(),
             agent_session_id: cfg.agent_session_id.clone(),
             title_sync_started: false,
+            turn_diff_baseline: None,
         }),
         alive: AtomicBool::new(true),
         chat_path,
@@ -1807,6 +1860,7 @@ mod tests {
                 status: "running".to_string(),
                 agent_session_id: None,
                 title_sync_started: false,
+                turn_diff_baseline: None,
             }),
             alive: AtomicBool::new(true),
             chat_path: session_chat_path(item_dir, session_id),
