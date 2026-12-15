@@ -650,25 +650,9 @@ pub async fn run_acp_driver(
                             if let Some(err) = val.get("error") {
                                 emitter.push_error(format!("Prompt error: {err}")).await;
                             }
-                            if !buffered_text.trim().is_empty() || !buffered_thinking.trim().is_empty() {
-                                let mut blocks = Vec::new();
-                                let thinking = std::mem::take(&mut buffered_thinking);
-                                let text = std::mem::take(&mut buffered_text);
-                                if !thinking.trim().is_empty() {
-                                    blocks.push(ChatBlock::Reasoning { text: thinking });
-                                }
-                                if !text.trim().is_empty() {
-                                    blocks.push(ChatBlock::Text { text });
-                                }
-                                emitter
-                                    .push_assistant_message(ChatMessage {
-                                        id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
-                                        role: "assistant".to_string(),
-                                        blocks,
-                                        created_at: now_timestamp(),
-                                    })
-                                    .await;
-                            }
+                            emitter
+                                .flush_assistant_buffers(&mut buffered_thinking, &mut buffered_text)
+                                .await;
                             active_prompt_req_id = None;
                             emitter.set_turn_active(false, "idle").await;
                         }
@@ -749,6 +733,11 @@ pub async fn run_acp_driver(
                             }
                         }
                         "tool_call" => {
+                            // ACP has no message-boundary event; flush before a tool call so
+                            // separate assistant steps aren't concatenated into one message.
+                            emitter
+                                .flush_assistant_buffers(&mut buffered_thinking, &mut buffered_text)
+                                .await;
                             let call_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let title = update
                                 .get("title")

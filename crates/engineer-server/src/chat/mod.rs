@@ -849,6 +849,34 @@ impl ChatEmitter {
         self.broadcast(&ChatServerEvent::AssistantMessage { message: msg });
     }
 
+    pub async fn flush_assistant_buffers(
+        &self,
+        buffered_thinking: &mut String,
+        buffered_text: &mut String,
+    ) {
+        if buffered_thinking.trim().is_empty() && buffered_text.trim().is_empty() {
+            buffered_thinking.clear();
+            buffered_text.clear();
+            return;
+        }
+        let thinking = std::mem::take(buffered_thinking);
+        let text = std::mem::take(buffered_text);
+        let mut blocks = Vec::new();
+        if !thinking.trim().is_empty() {
+            blocks.push(ChatBlock::Reasoning { text: thinking });
+        }
+        if !text.trim().is_empty() {
+            blocks.push(ChatBlock::Text { text });
+        }
+        self.push_assistant_message(ChatMessage {
+            id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
+            role: "assistant".to_string(),
+            blocks,
+            created_at: now_timestamp(),
+        })
+        .await;
+    }
+
     pub async fn push_tool_call(&self, call_id: String, name: String, input: serde_json::Value) {
         let msg = ChatMessage {
             id: format!("tool-{call_id}"),
@@ -1818,5 +1846,53 @@ mod tests {
         running.set_thinking_level(Some("  ".to_string())).await;
         let rec = get_session_record(tmp.path(), &rec.id).unwrap();
         assert_eq!(rec.thinking_level, None);
+    }
+
+    #[tokio::test]
+    async fn flush_assistant_buffers_emits_reasoning_and_text_then_clears() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let mut thinking = "first thought".to_string();
+        let mut text = "first answer".to_string();
+
+        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        assert!(thinking.is_empty());
+        assert!(text.is_empty());
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 1);
+            match &st.messages[0].blocks[..] {
+                [ChatBlock::Reasoning { text: thought }, ChatBlock::Text { text: answer }] => {
+                    assert_eq!(thought, "first thought");
+                    assert_eq!(answer, "first answer");
+                }
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
+
+        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 1);
+        }
+
+        let mut next_thinking = String::new();
+        let mut next_text = "second answer".to_string();
+        emitter
+            .flush_assistant_buffers(&mut next_thinking, &mut next_text)
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 2);
+            match &st.messages[1].blocks[..] {
+                [ChatBlock::Text { text: answer }] => assert_eq!(answer, "second answer"),
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
     }
 }
