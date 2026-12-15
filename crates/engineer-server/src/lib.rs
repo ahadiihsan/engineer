@@ -514,6 +514,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/mention-issues", get(get_workspace_mention_issues))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
+        .route("/api/workspaces/{workspace}/sessions/{sid}/usage", get(get_workspace_session_usage))
         .route("/api/workspaces/{workspace}/sessions/{sid}/title", put(put_workspace_session_title))
         .route("/api/workspaces/{workspace}/sessions/{sid}/archive", put(put_workspace_session_archive))
         .route("/api/workspaces/{workspace}/sessions/{sid}/kill", post(post_kill_workspace_session))
@@ -604,6 +605,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/work-items/{id}/sessions", get(get_sessions))
         .route("/api/work-items/{id}/sessions/{sid}/log", get(get_session_log))
         .route("/api/work-items/{id}/sessions/{sid}/chat", get(get_session_chat))
+        .route("/api/work-items/{id}/sessions/{sid}/usage", get(get_session_usage))
         .route("/api/work-items/{id}/sessions/{sid}/kill", post(post_kill_session))
         .route(
             "/api/work-items/{id}/attachments",
@@ -1558,6 +1560,27 @@ async fn get_workspace_session_chat(
     Ok(Json(serde_json::json!({ "id": sid, "messages": messages })))
 }
 
+fn get_usage_for_session(
+    item_dir: &std::path::Path,
+    sid: &str,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    let record = list_sessions(item_dir)?
+        .into_iter()
+        .find(|record| record.id == sid)
+        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{sid}` was not found")))?;
+    Ok(Json(usage::session_usage(item_dir, &record)))
+}
+
+async fn get_workspace_session_usage(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, sid)): AxumPath<(String, String)>,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    validate_session_id(&sid)?;
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    get_usage_for_session(&root, &sid)
+}
+
 async fn put_workspace_session_title(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
@@ -2063,6 +2086,17 @@ async fn get_session_chat(
     let item = load_work_item_for_review(&ws, &id)?;
     let messages = chat::load_persisted_chat_messages(&item.dir, &sid);
     Ok(Json(serde_json::json!({ "id": sid, "messages": messages })))
+}
+
+async fn get_session_usage(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    validate_session_id(&sid)?;
+    let ws = load_ws(&state, &q.workspace)?;
+    let item = load_work_item_for_review(&ws, &id)?;
+    get_usage_for_session(&item.dir, &sid)
 }
 
 #[derive(Debug, Deserialize)]

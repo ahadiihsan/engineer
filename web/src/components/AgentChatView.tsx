@@ -29,6 +29,7 @@ import { cx } from "@/utils/cx";
 import { AgentSelector } from "./AgentSelector";
 import { ChangedFilesCard } from "./ChangedFilesCard";
 import { ModelSelector } from "./ModelSelector";
+import { SessionUsageDialog } from "./SessionUsageDialog";
 import { RichMarkdown, type LocalFileCitation } from "./RichMarkdown";
 import type {
   ChatApprovalLevel,
@@ -87,6 +88,7 @@ interface AgentChatViewProps {
   attachmentUploadUrl?: string;
   branchControl?: ReactNode;
   resourcesControl?: ReactNode;
+  sessionUsageUrl?: string;
   footerSlot?: ReactNode;
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
   onReviewChanges?: (focusKey?: string) => void;
@@ -524,6 +526,7 @@ export function AgentChatView({
   attachmentUploadUrl,
   branchControl,
   resourcesControl,
+  sessionUsageUrl,
   footerSlot,
   onOpenLocalFile,
   onReviewChanges,
@@ -982,36 +985,41 @@ export function AgentChatView({
               </span>
               {resourcesControl}
             </div>
-            {typeof contextPercent === "number" && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
-                <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
-                  <circle
-                    cx="8"
-                    cy="8"
-                    r="6"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    className="text-separator-border-strong"
-                  />
-                  <circle
-                    cx="8"
-                    cy="8"
-                    r="6"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeDasharray={2 * Math.PI * 6}
-                    strokeDashoffset={
-                      2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
-                    }
-                    className="text-foreground-icon-secondary"
-                  />
-                </svg>
-                <span>{Math.round(contextPercent)}%</span>
-              </span>
-            )}
+            <div className="flex shrink-0 items-center gap-1">
+              {typeof contextPercent === "number" && (
+                <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
+                  <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
+                    <circle
+                      cx="8"
+                      cy="8"
+                      r="6"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      className="text-separator-border-strong"
+                    />
+                    <circle
+                      cx="8"
+                      cy="8"
+                      r="6"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeDasharray={2 * Math.PI * 6}
+                      strokeDashoffset={
+                        2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
+                      }
+                      className="text-foreground-icon-secondary"
+                    />
+                  </svg>
+                  <span>{Math.round(contextPercent)}%</span>
+                </span>
+              )}
+              {sessionUsageUrl && (
+                <SessionUsageDialog key={sessionUsageUrl} url={sessionUsageUrl} activeTurn={activeTurn} />
+              )}
+            </div>
           </div>
 
           <ComposerLoader
