@@ -319,14 +319,23 @@ function UserTextBubble({ text }: { text: string }) {
                 return (
                   <span
                     key={i}
-                    title={`@${seg.kind}:${mentionLabel(seg)}`}
+                    title={mentionLabel(seg)}
                     className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-separator-border bg-background-tertiary-default px-1.5 py-px align-baseline text-caption-1-medium text-text-primary"
                   >
                     <span aria-hidden className="shrink-0 text-text-tertiary">@</span>
                     <Icon aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
                     <span className="truncate">
-                      <span className="text-text-tertiary">{seg.target}/</span>
-                      {seg.path}
+                      {seg.kind === "gh-issue" ? (
+                        <>
+                          <span className="text-text-tertiary">gh-issue </span>
+                          {seg.target}/{seg.path}
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-text-tertiary">{seg.target}/</span>
+                          {seg.path}
+                        </>
+                      )}
                     </span>
                   </span>
                 );

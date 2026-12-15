@@ -317,6 +317,8 @@ pub struct ChatLaunchConfig {
     /// (target name, root) pairs used to expand `@file:`/`@dir:` mentions
     /// to absolute paths in the prompt sent to the runner.
     pub mention_targets: Vec<(String, PathBuf)>,
+    /// Open issue lookups used to expand `@gh-issue:` mentions.
+    pub mention_issue_cache: Arc<crate::github::IssueCache>,
     pub seed_prompt: Option<String>,
     pub resume: bool,
     pub model: Option<String>,
@@ -529,7 +531,13 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         if let Some(tx) = existing_tx {
-            let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
+            let wire_text = expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                None,
+            )
+            .await;
             return tx
                 .send(DriverCommand::SendPrompt {
                     text,
@@ -570,9 +578,21 @@ impl RunningChat {
                 let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
             }
             let preamble = format!("{}\n\n## User Message\n", bundle.preamble);
-            expand_wire_text(&text, &self.base_cfg.mention_targets, Some(preamble))
+            expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                Some(preamble),
+            )
+            .await
         } else {
-            expand_wire_text(&text, &self.base_cfg.mention_targets, None)
+            expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                None,
+            )
+            .await
         };
 
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -632,9 +652,15 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
-    pub fn send_prompt(&self, text: impl Into<String>) -> bool {
+    pub async fn send_prompt(&self, text: impl Into<String>) -> bool {
         let text = text.into();
-        let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
+        let wire_text = expand_wire_text(
+            &text,
+            &self.base_cfg.mention_targets,
+            &self.base_cfg.mention_issue_cache,
+            None,
+        )
+        .await;
         self.send_driver_cmd(DriverCommand::SendPrompt {
             text,
             wire_text,
@@ -644,14 +670,16 @@ impl RunningChat {
 }
 
 /// Builds the `wire_text` sent to a driver: `@file:`/`@dir:` mentions in
-/// `text` expanded to absolute paths. Returns `None` when nothing changed
-/// (and there is no preamble), so drivers fall back to the raw text.
-fn expand_wire_text(
+/// `text` expanded to absolute paths and `@gh-issue:` mentions expanded to
+/// readable issue references. Returns `None` when nothing changed (and there
+/// is no preamble), so drivers fall back to the raw text.
+async fn expand_wire_text(
     text: &str,
     targets: &[(String, PathBuf)],
+    issue_cache: &crate::github::IssueCache,
     preamble: Option<String>,
 ) -> Option<String> {
-    let expanded = crate::mentions::expand_mentions(text, targets);
+    let expanded = crate::mentions::expand_all_mentions(text, targets, issue_cache).await;
     match (preamble, expanded == text) {
         (Some(prefix), true) => Some(format!("{prefix}{text}")),
         (Some(prefix), false) => Some(format!("{prefix}{expanded}")),
@@ -1667,6 +1695,7 @@ mod tests {
             artifacts_dir: item_dir.to_path_buf(),
             extra_source_dirs: Vec::new(),
             mention_targets: Vec::new(),
+            mention_issue_cache: Arc::new(crate::github::IssueCache::default()),
             seed_prompt: None,
             resume: false,
             model: None,

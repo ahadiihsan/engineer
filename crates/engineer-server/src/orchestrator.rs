@@ -30,6 +30,7 @@ pub struct Orchestrator {
     global_config_path: PathBuf,
     chat_hub: Arc<ChatHub>,
     events_tx: broadcast::Sender<ExecutionEvent>,
+    issue_cache: Arc<crate::github::IssueCache>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -40,6 +41,7 @@ impl Orchestrator {
             global_config_path,
             chat_hub,
             events_tx,
+            issue_cache: Arc::new(crate::github::IssueCache::default()),
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -436,6 +438,7 @@ impl Orchestrator {
                 .iter()
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
+            mention_issue_cache: Arc::clone(&self.issue_cache),
             seed_prompt: Some(prompt),
             resume: false,
             model,
@@ -673,7 +676,7 @@ impl Orchestrator {
                                 "Rebasing onto `{trunk}` hit merge conflicts in: {}.\nPlease resolve the conflict markers in the worktree, run `git add` on resolved files, and run `git rebase --continue`.",
                                 conflicted_files.join(", ")
                             );
-                            running.send_prompt(conflict_prompt);
+                            running.send_prompt(conflict_prompt).await;
                             self.spawn_turn_watcher(
                                 workspace.to_string(),
                                 item_id.to_string(),
@@ -753,7 +756,7 @@ impl Orchestrator {
         if let Some(existing_sid) = &sid {
             let key = ChatHub::key(workspace, item_id, existing_sid);
             if let Some(running) = self.chat_hub.get(&key) {
-                running.send_prompt(prompt);
+                running.send_prompt(prompt).await;
                 self.spawn_turn_watcher(
                     workspace.to_string(),
                     item_id.to_string(),
@@ -794,6 +797,7 @@ impl Orchestrator {
                 .iter()
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
+            mention_issue_cache: Arc::clone(&self.issue_cache),
             seed_prompt: Some(prompt),
             resume: false,
             model,
@@ -911,7 +915,7 @@ impl Orchestrator {
         );
         let key = ChatHub::key(workspace, item_id, &existing_sid);
         if let Some(running) = self.chat_hub.get(&key) {
-            running.send_prompt(prompt);
+            running.send_prompt(prompt).await;
             self.spawn_turn_watcher(
                 workspace.to_string(),
                 item_id.to_string(),
@@ -932,11 +936,12 @@ impl Orchestrator {
                 item_dir: item.dir.clone(),
                 artifacts_dir: ws.artifacts_dir.clone(),
                 extra_source_dirs: Vec::new(),
-            mention_targets: ws
-                .targets
-                .iter()
-                .map(|t| (t.name.clone(), t.path.clone()))
-                .collect(),
+                mention_targets: ws
+                    .targets
+                    .iter()
+                    .map(|t| (t.name.clone(), t.path.clone()))
+                    .collect(),
+                mention_issue_cache: Arc::clone(&self.issue_cache),
                 seed_prompt: Some(prompt),
                 resume: false,
                 model,
