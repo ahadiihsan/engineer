@@ -227,13 +227,19 @@ export interface WorkspaceDiffResponse {
 
 export interface MentionFileItem {
   target: string;
-  /** Path relative to the target root, `/`-separated. Empty for the root dir itself. */
+  /** Relative path for files/dirs; `<repo>#<number>` for GitHub issues. */
   path: string;
-  kind: "file" | "dir";
+  kind: "file" | "dir" | "gh-issue";
+  /** Issue title for `gh-issue` suggestions. */
+  title?: string;
 }
 
 export interface MentionFilesResponse {
   files: MentionFileItem[];
+}
+
+export interface MentionIssuesResponse {
+  issues: MentionFileItem[];
 }
 
 export interface WorkItemSummary {

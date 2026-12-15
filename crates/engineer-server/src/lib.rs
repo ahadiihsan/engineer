@@ -73,6 +73,7 @@ struct AppState {
     github_error: Mutex<Option<String>>,
     github_changed: tokio::sync::Notify,
     github_cursors: tokio::sync::Mutex<github::Cursors>,
+    mention_issues: Arc<github::IssueCache>,
     limits_cache: tokio::sync::Mutex<Option<(std::time::Instant, usage::AgentLimitsResponseDto)>>,
     rag_sync_in_flight: Mutex<HashSet<String>>,
 }
@@ -274,13 +275,18 @@ struct WorkspaceFilesResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct MentionFilesQuery {
+struct MentionQuery {
     q: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct MentionFilesResponse {
-    files: Vec<mentions::MentionFileItem>,
+    files: Vec<mentions::MentionItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct MentionIssuesResponse {
+    issues: Vec<mentions::MentionItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -425,6 +431,7 @@ fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
         github_error: Mutex::new(None),
         github_changed: tokio::sync::Notify::new(),
         github_cursors: tokio::sync::Mutex::default(),
+        mention_issues: Arc::new(github::IssueCache::default()),
         limits_cache: tokio::sync::Mutex::new(None),
         rag_sync_in_flight: Mutex::new(HashSet::new()),
     })
@@ -504,6 +511,7 @@ fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(context_resources::delete_context_resource),
         )
         .route("/api/workspaces/{workspace}/mention-files", get(get_workspace_mention_files))
+        .route("/api/workspaces/{workspace}/mention-issues", get(get_workspace_mention_issues))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
         .route("/api/workspaces/{workspace}/sessions/{sid}/title", put(put_workspace_session_title))
@@ -2258,7 +2266,7 @@ async fn get_workspace_files(
 async fn get_workspace_mention_files(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-    Query(q): Query<MentionFilesQuery>,
+    Query(q): Query<MentionQuery>,
 ) -> Result<Json<MentionFilesResponse>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let targets: Vec<(String, PathBuf)> = ws
@@ -2271,6 +2279,22 @@ async fn get_workspace_mention_files(
         .await
         .unwrap_or_default();
     Ok(Json(MentionFilesResponse { files }))
+}
+
+/// Open GitHub issues from the workspace's linked repositories, for
+/// `@gh-issue:` chat mention autocomplete.
+async fn get_workspace_mention_issues(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+    Query(q): Query<MentionQuery>,
+) -> Result<Json<MentionIssuesResponse>, ApiErr> {
+    let ws = load_ws(&state, &workspace)?;
+    let repos = github::workspace_repositories(&ws).await;
+    let query = q.q.unwrap_or_default();
+    let issues = mentions::search_issues(&state.mention_issues, &repos, &query)
+        .await
+        .map_err(|error| ApiErr(StatusCode::BAD_GATEWAY, error))?;
+    Ok(Json(MentionIssuesResponse { issues }))
 }
 
 async fn sse_events(
@@ -2723,6 +2747,7 @@ async fn ws_chat(
                 .iter()
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
+            mention_issue_cache: Arc::clone(&state.mention_issues),
             seed_prompt,
             resume: is_resume,
             model: q.model.clone(),
@@ -2777,6 +2802,7 @@ async fn ws_chat(
             .iter()
             .map(|t| (t.name.clone(), t.path.clone()))
             .collect(),
+        mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: Some(prep.seed_prompt),
         resume: prep.resume,
         model: prep.effective_model,

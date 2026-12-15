@@ -4,6 +4,7 @@ import {
   RiFileList3Line,
   RiFileTextLine,
   RiFolderLine,
+  RiGithubLine,
   RiImageLine,
   RiMusic2Line,
   RiTableLine,
@@ -12,7 +13,7 @@ import {
 import type { ComponentType } from "react";
 import type { MentionFileItem } from "../types";
 
-export type MentionKind = "file" | "dir";
+export type MentionKind = "file" | "dir" | "gh-issue";
 
 export type Segment =
   | { type: "text"; text: string }
@@ -28,11 +29,11 @@ export function mentionToken(item: MentionFileItem): string {
     : `@${item.kind}:${item.target}`;
 }
 
-const MENTION_RE = /@(?:file|dir):[^\s]+/g;
+const MENTION_RE = /@(?:file|dir|gh-issue):[^\s]+/g;
 const TRAILING_PUNCT_RE = /[.,;:!?)\]}]+$/;
 
 function parseToken(token: string): Extract<Segment, { type: "mention" }> | null {
-  const kindMatch = token.match(/^@(file|dir):/);
+  const kindMatch = token.match(/^@(file|dir|gh-issue):/);
   if (!kindMatch) return null;
   const kind = kindMatch[1] as MentionKind;
   const rest = token.slice(kindMatch[0].length);
@@ -41,10 +42,11 @@ function parseToken(token: string): Extract<Segment, { type: "mention" }> | null
   const target = rest.slice(0, slash);
   const path = rest.slice(slash + 1);
   if (!target || !path) return null;
+  if (kind === "gh-issue" && !/^[^/#\s]+#[1-9]\d*$/.test(path)) return null;
   return { type: "mention", kind, target, path };
 }
 
-/** Splits message text into text/mention segments. Tokens are `@file:<target>/<path>` / `@dir:<target>/<path>`; trailing prose punctuation stays in the following text. */
+/** Splits message text into text/mention segments. Tokens are `@file:<target>/<path>`, `@dir:<target>/<path>`, and `@gh-issue:<owner>/<repo>#<number>`; trailing prose punctuation stays in the following text. */
 export function parseMentions(text: string): Segment[] {
   const segments: Segment[] = [];
   let last = 0;
@@ -77,6 +79,7 @@ export function serializeMentions(segments: Segment[]): string {
 }
 
 export function mentionIcon(mention: { kind: MentionKind; path: string }): ComponentType<{ className?: string }> {
+  if (mention.kind === "gh-issue") return RiGithubLine;
   if (mention.kind === "dir") return RiFolderLine;
   const ext = mention.path.split(".").pop()?.toLowerCase() ?? "";
   if (["csv", "xls", "xlsx", "tsv"].includes(ext)) return RiTableLine;
@@ -93,6 +96,7 @@ export function mentionIcon(mention: { kind: MentionKind; path: string }): Compo
   return RiFileCopy2Line;
 }
 
+/** Stored text token for a mention, used as the chip tooltip. */
 export function mentionLabel(seg: Extract<Segment, { type: "mention" }>): string {
-  return `@${seg.target}/${seg.path}`;
+  return `@${seg.kind}:${seg.target}/${seg.path}`;
 }
