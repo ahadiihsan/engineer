@@ -1,5 +1,7 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
+  RiArrowDownSLine,
+  RiArrowUpSLine,
   RiCheckboxCircleLine,
   RiCloudLine,
   RiErrorWarningLine,
@@ -11,7 +13,68 @@ import { Button } from "@/components/base/buttons/button";
 import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
 import { SpinnerGlyph } from "@/components/base/spinner/spinner";
 import { Switch } from "@/components/base/switch/switch";
+import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import type { GcloudSettings as GcloudSettingsData, GcloudStatus } from "../types";
+
+function GcloudErrorDetails({ title, message }: { title: string; message: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const fade = useScrollFade();
+  const normalized = message.trim();
+  const lines = normalized.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const summary =
+    (lines[0] ?? normalized).replace(/^ERROR:\s*(?:\([^)]*\)\s*)?/i, "") || normalized;
+  const hasDetails = lines.length > 1;
+
+  return (
+    <div
+      role="alert"
+      className="rounded-xl border border-notification-error-background bg-notification-error-background/15 px-3.5 py-3"
+    >
+      <div className="flex items-start gap-2.5">
+        <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-notification-error-background text-notification-error-foreground">
+          <RiErrorWarningLine aria-hidden className="size-3.5" />
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <span className="text-body-medium text-text-error-primary">{title}</span>
+            {hasDetails && (
+              <Button
+                variant="ghost"
+                size="xs"
+                trailingIcon={expanded ? RiArrowUpSLine : RiArrowDownSLine}
+                aria-expanded={expanded}
+                aria-controls={detailsId}
+                onClick={() => setExpanded((value) => !value)}
+              >
+                {expanded ? "Hide details" : "Show details"}
+              </Button>
+            )}
+          </div>
+          <div id={detailsId}>
+            {hasDetails ? (
+              expanded ? (
+                <div className="relative overflow-hidden rounded-lg border border-separator-border bg-background-primary-default">
+                  <pre
+                    onScroll={fade.onScroll}
+                    className="max-h-48 overflow-auto p-2.5 font-mono text-caption-1-regular text-text-secondary whitespace-pre-wrap wrap-anywhere"
+                  >
+                    {normalized}
+                  </pre>
+                  <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
+                </div>
+              ) : (
+                <p className="line-clamp-2 text-body-regular text-text-secondary wrap-anywhere">{summary}</p>
+              )
+            ) : (
+              <p className="text-body-regular text-text-secondary wrap-anywhere">{summary}</p>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function GcloudSettings({
   settings,
@@ -174,6 +237,7 @@ export function GcloudAuthModal({
   const [actionError, setActionError] = useState("");
 
   const busy = checking || disabling || loginMode !== null;
+  const errorMessage = actionError || status?.error;
 
   const runLogin = async (mode: "login" | "application_default") => {
     if (busy) return;
@@ -230,13 +294,11 @@ export function GcloudAuthModal({
           <span className="text-text-primary">{status?.has_adc ? "Configured" : "Not configured"}</span>
         </div>
 
-        {(actionError || status?.error) && (
-          <p
-            role="alert"
-            className="whitespace-pre-line wrap-anywhere rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary"
-          >
-            {actionError || status?.error}
-          </p>
+        {errorMessage && (
+          <GcloudErrorDetails
+            title={actionError ? "Sign-in failed" : status?.needs_reauth ? "Could not refresh credentials" : "GCloud error"}
+            message={errorMessage}
+          />
         )}
 
         <div className="flex flex-col gap-2 pt-1">
