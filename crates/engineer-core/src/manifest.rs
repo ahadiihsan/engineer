@@ -26,6 +26,8 @@ pub struct ContextManifest {
     pub gate: Gate,
     pub active_ticket: Option<String>,
     pub mounted_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_files: Vec<PathBuf>,
     pub excluded_contexts: Vec<String>,
     pub targets: Vec<TargetMount>,
     pub prompt_source: PromptSource,
@@ -39,6 +41,7 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
     let active_ticket = item.readme.meta.active_ticket.clone();
 
     let mut mounted_files = Vec::new();
+    let mut reference_files = Vec::new();
     let mut excluded_contexts = vec!["other active-work/* folders".to_string()];
     let mut targets = Vec::new();
 
@@ -65,6 +68,7 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
             push_if_exists(&mut mounted_files, item.dir.join("brief.md"));
             push_evidence_files(&mut mounted_files, item);
             push_attachment_files(&mut mounted_files, item);
+            push_if_exists(&mut reference_files, item.dir.join("inquiry.md"));
             excluded_contexts.push("raw logs & interview transcripts".to_string());
         }
         Stage::Design => {
@@ -72,6 +76,8 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
             push_if_exists(&mut mounted_files, item.dir.join("spec.md"));
             push_evidence_files(&mut mounted_files, item);
             push_attachment_files(&mut mounted_files, item);
+            push_if_exists(&mut reference_files, item.dir.join("inquiry.md"));
+            push_if_exists(&mut reference_files, item.dir.join("brief.md"));
             excluded_contexts.push("raw interview transcripts".to_string());
             targets = read_only_targets(&ws.targets);
         }
@@ -140,6 +146,7 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
         gate,
         active_ticket,
         mounted_files,
+        reference_files,
         excluded_contexts,
         targets,
         prompt_source,
@@ -243,5 +250,38 @@ mod tests {
                 "expected evidence/01-logs.md mounted in stage {stage}"
             );
         }
+    }
+
+    #[test]
+    fn spec_and_design_expose_upstream_artifacts_as_reference_files() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let mut item = create_work_item(&ws, "FEAT-9", "Payments", WorkType::Feature).unwrap();
+        std::fs::write(item.dir.join("inquiry.md"), "# Inquiry\n").unwrap();
+        std::fs::write(item.dir.join("brief.md"), "# Brief\n").unwrap();
+        std::fs::write(item.dir.join("spec.md"), "# Spec\n").unwrap();
+
+        item.readme.meta.stage = Stage::Spec;
+        let spec_manifest = build_context_manifest(&ws, &item).unwrap();
+        assert!(spec_manifest.mounted_files.iter().any(|p| p.ends_with("brief.md")));
+        assert!(!spec_manifest.mounted_files.iter().any(|p| p.ends_with("inquiry.md")));
+        assert!(spec_manifest.reference_files.iter().any(|p| p.ends_with("inquiry.md")));
+
+        item.readme.meta.stage = Stage::Design;
+        let design_manifest = build_context_manifest(&ws, &item).unwrap();
+        assert!(design_manifest.mounted_files.iter().any(|p| p.ends_with("spec.md")));
+        assert!(!design_manifest.mounted_files.iter().any(|p| p.ends_with("inquiry.md")));
+        assert!(!design_manifest.mounted_files.iter().any(|p| p.ends_with("brief.md")));
+        assert!(design_manifest.reference_files.iter().any(|p| p.ends_with("inquiry.md")));
+        assert!(design_manifest.reference_files.iter().any(|p| p.ends_with("brief.md")));
+
+        item.readme.meta.stage = Stage::Dev;
+        let dev_manifest = build_context_manifest(&ws, &item).unwrap();
+        assert!(dev_manifest.reference_files.is_empty());
     }
 }

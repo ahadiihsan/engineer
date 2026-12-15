@@ -397,10 +397,11 @@ impl Orchestrator {
         )
         .map_err(|e| e.to_string())?;
 
-        let prompt = format!(
+        let mut prompt = format!(
             "Implement ticket {} ({}) in this worktree.\n\nTarget repo: {}\n\nTicket details:\n{}\n\nRules:\n- Do NOT edit `tickets/*.md` YAML frontmatter (`status`) or `execution_state.yaml` directly.\n- When finished, commit all your changes to branch `{}`.",
             doc.meta.id, file, doc.meta.target_repo, doc.body, task_br
         );
+        engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
 
         {
             let _guard = self.lock.lock().await;
@@ -749,10 +750,11 @@ impl Orchestrator {
             (sid, wt)
         };
 
-        let prompt = format!(
+        let mut prompt = format!(
             "Review feedback on ticket {}:\n\n{}\n\nPlease address these changes in the worktree and commit your updates.",
             doc.meta.id, feedback
         );
+        engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
 
         if let Some(existing_sid) = &sid {
             let key = ChatHub::key(workspace, item_id, existing_sid);
@@ -911,10 +913,11 @@ impl Orchestrator {
             sid
         };
 
-        let prompt = format!(
+        let mut prompt = format!(
             "Verification failed for ticket {} ({}):\n\n{}\n\nPlease fix the issues in this worktree and commit your changes.",
             doc.meta.id, file, reason
         );
+        engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
         let key = ChatHub::key(workspace, item_id, &existing_sid);
         if let Some(running) = self.chat_hub.get(&key) {
             running.send_prompt(prompt).await;
