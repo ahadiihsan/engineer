@@ -268,6 +268,7 @@ export interface ContextManifest {
   gate: Gate;
   active_ticket: string | null;
   mounted_files: string[];
+  reference_files?: string[];
   excluded_contexts: string[];
   prompt_source: "embedded" | { ejected: string };
   prompt: string;
@@ -352,7 +353,22 @@ export type ChatBlock =
       is_error: boolean;
       images?: ChatAttachmentRef[];
     }
-  | { type: "image"; attachment: ChatAttachmentRef };
+  | { type: "image"; attachment: ChatAttachmentRef }
+  | {
+      type: "file_changes";
+      files_changed: number;
+      total_additions: number;
+      total_deletions: number;
+      files: TurnFileChange[];
+    };
+
+export interface TurnFileChange {
+  target_id: string;
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
 
 export interface ChatMessage {
   id: string;

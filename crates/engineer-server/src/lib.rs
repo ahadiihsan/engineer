@@ -2467,14 +2467,7 @@ fn prepare_session_launch(
         )
     };
     engineer_core::config::apply_gcloud_prompt_rule(&mut seed_prompt, &global.gcloud);
-    let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
-        .map(|r| r.counts().synced)
-        .unwrap_or(0);
-    engineer_core::config::apply_context_resources_prompt_rule(
-        &mut seed_prompt,
-        true,
-        synced_resources,
-    );
+    engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut seed_prompt, ws);
 
     let extra_source_dirs = if stage.is_none() {
         ws.targets.iter().map(|target| target.path.clone()).collect()
@@ -2563,7 +2556,7 @@ async fn ws_pty(
         item_dir: prep.item_dir,
         artifacts_dir: prep.artifacts_dir,
         extra_source_dirs: prep.extra_source_dirs,
-        seed_prompt: Some(prep.seed_prompt),
+        seed_prompt: (!prep.resume).then_some(prep.seed_prompt),
         resume: prep.resume,
         sql_mcp_enabled: prep.sql_mcp_enabled,
         sql_mcp_internal: prep.sql_mcp_internal,
@@ -2689,6 +2682,12 @@ async fn ws_chat(
         let purpose = q.purpose.clone().unwrap_or_else(|| "general".to_string());
         let mut agent_session_id: Option<String> = None;
         let (session_id, is_resume) = if let Some(sid) = q.resume_session.clone() {
+            let key = chat::ChatHub::key(&workspace_name, &item_id, &sid);
+            if let Some(running) = state.chat_hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    chat::attach_chat_socket(socket, running, workspace_name, item_id)
+                }));
+            }
             let _ = reopen_session(&root, &sid);
             agent_session_id =
                 get_session_record(&root, &sid).and_then(|r| r.agent_session_id);
@@ -2710,19 +2709,12 @@ async fn ws_chat(
             .first()
             .map(|t| t.path.clone())
             .unwrap_or_else(|| ws.artifacts_dir.clone());
-        let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
-            .map(|r| r.counts().synced)
-            .unwrap_or(0);
         let mut instruction = if purpose == "intake" {
             intake_prompt().to_string()
         } else {
             String::new()
         };
-        engineer_core::config::apply_context_resources_prompt_rule(
-            &mut instruction,
-            true,
-            synced_resources,
-        );
+        engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut instruction, &ws);
         let system_instruction = (!instruction.trim().is_empty()).then_some(instruction);
         let cfg = chat::ChatLaunchConfig {
             workspace: workspace_name,
@@ -2779,6 +2771,16 @@ async fn ws_chat(
         ));
     }
 
+    if let Some(resume_sid) = q.resume_session.as_deref() {
+        let workspace_name = q.workspace.clone();
+        let key = chat::ChatHub::key(&workspace_name, &item_id, resume_sid);
+        if let Some(running) = state.chat_hub.get(&key) {
+            return Ok(ws_upgrade.on_upgrade(move |socket| {
+                chat::attach_chat_socket(socket, running, workspace_name, item_id)
+            }));
+        }
+    }
+
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Chat, "claude")?;
     let cfg = chat::ChatLaunchConfig {
         workspace: prep.workspace_name,
@@ -2797,7 +2799,7 @@ async fn ws_chat(
             .collect(),
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: None,
-        system_instruction: Some(prep.seed_prompt),
+        system_instruction: (!prep.resume).then_some(prep.seed_prompt),
         resume: prep.resume,
         model: prep.effective_model,
         thinking_level: prep.effective_thinking_level,
@@ -2866,6 +2868,12 @@ fn build_stage_seed_prompt(
         .map(|p| format!("- {}", p.display()))
         .collect::<Vec<_>>()
         .join("\n");
+    let reference = manifest
+        .reference_files
+        .iter()
+        .map(|p| format!("- {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let excluded = manifest
         .excluded_contexts
         .iter()
@@ -2886,13 +2894,21 @@ fn build_stage_seed_prompt(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let reference_section = if reference.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nReference files (read on demand ONLY when mounted files lack exact details, enums, contracts, or for upstream conflict checks):\n{reference}\n"
+        )
+    };
     Ok(format!(
         "You are executing Work Item `{}` (\"{}\") at stage `{}`.\n\
          Artifact folder: {}\n\
          \n\
          Target repositories:\n{}\n\
          \n\
-         Mounted files (ONLY read these + any target paths listed below):\n{}\n\
+         Mounted files (primary context; also use reference files when listed below, target paths, and workspace Context Resources MCP tools when needed):\n{}\n\
+         {}\
          \n\
          Excluded contexts (DO NOT read):\n{}\n\
          \n\
@@ -2910,6 +2926,7 @@ fn build_stage_seed_prompt(
         item.dir.display(),
         if targets_info.is_empty() { "- (none)" } else { &targets_info },
         if mounted.is_empty() { "- (none)" } else { &mounted },
+        reference_section,
         if excluded.is_empty() { "- (none)" } else { &excluded },
         manifest.prompt,
         item.dir.display()
@@ -2961,6 +2978,27 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
         .map(|f| (*f).to_string())
         .collect();
     artifacts.extend(list_evidence_files(item));
+    if let Ok(entries) = std::fs::read_dir(&item.dir) {
+        let mut extras: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let ft = entry.file_type().ok()?;
+                if !ft.is_file() {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                if name.starts_with('.')
+                    || name == "execution_state.yaml"
+                    || candidate_files.contains(&name.as_str())
+                {
+                    return None;
+                }
+                Some(name)
+            })
+            .collect();
+        extras.sort();
+        artifacts.extend(extras);
+    }
     let attachments = list_attachments(&item.dir)
         .into_iter()
         .map(|att| AttachmentDto {

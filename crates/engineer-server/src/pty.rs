@@ -372,6 +372,7 @@ fn build_runner_command(cfg: &PtyLaunchConfig) -> RunnerWrapper {
 
     cmd.cwd(&cfg.cwd);
     cmd.env("TERM", "xterm-256color");
+    cmd.env("ENGINEER_WORKSPACE", &cfg.workspace);
     cmd.env("ENGINEER_ARTIFACTS_DIR", &cfg.artifacts_dir);
     cmd.env("ENGINEER_ITEM", &cfg.item_id);
     if let Some(stage) = &cfg.stage {

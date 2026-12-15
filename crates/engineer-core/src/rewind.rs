@@ -72,21 +72,46 @@ pub fn resolve_rewind(item: &mut WorkItem, apply: bool) -> Result<Stage> {
     })?;
 
     let rewind_path = item.dir.join("rewind-request.md");
-    if rewind_path.exists() {
-        std::fs::remove_file(&rewind_path).map_err(|source| EngineerError::Io {
-            path: rewind_path,
-            source,
-        })?;
-    }
-
     if apply {
+        let mut log_note = "Approved upstream rewind.".to_string();
+        if rewind_path.exists() {
+            let evidence_dir = item.dir.join(crate::state::EVIDENCE_DIR);
+            std::fs::create_dir_all(&evidence_dir).map_err(|source| EngineerError::Io {
+                path: evidence_dir.clone(),
+                source,
+            })?;
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let mut archive_name = format!("rewind-{target}-{stamp}.md");
+            let mut archive_path = evidence_dir.join(&archive_name);
+            let mut counter = 2u32;
+            while archive_path.exists() {
+                archive_name = format!("rewind-{target}-{stamp}-{counter}.md");
+                archive_path = evidence_dir.join(&archive_name);
+                counter += 1;
+            }
+            std::fs::rename(&rewind_path, &archive_path).map_err(|source| EngineerError::Io {
+                path: archive_path.clone(),
+                source,
+            })?;
+            log_note = format!(
+                "Approved upstream rewind. Archived request to `{}/{}`.",
+                crate::state::EVIDENCE_DIR,
+                archive_name
+            );
+        }
         item.readme.meta.stage = target;
         append_revision_log(
             &mut item.readme.body,
             &format!("[rewind -> {target}]"),
-            "Approved upstream rewind.",
+            &log_note,
         );
     } else {
+        if rewind_path.exists() {
+            std::fs::remove_file(&rewind_path).map_err(|source| EngineerError::Io {
+                path: rewind_path,
+                source,
+            })?;
+        }
         append_revision_log(
             &mut item.readme.body,
             "[rewind -> override]",
@@ -100,4 +125,64 @@ pub fn resolve_rewind(item: &mut WorkItem, apply: bool) -> Result<Stage> {
     item.save_readme()?;
 
     Ok(item.readme.meta.stage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::init_workspace;
+    use crate::state::{create_work_item, WorkType};
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_rewind_archives_request_into_evidence_on_apply() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let mut item = create_work_item(&ws, "FEAT-5", "Rewind test", WorkType::Feature).unwrap();
+        item.readme.meta.stage = Stage::Design;
+        item.save_readme().unwrap();
+
+        request_rewind(&mut item, Stage::Spec, "Missing enum value").unwrap();
+        assert_eq!(item.readme.meta.gate, Gate::RewindRequired);
+        assert!(item.dir.join("rewind-request.md").exists());
+
+        let new_stage = resolve_rewind(&mut item, true).unwrap();
+        assert_eq!(new_stage, Stage::Spec);
+        assert_eq!(item.readme.meta.gate, Gate::Pending);
+        assert_eq!(item.readme.meta.rewind_target, None);
+        assert!(!item.dir.join("rewind-request.md").exists());
+
+        let evidence = crate::state::list_evidence_files(&item);
+        assert_eq!(evidence.len(), 1);
+        assert!(evidence[0].starts_with("evidence/rewind-spec-"));
+        let archived = std::fs::read_to_string(item.dir.join(&evidence[0])).unwrap();
+        assert!(archived.contains("Missing enum value"));
+        assert!(item.readme.body.contains(&evidence[0]));
+    }
+
+    #[test]
+    fn resolve_rewind_deletes_request_on_override() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let mut item = create_work_item(&ws, "FEAT-6", "Override test", WorkType::Feature).unwrap();
+        item.readme.meta.stage = Stage::Design;
+        item.save_readme().unwrap();
+
+        request_rewind(&mut item, Stage::Spec, "False alarm").unwrap();
+        let new_stage = resolve_rewind(&mut item, false).unwrap();
+        assert_eq!(new_stage, Stage::Design);
+        assert_eq!(item.readme.meta.gate, Gate::Pending);
+        assert!(!item.dir.join("rewind-request.md").exists());
+        assert!(crate::state::list_evidence_files(&item).is_empty());
+    }
 }

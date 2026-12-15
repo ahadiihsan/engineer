@@ -376,7 +376,12 @@ fn resolve_ws(
     global_config_path: &Path,
     cwd: &Path,
 ) -> Result<WorkspaceConfig, String> {
-    resolve_workspace(ws_override, cwd, global_config_path).map_err(|e| e.to_string())
+    let env_ws = std::env::var("ENGINEER_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective = ws_override.or(env_ws.as_deref());
+    resolve_workspace(effective, cwd, global_config_path).map_err(|e| e.to_string())
 }
 
 fn handle_list(
@@ -418,18 +423,11 @@ fn handle_get_context(
         gcloud_cfg.read_only = true;
     }
     engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud_cfg);
-    let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
-        .map(|r| r.counts().synced)
-        .unwrap_or(0);
-    engineer_core::config::apply_context_resources_prompt_rule(
-        &mut manifest.prompt,
-        true,
-        synced_resources,
-    );
+    engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut manifest.prompt, &ws);
     Ok(json!({
         "manifest": manifest,
         "session_boundary": {
-            "rule": "Operate strictly within mounted_files and targets. Do not pull excluded_contexts into this session."
+            "rule": "Operate strictly within mounted_files, reference_files (read on demand), and targets. Do not pull excluded_contexts into this session."
         }
     }))
 }

@@ -318,13 +318,9 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 gcloud.read_only = true;
             }
             engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud);
-            let synced_resources = engineer_core::rag::ContextResourcesRegistry::load(&ws)
-                .map(|r| r.counts().synced)
-                .unwrap_or(0);
-            engineer_core::config::apply_context_resources_prompt_rule(
+            engineer_core::config::apply_workspace_context_resources_prompt_rule(
                 &mut manifest.prompt,
-                true,
-                synced_resources,
+                &ws,
             );
             if json {
                 let rendered = serde_json::to_string_pretty(&manifest).map_err(|e| {
@@ -342,6 +338,12 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 println!("Mounted files:");
                 for f in &manifest.mounted_files {
                     println!("  + {}", f.display());
+                }
+                if !manifest.reference_files.is_empty() {
+                    println!("Reference files (read on demand):");
+                    for f in &manifest.reference_files {
+                        println!("  ~ {}", f.display());
+                    }
                 }
                 println!("Excluded contexts:");
                 for ex in &manifest.excluded_contexts {

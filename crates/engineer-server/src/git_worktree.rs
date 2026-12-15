@@ -310,6 +310,143 @@ pub fn compute_workspace_diff(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TurnFileSnapshot {
+    pub target_id: String,
+    pub path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub hash: u64,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TurnFileChange {
+    pub target_id: String,
+    pub path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+fn hash_diff_file(f: &DiffFile) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    f.status.hash(&mut hasher);
+    f.additions.hash(&mut hasher);
+    f.deletions.hash(&mut hasher);
+    for h in &f.hunks {
+        h.header.hash(&mut hasher);
+        for line in &h.lines {
+            line.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Snapshots uncommitted working-tree + untracked diffs across target repos so a turn's
+/// own file edits can be computed as a delta from before the turn started.
+pub fn snapshot_targets_diff(targets: &[(String, std::path::PathBuf)]) -> Vec<TurnFileSnapshot> {
+    let mut out = Vec::new();
+    for (target_id, target_path) in targets {
+        if !target_path.is_dir() {
+            continue;
+        }
+        let raw_diff = run_git(target_path, &["diff", "--no-color", "-U3", "HEAD"])
+            .or_else(|_| run_git(target_path, &["diff", "--no-color", "-U3"]))
+            .unwrap_or_default();
+        let mut repo_files = parse_unified_diff(&raw_diff);
+
+        if let Ok(untracked) = run_git(
+            target_path,
+            &["ls-files", "--others", "--exclude-standard"],
+        ) {
+            for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if repo_files.iter().any(|f| f.path == rel) {
+                    continue;
+                }
+                let full = target_path.join(rel);
+                let lines: Vec<String> = std::fs::read_to_string(&full)
+                    .map(|c| c.lines().take(500).map(|l| format!("+{l}")).collect())
+                    .unwrap_or_default();
+                let additions = lines.len() as u32;
+                let hunks = if lines.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![DiffHunk {
+                        header: format!("@@ -0,0 +1,{additions} @@"),
+                        lines,
+                    }]
+                };
+                repo_files.push(DiffFile {
+                    path: rel.to_string(),
+                    status: "added".to_string(),
+                    additions,
+                    deletions: 0,
+                    hunks,
+                });
+            }
+        }
+
+        for f in repo_files {
+            let hash = hash_diff_file(&f);
+            out.push(TurnFileSnapshot {
+                target_id: target_id.clone(),
+                path: f.path,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                hash,
+            });
+        }
+    }
+    out
+}
+
+/// Computes the files that were created or changed between `before` and `after` snapshots.
+pub fn diff_turn_snapshots(
+    before: &[TurnFileSnapshot],
+    after: &[TurnFileSnapshot],
+) -> Vec<TurnFileChange> {
+    let before_map: std::collections::HashMap<(&str, &str), &TurnFileSnapshot> = before
+        .iter()
+        .map(|s| ((s.target_id.as_str(), s.path.as_str()), s))
+        .collect();
+
+    let mut changed = Vec::new();
+    for cur in after {
+        match before_map.get(&(cur.target_id.as_str(), cur.path.as_str())) {
+            None => {
+                changed.push(TurnFileChange {
+                    target_id: cur.target_id.clone(),
+                    path: cur.path.clone(),
+                    status: cur.status.clone(),
+                    additions: cur.additions,
+                    deletions: cur.deletions,
+                });
+            }
+            Some(prev) if prev.hash != cur.hash => {
+                let da = cur.additions.saturating_sub(prev.additions);
+                let dd = cur.deletions.saturating_sub(prev.deletions);
+                let (additions, deletions) = if da == 0 && dd == 0 {
+                    (cur.additions, cur.deletions)
+                } else {
+                    (da, dd)
+                };
+                changed.push(TurnFileChange {
+                    target_id: cur.target_id.clone(),
+                    path: cur.path.clone(),
+                    status: cur.status.clone(),
+                    additions,
+                    deletions,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    changed
+}
+
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current_file: Option<DiffFile> = None;

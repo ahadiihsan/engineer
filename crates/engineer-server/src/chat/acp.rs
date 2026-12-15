@@ -455,7 +455,10 @@ pub async fn run_acp_driver(
                                         "name": "engineer",
                                         "command": exe.to_string_lossy(),
                                         "args": ["mcp"],
-                                        "env": []
+                                        "env": [
+                                            { "name": "ENGINEER_WORKSPACE", "value": cfg.workspace },
+                                            { "name": "ENGINEER_ITEM", "value": cfg.item_id },
+                                        ]
                                     }])
                                 })
                                 .unwrap_or_else(|| json!([]));

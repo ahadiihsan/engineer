@@ -1257,11 +1257,26 @@ export function App() {
     [selectedItem]
   );
 
+  const extraArtifactFiles = useMemo(() => {
+    const standard = new Set([
+      "README.md",
+      "inquiry.md",
+      "brief.md",
+      "spec.md",
+      "design.md",
+      "rewind-request.md",
+      "verification-report.md",
+    ]);
+    return (selectedItem?.artifacts ?? []).filter(
+      (file) => !file.startsWith("evidence/") && !standard.has(file)
+    );
+  }, [selectedItem]);
+
   const openEvidenceFile = useCallback(
     (file: string) => {
       if (!selectedItem) return;
       setWorkTab("brief");
-      setArtifactMode("hybrid");
+      setArtifactMode(/\.md$/i.test(file) ? "hybrid" : "raw");
       setRawEditing(false);
       void loadArtifact(activeWs, selectedItem.id, file);
     },
@@ -2600,6 +2615,38 @@ export function App() {
         </header>
 
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label={sectionTitle}>
+        {workspaces.length > 0 && (
+          <div
+            className={
+              activeSection === "workspaces"
+                ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+                : "hidden"
+            }
+          >
+            <WorkspaceChatView
+              workspaces={workspaces}
+              activeWorkspace={activeWs}
+              defaultRunner={visibleCommandRunners[0] ?? commandRunner}
+              existingTags={existingTags}
+              pendingLaunch={pendingChatLaunch}
+              onConsumeLaunch={() => setPendingChatLaunch(null)}
+              onWorkspacesChanged={fetchWorkspaces}
+              onWorkItemsCreated={() => {
+                if (activeWs) void fetchItems(activeWs);
+              }}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onSelectWorkItem={(itemId, wsId) => {
+                if (wsId && !selectedWorkspaces.includes(wsId)) {
+                  setSelectedWorkspaces((prev) => [...prev, wsId]);
+                }
+                setActiveSection("board");
+                setActiveView("board");
+                setSelectedId(itemId);
+              }}
+              theme={theme}
+            />
+          </div>
+        )}
         {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
             section={activeSection}
@@ -2625,30 +2672,7 @@ export function App() {
             }}
             onToggleWorkspace={toggleWorkspace}
           />
-        ) : activeSection === "workspaces" ? (
-          <WorkspaceChatView
-            workspaces={workspaces}
-            activeWorkspace={activeWs}
-            defaultRunner={visibleCommandRunners[0] ?? commandRunner}
-            existingTags={existingTags}
-            pendingLaunch={pendingChatLaunch}
-            onConsumeLaunch={() => setPendingChatLaunch(null)}
-            onWorkspacesChanged={fetchWorkspaces}
-            onWorkItemsCreated={() => {
-              if (activeWs) void fetchItems(activeWs);
-            }}
-            onAddWorkspace={() => setAddWorkspaceOpen(true)}
-            onSelectWorkItem={(itemId, wsId) => {
-              if (wsId && !selectedWorkspaces.includes(wsId)) {
-                setSelectedWorkspaces((prev) => [...prev, wsId]);
-              }
-              setActiveSection("board");
-              setActiveView("board");
-              setSelectedId(itemId);
-            }}
-            theme={theme}
-          />
-        ) : activeSection === "settings" ? (
+        ) : activeSection === "workspaces" ? null : activeSection === "settings" ? (
           <EngineerSettings
             workspaces={workspaces}
             gcloudStatus={gcloudStatus}
@@ -3128,9 +3152,15 @@ export function App() {
                   <Button
                     variant="primary"
                     size="small"
-                    onClick={() => triggerAction("rewind-resolve", { apply: true })}
+                    onClick={async () => {
+                      const target = selectedItem.rewind_target;
+                      await triggerAction("rewind-resolve", { apply: true });
+                      if (target) {
+                        selectWorkTab(tabForStage(target), { ...selectedItem, stage: target, gate: "pending", rewind_target: null }, null);
+                      }
+                    }}
                   >
-                    Approve Patch &amp; Rewind
+                    Approve &amp; Rewind
                   </Button>
                   <Button
                     variant="secondary"
@@ -3439,6 +3469,22 @@ export function App() {
                               <span>{file}</span>
                             </span>
                             <span className="block text-caption-1-medium text-text-secondary">Evidence</span>
+                          </button>
+                        ))}
+                        {extraArtifactFiles.map((file) => (
+                          <button
+                            type="button"
+                            key={file}
+                            onClick={() => openEvidenceFile(file)}
+                            className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular cursor-pointer hover:border-accent-400"
+                          >
+                            <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary truncate">
+                              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-notification-success-background text-caption-2-medium text-notification-success-foreground">
+                                ✓
+                              </span>
+                              <span className="truncate">{file}</span>
+                            </span>
+                            <span className="ml-2 shrink-0 block text-caption-1-medium text-text-secondary">Output</span>
                           </button>
                         ))}
                       </div>
@@ -3978,12 +4024,12 @@ export function App() {
                   )
                 ) : workTab === "brief" ? (
                   <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5">
-                    {activeFile.startsWith("evidence/") ? (
+                    {activeFile.startsWith("evidence/") || extraArtifactFiles.includes(activeFile) ? (
                       <RichMarkdown
                         content={fileContent}
                         theme={theme}
                         stripLeadingH1={false}
-                        emptyMessage="Evidence file is empty."
+                        emptyMessage="File is empty."
                         onSelectArtifact={openEvidenceFile}
                       />
                     ) : fileContent.trim() || evidenceFiles.length > 0 ? (

@@ -210,7 +210,8 @@ pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSu
                                 crate::chat::ChatBlock::ToolResult { output, .. } => {
                                     est_input_chars += output.len() as u64;
                                 }
-                                crate::chat::ChatBlock::Image { .. } => {}
+                                crate::chat::ChatBlock::Image { .. }
+                                | crate::chat::ChatBlock::FileChanges { .. } => {}
                             }
                         }
                     }

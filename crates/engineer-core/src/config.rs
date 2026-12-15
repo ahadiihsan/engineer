@@ -87,14 +87,49 @@ impl EmbeddingConfig {
 /// Prompt rule appended when Context Resources are enabled for a workspace with synced files.
 pub const CONTEXT_RESOURCES_PROMPT_RULE: &str = "\n\nWorkspace Context Resources:\n\
 - This workspace has built-in Context Resources indexed for background retrieval.\n\
-- Whenever you need background knowledge about this workspace (architecture, specs, docs, decisions, conventions, or reference files), silently call `search_context_resources(workspace, query)` without asking the user first.\n\
-- Use `list_context_resources` only if you need to see what files are available; only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
+- Whenever you need background knowledge about this workspace (architecture, specs, PRDs, TRDs, docs, decisions, conventions, or reference files), silently call `search_context_resources(query)` without asking the user first.\n\
+- Use `list_context_resources` to see what files are tracked and their sync status; only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
+
+/// Prompt rule appended when Context Resources exist but have not been indexed yet.
+pub const CONTEXT_RESOURCES_UNINDEXED_PROMPT_RULE: &str = "\n\nWorkspace Context Resources:\n\
+- This workspace has tracked Context Resources that are not yet indexed for vector search.\n\
+- Call `list_context_resources` to inspect the tracked files and their paths/status before asking the user to attach or link workspace docs (such as PRDs, TRDs, or specs).\n\
+- Only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
 
 /// Appends the Context Resources prompt hint when enabled and synced resources exist.
 pub fn apply_context_resources_prompt_rule(prompt: &mut String, enabled: bool, synced_count: usize) {
-    if enabled && synced_count > 0 && !prompt.contains(CONTEXT_RESOURCES_PROMPT_RULE.trim()) {
-        prompt.push_str(CONTEXT_RESOURCES_PROMPT_RULE);
+    apply_context_resources_prompt_rule_with_counts(prompt, enabled, synced_count, 0);
+}
+
+/// Appends the Context Resources prompt hint when enabled and synced or pending resources exist.
+pub fn apply_context_resources_prompt_rule_with_counts(
+    prompt: &mut String,
+    enabled: bool,
+    synced_count: usize,
+    pending_count: usize,
+) {
+    if !enabled {
+        return;
     }
+    if synced_count > 0 && !prompt.contains(CONTEXT_RESOURCES_PROMPT_RULE.trim()) {
+        prompt.push_str(CONTEXT_RESOURCES_PROMPT_RULE);
+    } else if synced_count == 0
+        && pending_count > 0
+        && !prompt.contains(CONTEXT_RESOURCES_UNINDEXED_PROMPT_RULE.trim())
+    {
+        prompt.push_str(CONTEXT_RESOURCES_UNINDEXED_PROMPT_RULE);
+    }
+}
+
+/// Loads the workspace Context Resources registry and appends the matching prompt rule.
+pub fn apply_workspace_context_resources_prompt_rule(prompt: &mut String, ws: &WorkspaceConfig) {
+    let (synced, pending) = crate::rag::ContextResourcesRegistry::load(ws)
+        .map(|r| {
+            let c = r.counts();
+            (c.synced, c.unindexed + c.stale + c.indexing)
+        })
+        .unwrap_or((0, 0));
+    apply_context_resources_prompt_rule_with_counts(prompt, true, synced, pending);
 }
 
 fn default_true() -> bool {
@@ -562,12 +597,19 @@ pub fn resolve_workspace(
     }
 
     let abs_cwd = absolutize(cwd)?;
+    let mut artifacts_match: Option<WorkspaceConfig> = None;
     for dir in global.workspaces.values() {
         if let Ok(ws) = WorkspaceConfig::load_from_dir(dir) {
             if ws.targets.iter().any(|t| abs_cwd.starts_with(&t.path)) {
                 return Ok(ws);
             }
+            if artifacts_match.is_none() && abs_cwd.starts_with(&ws.artifacts_dir) {
+                artifacts_match = Some(ws);
+            }
         }
+    }
+    if let Some(ws) = artifacts_match {
+        return Ok(ws);
     }
 
     if let Some(active) = &global.active_workspace {
@@ -735,5 +777,49 @@ mod tests {
         updated.save().unwrap();
         let reloaded = WorkspaceConfig::load_from_dir(tmp.path()).unwrap();
         assert_eq!(reloaded.dev_execution, updated.dev_execution);
+    }
+
+    #[test]
+    fn context_resources_prompt_rule_handles_synced_and_unindexed() {
+        let mut empty = "Base".to_string();
+        apply_context_resources_prompt_rule_with_counts(&mut empty, true, 0, 0);
+        assert_eq!(empty, "Base");
+
+        let mut synced = "Base".to_string();
+        apply_context_resources_prompt_rule_with_counts(&mut synced, true, 2, 1);
+        assert!(synced.contains("search_context_resources(query)"));
+        assert!(synced.contains("list_context_resources"));
+        let once_len = synced.len();
+        apply_context_resources_prompt_rule_with_counts(&mut synced, true, 2, 1);
+        assert_eq!(synced.len(), once_len);
+
+        let mut unindexed = "Base".to_string();
+        apply_context_resources_prompt_rule_with_counts(&mut unindexed, true, 0, 3);
+        assert!(unindexed.contains("not yet indexed"));
+        assert!(unindexed.contains("list_context_resources"));
+        let once_len = unindexed.len();
+        apply_context_resources_prompt_rule_with_counts(&mut unindexed, true, 0, 3);
+        assert_eq!(unindexed.len(), once_len);
+    }
+
+    #[test]
+    fn resolve_workspace_matches_artifacts_dir() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts_a = tmp.path().join("artifacts-a");
+        let repo_a = tmp.path().join("repo-a");
+        let artifacts_b = tmp.path().join("artifacts-b");
+        let repo_b = tmp.path().join("repo-b");
+        for d in [&artifacts_a, &repo_a, &artifacts_b, &repo_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        init_workspace("alpha", &artifacts_a, "api", &repo_a, "main", None, &global_cfg).unwrap();
+        init_workspace("beta", &artifacts_b, "web", &repo_b, "main", None, &global_cfg).unwrap();
+
+        // Active workspace is `beta`, but cwd is inside `alpha`'s artifacts dir.
+        let nested = artifacts_a.join("active-work/FEAT-1");
+        std::fs::create_dir_all(&nested).unwrap();
+        let resolved = resolve_workspace(None, &nested, &global_cfg).unwrap();
+        assert_eq!(resolved.id, "alpha");
     }
 }
