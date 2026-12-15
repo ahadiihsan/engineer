@@ -6,6 +6,7 @@ import {
   RiFileList3Line,
   RiFileTextLine,
   RiFolderLine,
+  RiGithubLine,
   RiImageLine,
   RiMusic2Line,
   RiTableLine,
@@ -85,7 +86,7 @@ function makeChip(seg: Extract<Segment, { type: "mention" }>): HTMLSpanElement {
   chip.contentEditable = "false";
   chip.dataset.mentionChip = JSON.stringify({ kind: seg.kind, target: seg.target, path: seg.path });
   chip.className = CHIP_CLASS;
-  chip.title = `@${seg.kind}:${mentionLabel(seg)}`;
+  chip.title = mentionLabel(seg);
   const at = document.createElement("span");
   at.setAttribute("aria-hidden", "true");
   at.className = "shrink-0 text-text-tertiary";
@@ -97,11 +98,19 @@ function makeChip(seg: Extract<Segment, { type: "mention" }>): HTMLSpanElement {
   chip.appendChild(iconSlot);
   const outer = document.createElement("span");
   outer.className = "truncate";
-  const targetSpan = document.createElement("span");
-  targetSpan.className = "text-text-tertiary";
-  targetSpan.textContent = `${seg.target}/`;
-  outer.appendChild(targetSpan);
-  outer.appendChild(document.createTextNode(seg.path));
+  if (seg.kind === "gh-issue") {
+    const kindSpan = document.createElement("span");
+    kindSpan.className = "text-text-tertiary";
+    kindSpan.textContent = "gh-issue ";
+    outer.appendChild(kindSpan);
+    outer.appendChild(document.createTextNode(`${seg.target}/${seg.path}`));
+  } else {
+    const targetSpan = document.createElement("span");
+    targetSpan.className = "text-text-tertiary";
+    targetSpan.textContent = `${seg.target}/`;
+    outer.appendChild(targetSpan);
+    outer.appendChild(document.createTextNode(seg.path));
+  }
   chip.appendChild(outer);
   return chip;
 }
@@ -125,6 +134,7 @@ function renderSegmentsInto(root: HTMLElement, segments: Segment[], iconHosts: M
 }
 
 function iconKey(seg: Extract<Segment, { type: "mention" }>): string {
+  if (seg.kind === "gh-issue") return "issue";
   if (seg.kind === "dir") return "dir";
   const ext = seg.path.split(".").pop()?.toLowerCase() ?? "";
   if (["csv", "xls", "xlsx", "tsv"].includes(ext)) return "table";
@@ -141,6 +151,7 @@ function iconKey(seg: Extract<Segment, { type: "mention" }>): string {
 }
 
 const ICON_COMPONENTS: Record<string, typeof RiFileCopy2Line> = {
+  issue: RiGithubLine,
   dir: RiFolderLine,
   table: RiTableLine,
   code: RiFileCodeLine,
@@ -170,21 +181,54 @@ function placeCaretAfter(node: Node | null, root: HTMLElement) {
   sel.addRange(range);
 }
 
+function isMentionChip(node: Node | null | undefined): node is HTMLElement {
+  return (
+    !!node &&
+    node.nodeType === Node.ELEMENT_NODE &&
+    !!(node as HTMLElement).dataset?.mentionChip
+  );
+}
+
+function closestMentionChip(node: Node | null, root: HTMLElement): HTMLElement | null {
+  let current: Node | null = node;
+  while (current && current !== root) {
+    if (isMentionChip(current)) return current;
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function isInsideMentionChip(node: Node | null): boolean {
+  let current: Node | null = node;
+  while (current) {
+    if (isMentionChip(current)) return true;
+    current = current.parentNode;
+  }
+  return false;
+}
+
 function caretTextNode(root: HTMLElement): { node: Text; offset: number } | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
   const range = sel.getRangeAt(0);
   let node: Node | null = range.startContainer;
   if (!root.contains(node)) return null;
+  if (isInsideMentionChip(node)) return null;
   let offset = range.startOffset;
+  const accept = (n: Node) =>
+    isInsideMentionChip(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
   if (node.nodeType !== Node.TEXT_NODE) {
-    // Resolve element-boundary caret to the nearest text node.
+    // Resolve element-boundary caret to the nearest editable text node.
     let resolved: Text | null = null;
     if (offset > 0) {
       let prev: Node | null = node.childNodes[offset - 1] ?? null;
       while (prev) {
+        if (isMentionChip(prev)) {
+          prev = prev.previousSibling;
+          continue;
+        }
         if (prev.nodeType === Node.TEXT_NODE) { resolved = prev as Text; offset = resolved.length; break; }
-        const w = document.createTreeWalker(prev, NodeFilter.SHOW_TEXT);
+        const w = document.createTreeWalker(prev, NodeFilter.SHOW_TEXT, { acceptNode: accept });
         let last: Node | null = null;
         let n: Node | null;
         while ((n = w.nextNode())) last = n;
@@ -193,7 +237,7 @@ function caretTextNode(root: HTMLElement): { node: Text; offset: number } | null
       }
     }
     if (!resolved && node.childNodes.length > 0) {
-      const w = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      const w = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, { acceptNode: accept });
       let first: Node | null = null;
       let n: Node | null;
       while ((n = w.nextNode())) { first = n; break; }
@@ -203,6 +247,114 @@ function caretTextNode(root: HTMLElement): { node: Text; offset: number } | null
     node = resolved;
   }
   return { node: node as Text, offset };
+}
+
+function adjacentSibling(
+  node: Node,
+  direction: "previous" | "next",
+  root: HTMLElement,
+): Node | null {
+  let current: Node | null = node;
+  while (current && current !== root) {
+    let sibling: Node | null =
+      direction === "previous" ? current.previousSibling : current.nextSibling;
+    while (
+      sibling &&
+      sibling.nodeType === Node.TEXT_NODE &&
+      !(sibling.textContent ?? "").length
+    ) {
+      sibling = direction === "previous" ? sibling.previousSibling : sibling.nextSibling;
+    }
+    if (sibling) return sibling;
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function chipBeforeCaret(root: HTMLElement): HTMLElement | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!range.collapsed || !root.contains(range.startContainer)) return null;
+  const container = range.startContainer;
+  const offset = range.startOffset;
+
+  const direct = closestMentionChip(container, root);
+  if (direct) return direct;
+
+  if (container.nodeType === Node.TEXT_NODE) {
+    if (offset > 0) return null;
+    const prev = adjacentSibling(container, "previous", root);
+    return isMentionChip(prev) ? prev : null;
+  }
+
+  if (offset > 0) {
+    let candidate: Node | null = container.childNodes[offset - 1] ?? null;
+    while (
+      candidate &&
+      candidate.nodeType === Node.TEXT_NODE &&
+      !(candidate.textContent ?? "").length
+    ) {
+      candidate = candidate.previousSibling;
+    }
+    if (candidate) return isMentionChip(candidate) ? candidate : null;
+  }
+  const prev = adjacentSibling(container, "previous", root);
+  return isMentionChip(prev) ? prev : null;
+}
+
+function chipAfterCaret(root: HTMLElement): HTMLElement | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!range.collapsed || !root.contains(range.startContainer)) return null;
+  const container = range.startContainer;
+  const offset = range.startOffset;
+
+  const direct = closestMentionChip(container, root);
+  if (direct) return direct;
+
+  if (container.nodeType === Node.TEXT_NODE) {
+    if (offset < (container.textContent ?? "").length) return null;
+    const next = adjacentSibling(container, "next", root);
+    return isMentionChip(next) ? next : null;
+  }
+
+  let candidate: Node | null = container.childNodes[offset] ?? null;
+  while (
+    candidate &&
+    candidate.nodeType === Node.TEXT_NODE &&
+    !(candidate.textContent ?? "").length
+  ) {
+    candidate = candidate.nextSibling;
+  }
+  if (candidate) return isMentionChip(candidate) ? candidate : null;
+  const next = adjacentSibling(container, "next", root);
+  return isMentionChip(next) ? next : null;
+}
+
+function removeChip(chip: HTMLElement): boolean {
+  const parent = chip.parentNode;
+  if (!parent) return false;
+  const prev = chip.previousSibling;
+  const next = chip.nextSibling;
+  parent.removeChild(chip);
+  const sel = window.getSelection();
+  if (sel) {
+    const range = document.createRange();
+    if (prev && prev.nodeType === Node.TEXT_NODE) {
+      range.setStart(prev, (prev.textContent ?? "").length);
+    } else if (next && next.nodeType === Node.TEXT_NODE) {
+      range.setStart(next, 0);
+    } else {
+      const nextIndex = next ? Array.from(parent.childNodes).indexOf(next) : -1;
+      range.setStart(parent, nextIndex < 0 ? parent.childNodes.length : nextIndex);
+    }
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  return true;
 }
 
 function queryInText(text: string, offset: number): { query: string; start: number } | null {
@@ -369,30 +521,10 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
     const handleChipDeletion = (e: KeyboardEvent<HTMLDivElement>) => {
       const root = rootRef.current;
       if (!root) return;
-      const caret = caretTextNode(root);
-      if (!caret) return;
-      const text = caret.node.textContent ?? "";
-      if (e.key === "Backspace" && caret.offset === 0) {
-        let prev: Node | null = caret.node.previousSibling;
-        while (prev && prev.nodeType === Node.TEXT_NODE && !(prev.textContent)) prev = prev.previousSibling;
-        if (prev && prev.nodeType === Node.ELEMENT_NODE && (prev as HTMLElement).dataset?.mentionChip) {
-          e.preventDefault();
-          const anchor = prev.previousSibling;
-          prev.parentNode?.removeChild(prev);
-          placeCaretAfter(anchor, root);
-          emit();
-        }
-      } else if (e.key === "Delete" && caret.offset >= text.length) {
-        let next: Node | null = caret.node.nextSibling;
-        while (next && next.nodeType === Node.TEXT_NODE && !(next.textContent)) next = next.nextSibling;
-        if (next && next.nodeType === Node.ELEMENT_NODE && (next as HTMLElement).dataset?.mentionChip) {
-          e.preventDefault();
-          const anchor = caret.node;
-          next.parentNode?.removeChild(next);
-          placeCaretAfter(anchor, root);
-          emit();
-        }
-      }
+      const chip = e.key === "Backspace" ? chipBeforeCaret(root) : chipAfterCaret(root);
+      if (!chip) return;
+      e.preventDefault();
+      if (removeChip(chip)) emit();
     };
 
     const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {

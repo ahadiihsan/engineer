@@ -20,3 +20,4 @@ docs/superpowers/
 *.key
 master.key
 
+.commandcode

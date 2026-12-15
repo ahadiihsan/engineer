@@ -5,7 +5,10 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 ensure_web_deps() {
-  if [ ! -d "web/node_modules" ]; then
+  # node_modules/.package-lock.json is rewritten by every npm install/ci, so a
+  # newer package-lock.json (e.g. after a git pull) means deps are stale.
+  if [ ! -f "web/node_modules/.package-lock.json" ] ||
+    [ "web/package-lock.json" -nt "web/node_modules/.package-lock.json" ]; then
     echo "[dev] Installing web dependencies..."
     npm --prefix web ci
   fi

@@ -317,6 +317,8 @@ pub struct ChatLaunchConfig {
     /// (target name, root) pairs used to expand `@file:`/`@dir:` mentions
     /// to absolute paths in the prompt sent to the runner.
     pub mention_targets: Vec<(String, PathBuf)>,
+    /// Open issue lookups used to expand `@gh-issue:` mentions.
+    pub mention_issue_cache: Arc<crate::github::IssueCache>,
     pub seed_prompt: Option<String>,
     /// Sent once with the user's first message, wrapped in `<system_instruction>`.
     pub system_instruction: Option<String>,
@@ -552,7 +554,13 @@ impl RunningChat {
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         if let Some(tx) = existing_tx {
             let instruction = self.take_system_instruction();
-            let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
+            let wire_text = expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                None,
+            )
+            .await;
             let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
             let sent = tx
                 .send(DriverCommand::SendPrompt {
@@ -599,9 +607,21 @@ impl RunningChat {
                 let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
             }
             let preamble = format!("{}\n\n## User Message\n", bundle.preamble);
-            expand_wire_text(&text, &self.base_cfg.mention_targets, Some(preamble))
+            expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                Some(preamble),
+            )
+            .await
         } else {
-            expand_wire_text(&text, &self.base_cfg.mention_targets, None)
+            expand_wire_text(
+                &text,
+                &self.base_cfg.mention_targets,
+                &self.base_cfg.mention_issue_cache,
+                None,
+            )
+            .await
         };
         let instruction = instruction.or_else(|| {
             if pending_handoff {
@@ -673,9 +693,15 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
-    pub fn send_prompt(&self, text: impl Into<String>) -> bool {
+    pub async fn send_prompt(&self, text: impl Into<String>) -> bool {
         let text = text.into();
-        let wire_text = expand_wire_text(&text, &self.base_cfg.mention_targets, None);
+        let wire_text = expand_wire_text(
+            &text,
+            &self.base_cfg.mention_targets,
+            &self.base_cfg.mention_issue_cache,
+            None,
+        )
+        .await;
         self.send_driver_cmd(DriverCommand::SendPrompt {
             text,
             wire_text,
@@ -685,14 +711,16 @@ impl RunningChat {
 }
 
 /// Builds the `wire_text` sent to a driver: `@file:`/`@dir:` mentions in
-/// `text` expanded to absolute paths. Returns `None` when nothing changed
-/// (and there is no preamble), so drivers fall back to the raw text.
-fn expand_wire_text(
+/// `text` expanded to absolute paths and `@gh-issue:` mentions expanded to
+/// readable issue references. Returns `None` when nothing changed (and there
+/// is no preamble), so drivers fall back to the raw text.
+async fn expand_wire_text(
     text: &str,
     targets: &[(String, PathBuf)],
+    issue_cache: &crate::github::IssueCache,
     preamble: Option<String>,
 ) -> Option<String> {
-    let expanded = crate::mentions::expand_mentions(text, targets);
+    let expanded = crate::mentions::expand_all_mentions(text, targets, issue_cache).await;
     match (preamble, expanded == text) {
         (Some(prefix), true) => Some(format!("{prefix}{text}")),
         (Some(prefix), false) => Some(format!("{prefix}{expanded}")),
@@ -906,6 +934,34 @@ impl ChatEmitter {
         }
         self.persist_message(&msg);
         self.broadcast(&ChatServerEvent::AssistantMessage { message: msg });
+    }
+
+    pub async fn flush_assistant_buffers(
+        &self,
+        buffered_thinking: &mut String,
+        buffered_text: &mut String,
+    ) {
+        if buffered_thinking.trim().is_empty() && buffered_text.trim().is_empty() {
+            buffered_thinking.clear();
+            buffered_text.clear();
+            return;
+        }
+        let thinking = std::mem::take(buffered_thinking);
+        let text = std::mem::take(buffered_text);
+        let mut blocks = Vec::new();
+        if !thinking.trim().is_empty() {
+            blocks.push(ChatBlock::Reasoning { text: thinking });
+        }
+        if !text.trim().is_empty() {
+            blocks.push(ChatBlock::Text { text });
+        }
+        self.push_assistant_message(ChatMessage {
+            id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
+            role: "assistant".to_string(),
+            blocks,
+            created_at: now_timestamp(),
+        })
+        .await;
     }
 
     pub async fn push_tool_call(&self, call_id: String, name: String, input: serde_json::Value) {
@@ -1708,6 +1764,7 @@ mod tests {
             artifacts_dir: item_dir.to_path_buf(),
             extra_source_dirs: Vec::new(),
             mention_targets: Vec::new(),
+            mention_issue_cache: Arc::new(crate::github::IssueCache::default()),
             seed_prompt: None,
             system_instruction: None,
             resume: false,
@@ -1823,9 +1880,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prepend_system_instruction_wraps_expanded_wire_text() {
-        let wire = expand_wire_text("hello", &[], Some("PREAMBLE\n\n".to_string()));
+    #[tokio::test]
+    async fn prepend_system_instruction_wraps_expanded_wire_text() {
+        let issue_cache = crate::github::IssueCache::default();
+        let wire = expand_wire_text("hello", &[], &issue_cache, Some("PREAMBLE\n\n".to_string())).await;
         let wrapped = prepend_system_instruction(wire, "hello", Some("RULES".to_string()));
         assert_eq!(
             wrapped.as_deref(),
@@ -1958,5 +2016,53 @@ mod tests {
         running.set_thinking_level(Some("  ".to_string())).await;
         let rec = get_session_record(tmp.path(), &rec.id).unwrap();
         assert_eq!(rec.thinking_level, None);
+    }
+
+    #[tokio::test]
+    async fn flush_assistant_buffers_emits_reasoning_and_text_then_clears() {
+        let tmp = TempDir::new().unwrap();
+        let rec = create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+            .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let mut thinking = "first thought".to_string();
+        let mut text = "first answer".to_string();
+
+        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        assert!(thinking.is_empty());
+        assert!(text.is_empty());
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 1);
+            match &st.messages[0].blocks[..] {
+                [ChatBlock::Reasoning { text: thought }, ChatBlock::Text { text: answer }] => {
+                    assert_eq!(thought, "first thought");
+                    assert_eq!(answer, "first answer");
+                }
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
+
+        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 1);
+        }
+
+        let mut next_thinking = String::new();
+        let mut next_text = "second answer".to_string();
+        emitter
+            .flush_assistant_buffers(&mut next_thinking, &mut next_text)
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.messages.len(), 2);
+            match &st.messages[1].blocks[..] {
+                [ChatBlock::Text { text: answer }] => assert_eq!(answer, "second answer"),
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
     }
 }

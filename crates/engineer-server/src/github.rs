@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, State},
@@ -135,6 +135,30 @@ pub async fn derive_repositories(
                 })
         })
         .collect()
+}
+
+/// GitHub repositories linked to a workspace: configured entries plus remotes
+/// derived from its source folders.
+pub async fn workspace_repositories(ws: &WorkspaceConfig) -> Vec<String> {
+    let mut names: BTreeSet<String> = ws
+        .github_repositories
+        .iter()
+        .map(|repository| repository.name.clone())
+        .collect();
+    for repository in derive_repositories(&ws.targets, &ws.github_repositories).await {
+        names.insert(repository.name);
+    }
+    names.into_iter().collect()
+}
+
+pub fn valid_repository(name: &str) -> bool {
+    let Some((owner, repo)) = name.split_once('/') else {
+        return false;
+    };
+    valid_owner(owner)
+        && !repo.is_empty()
+        && !matches!(repo, "." | "..")
+        && repo.bytes().all(is_repo_character)
 }
 
 /// The GitHub repository a folder belongs to: its `origin`, else its first GitHub remote.
@@ -323,6 +347,127 @@ async fn fetch_tracked_issue(
         }
     });
     (format!("{repo}#{number}"), result)
+}
+
+const MENTION_ISSUE_LIMIT: usize = 50;
+const ISSUE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MENTION_ISSUE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionIssue {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub body: Option<String>,
+    pub html_url: String,
+}
+
+#[derive(Deserialize)]
+struct ApiIssue {
+    #[serde(flatten)]
+    content: IssueContent,
+    number: u64,
+    state: String,
+    pull_request: Option<serde_json::Value>,
+}
+
+impl ApiIssue {
+    fn into_open(self, repo: &str) -> Option<MentionIssue> {
+        if self.state != "open" || self.pull_request.is_some() {
+            return None;
+        }
+        Some(MentionIssue {
+            repo: repo.to_string(),
+            number: self.number,
+            title: self.content.title,
+            body: self.content.body,
+            html_url: self.content.html_url,
+        })
+    }
+}
+
+async fn fetch_open_issues(repo: &str) -> Result<Vec<MentionIssue>, String> {
+    let endpoint = format!(
+        "repos/{repo}/issues?state=open&sort=updated&direction=desc&per_page={MENTION_ISSUE_LIMIT}"
+    );
+    let issues: Vec<ApiIssue> = gh_api(&[&endpoint]).await?;
+    Ok(issues
+        .into_iter()
+        .filter_map(|issue| issue.into_open(repo))
+        .collect())
+}
+
+async fn fetch_open_issue(repo: &str, number: u64) -> Result<Option<MentionIssue>, String> {
+    let endpoint = format!("repos/{repo}/issues/{number}");
+    let issue: ApiIssue = gh_api(&[&endpoint]).await?;
+    Ok(issue.into_open(repo))
+}
+
+struct CachedIssues {
+    fetched_at: Instant,
+    issues: Vec<MentionIssue>,
+}
+
+/// Short-lived cache of open issues per repository for `@gh-issue:`
+/// suggestions and prompt expansion.
+#[derive(Default)]
+pub struct IssueCache {
+    repos: tokio::sync::Mutex<HashMap<String, CachedIssues>>,
+}
+
+impl IssueCache {
+    pub async fn open_issues(&self, repo: &str) -> Result<Vec<MentionIssue>, String> {
+        {
+            let guard = self.repos.lock().await;
+            if let Some(entry) = guard.get(repo) {
+                if entry.fetched_at.elapsed() < ISSUE_CACHE_TTL {
+                    return Ok(entry.issues.clone());
+                }
+            }
+        }
+        let fetched =
+            tokio::time::timeout(MENTION_ISSUE_FETCH_TIMEOUT, fetch_open_issues(repo)).await;
+        let error = match fetched {
+            Ok(Ok(issues)) => {
+                self.repos.lock().await.insert(
+                    repo.to_string(),
+                    CachedIssues {
+                        fetched_at: Instant::now(),
+                        issues: issues.clone(),
+                    },
+                );
+                return Ok(issues);
+            }
+            Ok(Err(error)) => error,
+            Err(_) => "GitHub request timed out".to_string(),
+        };
+        let stale = self
+            .repos
+            .lock()
+            .await
+            .get(repo)
+            .map(|entry| entry.issues.clone());
+        stale.ok_or(error)
+    }
+
+    pub async fn open_issue(&self, repo: &str, number: u64) -> Option<MentionIssue> {
+        {
+            let guard = self.repos.lock().await;
+            if let Some(entry) = guard.get(repo) {
+                if entry.fetched_at.elapsed() < ISSUE_CACHE_TTL {
+                    if let Some(issue) = entry.issues.iter().find(|issue| issue.number == number) {
+                        return Some(issue.clone());
+                    }
+                }
+            }
+        }
+        match tokio::time::timeout(MENTION_ISSUE_FETCH_TIMEOUT, fetch_open_issue(repo, number))
+            .await
+        {
+            Ok(Ok(issue)) => issue,
+            _ => None,
+        }
+    }
 }
 
 pub async fn listen(state: Arc<AppState>) {
@@ -654,6 +799,59 @@ mod tests {
         ] {
             assert_eq!(repository_name(remote), None);
         }
+    }
+
+    #[test]
+    fn validates_repository_names() {
+        for valid in ["owner/repo", "My-Org/repo.name", "a/b_c-1"] {
+            assert!(valid_repository(valid), "repo: {valid}");
+        }
+        for invalid in ["owner", "owner/", "/repo", "owner/..", "owner/a/b"] {
+            assert!(!valid_repository(invalid), "repo: {invalid}");
+        }
+    }
+
+    #[test]
+    fn open_issue_parsing_skips_pull_requests_and_closed_issues() {
+        let issue: ApiIssue = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "number": 42,
+            "title": "Fix login",
+            "body": "Steps to reproduce",
+            "html_url": "https://github.com/acme/app/issues/42",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "state": "open"
+        }))
+        .unwrap();
+        let issue = issue.into_open("acme/app").unwrap();
+        assert_eq!(issue.number, 42);
+        assert_eq!(issue.title, "Fix login");
+        assert_eq!(issue.body.as_deref(), Some("Steps to reproduce"));
+
+        let pull_request: ApiIssue = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "number": 43,
+            "title": "PR",
+            "body": null,
+            "html_url": "https://github.com/acme/app/pull/43",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "state": "open",
+            "pull_request": { "url": "https://api.github.com/repos/acme/app/pulls/43" }
+        }))
+        .unwrap();
+        assert!(pull_request.into_open("acme/app").is_none());
+
+        let closed: ApiIssue = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "number": 44,
+            "title": "Closed",
+            "body": null,
+            "html_url": "https://github.com/acme/app/issues/44",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "state": "closed"
+        }))
+        .unwrap();
+        assert!(closed.into_open("acme/app").is_none());
     }
     #[tokio::test]
     async fn folder_repository_prefers_origin() {

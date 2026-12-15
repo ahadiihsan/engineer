@@ -1,21 +1,26 @@
-//! `@file:` / `@dir:` chat mentions.
+//! `@file:` / `@dir:` / `@gh-issue:` chat mentions.
 //!
-//! Stored message text keeps tokens like `@file:<target>/<relative-path>`;
-//! `expand_mentions` rewrites valid tokens to absolute paths for the agent
-//! prompt (`wire_text`) only. Listing powers the composer's `@` popup.
+//! Stored message text keeps tokens like `@file:<target>/<relative-path>` and
+//! `@gh-issue:<owner>/<repo>#<number>`; expansion rewrites valid tokens to
+//! absolute paths / readable issue references for the agent prompt
+//! (`wire_text`) only. Listing powers the composer's `@` popup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
+use crate::github::{IssueCache, MentionIssue};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MentionFileItem {
+pub struct MentionItem {
     pub target: String,
-    /// Path relative to the target root, `/`-separated. Empty for the root dir itself.
+    /// Relative path for files/dirs; `<repo>#<number>` for GitHub issues.
     pub path: String,
-    pub kind: String, // "file" | "dir"
+    pub kind: String, // "file" | "dir" | "gh-issue"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 const MAX_RESULTS: usize = 24;
@@ -159,9 +164,9 @@ fn walk_target_paths(root: &Path) -> Vec<(String, &'static str)> {
 pub fn search_mentions(
     targets: &[(String, PathBuf)],
     query: &str,
-) -> Vec<MentionFileItem> {
+) -> Vec<MentionItem> {
     let directives = parse_query_directives(query);
-    let mut scored: Vec<(u8, MentionFileItem)> = Vec::new();
+    let mut scored: Vec<(u8, MentionItem)> = Vec::new();
 
     for (target_name, root) in targets {
         if let Some(prefixes) = &directives.target_prefixes {
@@ -174,10 +179,11 @@ pub fn search_mentions(
                 if let Some(score) = mention_score(target_name, &path, kind, &rest) {
                     scored.push((
                         score,
-                        MentionFileItem {
+                        MentionItem {
                             target: target_name.clone(),
                             path: path.clone(),
                             kind: kind.to_string(),
+                            title: None,
                         },
                     ));
                     break;
@@ -201,6 +207,90 @@ fn kind_rank(kind: &str) -> u8 {
         0
     } else {
         1
+    }
+}
+
+/// Open issues across the workspace's linked repositories, filtered and ranked
+/// for the composer's `@gh-issue:` popup.
+pub async fn search_issues(
+    cache: &IssueCache,
+    repos: &[String],
+    query: &str,
+) -> Result<Vec<MentionItem>, String> {
+    if repos.is_empty() {
+        return Ok(Vec::new());
+    }
+    let results =
+        futures_util::future::join_all(repos.iter().map(|repo| cache.open_issues(repo))).await;
+    let mut issues = Vec::new();
+    let mut last_error = None;
+    let mut any_ok = false;
+    for result in results {
+        match result {
+            Ok(found) => {
+                any_ok = true;
+                issues.extend(found);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if !any_ok {
+        return Err(last_error.unwrap_or_else(|| "Could not load GitHub issues".to_string()));
+    }
+    Ok(rank_issue_mentions(issues, query))
+}
+
+/// Ranking: reference prefix > number/title prefix > substring; ties sort by
+/// repository and issue number.
+pub fn rank_issue_mentions(issues: Vec<MentionIssue>, query: &str) -> Vec<MentionItem> {
+    let q = query.trim().to_lowercase();
+    let mut scored: Vec<(u8, MentionIssue)> = issues
+        .into_iter()
+        .filter_map(|issue| issue_score(&issue, &q).map(|score| (score, issue)))
+        .collect();
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.repo.cmp(&b.1.repo))
+            .then_with(|| a.1.number.cmp(&b.1.number))
+    });
+    scored.truncate(MAX_RESULTS);
+    scored
+        .into_iter()
+        .map(|(_, issue)| issue_to_item(issue))
+        .collect()
+}
+
+fn issue_score(issue: &MentionIssue, q: &str) -> Option<u8> {
+    if q.is_empty() {
+        return Some(2);
+    }
+    let repo = issue.repo.to_lowercase();
+    let reference = format!("{repo}#{}", issue.number);
+    let hash_number = format!("#{}", issue.number);
+    let digits = issue.number.to_string();
+    let title = issue.title.to_lowercase();
+    if reference.starts_with(q) {
+        return Some(0);
+    }
+    if hash_number.starts_with(q) || digits.starts_with(q) || title.starts_with(q) {
+        return Some(1);
+    }
+    if reference.contains(q) || title.contains(q) || repo.contains(q) {
+        return Some(2);
+    }
+    None
+}
+
+fn issue_to_item(issue: MentionIssue) -> MentionItem {
+    let (owner, repo) = issue
+        .repo
+        .split_once('/')
+        .unwrap_or((issue.repo.as_str(), ""));
+    MentionItem {
+        target: owner.to_string(),
+        path: format!("{repo}#{}", issue.number),
+        kind: "gh-issue".to_string(),
+        title: Some(issue.title),
     }
 }
 
@@ -262,51 +352,151 @@ pub fn expand_mentions(text: &str, targets: &[(String, PathBuf)]) -> String {
     if targets.is_empty() || !text.contains('@') {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len());
+    let spans = scan_tokens(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    rewrite_mentions(text, &spans, targets, &HashMap::new())
+}
+
+/// Rewrites file/dir mentions to absolute paths and open `@gh-issue:` mentions
+/// to readable issue references. Missing, closed, or unreachable issues are
+/// left untouched.
+pub async fn expand_all_mentions(
+    text: &str,
+    targets: &[(String, PathBuf)],
+    issue_cache: &IssueCache,
+) -> String {
+    if !text.contains('@') {
+        return text.to_string();
+    }
+    if !text.contains("@gh-issue:") {
+        return expand_mentions(text, targets);
+    }
+    let spans = scan_tokens(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut refs: Vec<(&str, u64)> = Vec::new();
+    for span in &spans {
+        if let MentionToken::Issue { repo, number } = &span.token {
+            let seen = refs
+                .iter()
+                .any(|(seen_repo, seen_number)| *seen_repo == *repo && *seen_number == *number);
+            if !seen {
+                refs.push((repo, *number));
+            }
+        }
+    }
+    let resolved = futures_util::future::join_all(
+        refs.iter()
+            .map(|(repo, number)| issue_cache.open_issue(repo, *number)),
+    )
+    .await;
+    let issues: HashMap<String, MentionIssue> = refs
+        .into_iter()
+        .zip(resolved)
+        .filter_map(|((repo, number), issue)| {
+            issue.map(|issue| (format!("{repo}#{number}"), issue))
+        })
+        .collect();
+    rewrite_mentions(text, &spans, targets, &issues)
+}
+
+#[derive(Clone, Copy)]
+enum TokenKind {
+    File,
+    Dir,
+    Issue,
+}
+
+enum MentionToken<'a> {
+    File {
+        is_file: bool,
+        target: &'a str,
+        path: &'a str,
+    },
+    Issue {
+        repo: &'a str,
+        number: u64,
+    },
+}
+
+struct TokenSpan<'a> {
+    /// Start of the leading `@`.
+    start: usize,
+    /// End of the token, before any trailing prose punctuation.
+    end: usize,
+    token: MentionToken<'a>,
+}
+
+fn scan_tokens(text: &str) -> Vec<TokenSpan<'_>> {
+    let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'@' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            if let Some((is_file, rest_start)) = match_token_prefix(&text[i..]) {
+            if let Some((kind, rest_start)) = match_token_prefix(&text[i..]) {
                 let token_start = i + rest_start;
                 let mut end = token_start;
                 while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
                     end += 1;
                 }
-                let token = &text[token_start..end];
-                let trimmed_len = token
-                    .trim_end_matches(|c: char| {
-                        matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
-                    })
-                    .len();
-                if let Some(abs) =
-                    resolve_mention(&token[..trimmed_len], is_file, targets)
-                {
-                    out.push_str(&abs);
-                    out.push_str(&token[trimmed_len..]);
-                    i = end;
-                    continue;
+                let raw = &text[token_start..end];
+                let trimmed = raw.trim_end_matches(|c: char| {
+                    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+                });
+                if let Some(token) = parse_token(kind, trimmed) {
+                    spans.push(TokenSpan {
+                        start: i,
+                        end: token_start + trimmed.len(),
+                        token,
+                    });
                 }
+                i = end;
+                continue;
             }
         }
-        // Push one full UTF-8 char.
-        let ch_len = utf8_len(bytes[i]);
-        let next = (i + ch_len).min(bytes.len());
-        out.push_str(&text[i..next]);
-        i = next;
+        i = (i + utf8_len(bytes[i])).min(bytes.len());
     }
-    out
+    spans
 }
 
-/// If `s` starts with `@file:` or `@dir:`, returns whether it's a file token
-/// and the byte offset where the `<target>/<path>` part begins (after `@file:`).
-fn match_token_prefix(s: &str) -> Option<(bool, usize)> {
-    if let Some(rest) = s.strip_prefix("@file:") {
-        Some((true, s.len() - rest.len()))
+fn match_token_prefix(s: &str) -> Option<(TokenKind, usize)> {
+    let (kind, rest) = if let Some(rest) = s.strip_prefix("@file:") {
+        (TokenKind::File, rest)
     } else if let Some(rest) = s.strip_prefix("@dir:") {
-        Some((false, s.len() - rest.len()))
+        (TokenKind::Dir, rest)
     } else {
-        None
+        (TokenKind::Issue, s.strip_prefix("@gh-issue:")?)
+    };
+    Some((kind, s.len() - rest.len()))
+}
+
+fn parse_token(kind: TokenKind, content: &str) -> Option<MentionToken<'_>> {
+    match kind {
+        TokenKind::File | TokenKind::Dir => {
+            let (target, path) = content.split_once('/')?;
+            if target.is_empty() || path.is_empty() {
+                return None;
+            }
+            Some(MentionToken::File {
+                is_file: matches!(kind, TokenKind::File),
+                target,
+                path,
+            })
+        }
+        TokenKind::Issue => {
+            let (repo, number) = content.split_once('#')?;
+            if !crate::github::valid_repository(repo)
+                || number.is_empty()
+                || !number.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let number = number.parse::<u64>().ok().filter(|number| *number > 0)?;
+            Some(MentionToken::Issue { repo, number })
+        }
     }
 }
 
@@ -322,8 +512,46 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
-fn resolve_mention(token: &str, is_file: bool, targets: &[(String, PathBuf)]) -> Option<String> {
-    let (target_name, rel) = token.split_once('/')?;
+fn rewrite_mentions(
+    text: &str,
+    spans: &[TokenSpan<'_>],
+    targets: &[(String, PathBuf)],
+    issues: &HashMap<String, MentionIssue>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut changed = false;
+    for span in spans {
+        let replacement = match &span.token {
+            MentionToken::File {
+                is_file,
+                target,
+                path,
+            } => resolve_mention(target, path, *is_file, targets),
+            MentionToken::Issue { repo, number } => issues
+                .get(&format!("{repo}#{number}"))
+                .map(format_issue_reference),
+        };
+        if let Some(replacement) = replacement {
+            out.push_str(&text[last..span.start]);
+            out.push_str(&replacement);
+            last = span.end;
+            changed = true;
+        }
+    }
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn resolve_mention(
+    target_name: &str,
+    rel: &str,
+    is_file: bool,
+    targets: &[(String, PathBuf)],
+) -> Option<String> {
     let candidate = Path::new(rel);
     if rel.is_empty() || !candidate.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
@@ -340,6 +568,37 @@ fn resolve_mention(token: &str, is_file: bool, targets: &[(String, PathBuf)]) ->
     } else {
         None
     }
+}
+
+const MAX_ISSUE_BODY_CHARS: usize = 300;
+
+pub fn format_issue_reference(issue: &MentionIssue) -> String {
+    let title = collapse_whitespace(&issue.title);
+    let mut out = format!(
+        "GitHub issue {}#{} \"{}\" ({})",
+        issue.repo, issue.number, title, issue.html_url
+    );
+    if let Some(body) = &issue.body {
+        let excerpt = truncate_chars(&collapse_whitespace(body), MAX_ISSUE_BODY_CHARS);
+        if !excerpt.is_empty() {
+            out.push_str(" — ");
+            out.push_str(&excerpt);
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -512,5 +771,114 @@ mod tests {
             )
         );
         assert_eq!(expand_mentions("@file:web/a.txt", &[]), "@file:web/a.txt");
+    }
+
+    fn issue(repo: &str, number: u64, title: &str, body: Option<&str>) -> MentionIssue {
+        MentionIssue {
+            repo: repo.to_string(),
+            number,
+            title: title.to_string(),
+            body: body.map(str::to_string),
+            html_url: format!("https://github.com/{repo}/issues/{number}"),
+        }
+    }
+
+    fn resolved(issues: &[MentionIssue]) -> HashMap<String, MentionIssue> {
+        issues
+            .iter()
+            .map(|issue| (format!("{}#{}", issue.repo, issue.number), issue.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn issue_search_ranks_reference_number_and_title() {
+        let issues = vec![
+            issue("acme/app", 12, "Login bug", None),
+            issue("acme/app", 123, "Refactor auth", None),
+            issue("other/lib", 7, "Login timeout", None),
+        ];
+
+        let by_reference = rank_issue_mentions(issues.clone(), "acme/app#12");
+        assert_eq!(by_reference[0].path, "app#12");
+        assert_eq!(by_reference[1].path, "app#123");
+        assert_eq!(by_reference[0].kind, "gh-issue");
+        assert_eq!(by_reference[0].title.as_deref(), Some("Login bug"));
+
+        let by_number = rank_issue_mentions(issues.clone(), "7");
+        assert_eq!(by_number[0].path, "lib#7");
+
+        let by_title = rank_issue_mentions(issues.clone(), "login");
+        assert_eq!(by_title.len(), 2);
+        assert_eq!(by_title[0].path, "app#12");
+        assert_eq!(by_title[1].path, "lib#7");
+
+        assert!(rank_issue_mentions(issues, "nomatch").is_empty());
+    }
+
+    #[test]
+    fn expand_rewrites_open_issue_tokens_to_readable_references() {
+        let issues = resolved(&[issue(
+            "acme/app",
+            12,
+            "Login  bug\non mobile",
+            Some("Steps:\n1. open app"),
+        )]);
+        let text = "fix @gh-issue:acme/app#12, thanks";
+        let out = rewrite_mentions(text, &scan_tokens(text), &[], &issues);
+        assert_eq!(
+            out,
+            "fix GitHub issue acme/app#12 \"Login bug on mobile\" (https://github.com/acme/app/issues/12) — Steps: 1. open app, thanks"
+        );
+    }
+
+    #[test]
+    fn expand_leaves_missing_closed_or_invalid_issue_tokens_untouched() {
+        let issues = resolved(&[issue("acme/app", 12, "Login bug", None)]);
+        for input in [
+            "closed @gh-issue:acme/app#13",
+            "bad repo @gh-issue:acme#12",
+            "bad number @gh-issue:acme/app#0",
+            "bad number @gh-issue:acme/app#12a",
+            "too many slashes @gh-issue:acme/app/extra#12",
+            "glued x@gh-issue:acme/app#12",
+        ] {
+            assert_eq!(
+                rewrite_mentions(input, &scan_tokens(input), &[], &issues),
+                input,
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn expand_handles_mixed_file_and_issue_mentions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("web");
+        write(&root.join("a.txt"), "");
+        let all = targets(&[("web", &root)]);
+        let issues = resolved(&[issue("acme/app", 12, "Login bug", None)]);
+
+        let text = "@file:web/a.txt and @gh-issue:acme/app#12.";
+        let out = rewrite_mentions(text, &scan_tokens(text), &all, &issues);
+        assert_eq!(
+            out,
+            format!(
+                "{} and GitHub issue acme/app#12 \"Login bug\" (https://github.com/acme/app/issues/12).",
+                root.join("a.txt").display()
+            )
+        );
+    }
+
+    #[test]
+    fn issue_reference_omits_blank_body_and_truncates_long_bodies() {
+        let blank = format_issue_reference(&issue("acme/app", 1, "Title", Some("  \n ")));
+        assert_eq!(
+            blank,
+            "GitHub issue acme/app#1 \"Title\" (https://github.com/acme/app/issues/1)"
+        );
+
+        let long_body = "a".repeat(MAX_ISSUE_BODY_CHARS + 50);
+        let formatted = format_issue_reference(&issue("acme/app", 2, "Title", Some(&long_body)));
+        assert!(formatted.ends_with(&format!("{}…", "a".repeat(MAX_ISSUE_BODY_CHARS))));
     }
 }
