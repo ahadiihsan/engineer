@@ -1186,13 +1186,13 @@ export function WorkspaceChatView({
                             </button>
                             {isArchived && sess.status === "closed" && (
                               <Button
-                                size="small"
+                                size="xs"
                                 variant="ghost"
                                 iconOnly
                                 leadingIcon={RiDeleteBinLine}
                                 aria-label={`Delete ${shortSessionTitle(sess)}`}
                                 title="Delete session"
-                                className="!size-5 !min-w-0 !p-0"
+                                className="size-5 rounded-md bg-transparent text-foreground-icon-tertiary hover:bg-background-primary-hover hover:text-text-primary active:bg-background-primary-active focus-visible:ring-foreground-icon-secondary focus-visible:ring-offset-0"
                                 onClick={() => {
                                   setDeleteSessionError("");
                                   setDeleteTargetSession({ wsId: ws.id, session: sess });
