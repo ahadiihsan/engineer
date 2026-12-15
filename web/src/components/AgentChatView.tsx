@@ -1155,7 +1155,7 @@ export function AgentChatView({
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <input
                     ref={fileInputRef}
@@ -1206,7 +1206,7 @@ export function AgentChatView({
                   </Select>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
                   {currentRunner && onChangeRunner && (
                     <AgentSelector
                       currentRunner={currentRunner}
@@ -1221,50 +1221,53 @@ export function AgentChatView({
                     thinkingLevel={thinkingLevel}
                     onChangeModel={onChangeModel}
                     onChangeThinkingLevel={onChangeThinkingLevel}
+                    triggerClassName="max-w-[min(100%,var(--spacing)*52)]"
                   />
 
-                  {activeTurn && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {activeTurn && (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        iconOnly
+                        leadingIcon={RiStopFill}
+                        aria-label="Stop response"
+                        title="Stop response"
+                        className="size-8 rounded-full"
+                        onClick={onInterrupt}
+                      />
+                    )}
                     <Button
                       variant="secondary"
                       size="small"
                       iconOnly
-                      leadingIcon={RiStopFill}
-                      aria-label="Stop response"
-                      title="Stop response"
-                      className="size-8 rounded-full"
-                      onClick={onInterrupt}
+                      leadingIcon={RiMicLine}
+                      aria-label={listening ? "Stop voice input" : "Voice input"}
+                      title={
+                        !speechSupported
+                          ? "Voice input is not supported in this browser"
+                          : listening
+                            ? "Stop voice input"
+                            : "Voice input"
+                      }
+                      disabled={!speechSupported || !connected}
+                      className={cx(
+                        "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
+                        listening && "border-accent-500 bg-accent-50 text-accent-600"
+                      )}
+                      onClick={toggleVoiceInput}
                     />
-                  )}
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    iconOnly
-                    leadingIcon={RiMicLine}
-                    aria-label={listening ? "Stop voice input" : "Voice input"}
-                    title={
-                      !speechSupported
-                        ? "Voice input is not supported in this browser"
-                        : listening
-                          ? "Stop voice input"
-                          : "Voice input"
-                    }
-                    disabled={!speechSupported || !connected}
-                    className={cx(
-                      "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
-                      listening && "border-accent-500 bg-accent-50 text-accent-600"
-                    )}
-                    onClick={toggleVoiceInput}
-                  />
-                  <Button
-                    variant="primary"
-                    size="small"
-                    iconOnly
-                    leadingIcon={RiArrowUpLine}
-                    aria-label="Send message"
-                    className="size-8 rounded-full"
-                    disabled={!canSend}
-                    onClick={submitMessage}
-                  />
+                    <Button
+                      variant="primary"
+                      size="small"
+                      iconOnly
+                      leadingIcon={RiArrowUpLine}
+                      aria-label="Send message"
+                      className="size-8 rounded-full"
+                      disabled={!canSend}
+                      onClick={submitMessage}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
