@@ -76,6 +76,121 @@ pub struct ActiveModelInfo {
     pub dimensions: usize,
 }
 
+/// A downloadable local embedding model preset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub backend: EmbeddingBackend,
+    pub dimensions: usize,
+    pub max_tokens: usize,
+    pub query_prefix: &'static str,
+    pub document_prefix: &'static str,
+    pub download_size_bytes: u64,
+    pub description: &'static str,
+    pub language_note: &'static str,
+    pub dimension_options: &'static [usize],
+    pub repo: &'static str,
+    pub model_file: &'static str,
+    pub extra_files: &'static [&'static str],
+    pub fastembed_model: &'static str,
+}
+
+const GEMMA_QUERY_PREFIX: &str = "task: search result | query: ";
+const GEMMA_DOC_PREFIX: &str = "title: none | text: ";
+const GEMMA_DIM_OPTIONS: &[usize] = &[768, 512, 256, 128];
+const E5_DIM_OPTIONS: &[usize] = &[384];
+
+static EMBEDDING_PRESETS: &[EmbeddingPreset] = &[
+    EmbeddingPreset {
+        id: "embeddinggemma-300m-q8",
+        label: "EmbeddingGemma 300M (Q8)",
+        backend: EmbeddingBackend::Fastembed,
+        dimensions: 768,
+        max_tokens: 2048,
+        query_prefix: GEMMA_QUERY_PREFIX,
+        document_prefix: GEMMA_DOC_PREFIX,
+        download_size_bytes: 330_941_067,
+        description: "Balanced for most devices.",
+        language_note: "100+ languages",
+        dimension_options: GEMMA_DIM_OPTIONS,
+        repo: "onnx-community/embeddinggemma-300m-ONNX",
+        model_file: "onnx/model_quantized.onnx",
+        extra_files: &["onnx/model_quantized.onnx_data"],
+        fastembed_model: "EmbeddingGemma300MQ",
+    },
+    EmbeddingPreset {
+        id: "embeddinggemma-300m-q4",
+        label: "EmbeddingGemma 300M (Q4)",
+        backend: EmbeddingBackend::Fastembed,
+        dimensions: 768,
+        max_tokens: 2048,
+        query_prefix: GEMMA_QUERY_PREFIX,
+        document_prefix: GEMMA_DOC_PREFIX,
+        download_size_bytes: 218_727_651,
+        description: "For low-end devices.",
+        language_note: "100+ languages",
+        dimension_options: GEMMA_DIM_OPTIONS,
+        repo: "onnx-community/embeddinggemma-300m-ONNX",
+        model_file: "onnx/model_q4.onnx",
+        extra_files: &["onnx/model_q4.onnx_data"],
+        fastembed_model: "EmbeddingGemma300MQ4",
+    },
+    EmbeddingPreset {
+        id: "embeddinggemma-300m-fp32",
+        label: "EmbeddingGemma 300M (FP32)",
+        backend: EmbeddingBackend::Fastembed,
+        dimensions: 768,
+        max_tokens: 2048,
+        query_prefix: GEMMA_QUERY_PREFIX,
+        document_prefix: GEMMA_DOC_PREFIX,
+        download_size_bytes: 1_256_483_589,
+        description: "For high-end devices.",
+        language_note: "100+ languages",
+        dimension_options: GEMMA_DIM_OPTIONS,
+        repo: "onnx-community/embeddinggemma-300m-ONNX",
+        model_file: "onnx/model.onnx",
+        extra_files: &["onnx/model.onnx_data"],
+        fastembed_model: "EmbeddingGemma300M",
+    },
+    EmbeddingPreset {
+        id: "multilingual-e5-small",
+        label: "Multilingual E5 Small",
+        backend: EmbeddingBackend::Fastembed,
+        dimensions: 384,
+        max_tokens: 512,
+        query_prefix: "query: ",
+        document_prefix: "passage: ",
+        download_size_bytes: 487_352_505,
+        description: "Lightweight; for low-end devices.",
+        language_note: "Multilingual",
+        dimension_options: E5_DIM_OPTIONS,
+        repo: "intfloat/multilingual-e5-small",
+        model_file: "onnx/model.onnx",
+        extra_files: &[],
+        fastembed_model: "MultilingualE5Small",
+    },
+];
+
+/// Returns the built-in local embedding model presets.
+pub fn embedding_presets() -> &'static [EmbeddingPreset] {
+    EMBEDDING_PRESETS
+}
+
+/// Resolves a preset id or legacy alias to a built-in preset.
+pub fn find_embedding_preset(id: &str) -> Option<&'static EmbeddingPreset> {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "google/embeddinggemma-300m" {
+        return EMBEDDING_PRESETS
+            .iter()
+            .find(|preset| preset.id == "embeddinggemma-300m-q8");
+    }
+    EMBEDDING_PRESETS
+        .iter()
+        .find(|preset| preset.id.eq_ignore_ascii_case(trimmed))
+}
+
 /// Resolved model preset defaults (dimensions, token cap, task prefixes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelPreset {
@@ -89,28 +204,27 @@ pub struct ResolvedModelPreset {
 
 /// Resolves preset defaults for known embedding models while honoring explicit user overrides.
 pub fn resolve_model_preset(cfg: &EmbeddingConfig) -> ResolvedModelPreset {
-    let model_trimmed = cfg.model.trim();
-    let lower = model_trimmed.to_ascii_lowercase();
-
-    let (default_dims, default_max_tokens, default_query_prefix, default_doc_prefix) =
-        if lower.contains("nomic-embed-text-v1.5") {
-            (512, 8192, "search_query: ", "search_document: ")
-        } else if lower.contains("bge-small-en-v1.5") {
-            (384, 512, "", "")
-        } else if lower.contains("qwen3-embedding-0.6b") {
-            (
-                512,
-                4096,
-                "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: ",
-                "",
-            )
-        } else {
-            (768, 2048, "", "")
-        };
-
+    let model_trimmed = cfg.model_name();
+    let preset = if cfg.backend == EmbeddingBackend::Fastembed {
+        find_embedding_preset(model_trimmed)
+    } else {
+        None
+    };
+    let (default_dims, default_max_tokens, default_query_prefix, default_doc_prefix) = match preset
+    {
+        Some(preset) => (
+            preset.dimensions,
+            preset.max_tokens,
+            preset.query_prefix,
+            preset.document_prefix,
+        ),
+        None => (768, 2048, "", ""),
+    };
     ResolvedModelPreset {
-        backend: cfg.backend.clone(),
-        model: model_trimmed.to_string(),
+        backend: cfg.backend,
+        model: preset
+            .map(|preset| preset.id.to_string())
+            .unwrap_or_else(|| model_trimmed.to_string()),
         dimensions: cfg.dimensions.unwrap_or(default_dims),
         max_tokens: cfg.max_tokens.unwrap_or(default_max_tokens),
         query_prefix: cfg
@@ -126,12 +240,16 @@ pub fn resolve_model_preset(cfg: &EmbeddingConfig) -> ResolvedModelPreset {
 
 /// Checks whether a flat local model directory exists under `cache_dir/<folder_name>`.
 pub fn find_local_model_dir(cfg: &EmbeddingConfig) -> Option<PathBuf> {
+    let model = cfg.model_name();
+    if model.is_empty() {
+        return None;
+    }
     let cache_dir = cfg.resolved_cache_dir().ok()?;
-    let direct = cache_dir.join(cfg.model.trim());
+    let direct = cache_dir.join(model);
     if direct.is_dir() {
         return Some(direct);
     }
-    if let Some(last_segment) = cfg.model.trim().rsplit('/').next() {
+    if let Some(last_segment) = model.rsplit('/').next() {
         let stripped = cache_dir.join(last_segment);
         if stripped.is_dir() {
             return Some(stripped);
@@ -901,22 +1019,53 @@ mod tests {
     }
 
     #[test]
-    fn preset_resolution_applies_nomic_and_qwen_defaults() {
-        let nomic = resolve_model_preset(&EmbeddingConfig::default());
-        assert_eq!(nomic.dimensions, 512);
-        assert_eq!(nomic.max_tokens, 8192);
-        assert_eq!(nomic.query_prefix, "search_query: ");
-        assert_eq!(nomic.document_prefix, "search_document: ");
+    fn preset_resolution_applies_embeddinggemma_and_e5_defaults() {
+        let unset = resolve_model_preset(&EmbeddingConfig::default());
+        assert_eq!(unset.backend, EmbeddingBackend::Fastembed);
+        assert_eq!(unset.model, "");
+        assert_eq!(unset.dimensions, 768);
+        assert_eq!(unset.max_tokens, 2048);
+        assert_eq!(unset.query_prefix, "");
+        assert_eq!(unset.document_prefix, "");
 
-        let qwen = resolve_model_preset(&EmbeddingConfig {
-            backend: EmbeddingBackend::Qwen3,
-            model: "Qwen/Qwen3-Embedding-0.6B".to_string(),
+        let gemma = resolve_model_preset(&EmbeddingConfig {
+            model: Some("embeddinggemma-300m-q8".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(gemma.backend, EmbeddingBackend::Fastembed);
+        assert_eq!(gemma.dimensions, 768);
+        assert_eq!(gemma.max_tokens, 2048);
+        assert_eq!(gemma.query_prefix, "task: search result | query: ");
+        assert_eq!(gemma.document_prefix, "title: none | text: ");
+
+        let alias = resolve_model_preset(&EmbeddingConfig {
+            model: Some("google/embeddinggemma-300m".to_string()),
+            dimensions: Some(512),
+            ..Default::default()
+        });
+        assert_eq!(alias.dimensions, 512);
+        assert_eq!(alias.max_tokens, 2048);
+
+        let e5 = resolve_model_preset(&EmbeddingConfig {
+            model: Some("multilingual-e5-small".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(e5.dimensions, 384);
+        assert_eq!(e5.max_tokens, 512);
+        assert_eq!(e5.query_prefix, "query: ");
+        assert_eq!(e5.document_prefix, "passage: ");
+
+        let openai = resolve_model_preset(&EmbeddingConfig {
+            backend: EmbeddingBackend::OpenAiCompat,
+            model: Some("text-embedding-3-small".to_string()),
+            base_url: Some("http://localhost:11434/v1".to_string()),
             dimensions: Some(1024),
             ..Default::default()
         });
-        assert_eq!(qwen.dimensions, 1024);
-        assert_eq!(qwen.max_tokens, 4096);
-        assert!(qwen.query_prefix.contains("Instruct:"));
+        assert_eq!(openai.backend, EmbeddingBackend::OpenAiCompat);
+        assert_eq!(openai.dimensions, 1024);
+        assert_eq!(openai.max_tokens, 2048);
+        assert_eq!(openai.query_prefix, "");
     }
 
     #[test]

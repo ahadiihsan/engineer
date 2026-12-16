@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  RiAlertLine,
   RiArrowRightSLine,
   RiBookOpenLine,
   RiFileTextLine,
@@ -13,9 +14,11 @@ import type { ContextResourcesResponse } from "../types";
 export function ContextResourcesPicker({
   workspace,
   onManageResources,
+  onOpenEmbeddingSettings,
 }: {
   workspace: string;
   onManageResources?: () => void;
+  onOpenEmbeddingSettings?: () => void;
 }) {
   const storageKey = `engineer.contextResources.enabled.${workspace}`;
   const [data, setData] = useState<ContextResourcesResponse | null>(null);
@@ -79,11 +82,15 @@ export function ContextResourcesPicker({
   const pending = (data?.counts.unindexed ?? 0) + (data?.counts.stale ?? 0);
   const syncedFiles = (data?.entries ?? []).filter((e) => e.status === "synced").slice(0, 4);
 
-  const subtitle = data?.last_sync_at
-    ? `${synced} synced${pending > 0 ? ` · ${pending} pending` : ""} · ${new Date(data.last_sync_at).toLocaleDateString()}`
-    : pending > 0
-      ? `${pending} pending · Not synced yet`
-      : "Not synced yet";
+  const embeddingsReady = data?.embedding_ready ?? false;
+
+  const subtitle = data && !embeddingsReady
+    ? "Embedding model not configured"
+    : data?.last_sync_at
+      ? `${synced} synced${pending > 0 ? ` · ${pending} pending` : ""} · ${new Date(data.last_sync_at).toLocaleDateString()}`
+      : pending > 0
+        ? `${pending} pending · Not synced yet`
+        : "Not synced yet";
 
   return (
     <PopoverTrigger
@@ -153,7 +160,23 @@ export function ContextResourcesPicker({
 
         {/* Menu actions */}
         <div className="flex flex-col">
-          {pending > 0 && (
+          {data && !embeddingsReady && onOpenEmbeddingSettings && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsOpen(false);
+                onOpenEmbeddingSettings();
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-start text-body-2-regular text-text-primary transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            >
+              <RiAlertLine
+                className="size-4 shrink-0 text-foreground-icon-secondary"
+                aria-hidden
+              />
+              <span className="flex-1 truncate">Set up embeddings</span>
+            </button>
+          )}
+          {pending > 0 && embeddingsReady && (
             <button
               type="button"
               disabled={syncing}

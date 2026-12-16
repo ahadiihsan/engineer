@@ -290,6 +290,7 @@ export function App() {
   const [gcloudModalOpen, setGcloudModalOpen] = useState(false);
   const [disablingGcloud, setDisablingGcloud] = useState(false);
   const [settingsVersion, setSettingsVersion] = useState(0);
+  const [settingsTab, setSettingsTab] = useState<"agents" | "github" | "sql" | "gcloud" | "embeddings">("agents");
   const [newId, setNewId] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newDescription, setNewDescription] = useState("");
@@ -2176,6 +2177,11 @@ export function App() {
     requestAnimationFrame(() => document.getElementById(`board-column-${column}`)?.focus());
   };
 
+  const openEmbeddingSettings = () => {
+    setSettingsTab("embeddings");
+    setActiveSection("settings");
+  };
+
   const navItems: { id: "dashboard" | "board" | "workspaces" | "settings"; label: string; icon: typeof RiDashboardLine }[] = [
     { id: "dashboard", label: "Dashboard", icon: RiDashboardLine },
     { id: "board", label: "Board", icon: RiKanbanView },
@@ -2765,6 +2771,7 @@ export function App() {
                 setActiveView("board");
                 setSelectedId(itemId);
               }}
+              onOpenEmbeddingSettings={openEmbeddingSettings}
               theme={theme}
             />
           </div>
@@ -2803,6 +2810,7 @@ export function App() {
             onCheckGcloud={checkGcloudStatus}
             onOpenGcloudModal={() => setGcloudModalOpen(true)}
             onAgentsChanged={setAgentSettings}
+            initialTab={settingsTab}
           />
         ) : activeView === "board" ? (
           <>

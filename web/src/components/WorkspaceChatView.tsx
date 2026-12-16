@@ -83,6 +83,7 @@ export function WorkspaceChatView({
   onWorkItemsCreated,
   onSelectWorkItem,
   onAddWorkspace,
+  onOpenEmbeddingSettings,
   theme = "light",
 }: {
   isVisible: boolean;
@@ -96,6 +97,7 @@ export function WorkspaceChatView({
   onWorkItemsCreated?: (items: WorkItemSummary[]) => void;
   onSelectWorkItem?: (itemId: string, workspaceId: string) => void;
   onAddWorkspace?: () => void;
+  onOpenEmbeddingSettings?: () => void;
   theme?: "light" | "dark";
 }) {
   const [selectedWs, setSelectedWs] = useState<string>(activeWorkspace || workspaces[0]?.id || "");
@@ -1334,6 +1336,7 @@ export function WorkspaceChatView({
             initialTab={panelMode.tab}
             initialDirectoryFile={panelMode.file}
             onBack={() => setPanelMode({ kind: "chat" })}
+            onOpenEmbeddingSettings={onOpenEmbeddingSettings}
             onSelectWorkItem={(itemId, wsId) => {
               setPanelMode({ kind: "chat" });
               onSelectWorkItem?.(itemId, wsId);
@@ -1474,6 +1477,7 @@ export function WorkspaceChatView({
                           tab: "context_resources",
                         })
                       }
+                      onOpenEmbeddingSettings={onOpenEmbeddingSettings}
                     />
                   ) : undefined
                 }

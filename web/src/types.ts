@@ -99,10 +99,82 @@ export type VectorLogAction =
   | "prune_missing"
   | "model_rebuild";
 
+export type EmbeddingBackend = "fastembed" | "qwen3" | "open_ai_compat";
+
 export interface ActiveModelInfo {
-  backend: "fastembed" | "qwen3" | "open_ai_compat";
+  backend: EmbeddingBackend;
   model: string;
   dimensions: number;
+}
+
+export interface EmbeddingPreset {
+  id: string;
+  label: string;
+  backend: EmbeddingBackend;
+  dimensions: number;
+  max_tokens: number;
+  download_size_bytes: number;
+  description: string;
+  language_note: string;
+  dimension_options: number[];
+  downloaded: boolean;
+  cache_bytes: number;
+}
+
+export interface EmbeddingDownloadState {
+  status: "idle" | "downloading" | "ready" | "error";
+  preset_id: string | null;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+}
+
+export interface EmbeddingDeviceInfo {
+  cpu_cores: number | null;
+  memory_bytes: number | null;
+  summary: string;
+  recommended_preset_id: string;
+}
+
+export interface CloudEmbeddingEndpoint {
+  id: string;
+  label: string;
+  base_url: string;
+  model: string;
+  dimensions: number | null;
+  max_tokens: number | null;
+  query_prefix: string | null;
+  document_prefix: string | null;
+  api_key_env: string | null;
+  has_api_key: boolean;
+}
+
+export interface EmbeddingConfigDto {
+  enabled: boolean;
+  backend: EmbeddingBackend;
+  model: string | null;
+  dimensions: number | null;
+  max_tokens: number | null;
+  query_prefix: string | null;
+  document_prefix: string | null;
+  cache_dir: string | null;
+  base_url: string | null;
+  api_key_env: string | null;
+  has_api_key: boolean;
+}
+
+export interface EmbeddingSettingsResponse {
+  config: EmbeddingConfigDto;
+  presets: EmbeddingPreset[];
+  download: EmbeddingDownloadState;
+  cache_dir: string;
+  ready: boolean;
+  setup_message: string | null;
+  device: EmbeddingDeviceInfo;
+  cloud_endpoints: CloudEmbeddingEndpoint[];
+  active_cloud_endpoint: string | null;
 }
 
 export interface ResourceEntry {
@@ -153,6 +225,8 @@ export interface ContextResourcesResponse {
   active_model: ActiveModelInfo;
   configured_model: ActiveModelInfo;
   embeddings_enabled: boolean;
+  embedding_ready: boolean;
+  embedding_setup_message: string | null;
   model_mismatch: boolean;
   sync_in_progress: boolean;
   last_sync_at: string | null;

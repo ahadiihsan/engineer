@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
+import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFileTextLine, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
 import { cx } from "@/utils/cx";
 import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
@@ -9,6 +9,7 @@ import { Switch } from "@/components/base/switch/switch";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import type { AgentSetting, DevExecutionConfig, GcloudSettings as GcloudSettingsData, GcloudStatus, MergeStrategy, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
 import { AgentSettings, useAgentModels } from "./AgentSettings";
+import { EmbeddingSettings } from "./EmbeddingSettings";
 import { GcloudSettings } from "./GcloudSettings";
 import { ModelSelector } from "./ModelSelector";
 import { SqlMcpSettings } from "./SqlMcpSettings";
@@ -633,7 +634,7 @@ type ListenerSettings = {
   agents?: AgentSetting[];
 };
 
-type SettingsTab = "agents" | "github" | "sql" | "gcloud";
+type SettingsTab = "agents" | "github" | "sql" | "gcloud" | "embeddings";
 
 export function EngineerSettings({
   workspaces,
@@ -643,6 +644,7 @@ export function EngineerSettings({
   onCheckGcloud,
   onOpenGcloudModal,
   onAgentsChanged,
+  initialTab,
 }: {
   workspaces: WorkspaceSummary[];
   gcloudStatus: GcloudStatus | null;
@@ -651,8 +653,9 @@ export function EngineerSettings({
   onCheckGcloud: (openModalIfUnauthenticated: boolean) => Promise<void>;
   onOpenGcloudModal: () => void;
   onAgentsChanged?: (agents: AgentSetting[]) => void;
+  initialTab?: SettingsTab;
 }) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("agents");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? "agents");
   const [settings, setSettings] = useState<ListenerSettings>();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -723,6 +726,7 @@ export function EngineerSettings({
     { id: "github", label: "GitHub", description: "Issue listener & sync", icon: RiGithubLine },
     { id: "sql", label: "SQL Databases", description: "MCP database access", icon: RiDatabase2Line },
     { id: "gcloud", label: "Google Cloud", description: "CLI auth & read-only mode", icon: RiCloudLine },
+    { id: "embeddings", label: "Embeddings", description: "Context Resources vector search", icon: RiFileTextLine },
   ];
 
   return (
@@ -825,6 +829,8 @@ export function EngineerSettings({
               onOpenAuthModal={onOpenGcloudModal}
             />
           )}
+
+          {activeTab === "embeddings" && <EmbeddingSettings />}
         </div>
       </div>
     </div>

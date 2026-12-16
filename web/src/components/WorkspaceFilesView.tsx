@@ -61,13 +61,15 @@ export function WorkspaceFilesView({
   initialDirectoryFile,
   onSelectWorkItem,
   onBack,
+  onOpenEmbeddingSettings,
 }: {
   workspaces: WorkspaceSummary[];
   initialWorkspace: string;
   initialTab?: FilesSubTab;
   initialDirectoryFile?: LocalFileCitation | null;
   onSelectWorkItem: (itemId: string, workspaceId: string) => void;
-  onBack?: () => void;
+  onBack: () => void;
+  onOpenEmbeddingSettings?: () => void;
 }) {
   const workspaceId = initialWorkspace || workspaces[0]?.id || "";
   const workspaceSummary = workspaces.find((w) => w.id === workspaceId);
@@ -603,6 +605,7 @@ export function WorkspaceFilesView({
             data={contextData}
             loading={contextLoading}
             onRefresh={() => fetchContextResources(workspaceId)}
+            onOpenEmbeddingSettings={onOpenEmbeddingSettings}
           />
         </TabPanel>
       </Tabs>
