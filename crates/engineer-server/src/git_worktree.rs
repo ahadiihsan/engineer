@@ -76,6 +76,39 @@ pub fn ensure_work_trunk(
     Ok(())
 }
 
+/// Opens the work-item branch without switching the workspace checkout.
+pub fn open_work_trunk(
+    repo_path: &Path,
+    base_branch: &str,
+    trunk_branch: &str,
+    worktree_path: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(path) = checked_out_worktree(repo_path, trunk_branch)? {
+        return Ok(path);
+    }
+    ensure_work_trunk(repo_path, base_branch, trunk_branch)?;
+    if worktree_path.exists() {
+        return Err(format!(
+            "Worktree path already exists: {}",
+            worktree_path.display(),
+        ));
+    }
+    create_task_worktree(repo_path, base_branch, trunk_branch, worktree_path)?;
+    worktree_path
+        .canonicalize()
+        .map_err(|err| format!("Could not resolve {}: {err}", worktree_path.display()))
+}
+
+fn checked_out_worktree(repo_path: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+    let raw = run_git(repo_path, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktree_list(&raw)
+        .into_iter()
+        .find(|worktree| {
+            worktree.branch.as_deref() == Some(branch) && Path::new(&worktree.path).is_dir()
+        })
+        .map(|worktree| PathBuf::from(worktree.path)))
+}
+
 pub fn create_task_worktree(
     repo_path: &Path,
     trunk_branch: &str,
@@ -521,11 +554,8 @@ fn update_trunk_ref(
     trunk_branch: &str,
     target_commit: &str,
 ) -> Result<(), String> {
-    let current_head = run_git(repo_path, &["symbolic-ref", "--short", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if current_head == trunk_branch {
-        run_git(repo_path, &["merge", "--ff-only", target_commit])?;
+    if let Some(path) = checked_out_worktree(repo_path, trunk_branch)? {
+        run_git(&path, &["merge", "--ff-only", target_commit])?;
     } else {
         let ref_name = format!("refs/heads/{}", trunk_branch);
         run_git(repo_path, &["update-ref", &ref_name, target_commit])?;
@@ -934,9 +964,10 @@ mod tests {
     #[test]
     fn worktree_lifecycle_diff_and_squash_merge() {
         let repo = init_repo();
-        ensure_work_trunk(repo.path(), "main", "work/item-1").unwrap();
-
         let wt_dir = TempDir::new().unwrap();
+        let trunk_path = wt_dir.path().join("trunk");
+        open_work_trunk(repo.path(), "main", "work/item-1", &trunk_path).unwrap();
+
         let wt_path = wt_dir.path().join("T1");
         create_task_worktree(repo.path(), "work/item-1", "tasks/item-1/T1", &wt_path).unwrap();
 
@@ -966,6 +997,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome, MergeOutcome::Merged);
+        assert!(trunk_path.join("hello.txt").is_file());
+        assert!(git(&trunk_path, &["status", "--porcelain"]).is_empty());
+        assert!(!repo.path().join("hello.txt").exists());
 
         // Squash produced 1 commit on top of initial.
         let count = git(repo.path(), &["rev-list", "--count", "main..work/item-1"]);

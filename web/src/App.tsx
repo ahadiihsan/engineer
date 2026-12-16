@@ -313,6 +313,7 @@ export function App() {
   const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
   const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
+  const [chatBranch, setChatBranch] = useState<string | undefined>();
   const [chatCurrentRunner, setChatCurrentRunner] = useState<string>("claude");
   const [chatThinkingLevel, setChatThinkingLevel] = useState<string | null>(null);
   const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
@@ -888,6 +889,11 @@ export function App() {
   const connectChatSocket = (params: URLSearchParams) => {
     detachPtySocket();
     setSessionViewMode("chat");
+    setChatConnected(false);
+    setChatCurrentRunner(params.get("runner") ?? "claude");
+    setChatBranch(undefined);
+    setChatApprovalLevel("ask");
+    setChatThinkingLevel(null);
     setChatMessages([]);
     setChatPendingApprovals([]);
     setChatCurrentModel(null);
@@ -903,10 +909,6 @@ export function App() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     let receivedSnapshot = false;
     const sock = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
-    sock.onopen = () => {
-      if (chatWsRef.current !== sock) return;
-      setChatConnected(true);
-    };
     sock.onmessage = (ev) => {
       if (chatWsRef.current !== sock) return;
       let data: any;
@@ -918,16 +920,17 @@ export function App() {
       switch (data.type) {
         case "snapshot":
           receivedSnapshot = true;
+          setChatBranch(typeof data.branch === "string" ? data.branch : undefined);
           setLiveSessionId(data.session_id);
+          setChatConnected(true);
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           setChatApprovalLevel(data.approval_level ?? "ask");
           setChatCurrentModel(data.current_model ?? null);
           setChatThinkingLevel(typeof data.current_thinking_level === "string" ? data.current_thinking_level : null);
           setChatAvailableModels(data.available_models ?? []);
           {
-            const r = params.get("runner");
-            if (r && Array.isArray(data.available_models)) {
-              cacheRunnerModels(r, data.available_models);
+            if (typeof data.runner === "string" && Array.isArray(data.available_models)) {
+              cacheRunnerModels(data.runner, data.available_models);
             }
           }
           setChatMessages(data.messages ?? []);
@@ -1114,17 +1117,26 @@ export function App() {
     if (scope.kind === "work") params.set("work_scope", "true");
     if (previous) params.set("resume_session", previous.id);
     if (effectiveMode === "chat" && supportsChatMode(chosenRunner)) {
-      const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
-      const configuredDefault = agentSetting?.default_model ?? null;
-      const savedModel = configuredDefault || getSavedRunnerModel(chosenRunner);
-      if (savedModel) params.set("model", savedModel);
-      if (agentSetting?.default_thinking_level) {
-        params.set("thinking_level", agentSetting.default_thinking_level);
+      if (!previous) {
+        const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
+        const savedModel = agentSetting?.default_model || getSavedRunnerModel(chosenRunner);
+        if (savedModel) params.set("model", savedModel);
+        if (agentSetting?.default_thinking_level) {
+          params.set("thinking_level", agentSetting.default_thinking_level);
+        }
       }
       connectChatSocket(params);
       return;
     }
     connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${selectedId}…`);
+  };
+
+  const resumeSession = (session: SessionRecord) => {
+    const scope: AgentScope = session.ticket
+      ? { kind: "ticket", file: session.ticket }
+      : session.stage ? { kind: "stage" } : { kind: "work" };
+    setRunner(session.runner);
+    startPtySession(scope, session.runner, session, session.log_file.endsWith(".chat.jsonl") ? "chat" : session.mode);
   };
 
   const attachPtySession = (sess: SessionRecord) => {
@@ -4350,7 +4362,11 @@ export function App() {
                   const scopeLabel = agentScope.kind === "work" ? "Whole Work" : agentScope.kind === "ticket" ? "This Task" : "This Stage";
                   const canStartAgent = agentScope.kind !== "ticket" ||
                     (!selectedItem.archived && ticketCards.some((ticket) => ticket.parent_id === selectedItem.id && ticket.file === agentScope.file && ticket.status !== "done"));
-                  const activeSessions = selectedItem.archived ? [] : sessions.filter((s) => s.status === "running");
+                  const canOpenSession = (session: SessionRecord) =>
+                    !selectedItem.archived || (!session.stage && !session.ticket);
+                  const canReattachSession = (session: SessionRecord) =>
+                    session.status === "running" && canOpenSession(session);
+                  const activeSessions = sessions.filter(canReattachSession);
                   const baseSessions =
                     sessionReopenFilter === "stage"
                       ? scopedSessions
@@ -4366,6 +4382,13 @@ export function App() {
                           s.runner.toLowerCase().includes(sq)
                       )
                     : baseSessions;
+                  const canResumeSession = (session: SessionRecord) =>
+                    session.status === "closed" && canOpenSession(session) &&
+                    (!session.ticket || ticketCards.some((ticket) =>
+                      ticket.parent_id === selectedItem.id &&
+                      (ticket.file === session.ticket || ticket.id === session.ticket) &&
+                      (ticket.status === "in_progress" || ticket.status === "verification")
+                    ));
                   const inspectedSess =
                     selectedSessionId === "live"
                       ? sessions.find((s) => s.id === liveSessionId)
@@ -4448,43 +4471,55 @@ export function App() {
                           ) : (
                             <div className="max-h-56 overflow-y-auto rounded-xl border border-separator-border bg-background-secondary-default divide-y divide-separator-border">
                               {visibleSessions.map((s) => (
-                                <button type="button" aria-label={`${!selectedItem.archived && s.status === "running" ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
-                                  key={s.id}
-                                  onClick={() => {
-                                    if (!selectedItem.archived && s.status === "running") attachPtySession(s);
-                                    else inspectPastSession(s);
-                                  }}
-                                  className={cx("flex w-full items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
-                                >
-                                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                                    <span
-                                      className={cx(
-                                        "size-2 rounded-full shrink-0",
-                                        s.status === "running"
-                                          ? "bg-notification-success-foreground"
-                                          : "bg-text-tertiary"
-                                      )}
-                                    />
-                                    <span className="block font-mono text-caption-1-semibold text-text-primary">
-                                      {s.id}
+                                <div key={s.id} className="flex items-center">
+                                  <button type="button" aria-label={`${canReattachSession(s) ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
+                                    onClick={() => {
+                                      if (canReattachSession(s)) attachPtySession(s);
+                                      else inspectPastSession(s);
+                                    }}
+                                    className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
+                                  >
+                                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                                      <span
+                                        className={cx(
+                                          "size-2 rounded-full shrink-0",
+                                          s.status === "running"
+                                            ? "bg-notification-success-foreground"
+                                            : "bg-text-tertiary"
+                                        )}
+                                      />
+                                      <span className="block font-mono text-caption-1-semibold text-text-primary">
+                                        {s.id}
+                                      </span>
+                                      <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                                        {sessionScopeLabel(s)}
+                                      </span>
+                                      <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
+                                        {s.created_at}
+                                      </span>
                                     </span>
-                                    <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
-                                      {sessionScopeLabel(s)}
+                                    <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
+                                      <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
+                                        <AgentIcon runner={s.runner} size={14} />
+                                        <span>{agentLabel(s.runner)}</span>
+                                      </span>
+                                      <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
+                                        {canReattachSession(s) ? "Reattach →" : "View Logs"}
+                                      </span>
                                     </span>
-                                    <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
-                                      {s.created_at}
-                                    </span>
-                                  </span>
-                                  <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
-                                    <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
-                                      <AgentIcon runner={s.runner} size={14} />
-                                      <span>{agentLabel(s.runner)}</span>
-                                    </span>
-                                    <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
-                                      {!selectedItem.archived && s.status === "running" ? "Reattach →" : "View Logs"}
-                                    </span>
-                                  </span>
-                                </button>
+                                  </button>
+                                  {canResumeSession(s) && (
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      className="me-2 shrink-0"
+                                      aria-label={`Resume session ${s.id}`}
+                                      onClick={() => resumeSession(s)}
+                                    >
+                                      Resume
+                                    </Button>
+                                  )}
+                                </div>
                               ))}
                             </div>
                           )}
@@ -4589,7 +4624,7 @@ export function App() {
                             onSelectionChange={(k) => {
                               const found = sessions.find((x) => x.id === String(k));
                               if (!found) return;
-                              if (!selectedItem.archived && found.status === "running") attachPtySession(found);
+                              if (canReattachSession(found)) attachPtySession(found);
                               else inspectPastSession(found);
                             }}
                           >
@@ -4692,25 +4727,16 @@ export function App() {
                         </div>
                       </div>
 
-                      {selectedSessionId !== "live" && !selectedItem.archived && inspectedSess &&
-                        (!inspectedSess.ticket || ticketCards.some((ticket) => ticket.parent_id === selectedItem.id &&
-                          (ticket.file === inspectedSess.ticket || ticket.id === inspectedSess.ticket) &&
-                          (ticket.status === "in_progress" || ticket.status === "verification"))) && (
+                      {inspectedSess && canResumeSession(inspectedSess) &&
+                        (selectedSessionId !== "live" || (!chatConnected && !ptyConnected)) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-medium text-status-yellow-text">
                           <span>
-                            Closed session (<code>{selectedSessionId}</code>). Resume opens the runner’s latest conversation from its working directory.
+                            Closed session (<code>{inspectedSess.id}</code>).
                           </span>
                           <Button
                             variant="secondary"
                             size="small"
-                            onClick={() => {
-                              const s = sessions.find((x) => x.id === selectedSessionId);
-                              if (!s) return;
-                              const scope: AgentScope = s.ticket ? { kind: "ticket", file: s.ticket }
-                                : s.stage ? { kind: "stage" } : { kind: "work" };
-                              setRunner(s.runner);
-                              startPtySession(scope, s.runner, s);
-                            }}
+                            onClick={() => resumeSession(inspectedSess)}
                           >
                             Resume Session
                           </Button>
@@ -4725,14 +4751,14 @@ export function App() {
                                 <AgentIcon
                                   runner={
                                     selectedSessionId === "live"
-                                      ? runner
+                                      ? chatCurrentRunner
                                       : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
                                   }
                                   size={14}
                                 />
                                 <span className="truncate">
                                   {selectedSessionId === "live"
-                                    ? `${agentLabel(inspectedSess?.runner ?? runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
+                                    ? `${agentLabel(chatCurrentRunner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
                                     : `chat · ${selectedSessionId}`}
                                 </span>
                               </div>
@@ -4744,21 +4770,17 @@ export function App() {
                                     : "bg-background-tertiary-default text-text-tertiary"
                                 )}
                               >
-                                {selectedSessionId !== "live" ? "closed" : chatConnected ? "connected" : "connecting"}
+                                {chatConnected ? "connected" : inspectedSess?.status === "closed" ? "closed" : "connecting"}
                               </span>
                             </div>
                             <AgentChatView
+                              key={JSON.stringify([activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
+                              sessionId={selectedSessionId === "live" ? liveSessionId : inspectedSess?.id ?? null}
                               workspace={activeWs}
                               sessionUsageUrl={liveSessionId
                                 ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(activeWs)}`
                                 : undefined}
-                              branch={
-                                selectedTask?.work_branch ??
-                                (() => {
-                                  const target = workspaces.find((w) => w.id === activeWs)?.targets?.[0];
-                                  return target?.current_branch ?? target?.base_branch ?? undefined;
-                                })()
-                              }
+                              branch={selectedSessionId === "live" ? chatBranch : undefined}
                               itemId={selectedItem.id}
                               theme={theme}
                               messages={chatMessages}
@@ -4772,7 +4794,7 @@ export function App() {
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
                               connected={chatConnected}
-                              readOnly={selectedSessionId !== "live"}
+                              readOnly={selectedSessionId !== "live" || (!chatConnected && inspectedSess?.status === "closed")}
                               suggestions={chatSuggestions}
                               onChangeRunner={(runner) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {

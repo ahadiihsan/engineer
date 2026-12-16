@@ -70,6 +70,7 @@ interface AgentChatViewProps {
   branch?: string;
   contextPercent?: number;
   itemId: string;
+  sessionId: string | null;
   theme: "light" | "dark";
   messages: ChatMessage[];
   pendingApprovals: PendingApproval[];
@@ -509,6 +510,7 @@ export function AgentChatView({
   branch,
   contextPercent,
   itemId,
+  sessionId,
   theme,
   messages,
   pendingApprovals,
@@ -540,7 +542,16 @@ export function AgentChatView({
   onReviewChanges,
   renderToolCall,
 }: AgentChatViewProps) {
-  const [draftText, setDraftText] = useState("");
+  const draftKey = sessionId ? `engineer.chatDraft:${JSON.stringify([workspace, itemId, sessionId])}` : null;
+  const [draftSegments, setDraftSegments] = useState<Segment[]>(() => {
+    try {
+      const stored = draftKey && localStorage.getItem(draftKey);
+      return stored ? JSON.parse(stored) : [];
+    } catch {
+      return [];
+    }
+  });
+  const draftText = serializeMentions(draftSegments);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const mentionEditorRef = useRef<MentionEditorHandle>(null);
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
@@ -706,12 +717,11 @@ export function AgentChatView({
   const uploadingAny = attachments.some((a) => a.uploading);
   const readyAttachments = attachments.filter((a) => a.uploaded).map((a) => a.uploaded!);
   const canSend =
-    !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
+    Boolean(sessionId) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
   const dispatchMessage = (text: string, attachmentFilenames: string[]) => {
     onSendMessage(text, attachmentFilenames);
     mentionEditorRef.current?.clear();
-    setDraftText("");
     setMentionQuery(null);
     for (const a of attachments) {
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -730,7 +740,15 @@ export function AgentChatView({
   };
 
   const handleEditorChange = (segments: Segment[]) => {
-    setDraftText(serializeMentions(segments));
+    const text = serializeMentions(segments);
+    setDraftSegments(segments);
+    if (!draftKey) return;
+    try {
+      if (text) localStorage.setItem(draftKey, JSON.stringify(segments));
+      else localStorage.removeItem(draftKey);
+    } catch {
+      // Draft editing still works when browser storage is unavailable.
+    }
   };
 
   return (
@@ -1172,6 +1190,8 @@ export function AgentChatView({
               <div className="relative">
                 <MentionEditor
                   ref={mentionEditorRef}
+                  initialSegments={draftSegments}
+                  disabled={!sessionId}
                   onChange={handleEditorChange}
                   onMentionQuery={setMentionQuery}
                   onSubmit={submitMessage}

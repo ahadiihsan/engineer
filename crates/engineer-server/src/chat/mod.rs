@@ -192,6 +192,7 @@ pub enum ChatServerEvent {
     Snapshot {
         session_id: String,
         runner: String,
+        branch: Option<String>,
         status: String,
         approval_level: ChatApprovalLevel,
         current_model: Option<String>,
@@ -1493,11 +1494,17 @@ pub async fn attach_chat_socket(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = running.tx.subscribe();
 
+    let cwd = running.base_cfg.cwd.clone();
+    let branch = tokio::task::spawn_blocking(move || crate::detect_git_branch(&cwd))
+        .await
+        .ok()
+        .flatten();
     let snapshot = {
         let st = running.state.lock().await;
         ChatServerEvent::Snapshot {
             session_id: running.session_id.clone(),
             runner: st.runner.clone(),
+            branch,
             status: st.status.clone(),
             approval_level: st.approval_level,
             current_model: st.current_model.clone(),

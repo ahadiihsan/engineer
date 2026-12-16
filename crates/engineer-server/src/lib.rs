@@ -2546,17 +2546,27 @@ fn prepare_session_launch(
         };
         (cwd, build_stage_seed_prompt(ws, item, stage)?)
     } else {
+        let cwd = if let Some(target) = ws.targets.first() {
+            let _guard = state.mutations.lock().unwrap();
+            let branch = orchestrator::Orchestrator::trunk_branch(&item_id);
+            let worktree = ws.artifacts_dir.join(".worktrees").join("work-items").join(&item_id);
+            git_worktree::open_work_trunk(&target.path, &target.base_branch, &branch, &worktree)
+                .map_err(|err| ApiErr(StatusCode::CONFLICT, format!("Could not open {branch}: {err}")))?
+        } else {
+            item.dir.clone()
+        };
         let targets = ws
             .targets
             .iter()
-            .map(|target| format!("- {} ({})", target.name, target.path.display()))
+            .enumerate()
+            .map(|(index, target)| {
+                let path = if index == 0 { &cwd } else { &target.path };
+                format!("- {} ({})", target.name, path.display())
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (
-            ws.targets
-                .first()
-                .map(|target| target.path.clone())
-                .unwrap_or_else(|| item.dir.clone()),
+            cwd,
             format!(
                 "You are assisting with Work Item `{}` ({}). Its artifacts are in {}. \
                  Use any relevant work item artifacts and source folders. Follow the user's instructions. \
@@ -2572,7 +2582,7 @@ fn prepare_session_launch(
     engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut seed_prompt, ws);
 
     let extra_source_dirs = if stage.is_none() {
-        ws.targets.iter().map(|target| target.path.clone()).collect()
+        ws.targets.iter().skip(1).map(|target| target.path.clone()).collect()
     } else {
         Vec::new()
     };
@@ -2583,21 +2593,20 @@ fn prepare_session_launch(
     } else {
         create_session(&item.dir, stage, ticket, &runner)?
     };
-    let effective_model = q
-        .model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .or_else(|| global.agents.default_model(&runner).map(str::to_string));
-    let effective_thinking_level = q
-        .thinking_level
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .or_else(|| {
-            global
-                .agents
-                .default_thinking_level(&runner)
-                .map(str::to_string)
-        });
+    let (effective_model, effective_thinking_level) = if let Some(previous) = &previous {
+        (previous.model.clone(), previous.thinking_level.clone())
+    } else {
+        (
+            q.model
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty())
+                .or_else(|| global.agents.default_model(&runner).map(str::to_owned)),
+            q.thinking_level
+                .map(|level| level.trim().to_owned())
+                .filter(|level| !level.is_empty())
+                .or_else(|| global.agents.default_thinking_level(&runner).map(str::to_owned)),
+        )
+    };
 
     Ok(PreparedSession {
         workspace_name: q.workspace,
@@ -2781,6 +2790,29 @@ async fn ws_terminal(
     Ok(ws_upgrade.on_upgrade(move |socket| pty::handle_terminal_socket(socket, cfg, hub)))
 }
 
+fn workspace_chat_preferences(
+    global: &GlobalConfig,
+    runner: &str,
+    query: &PtyQuery,
+    previous: Option<&SessionRecord>,
+) -> (Option<String>, Option<String>) {
+    let model = query
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| previous.and_then(|session| session.model.as_deref()))
+        .or_else(|| global.agents.default_model(runner));
+    let thinking_level = query
+        .thinking_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| previous.and_then(|session| session.thinking_level.as_deref()))
+        .or_else(|| global.agents.default_thinking_level(runner));
+    (model.map(str::to_owned), thinking_level.map(str::to_owned))
+}
+
 async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -2804,9 +2836,9 @@ async fn ws_chat(
             ));
         }
 
-        let runner = q.runner.clone().unwrap_or_else(|| "claude".to_string());
+        let global = GlobalConfig::load(&state.global_config_path)?;
         let purpose = q.purpose.clone().unwrap_or_else(|| "general".to_string());
-        let (session_id, is_resume) = if let Some(sid) = q.resume_session.clone() {
+        let previous = if let Some(sid) = q.resume_session.clone() {
             let key = chat::ChatHub::key(&workspace_name, &item_id, &sid);
             if let Some(running) = state.chat_hub.get(&key) {
                 return Ok(ws_upgrade.on_upgrade(move |socket| {
@@ -2819,7 +2851,19 @@ async fn ws_chat(
             if record.archived {
                 return Err(ApiErr(StatusCode::CONFLICT, "Unarchive the session before resuming it.".into()));
             }
-            (sid, true)
+            Some(record)
+        } else {
+            None
+        };
+        let runner = previous
+            .as_ref()
+            .map(|session| session.runner.clone())
+            .or_else(|| q.runner.clone())
+            .unwrap_or_else(|| "claude".into());
+        let (model, thinking_level) =
+            workspace_chat_preferences(&global, &runner, &q, previous.as_ref());
+        let session_id = if let Some(session) = &previous {
+            session.id.clone()
         } else {
             let rec = create_session_with_metadata(
                 &root,
@@ -2830,7 +2874,7 @@ async fn ws_chat(
                 q.title.clone(),
                 Some(purpose.clone()),
             )?;
-            (rec.id, false)
+            rec.id
         };
         let cwd = ws
             .targets
@@ -2862,9 +2906,9 @@ async fn ws_chat(
             mention_issue_cache: Arc::clone(&state.mention_issues),
             seed_prompt: None,
             system_instruction,
-            resume: is_resume,
-            model: q.model.clone(),
-            thinking_level: q.thinking_level.clone(),
+            resume: previous.is_some(),
+            model,
+            thinking_level,
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
             agent_session_id: None,
@@ -2946,6 +2990,19 @@ async fn ws_chat(
     }
 
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Chat, "claude")?;
+    let mention_targets = ws
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let path = if prep.stage.is_none() && index == 0 {
+                prep.cwd.clone()
+            } else {
+                target.path.clone()
+            };
+            (target.name.clone(), path)
+        })
+        .collect();
     let cfg = chat::ChatLaunchConfig {
         workspace: prep.workspace_name,
         cwd: prep.cwd,
@@ -2956,11 +3013,7 @@ async fn ws_chat(
         item_dir: prep.item_dir,
         artifacts_dir: prep.artifacts_dir,
         extra_source_dirs: prep.extra_source_dirs,
-        mention_targets: ws
-            .targets
-            .iter()
-            .map(|t| (t.name.clone(), t.path.clone()))
-            .collect(),
+        mention_targets,
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: None,
         system_instruction: (!prep.resume).then_some(prep.seed_prompt),
@@ -3265,6 +3318,118 @@ mod api_tests {
         create_work_item, TaskAgentConfig, TaskAgentMode, TicketPriority, TicketSeverity, WorkType,
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn resuming_work_chat_uses_saved_runner_model_and_effort() {
+        use engineer_core::sessions::{update_session_model, update_session_thinking_level};
+
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial"],
+            &["checkout", "-b", "epic/square"],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        let ws = init_workspace(
+            "demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config,
+        )
+        .unwrap();
+        let mut global = GlobalConfig::load(&config).unwrap();
+        global.agents.set_default_model("agy", Some("neon"));
+        global.agents.set_default_thinking_level("agy", Some("high"));
+        global.save(&config).unwrap();
+        let state = app_state(config);
+        let mut item = create_work_item(&ws, "FEAT-1", "Work chat", WorkType::Feature).unwrap();
+        let session = create_session_with_mode(&item.dir, None, None, "agy", SessionMode::Chat).unwrap();
+        update_session_model(&item.dir, &session.id, Some("gemini-4-hydrogen-low")).unwrap();
+        update_session_thinking_level(&item.dir, &session.id, Some("low")).unwrap();
+
+        let resume = |item: &mut WorkItem| {
+            let query = serde_json::from_value(serde_json::json!({
+                "workspace": "demo",
+                "resume_session": session.id,
+                "runner": "claude",
+                "model": "neon",
+                "thinking_level": "high",
+            }))
+            .unwrap();
+            prepare_session_launch(&state, &ws, item, "FEAT-1".into(), query, SessionMode::Chat, "claude")
+                .unwrap()
+        };
+        let saved = resume(&mut item);
+        assert_eq!(detect_git_branch(&saved.cwd).as_deref(), Some("work/FEAT-1"));
+        assert_eq!(detect_git_branch(&repo).as_deref(), Some("epic/square"));
+        assert_eq!(resume(&mut item).cwd, saved.cwd);
+        let fresh_query = serde_json::from_value(serde_json::json!({
+            "workspace": "demo",
+            "work_scope": true,
+        })).unwrap();
+        let fresh = prepare_session_launch(
+            &state, &ws, &mut item, "FEAT-1".into(), fresh_query, SessionMode::Terminal, "shell",
+        ).unwrap();
+        assert_eq!(fresh.cwd, saved.cwd);
+        assert_eq!(saved.session_id, session.id);
+        assert_eq!(saved.runner, "agy");
+        assert_eq!(saved.effective_model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(saved.effective_thinking_level.as_deref(), Some("low"));
+
+        update_session_thinking_level(&item.dir, &session.id, None).unwrap();
+        assert_eq!(resume(&mut item).effective_thinking_level, None);
+    }
+
+    #[test]
+    fn workspace_chat_uses_settings_defaults_for_every_chat_runner() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.yaml");
+        let runners = [
+            ("agy", "gemini-4-hydrogen-low"),
+            ("claude", "claude-sonnet"),
+            ("codex", "gpt-codex"),
+            ("opencode", "provider/model"),
+            ("commandcode", "command-model"),
+        ];
+        let mut global = GlobalConfig::default();
+        for (runner, model) in runners {
+            assert!(chat::supports_chat_mode(runner));
+            global.agents.set_default_model(runner, Some(model));
+            global.agents.set_default_thinking_level(runner, Some("low"));
+        }
+        global.save(&path).unwrap();
+        let global = GlobalConfig::load(&path).unwrap();
+        for (runner, model) in runners {
+            let launch = serde_json::json!({ "workspace": "demo", "scope": "workspace", "runner": runner });
+            let mut query: PtyQuery = serde_json::from_value(launch).unwrap();
+            let expected = (Some(model.to_owned()), Some("low".to_owned()));
+            assert_eq!(workspace_chat_preferences(&global, runner, &query, None), expected);
+            query.model = Some("  ".into());
+            query.thinking_level = Some("  ".into());
+            assert_eq!(workspace_chat_preferences(&global, runner, &query, None), expected);
+
+            let mut previous =
+                create_session_with_mode(tmp.path(), None, None, runner, SessionMode::Chat).unwrap();
+            previous.model = Some("previous-model".into());
+            previous.thinking_level = Some("medium".into());
+            assert_eq!(
+                workspace_chat_preferences(&global, runner, &query, Some(&previous)),
+                (previous.model.clone(), previous.thinking_level.clone()),
+            );
+            query.model = Some(" explicit-model ".into());
+            query.thinking_level = Some(" high ".into());
+            assert_eq!(
+                workspace_chat_preferences(&global, runner, &query, Some(&previous)),
+                (Some("explicit-model".into()), Some("high".into())),
+            );
+        }
+    }
 
     #[tokio::test]
     async fn patch_ticket_meta_and_execution_and_workspace_dev_execution_endpoints() {

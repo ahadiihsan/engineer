@@ -374,6 +374,7 @@ export interface MentionEditorHandle {
 
 export interface MentionEditorProps {
   onChange: (segments: Segment[]) => void;
+  initialSegments?: Segment[];
   placeholder?: string;
   disabled?: boolean;
   onMentionQuery?: (query: string | null) => void;
@@ -384,10 +385,11 @@ export interface MentionEditorProps {
 
 export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>(
   function MentionEditor(
-    { onChange, placeholder, disabled = false, onMentionQuery, onSubmit, onPasteFiles, className },
+    { onChange, initialSegments, placeholder, disabled = false, onMentionQuery, onSubmit, onPasteFiles, className },
     ref
   ) {
     const rootRef = useRef<HTMLDivElement>(null);
+    const startingSegments = useRef(initialSegments);
     const templatesRef = useRef<Map<string, HTMLElement>>(new Map());
     const onChangeRef = useRef(onChange);
     const onMentionQueryRef = useRef(onMentionQuery);
@@ -409,7 +411,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
           hosts.set(t.dataset.iconTemplate ?? "", t);
         });
       templatesRef.current = hosts;
-      renderSegmentsInto(root, [], hosts);
+      renderSegmentsInto(root, startingSegments.current ?? [], hosts);
     }, []);
 
     const emit = () => {

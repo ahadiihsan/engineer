@@ -442,6 +442,14 @@ export function WorkspaceChatView({
 
   useEffect(() => closeSocket, [closeSocket]);
 
+  const selectWorkspace = (wsId: string) => {
+    if (wsId === selectedWs) return;
+    closeSocket();
+    setActiveSessionId(null);
+    setMessages([]);
+    setSelectedWs(wsId);
+  };
+
   const connectWorkspaceSocket = useCallback(
     (opts: {
       wsId: string;
@@ -457,6 +465,7 @@ export function WorkspaceChatView({
       setWsError("");
       setPanelMode({ kind: "chat" });
       setSelectedWs(opts.wsId);
+      setActiveSessionId(opts.resumeSession ?? null);
       setActiveRunner(opts.runner);
       setActivePurpose(opts.purpose);
 
@@ -475,11 +484,6 @@ export function WorkspaceChatView({
       const ws = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
       socketRef.current = ws;
 
-      ws.onopen = () => {
-        if (socketRef.current !== ws) return;
-        setConnected(true);
-      };
-
       ws.onmessage = (event) => {
         if (socketRef.current !== ws) return;
         try {
@@ -488,6 +492,7 @@ export function WorkspaceChatView({
             case "snapshot": {
               const sid = typeof msg.session_id === "string" ? msg.session_id : null;
               if (sid) setActiveSessionId(sid);
+              setConnected(true);
               if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
@@ -1068,8 +1073,8 @@ export function WorkspaceChatView({
                       type="button"
                       onClick={() => {
                         setWorkspaceListOpen(false);
+                        selectWorkspace(ws.id);
                         setPanelMode({ kind: "chat" });
-                        setSelectedWs(ws.id);
                       }}
                       className="flex min-w-0 flex-1 items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
                     >
@@ -1100,7 +1105,7 @@ export function WorkspaceChatView({
                               type="button"
                               onClick={() => {
                                 setMenuOpenWs(null);
-                                setSelectedWs(ws.id);
+                                selectWorkspace(ws.id);
                                 setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "settings", wsId: ws.id });
                               }}
@@ -1113,7 +1118,7 @@ export function WorkspaceChatView({
                               type="button"
                               onClick={() => {
                                 setMenuOpenWs(null);
-                                setSelectedWs(ws.id);
+                                selectWorkspace(ws.id);
                                 setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "files", wsId: ws.id });
                               }}
@@ -1435,6 +1440,8 @@ export function WorkspaceChatView({
               </div>
             ) : (
               <AgentChatView
+                key={JSON.stringify([selectedWs, activeSessionId])}
+                sessionId={activeSessionId}
                 workspace={selectedWs}
                 sessionUsageUrl={activeSessionId
                   ? `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/usage`

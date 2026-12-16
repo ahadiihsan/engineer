@@ -127,6 +127,31 @@ pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinki
     })
 }
 
+fn acp_model_option(container: &Value) -> Option<&Value> {
+    container.get("configOptions")?.as_array()?.iter().find(|opt| {
+        opt.get("category").and_then(Value::as_str) == Some("model")
+            || opt.get("id").and_then(Value::as_str) == Some("model")
+    })
+}
+
+fn model_selection_request(id: u64, session_id: &str, model: &str, config_id: Option<&str>) -> Value {
+    if let Some(config_id) = config_id {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_config_option",
+            "params": { "sessionId": session_id, "configId": config_id, "value": model }
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_model",
+            "params": { "sessionId": session_id, "modelId": model }
+        })
+    }
+}
+
 pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
     if let Some(models_obj) = container.get("models").filter(|v| !v.is_null()) {
         let cur = models_obj
@@ -159,47 +184,42 @@ pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
         return Some((cur, avail));
     }
 
-    if let Some(config_opts) = container.get("configOptions").and_then(|v| v.as_array()) {
-        if let Some(model_opt) = config_opts.iter().find(|opt| {
-            opt.get("category").and_then(|v| v.as_str()) == Some("model")
-                || opt.get("id").and_then(|v| v.as_str()) == Some("model")
-        }) {
-            let cur = model_opt
-                .get("currentValue")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let mut avail: Vec<ModelOption> = model_opt
-                .get("options")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|m| {
-                            let id = m
-                                .get("value")
-                                .or_else(|| m.get("id"))
-                                .and_then(|v| v.as_str())?
-                                .to_string();
-                            let name = m
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&id)
-                                .to_string();
-                            Some(ModelOption::new(id, name))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Thinking tiers are session-wide; mirror them onto every model.
-            if let Some(thinking) = extract_acp_thinking_option(container) {
-                for model in &mut avail {
-                    if model.efforts.is_empty() {
-                        model.efforts = thinking.options.clone();
-                    }
+    if let Some(model_opt) = acp_model_option(container) {
+        let cur = model_opt
+            .get("currentValue")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut avail: Vec<ModelOption> = model_opt
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        let id = m
+                            .get("value")
+                            .or_else(|| m.get("id"))
+                            .and_then(|v| v.as_str())?
+                            .to_string();
+                        let name = m
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&id)
+                            .to_string();
+                        Some(ModelOption::new(id, name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Thinking tiers are session-wide; mirror them onto every model.
+        if let Some(thinking) = extract_acp_thinking_option(container) {
+            for model in &mut avail {
+                if model.efforts.is_empty() {
+                    model.efforts = thinking.options.clone();
                 }
             }
-            return Some((cur, avail));
         }
+        return Some((cur, avail));
     }
 
     None
@@ -277,7 +297,9 @@ pub async fn run_acp_driver(
     let mut thinking_explicit = selected_thinking.is_some();
     let mut selected_model: Option<String> = cfg.model.clone();
     let mut new_sess_req_id: Option<u64> = None;
-    let mut init_set_model_req_id: Option<u64> = None;
+    let mut startup_config_request = None;
+    let mut apply_startup_effort = true;
+    let mut model_config_id = None;
     let mut active_prompt_req_id: Option<u64> = None;
     let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> = HashMap::new();
     let mut buffered_text = String::new();
@@ -308,7 +330,7 @@ pub async fn run_acp_driver(
                             created_at: now_timestamp(),
                         }).await;
                         let prompt_text = wire_text.unwrap_or(text);
-                        let Some(sid) = &acp_session_id else {
+                        let Some(sid) = acp_session_id.as_ref().filter(|_| startup_config_request.is_none()) else {
                             pending_prompts.push((prompt_text, attachments));
                             emitter.set_turn_active(true, "starting").await;
                             continue;
@@ -361,15 +383,7 @@ pub async fn run_acp_driver(
                             let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                             write_rpc(
                                 &mut stdin,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id,
-                                    "method": "session/set_model",
-                                    "params": {
-                                        "sessionId": sid,
-                                        "modelId": model,
-                                    }
-                                }),
+                                &model_selection_request(req_id, sid, &model, model_config_id.as_deref()),
                             )
                             .await?;
                         }
@@ -474,138 +488,106 @@ pub async fn run_acp_driver(
                                     }
                                 }),
                             ).await?;
-                        } else if id.as_u64() == new_sess_req_id {
-                            if let Some(err) = val.get("error") {
-                                return Err(format!("ACP session/new failed: {err}"));
-                            }
-                            let sid = val
-                                .pointer("/result/sessionId")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string);
-                            let mut current_model_id: Option<String> = None;
-                            if let Some(result) = val.get("result") {
-                                if let Some((cur, mut avail)) = extract_acp_models(result) {
-                                    current_model_id = cur.clone();
-                                    if avail.is_empty() && cfg.runner == "opencode" {
-                                        avail = super::list_opencode_models().await;
-                                    }
-                                    if selected_model.is_none() {
-                                        selected_model = cur;
-                                    }
-                                    emitter.set_models(selected_model.clone(), avail).await;
-                                } else if cfg.runner == "opencode" {
-                                    let avail = super::list_opencode_models().await;
-                                    if !avail.is_empty() {
+                        } else if id.as_u64() == new_sess_req_id
+                            || id.as_u64().is_some_and(|id| startup_config_request == Some(id))
+                        {
+                            if id.as_u64() == new_sess_req_id {
+                                if let Some(err) = val.get("error") {
+                                    return Err(format!("ACP session/new failed: {err}"));
+                                }
+                                let sid = val
+                                    .pointer("/result/sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let mut current_model_id: Option<String> = None;
+                                if let Some(result) = val.get("result") {
+                                    model_config_id = acp_model_option(result)
+                                        .and_then(|option| option.get("id"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    if let Some((cur, mut avail)) = extract_acp_models(result) {
+                                        current_model_id = cur.clone();
+                                        if avail.is_empty() && cfg.runner == "opencode" {
+                                            avail = super::list_opencode_models().await;
+                                        }
+                                        if selected_model.is_none() {
+                                            selected_model = cur;
+                                        }
                                         emitter.set_models(selected_model.clone(), avail).await;
-                                    }
-                                }
-                            }
-                            acp_session_id = sid.clone();
-                            if let Some(sid_val) = &sid {
-                                emitter.set_agent_session_id(sid_val.clone()).await;
-                            }
-                            if let Some(result) = val.get("result") {
-                                if let Some(opt) = extract_acp_thinking_option(result) {
-                                    if !thinking_explicit {
-                                        if let Some(cur) = opt.current_value.clone() {
-                                            selected_thinking = Some(cur);
+                                    } else if cfg.runner == "opencode" {
+                                        let avail = super::list_opencode_models().await;
+                                        if !avail.is_empty() {
+                                            emitter.set_models(selected_model.clone(), avail).await;
                                         }
                                     }
-                                    thinking_option = Some(opt);
                                 }
-                            }
-                            if let (Some(sid_ref), Some(opt), Some(value)) = (
-                                acp_session_id.as_deref(),
-                                thinking_option.as_ref(),
-                                selected_thinking.as_deref(),
-                            ) {
-                                if thinking_explicit {
-                                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                    let _ = write_rpc(
-                                        &mut stdin,
-                                        &json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "method": "session/set_config_option",
-                                            "params": {
-                                                "sessionId": sid_ref,
-                                                "configId": opt.config_id,
-                                                "value": value,
+                                acp_session_id = sid.clone();
+                                if let Some(sid_val) = &sid {
+                                    emitter.set_agent_session_id(sid_val.clone()).await;
+                                }
+                                if let Some(result) = val.get("result") {
+                                    if let Some(opt) = extract_acp_thinking_option(result) {
+                                        if !thinking_explicit {
+                                            if let Some(cur) = opt.current_value.clone() {
+                                                selected_thinking = Some(cur);
                                             }
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            }
-                            let needs_model_switch = matches!(
-                                (&sid, &selected_model),
-                                (Some(_), Some(pref)) if current_model_id.as_deref() != Some(pref.as_str())
-                            );
-                            if needs_model_switch {
-                                if let (Some(sid), Some(pref)) = (&sid, &selected_model) {
-                                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                    init_set_model_req_id = Some(req_id);
-                                    write_rpc(
-                                        &mut stdin,
-                                        &json!({
-                                            "jsonrpc": "2.0",
-                                            "id": req_id,
-                                            "method": "session/set_model",
-                                            "params": {
-                                                "sessionId": sid,
-                                                "modelId": pref,
-                                            }
-                                        }),
-                                    )
-                                    .await?;
-                                    emitter.set_current_model(Some(pref.clone())).await;
-                                }
-                            } else if let (Some(sid), Some(seed)) = (sid, &cfg.seed_prompt) {
-                                emitter.push_user_message(ChatMessage {
-                                    id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
-                                    role: "user".to_string(),
-                                    blocks: vec![ChatBlock::Text { text: seed.clone() }],
-                                    created_at: now_timestamp(),
-                                }).await;
-                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                active_prompt_req_id = Some(req_id);
-                                write_rpc(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": build_acp_prompt_blocks(seed, &[]),
                                         }
-                                    }),
-                                ).await?;
-                            } else if let (Some(sid), false) = (acp_session_id.as_deref(), pending_prompts.is_empty()) {
-                                let (queued_text, queued_atts) = pending_prompts.remove(0);
-                                buffered_text.clear();
-                                buffered_thinking.clear();
-                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                active_prompt_req_id = Some(req_id);
-                                write_rpc(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": build_acp_prompt_blocks(&queued_text, &queued_atts),
-                                        }
-                                    }),
-                                ).await?;
+                                        thinking_option = Some(opt);
+                                    }
+                                }
+                                let needs_model_switch = matches!(
+                                    (&sid, &selected_model),
+                                    (Some(_), Some(pref)) if current_model_id.as_deref() != Some(pref.as_str())
+                                );
+                                if needs_model_switch {
+                                    if let (Some(sid), Some(pref)) = (&sid, &selected_model) {
+                                        let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                        startup_config_request = Some(req_id);
+                                        write_rpc(
+                                            &mut stdin,
+                                            &model_selection_request(req_id, sid, pref, model_config_id.as_deref()),
+                                        )
+                                        .await?;
+                                        emitter.set_current_model(Some(pref.clone())).await;
+                                    }
+                                }
                             } else {
-                                emitter.set_turn_active(false, "idle").await;
+                                if let Some(err) = val.get("error") {
+                                    return Err(format!("ACP rejected the initial model or effort: {err}"));
+                                }
+                                startup_config_request = None;
+                                if let Some(option) = val.get("result").and_then(extract_acp_thinking_option) {
+                                    thinking_option = Some(option);
+                                }
                             }
-                        } else if id.as_u64() == init_set_model_req_id {
-                            init_set_model_req_id = None;
-                            if let Some(err) = val.get("error") {
-                                emitter.push_error(format!("Failed to set model: {err}")).await;
+                            if startup_config_request.is_some() {
+                                continue;
+                            }
+                            if std::mem::take(&mut apply_startup_effort) && thinking_explicit {
+                                if let (Some(sid), Some(option), Some(value)) = (
+                                    acp_session_id.as_deref(),
+                                    thinking_option.as_ref(),
+                                    selected_thinking.as_deref(),
+                                ) {
+                                    if option.current_value.as_deref() != Some(value) {
+                                        let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                        startup_config_request = Some(req_id);
+                                        write_rpc(
+                                            &mut stdin,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "method": "session/set_config_option",
+                                                "params": {
+                                                    "sessionId": sid,
+                                                    "configId": option.config_id,
+                                                    "value": value,
+                                                }
+                                            }),
+                                        ).await?;
+                                        continue;
+                                    }
+                                }
                             }
                             if let (Some(sid), Some(seed)) = (&acp_session_id, &cfg.seed_prompt) {
                                 emitter.push_user_message(ChatMessage {
@@ -808,6 +790,24 @@ pub async fn run_acp_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_model_selection_uses_the_agent_model_option_when_advertised() {
+        let session = json!({
+            "configOptions": [{ "category": "model", "id": "provider-model" }]
+        });
+        let config_id = acp_model_option(&session)
+            .and_then(|option| option.get("id"))
+            .and_then(Value::as_str);
+        let modern = model_selection_request(2, "session", "provider/model", config_id);
+        assert_eq!(modern["method"], "session/set_config_option");
+        assert_eq!(modern["params"]["configId"], "provider-model");
+        assert_eq!(modern["params"]["value"], "provider/model");
+
+        let legacy = model_selection_request(2, "session", "gemini-4-hydrogen-low", None);
+        assert_eq!(legacy["method"], "session/set_model");
+        assert_eq!(legacy["params"]["modelId"], "gemini-4-hydrogen-low");
+    }
 
     #[test]
     fn extract_acp_models_reads_legacy_models_object() {
