@@ -9,6 +9,8 @@ use axum::Json;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
+use engineer_core::embeddings::embedding_setup_state;
+use engineer_core::error::EngineerError;
 use engineer_core::rag::{
     compute_file_sha256, guess_mime_type, resolve_model_preset, resolve_target_repo_path,
     ActiveModelInfo, ContextResourcesRegistry, ResourceAddedBy, ResourceEntry, ResourceSourceKind,
@@ -82,6 +84,8 @@ pub(crate) struct ContextResourcesResponseDto {
     pub active_model: ActiveModelInfo,
     pub configured_model: ActiveModelInfo,
     pub embeddings_enabled: bool,
+    pub embedding_ready: bool,
+    pub embedding_setup_message: Option<String>,
     pub model_mismatch: bool,
     pub sync_in_progress: bool,
     pub last_sync_at: Option<DateTime<Utc>>,
@@ -171,8 +175,14 @@ fn sanitize_upload_filename(raw: &str) -> Result<String, ApiErr> {
     Ok(base.to_string())
 }
 
-fn reconcile_and_purge(ws: &WorkspaceConfig) -> Result<ContextResourcesRegistry, ApiErr> {
+fn reconcile_and_purge(
+    ws: &WorkspaceConfig,
+    recover_stuck: bool,
+) -> Result<ContextResourcesRegistry, ApiErr> {
     let mut reg = ContextResourcesRegistry::load(ws)?;
+    if recover_stuck {
+        reg.recover_stuck_indexing();
+    }
     let newly_missing = reg.reconcile(ws)?;
     if !newly_missing.is_empty() {
         let db_path = ContextResourcesRegistry::index_db_path(ws);
@@ -209,6 +219,7 @@ fn build_response(
 
     let counts = reg.counts();
     let active_model = reg.active_model.clone().unwrap_or_else(|| configured.clone());
+    let setup = embedding_setup_state(&global_cfg.embeddings);
 
     Ok(ContextResourcesResponseDto {
         workspace: ws.id.clone(),
@@ -218,6 +229,8 @@ fn build_response(
         active_model,
         configured_model: configured,
         embeddings_enabled: global_cfg.embeddings.enabled,
+        embedding_ready: setup.ready,
+        embedding_setup_message: setup.message,
         model_mismatch,
         sync_in_progress,
         last_sync_at: reg.last_sync_at,
@@ -629,7 +642,12 @@ pub(crate) async fn get_context_resources(
     AxumPath(workspace): AxumPath<String>,
 ) -> Result<Json<ContextResourcesResponseDto>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
-    let reg = reconcile_and_purge(&ws)?;
+    let syncing = state
+        .rag_sync_in_flight
+        .lock()
+        .map(|set| set.contains(&ws.id))
+        .unwrap_or(false);
+    let reg = reconcile_and_purge(&ws, !syncing)?;
     Ok(Json(build_response(&state, &ws, reg)?))
 }
 
@@ -815,6 +833,34 @@ pub(crate) async fn post_prune_missing(
     }))
 }
 
+fn embedder_api_err(err: EngineerError) -> ApiErr {
+    match &err {
+        EngineerError::CommandFailed { cmd, .. } if cmd.starts_with("embeddings.") => {
+            let code = if cmd.ends_with("not_configured") || cmd.ends_with("not_downloaded") {
+                StatusCode::PRECONDITION_FAILED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiErr(code, err.to_string())
+        }
+        _ => err.into(),
+    }
+}
+
+fn setup_api_err(cfg: &engineer_core::config::EmbeddingConfig) -> Result<(), ApiErr> {
+    let setup = embedding_setup_state(cfg);
+    if setup.ready {
+        Ok(())
+    } else {
+        Err(ApiErr(
+            StatusCode::PRECONDITION_FAILED,
+            setup
+                .message
+                .unwrap_or_else(|| "Embedding model is not ready.".to_string()),
+        ))
+    }
+}
+
 pub(crate) async fn post_sync_context_resources(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
@@ -822,6 +868,7 @@ pub(crate) async fn post_sync_context_resources(
 ) -> Result<Json<SyncSummary>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let global_cfg = GlobalConfig::load(&state.global_config_path)?;
+    setup_api_err(&global_cfg.embeddings)?;
 
     {
         let mut active = state.rag_sync_in_flight.lock().unwrap();
@@ -835,11 +882,16 @@ pub(crate) async fn post_sync_context_resources(
 
     let ws_id = ws.id.clone();
     let state_clone = Arc::clone(&state);
-    let result = tokio::task::spawn_blocking(move || {
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let config_path = state.global_config_path.clone();
+    let result = tokio::task::spawn_blocking(move || -> engineer_core::error::Result<SyncSummary> {
+        let embedder = runtime
+            .cache
+            .get_or_build(&global_cfg.embeddings, &config_path)?;
         sync_workspace_resources(
             &ws,
             &global_cfg.embeddings,
-            None,
+            Some(embedder.as_ref()),
             body.resource_ids.as_deref(),
             body.force_rebuild,
         )
@@ -853,7 +905,7 @@ pub(crate) async fn post_sync_context_resources(
 
     match result {
         Ok(Ok(summary)) => Ok(Json(summary)),
-        Ok(Err(err)) => Err(err.into()),
+        Ok(Err(err)) => Err(embedder_api_err(err)),
         Err(join_err) => Err(ApiErr(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Sync worker failed: {join_err}"),
@@ -894,8 +946,36 @@ pub(crate) async fn post_search_context_resources(
 ) -> Result<Json<SearchResourcesResponseDto>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let global_cfg = GlobalConfig::load(&state.global_config_path)?;
+    setup_api_err(&global_cfg.embeddings)?;
     let limit = body.limit.unwrap_or(8);
-    let hits = search_workspace_resources(&ws, &global_cfg.embeddings, None, &body.query, limit)?;
+    let runtime = Arc::clone(&state.embedding_runtime);
+    let config_path = state.global_config_path.clone();
+    let query = body.query.clone();
+    let result = tokio::task::spawn_blocking(
+        move || -> engineer_core::error::Result<Vec<EnrichedSearchHit>> {
+            let embedder = runtime
+                .cache
+                .get_or_build(&global_cfg.embeddings, &config_path)?;
+            search_workspace_resources(
+                &ws,
+                &global_cfg.embeddings,
+                Some(embedder.as_ref()),
+                &query,
+                limit,
+            )
+        },
+    )
+    .await;
+    let hits = match result {
+        Ok(Ok(hits)) => hits,
+        Ok(Err(err)) => return Err(embedder_api_err(err)),
+        Err(join_err) => {
+            return Err(ApiErr(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Search worker failed: {join_err}"),
+            ));
+        }
+    };
     Ok(Json(SearchResourcesResponseDto {
         query: body.query,
         hits,

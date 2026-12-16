@@ -7,14 +7,15 @@ publish = false
 
 [features]
 default = []
-rag-fastembed = []
-rag-qwen3 = ["rag-fastembed"]
+rag-fastembed = ["dep:fastembed", "dep:hf-hub"]
 
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+fastembed = { version = "7", optional = true }
+hf-hub = { version = "0.5", default-features = false, features = ["ureq"], optional = true }
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -23,3 +24,4 @@ serde_yaml.workspace = true
 sha2 = "0.11.3"
 tempfile.workspace = true
 thiserror.workspace = true
+ureq.workspace = true

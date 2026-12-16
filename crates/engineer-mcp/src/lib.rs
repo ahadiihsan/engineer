@@ -423,7 +423,12 @@ fn handle_get_context(
         gcloud_cfg.read_only = true;
     }
     engineer_core::config::apply_gcloud_prompt_rule(&mut manifest.prompt, &gcloud_cfg);
-    engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut manifest.prompt, &ws);
+    let ctx_ready = engineer_core::embeddings::embedding_setup_state(&global.embeddings).ready;
+    engineer_core::config::apply_workspace_context_resources_prompt_rule_with_embeddings(
+        &mut manifest.prompt,
+        &ws,
+        ctx_ready,
+    );
     Ok(json!({
         "manifest": manifest,
         "session_boundary": {
@@ -1106,5 +1111,26 @@ mod tests {
 
         let missing = handle_propose_branch_switch(&json!({}), true).unwrap_err();
         assert!(missing.contains("branch"));
+    }
+
+    #[test]
+    fn search_context_resources_requires_embedding_model() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+
+        let resp = handle_line(
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"search_context_resources","arguments":{"workspace":"demo","query":"hello"}}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .unwrap();
+        let payload = resp.result.unwrap();
+        assert_eq!(payload["isError"], true);
+        let text = payload["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Settings > Embeddings"), "{text}");
     }
 }

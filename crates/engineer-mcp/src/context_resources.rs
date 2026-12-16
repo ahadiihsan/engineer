@@ -1,14 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
+use engineer_core::embeddings::{embedding_setup_state, EmbedderCache};
 use engineer_core::rag::{
     ContextResourcesRegistry, ResourceAddedBy, ResourceSourceKind, VectorLogAction, VectorLogRun,
     VectorStore,
 };
 use engineer_core::rag_store::{search_workspace_resources, SqliteVectorStore};
 use serde_json::{json, Value};
+
+static EMBEDDER_CACHE: OnceLock<EmbedderCache> = OnceLock::new();
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
@@ -64,7 +68,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_context_resources",
-            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval (falls back to FTS5 if no embedder is loaded).",
+            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval. Requires an embedding model configured in Engineer Settings > Embeddings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -245,8 +249,28 @@ fn handle_search(
         .map(|n| n as usize)
         .unwrap_or(8);
     let global_cfg = GlobalConfig::load(global_config_path).map_err(|e| e.to_string())?;
-    let hits = search_workspace_resources(ws, &global_cfg.embeddings, None, query, limit)
-        .map_err(|e| e.to_string())?;
+    let setup = embedding_setup_state(&global_cfg.embeddings);
+    if !setup.ready {
+        return Err(setup
+            .message
+            .unwrap_or_else(|| "Embedding model is not configured.".to_string()));
+    }
+    let cache = EMBEDDER_CACHE.get_or_init(EmbedderCache::default);
+    let embedder = cache
+        .get_or_build(&global_cfg.embeddings, global_config_path)
+        .map_err(|err| {
+            format!(
+                "Context Resources search needs an embedding model: {err}. Open Settings > Embeddings in Engineer to configure it.",
+            )
+        })?;
+    let hits = search_workspace_resources(
+        ws,
+        &global_cfg.embeddings,
+        Some(embedder.as_ref()),
+        query,
+        limit,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(json!({
         "workspace": ws.id,
         "query": query,

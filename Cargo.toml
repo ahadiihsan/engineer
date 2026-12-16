@@ -36,3 +36,4 @@ tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 mime_guess = "2.0"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }

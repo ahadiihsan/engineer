@@ -1,4 +1,6 @@
 pub mod config;
+pub mod embedding_secrets;
+pub mod embeddings;
 pub mod error;
 pub mod execution;
 pub mod frontmatter;

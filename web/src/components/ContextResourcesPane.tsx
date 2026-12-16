@@ -75,11 +75,13 @@ export function ContextResourcesPane({
   data,
   loading,
   onRefresh,
+  onOpenEmbeddingSettings,
 }: {
   workspaceId: string;
   data: ContextResourcesResponse | null;
   loading: boolean;
   onRefresh: () => Promise<void>;
+  onOpenEmbeddingSettings?: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -209,6 +211,8 @@ export function ContextResourcesPane({
   };
 
   const isBusy = syncing || data?.sync_in_progress;
+  const embeddingsMissing = Boolean(data && !data.embedding_ready);
+  const syncDisabled = Boolean(isBusy) || embeddingsMissing;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -243,7 +247,8 @@ export function ContextResourcesPane({
             size="small"
             variant={pendingCount > 0 ? "primary" : "secondary"}
             leadingIcon={RiRefreshLine}
-            disabled={Boolean(isBusy)}
+            disabled={syncDisabled}
+            title={embeddingsMissing ? "Configure an embedding model first" : undefined}
             onClick={() => void handleSync()}
           >
             {isBusy
@@ -260,11 +265,45 @@ export function ContextResourcesPane({
         </div>
 
         {data && (
-          <Chip variant="caption" color="soft" className="max-w-full truncate font-mono">
-            {data.configured_model.model} · {data.configured_model.dimensions}d
+          <Chip
+            variant="caption"
+            color={data.embedding_ready ? "soft" : "neutral"}
+            className="max-w-full truncate font-mono"
+          >
+            {data.embedding_ready
+              ? `${data.configured_model.backend === "open_ai_compat" ? "openai-compatible" : data.configured_model.backend} · ${data.configured_model.model} · ${data.configured_model.dimensions}d`
+              : "No embedding model · keyword only"}
           </Chip>
         )}
       </div>
+
+      {/* Embedding setup guide */}
+      {embeddingsMissing && (
+        <div className="flex flex-col gap-3 rounded-xl border border-border-button-default bg-background-secondary-default px-4 py-3">
+          <div className="flex items-start gap-2">
+            <RiAlertLine className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+            <div className="min-w-0">
+              <p className="text-body-medium text-text-primary">Set up an embedding model</p>
+              <p className="mt-0.5 text-body-2-regular text-text-secondary">
+                Semantic search is off. Keyword-only search can miss relevant matches. We recommend
+                EmbeddingGemma 300M (Q8).
+              </p>
+              {data?.embedding_setup_message && (
+                <p className="mt-1 text-caption-1-regular text-text-tertiary">
+                  {data.embedding_setup_message}
+                </p>
+              )}
+            </div>
+          </div>
+          {onOpenEmbeddingSettings && (
+            <div className="flex justify-end">
+              <Button size="small" variant="primary" onClick={onOpenEmbeddingSettings}>
+                Open embedding settings
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Error */}
       {error && (
@@ -287,7 +326,8 @@ export function ContextResourcesPane({
             <Button
               size="small"
               variant="primary"
-              disabled={Boolean(isBusy)}
+              disabled={syncDisabled}
+              title={embeddingsMissing ? "Configure an embedding model first" : undefined}
               onClick={() => void handleSync()}
             >
               Start sync
@@ -310,7 +350,8 @@ export function ContextResourcesPane({
           <Button
             size="small"
             variant="primary"
-            disabled={Boolean(isBusy)}
+            disabled={syncDisabled}
+            title={embeddingsMissing ? "Configure an embedding model first" : undefined}
             onClick={() => void handleSync(undefined, true)}
           >
             Rebuild vectors
@@ -441,9 +482,13 @@ export function ContextResourcesPane({
                                 entry.status === "error") && (
                                 <button
                                   type="button"
-                                  disabled={Boolean(isBusy)}
+                                  disabled={syncDisabled}
                                   onClick={() => void handleSync([entry.id])}
-                                  title="Sync this file"
+                                  title={
+                                    embeddingsMissing
+                                      ? "Configure an embedding model first"
+                                      : "Sync this file"
+                                  }
                                   aria-label={`Sync ${entry.display_name}`}
                                   className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-default hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
                                 >

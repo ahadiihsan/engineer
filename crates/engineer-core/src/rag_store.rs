@@ -406,6 +406,7 @@ pub fn sync_workspace_resources(
     let timer = Instant::now();
 
     let mut reg = ContextResourcesRegistry::load(ws)?;
+    let _ = reg.recover_stuck_indexing();
     let store = SqliteVectorStore::open(&ContextResourcesRegistry::index_db_path(ws))?;
 
     let newly_missing = reg.reconcile(ws)?;

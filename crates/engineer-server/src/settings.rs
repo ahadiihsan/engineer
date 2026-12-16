@@ -1402,6 +1402,7 @@ mod tests {
             mention_issues: Arc::new(crate::github::IssueCache::default()),
             limits_cache: tokio::sync::Mutex::new(None),
             rag_sync_in_flight: Mutex::new(HashSet::new()),
+            embedding_runtime: Arc::new(crate::embeddings::EmbeddingRuntime::default()),
         })
     }
 

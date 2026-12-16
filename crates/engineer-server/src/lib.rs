@@ -47,6 +47,7 @@ use tokio::sync::broadcast;
 
 mod chat;
 mod context_resources;
+mod embeddings;
 mod git_worktree;
 mod mentions;
 mod github;
@@ -76,6 +77,7 @@ struct AppState {
     mention_issues: Arc<github::IssueCache>,
     limits_cache: tokio::sync::Mutex<Option<(std::time::Instant, usage::AgentLimitsResponseDto)>>,
     rag_sync_in_flight: Mutex<HashSet<String>>,
+    embedding_runtime: Arc<embeddings::EmbeddingRuntime>,
 }
 
 #[derive(Debug, Serialize)]
@@ -434,6 +436,7 @@ fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
         mention_issues: Arc::new(github::IssueCache::default()),
         limits_cache: tokio::sync::Mutex::new(None),
         rag_sync_in_flight: Mutex::new(HashSet::new()),
+        embedding_runtime: Arc::new(embeddings::EmbeddingRuntime::default()),
     })
 }
 
@@ -444,6 +447,34 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/agents/limits", get(get_agent_limits))
         .route("/api/settings", get(settings::get_settings).put(settings::put_settings))
+        .route(
+            "/api/settings/embeddings",
+            get(embeddings::get_embedding_settings).put(embeddings::put_embedding_settings),
+        )
+        .route(
+            "/api/settings/embeddings/download",
+            post(embeddings::post_download_embedding_model),
+        )
+        .route(
+            "/api/settings/embeddings/remove",
+            post(embeddings::post_remove_embedding_model),
+        )
+        .route(
+            "/api/settings/embeddings/cloud-endpoints",
+            post(embeddings::post_cloud_endpoint),
+        )
+        .route(
+            "/api/settings/embeddings/cloud-endpoints/{id}/activate",
+            post(embeddings::post_activate_cloud_endpoint),
+        )
+        .route(
+            "/api/settings/embeddings/cloud-endpoints/{id}",
+            axum::routing::delete(embeddings::delete_cloud_endpoint),
+        )
+        .route(
+            "/api/settings/embeddings/test",
+            post(embeddings::post_test_embedding),
+        )
         .route("/api/settings/agents/{id}/models", get(settings::get_agent_models))
         .route("/api/settings/gcloud/status", get(settings::get_gcloud_status))
         .route("/api/settings/gcloud/login", post(settings::post_gcloud_login))
@@ -2579,7 +2610,12 @@ fn prepare_session_launch(
         )
     };
     engineer_core::config::apply_gcloud_prompt_rule(&mut seed_prompt, &global.gcloud);
-    engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut seed_prompt, ws);
+    let ctx_ready = engineer_core::embeddings::embedding_setup_state(&global.embeddings).ready;
+    engineer_core::config::apply_workspace_context_resources_prompt_rule_with_embeddings(
+        &mut seed_prompt,
+        ws,
+        ctx_ready,
+    );
 
     let extra_source_dirs = if stage.is_none() {
         ws.targets.iter().skip(1).map(|target| target.path.clone()).collect()
@@ -2886,7 +2922,16 @@ async fn ws_chat(
         } else {
             workspace_prompt().to_string()
         };
-        engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut instruction, &ws);
+        let ctx_ready = GlobalConfig::load(&state.global_config_path)
+            .map(|global| {
+                engineer_core::embeddings::embedding_setup_state(&global.embeddings).ready
+            })
+            .unwrap_or(false);
+        engineer_core::config::apply_workspace_context_resources_prompt_rule_with_embeddings(
+            &mut instruction,
+            &ws,
+            ctx_ready,
+        );
         let system_instruction = (!instruction.trim().is_empty()).then_some(instruction);
         let mut cfg = chat::ChatLaunchConfig {
             workspace: workspace_name,

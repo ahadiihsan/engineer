@@ -8,24 +8,45 @@ use crate::error::{EngineerError, Result};
 use crate::sql_mcp::SqlMcpConfig;
 
 fn default_embedding_model() -> String {
-    "nomic-embed-text-v1.5-q".to_string()
+    "embeddinggemma-300m-q8".to_string()
 }
 
 fn default_embedding_dimensions() -> Option<usize> {
-    Some(512)
+    None
 }
 
 /// Embedding backend selector for local Context Resources RAG.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddingBackend {
-    /// Local ONNX Runtime / fastembed backend (`nomic-embed-text-v1.5-q`, `bge-small-en-v1.5`, etc.).
+    /// Local ONNX Runtime / fastembed backend.
     #[default]
     Fastembed,
-    /// Local Candle backend (`Qwen/Qwen3-Embedding-0.6B`, requires `rag-qwen3` feature).
+    /// Legacy Candle backend name; kept for config compatibility.
     Qwen3,
     /// External OpenAI-compatible HTTP endpoint (Ollama, LM Studio, vLLM, OpenAI, etc.).
     OpenAiCompat,
+}
+
+/// One saved OpenAI-compatible embedding endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudEmbeddingEndpoint {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_encrypted: Option<String>,
 }
 
 /// Global model-agnostic embedding configuration stored in `~/.engineer/config.yaml`.
@@ -51,6 +72,12 @@ pub struct EmbeddingConfig {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_encrypted: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_endpoints: Vec<CloudEmbeddingEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cloud_endpoint: Option<String>,
 }
 
 impl Default for EmbeddingConfig {
@@ -66,6 +93,9 @@ impl Default for EmbeddingConfig {
             cache_dir: None,
             base_url: None,
             api_key_env: None,
+            api_key_encrypted: None,
+            cloud_endpoints: Vec::new(),
+            active_cloud_endpoint: None,
         }
     }
 }
@@ -82,6 +112,69 @@ impl EmbeddingConfig {
         })?;
         Ok(home.join(".engineer").join("models"))
     }
+
+    /// Copies endpoint fields into the active config values.
+    pub fn apply_cloud_endpoint_values(&mut self, endpoint: &CloudEmbeddingEndpoint) {
+        self.model = endpoint.model.clone();
+        self.base_url = Some(endpoint.base_url.clone());
+        self.dimensions = endpoint.dimensions;
+        self.max_tokens = endpoint.max_tokens;
+        self.query_prefix = endpoint.query_prefix.clone();
+        self.document_prefix = endpoint.document_prefix.clone();
+        self.api_key_env = endpoint.api_key_env.clone();
+        self.api_key_encrypted = endpoint.api_key_encrypted.clone();
+    }
+
+    /// Activates a saved cloud endpoint and copies its values into the config.
+    pub fn activate_cloud_endpoint(&mut self, id: &str) -> bool {
+        let Some(endpoint) = self
+            .cloud_endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.backend = EmbeddingBackend::OpenAiCompat;
+        self.enabled = true;
+        self.active_cloud_endpoint = Some(id.to_string());
+        self.apply_cloud_endpoint_values(&endpoint);
+        true
+    }
+}
+
+/// Rewrites configs saved with the removed nomic default to the EmbeddingGemma default.
+fn migrate_legacy_embeddings(cfg: &mut GlobalConfig) {
+    let model = cfg.embeddings.model.trim();
+    if model == "nomic-embed-text-v1.5-q" {
+        cfg.embeddings.model = default_embedding_model();
+        cfg.embeddings.backend = EmbeddingBackend::Fastembed;
+        cfg.embeddings.dimensions = None;
+        cfg.embeddings.max_tokens = None;
+        cfg.embeddings.query_prefix = None;
+        cfg.embeddings.document_prefix = None;
+    }
+    if cfg.embeddings.cloud_endpoints.is_empty()
+        && cfg.embeddings.backend == EmbeddingBackend::OpenAiCompat
+        && cfg.embeddings.base_url.is_some()
+        && !cfg.embeddings.model.trim().is_empty()
+    {
+        let id = "cloud-default".to_string();
+        let label = cfg.embeddings.model.trim().to_string();
+        cfg.embeddings.cloud_endpoints.push(CloudEmbeddingEndpoint {
+            id: id.clone(),
+            label,
+            base_url: cfg.embeddings.base_url.clone().unwrap_or_default(),
+            model: cfg.embeddings.model.clone(),
+            dimensions: cfg.embeddings.dimensions,
+            max_tokens: cfg.embeddings.max_tokens,
+            query_prefix: cfg.embeddings.query_prefix.clone(),
+            document_prefix: cfg.embeddings.document_prefix.clone(),
+            api_key_env: cfg.embeddings.api_key_env.clone(),
+            api_key_encrypted: cfg.embeddings.api_key_encrypted.clone(),
+        });
+        cfg.embeddings.active_cloud_endpoint = Some(id);
+    }
 }
 
 /// Prompt rule appended when Context Resources are enabled for a workspace with synced files.
@@ -95,6 +188,12 @@ pub const CONTEXT_RESOURCES_UNINDEXED_PROMPT_RULE: &str = "\n\nWorkspace Context
 - This workspace has tracked Context Resources that are not yet indexed for vector search.\n\
 - Call `list_context_resources` to inspect the tracked files and their paths/status before asking the user to attach or link workspace docs (such as PRDs, TRDs, or specs).\n\
 - Only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
+
+/// Prompt rule appended when Context Resources exist but no embedding model is ready.
+pub const CONTEXT_RESOURCES_EMBEDDING_SETUP_PROMPT_RULE: &str = "\n\nWorkspace Context Resources:\n\
+- This workspace has tracked Context Resources but no embedding model is configured yet.\n\
+- Do not call `search_context_resources` until the user configures one.\n\
+- Tell the user to open Settings > Embeddings in Engineer to download a local model preset or configure an OpenAI-compatible endpoint.";
 
 /// Appends the Context Resources prompt hint when enabled and synced resources exist.
 pub fn apply_context_resources_prompt_rule(prompt: &mut String, enabled: bool, synced_count: usize) {
@@ -123,12 +222,32 @@ pub fn apply_context_resources_prompt_rule_with_counts(
 
 /// Loads the workspace Context Resources registry and appends the matching prompt rule.
 pub fn apply_workspace_context_resources_prompt_rule(prompt: &mut String, ws: &WorkspaceConfig) {
+    let ready = GlobalConfig::default_path()
+        .ok()
+        .and_then(|path| GlobalConfig::load(&path).ok())
+        .map(|cfg| crate::embeddings::embedding_setup_state(&cfg.embeddings).ready)
+        .unwrap_or(false);
+    apply_workspace_context_resources_prompt_rule_with_embeddings(prompt, ws, ready);
+}
+
+/// Workspace Context Resources prompt rule using a known embeddings readiness value.
+pub fn apply_workspace_context_resources_prompt_rule_with_embeddings(
+    prompt: &mut String,
+    ws: &WorkspaceConfig,
+    embeddings_ready: bool,
+) {
     let (synced, pending) = crate::rag::ContextResourcesRegistry::load(ws)
         .map(|r| {
             let c = r.counts();
             (c.synced, c.unindexed + c.stale + c.indexing)
         })
         .unwrap_or((0, 0));
+    if synced + pending > 0 && !embeddings_ready {
+        if !prompt.contains(CONTEXT_RESOURCES_EMBEDDING_SETUP_PROMPT_RULE.trim()) {
+            prompt.push_str(CONTEXT_RESOURCES_EMBEDDING_SETUP_PROMPT_RULE);
+        }
+        return;
+    }
     apply_context_resources_prompt_rule_with_counts(prompt, true, synced, pending);
 }
 
@@ -398,7 +517,9 @@ impl GlobalConfig {
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
-        Ok(serde_yaml::from_str(&raw)?)
+        let mut cfg: Self = serde_yaml::from_str(&raw)?;
+        migrate_legacy_embeddings(&mut cfg);
+        Ok(cfg)
     }
 
     /// Saves the global config, creating parent directories if needed.
@@ -672,6 +793,70 @@ fn absolutize(path: &Path) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn default_embedding_model_is_embeddinggemma_q8() {
+        let cfg = GlobalConfig::default();
+        assert_eq!(cfg.embeddings.model, "embeddinggemma-300m-q8");
+        assert_eq!(cfg.embeddings.dimensions, None);
+        assert_eq!(cfg.embeddings.backend, EmbeddingBackend::Fastembed);
+    }
+
+    #[test]
+    fn load_migrates_legacy_nomic_embedding_config() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "embeddings:\n  enabled: false\n  backend: fastembed\n  model: nomic-embed-text-v1.5-q\n  dimensions: 512\n",
+        )
+        .unwrap();
+        let cfg = GlobalConfig::load(&path).unwrap();
+        assert_eq!(cfg.embeddings.model, "embeddinggemma-300m-q8");
+        assert_eq!(cfg.embeddings.dimensions, None);
+        assert_eq!(cfg.embeddings.max_tokens, None);
+        assert_eq!(cfg.embeddings.query_prefix, None);
+        assert_eq!(cfg.embeddings.document_prefix, None);
+    }
+
+    #[test]
+    fn embeddings_setup_prompt_rule_is_appended_when_resources_exist() {
+        let tmp = TempDir::new().unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(artifacts.join(".workspace").join("resources")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let yaml = format!(
+            "id: demo\nartifacts_dir: {}\ntargets:\n  - name: repo-a\n    path: {}\n    base_branch: main\n",
+            artifacts.display(),
+            repo.display()
+        );
+        std::fs::write(artifacts.join("workspace.yaml"), yaml).unwrap();
+        let ws = WorkspaceConfig::load_from_dir(&artifacts).unwrap();
+        let mut prompt = "Base".to_string();
+        apply_workspace_context_resources_prompt_rule_with_embeddings(&mut prompt, &ws, false);
+        assert_eq!(prompt, "Base");
+
+        std::fs::write(
+            artifacts.join(".workspace").join("resources").join("doc.md"),
+            "# Doc\n",
+        )
+        .unwrap();
+        let mut reg = crate::rag::ContextResourcesRegistry::default();
+        reg.link_or_get(
+            &ws,
+            crate::rag::ResourceSourceKind::Uploaded,
+            None,
+            PathBuf::from("doc.md"),
+            crate::rag::ResourceAddedBy::UserUi,
+        )
+        .unwrap();
+        reg.save(&ws).unwrap();
+        let mut prompt = "Base".to_string();
+        apply_workspace_context_resources_prompt_rule_with_embeddings(&mut prompt, &ws, false);
+        assert!(prompt.contains("Settings > Embeddings"));
+        assert!(prompt.contains("Do not call `search_context_resources`"));
+    }
 
     #[test]
     fn loads_legacy_github_connections_as_lists() {
