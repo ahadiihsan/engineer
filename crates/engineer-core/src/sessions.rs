@@ -59,6 +59,8 @@ pub struct SessionRecord {
     pub approval_level: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub empty: bool,
 }
 
 /// Lists all recorded sessions for a Work Item, newest first.
@@ -159,6 +161,7 @@ pub fn create_session_with_metadata(
         thinking_level: None,
         approval_level: None,
         archived: false,
+        empty: false,
     };
 
     let log_path = sessions_dir.join(&log_file);

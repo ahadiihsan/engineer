@@ -1527,6 +1527,7 @@ async fn get_workspace_sessions(
             record.status = SessionStatus::Closed;
             false
         };
+        record.empty = session_is_empty(&root, &record);
         sessions.push(WorkspaceSessionDto { record, active_turn });
     }
     Ok(Json(sessions))
@@ -2076,8 +2077,43 @@ async fn get_sessions(
         {
             s.status = SessionStatus::Closed;
         }
+        s.empty = session_is_empty(&item.dir, s);
     }
     Ok(Json(sessions))
+}
+
+fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
+    if rec.mode == SessionMode::Chat || rec.log_file.ends_with(".chat.jsonl") {
+        return chat::load_persisted_chat_messages(item_dir, &rec.id).is_empty();
+    }
+    read_session_log(item_dir, &rec.id)
+        .map(|log| log.is_empty())
+        .unwrap_or(true)
+}
+
+fn latest_empty_session_for_launch(
+    item_dir: &Path,
+    item: &WorkItem,
+    q: &PtyQuery,
+    mode: SessionMode,
+) -> Option<SessionRecord> {
+    if q.resume_session.is_some() || q.attach.is_some() {
+        return None;
+    }
+    let (stage, ticket) = if q.work_scope.unwrap_or(false) {
+        (None, None)
+    } else if let Some(ticket) = &q.ticket {
+        (Some(Stage::Dev), Some(ticket.clone()))
+    } else {
+        (Some(item.readme.meta.stage), None)
+    };
+    let latest = list_sessions(item_dir).ok()?.into_iter().find(|s| {
+        !s.archived && s.stage == stage && s.ticket == ticket
+    })?;
+    if latest.mode != mode {
+        return None;
+    }
+    session_is_empty(item_dir, &latest).then_some(latest)
 }
 
 async fn post_kill_session(
@@ -2462,6 +2498,9 @@ fn prepare_session_launch(
                 .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{id}` was not found")))
         })
         .transpose()?;
+    let previous_empty = previous
+        .as_ref()
+        .is_some_and(|p| session_is_empty(&item.dir, p));
     let (stage, ticket) = if let Some(previous) = &previous {
         (previous.stage, previous.ticket.clone())
     } else if q.work_scope.unwrap_or(false) {
@@ -2571,19 +2610,23 @@ fn prepare_session_launch(
         artifacts_dir: ws.artifacts_dir.clone(),
         extra_source_dirs,
         seed_prompt,
-        resume: previous.is_some() || q.resume.unwrap_or(false),
+        resume: (previous.is_some() && !previous_empty) || q.resume.unwrap_or(false),
         effective_model,
         effective_thinking_level,
         sql_mcp_enabled: global.sql_mcp.enabled,
         sql_mcp_internal: global.sql_mcp.mcp_internal,
-        agent_session_id: previous.as_ref().and_then(|p| p.agent_session_id.clone()),
+        agent_session_id: if previous_empty {
+            None
+        } else {
+            previous.as_ref().and_then(|p| p.agent_session_id.clone())
+        },
     })
 }
 
 async fn ws_pty(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(q): Query<PtyQuery>,
+    Query(mut q): Query<PtyQuery>,
 ) -> Result<Response, ApiErr> {
     let ws = load_ws(&state, &q.workspace)?;
     let item_id = q.item.clone().ok_or_else(|| {
@@ -2606,6 +2649,26 @@ async fn ws_pty(
             StatusCode::NOT_FOUND,
             format!("Running session `{attach_sid}` is no longer active"),
         ));
+    }
+    if let Some(resume_sid) = q.resume_session.as_deref() {
+        let key = pty::SessionHub::key(&q.workspace, &item_id, resume_sid);
+        if let Some(running) = state.hub.get(&key) {
+            let session_id = resume_sid.to_string();
+            return Ok(ws_upgrade.on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
+        }
+    }
+    if q.resume_session.is_none() {
+        if let Some(reusable) =
+            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Terminal)
+        {
+            let key = pty::SessionHub::key(&q.workspace, &item_id, &reusable.id);
+            if let Some(running) = state.hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    pty::attach_pty_socket(socket, running, reusable.id)
+                }));
+            }
+            q.resume_session = Some(reusable.id);
+        }
     }
 
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Terminal, "shell")?;
@@ -2721,7 +2784,7 @@ async fn ws_terminal(
 async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(q): Query<PtyQuery>,
+    Query(mut q): Query<PtyQuery>,
 ) -> Result<Response, ApiErr> {
     let ws = load_ws(&state, &q.workspace)?;
     if q.scope.as_deref() == Some("workspace") {
@@ -2865,6 +2928,20 @@ async fn ws_chat(
             return Ok(ws_upgrade.on_upgrade(move |socket| {
                 chat::attach_chat_socket(socket, running, workspace_name, item_id)
             }));
+        }
+    }
+    if q.resume_session.is_none() {
+        if let Some(reusable) =
+            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Chat)
+        {
+            let workspace_name = q.workspace.clone();
+            let key = chat::ChatHub::key(&workspace_name, &item_id, &reusable.id);
+            if let Some(running) = state.chat_hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    chat::attach_chat_socket(socket, running, workspace_name, item_id)
+                }));
+            }
+            q.resume_session = Some(reusable.id);
         }
     }
 
