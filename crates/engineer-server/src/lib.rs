@@ -2444,17 +2444,27 @@ fn prepare_session_launch(
         };
         (cwd, build_stage_seed_prompt(ws, item, stage)?)
     } else {
+        let cwd = if let Some(target) = ws.targets.first() {
+            let _guard = state.mutations.lock().unwrap();
+            let branch = orchestrator::Orchestrator::trunk_branch(&item_id);
+            let worktree = ws.artifacts_dir.join(".worktrees").join("work-items").join(&item_id);
+            git_worktree::open_work_trunk(&target.path, &target.base_branch, &branch, &worktree)
+                .map_err(|err| ApiErr(StatusCode::CONFLICT, format!("Could not open {branch}: {err}")))?
+        } else {
+            item.dir.clone()
+        };
         let targets = ws
             .targets
             .iter()
-            .map(|target| format!("- {} ({})", target.name, target.path.display()))
+            .enumerate()
+            .map(|(index, target)| {
+                let path = if index == 0 { &cwd } else { &target.path };
+                format!("- {} ({})", target.name, path.display())
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (
-            ws.targets
-                .first()
-                .map(|target| target.path.clone())
-                .unwrap_or_else(|| item.dir.clone()),
+            cwd,
             format!(
                 "You are assisting with Work Item `{}` ({}). Its artifacts are in {}. \
                  Use any relevant work item artifacts and source folders. Follow the user's instructions. \
@@ -2470,7 +2480,7 @@ fn prepare_session_launch(
     engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut seed_prompt, ws);
 
     let extra_source_dirs = if stage.is_none() {
-        ws.targets.iter().map(|target| target.path.clone()).collect()
+        ws.targets.iter().skip(1).map(|target| target.path.clone()).collect()
     } else {
         Vec::new()
     };
@@ -2812,6 +2822,19 @@ async fn ws_chat(
     }
 
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Chat, "claude")?;
+    let mention_targets = ws
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let path = if prep.stage.is_none() && index == 0 {
+                prep.cwd.clone()
+            } else {
+                target.path.clone()
+            };
+            (target.name.clone(), path)
+        })
+        .collect();
     let cfg = chat::ChatLaunchConfig {
         workspace: prep.workspace_name,
         cwd: prep.cwd,
@@ -2822,11 +2845,7 @@ async fn ws_chat(
         item_dir: prep.item_dir,
         artifacts_dir: prep.artifacts_dir,
         extra_source_dirs: prep.extra_source_dirs,
-        mention_targets: ws
-            .targets
-            .iter()
-            .map(|t| (t.name.clone(), t.path.clone()))
-            .collect(),
+        mention_targets,
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: None,
         system_instruction: (!prep.resume).then_some(prep.seed_prompt),
@@ -3139,6 +3158,18 @@ mod api_tests {
         let config = tmp.path().join("config.yaml");
         let repo = tmp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial"],
+            &["checkout", "-b", "epic/square"],
+        ] {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
         let ws = init_workspace(
             "demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config,
         )
@@ -3166,6 +3197,17 @@ mod api_tests {
                 .unwrap()
         };
         let saved = resume(&mut item);
+        assert_eq!(detect_git_branch(&saved.cwd).as_deref(), Some("work/FEAT-1"));
+        assert_eq!(detect_git_branch(&repo).as_deref(), Some("epic/square"));
+        assert_eq!(resume(&mut item).cwd, saved.cwd);
+        let fresh_query = serde_json::from_value(serde_json::json!({
+            "workspace": "demo",
+            "work_scope": true,
+        })).unwrap();
+        let fresh = prepare_session_launch(
+            &state, &ws, &mut item, "FEAT-1".into(), fresh_query, SessionMode::Terminal, "shell",
+        ).unwrap();
+        assert_eq!(fresh.cwd, saved.cwd);
         assert_eq!(saved.session_id, session.id);
         assert_eq!(saved.runner, "agy");
         assert_eq!(saved.effective_model.as_deref(), Some("gemini-4-hydrogen-low"));
