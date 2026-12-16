@@ -10,6 +10,7 @@ import {
   RiFolder3Line,
   RiFolderOpenLine,
   RiInboxUnarchiveLine,
+  RiMenuLine,
   RiMore2Line,
   RiSettings3Line,
   RiSparklingLine,
@@ -102,6 +103,7 @@ export function WorkspaceChatView({
   >({ kind: "chat" });
   const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionRecord[]>>({});
   const [loadingWs, setLoadingWs] = useState<Record<string, boolean>>({});
+  const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activePurpose, setActivePurpose] = useState<"general" | "intake">("general");
   const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
@@ -416,6 +418,7 @@ export function WorkspaceChatView({
       title?: string;
     }) => {
       closeSocket();
+      setWorkspaceListOpen(false);
       setWsError("");
       setPanelMode({ kind: "chat" });
       setSelectedWs(opts.wsId);
@@ -630,6 +633,7 @@ export function WorkspaceChatView({
   const openExistingSession = useCallback(
     async (wsId: string, session: SessionRecord) => {
       closeSocket();
+      setWorkspaceListOpen(false);
       setPanelMode({ kind: "chat" });
       setSelectedWs(wsId);
       setActiveSessionId(session.id);
@@ -865,9 +869,36 @@ export function WorkspaceChatView({
     [workspaces, pickerQuery],
   );
 
+  const workspaceListToggle = (
+    <Button
+      variant="ghost"
+      size="small"
+      iconOnly
+      leadingIcon={RiMenuLine}
+      className="shrink-0"
+      aria-expanded={workspaceListOpen}
+      aria-controls="workspace-chat-list"
+      aria-label={workspaceListOpen ? "Hide workspace list" : "Show workspace list"}
+      title={workspaceListOpen ? "Hide workspace list" : "Show workspace list"}
+      onClick={() => setWorkspaceListOpen((open) => !open)}
+    />
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden bg-background-full">
-      <aside className="flex w-64 shrink-0 flex-col border-e border-separator-border bg-background-secondary-default">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full @min-[42rem]/shell:flex-row">
+      {(workspaceListOpen || panelMode.kind !== "chat") && (
+        <div className="shrink-0 border-b border-separator-border bg-background-primary-default px-3 py-2 @min-[42rem]/shell:hidden">
+          {workspaceListToggle}
+        </div>
+      )}
+      <aside
+        id="workspace-chat-list"
+        aria-label="Workspace chats"
+        className={cx(
+          "min-h-0 min-w-0 flex-1 flex-col bg-background-secondary-default @min-[42rem]/shell:flex @min-[42rem]/shell:w-64 @min-[42rem]/shell:flex-none @min-[42rem]/shell:border-e @min-[42rem]/shell:border-separator-border",
+          workspaceListOpen ? "flex" : "hidden",
+        )}
+      >
         <div className="flex flex-col gap-1.5 border-b border-separator-border p-3">
           <PopoverTrigger
             isOpen={newChatPicker.open}
@@ -961,6 +992,7 @@ export function WorkspaceChatView({
                     <button
                       type="button"
                       onClick={() => {
+                        setWorkspaceListOpen(false);
                         setPanelMode({ kind: "chat" });
                         setSelectedWs(ws.id);
                       }}
@@ -973,7 +1005,7 @@ export function WorkspaceChatView({
                     <div
                       className={cx(
                         "flex shrink-0 items-center gap-0.5 transition-opacity duration-150",
-                        isMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                        isMenuOpen ? "opacity-100" : "@min-[42rem]/shell:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
                       )}
                     >
                       <PopoverTrigger
@@ -994,6 +1026,7 @@ export function WorkspaceChatView({
                               onClick={() => {
                                 setMenuOpenWs(null);
                                 setSelectedWs(ws.id);
+                                setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "settings", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1006,6 +1039,7 @@ export function WorkspaceChatView({
                               onClick={() => {
                                 setMenuOpenWs(null);
                                 setSelectedWs(ws.id);
+                                setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "files", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1160,7 +1194,12 @@ export function WorkspaceChatView({
         )}
       </aside>
 
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default">
+      <section
+        className={cx(
+          "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[42rem]/shell:flex",
+          workspaceListOpen ? "hidden" : "flex",
+        )}
+      >
         {panelMode.kind === "settings" && settingsTarget ? (
           <>
             <div className="flex shrink-0 items-center gap-2 border-b border-separator-border px-4 py-2.5">
@@ -1199,6 +1238,11 @@ export function WorkspaceChatView({
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <div className="flex h-[45px] shrink-0 items-center justify-between gap-2 border-b border-separator-border px-4">
                 <div className="flex min-w-0 items-center gap-1.5 text-body-2-medium">
+                  {!workspaceListOpen && (
+                    <div className="shrink-0 @min-[42rem]/shell:hidden">
+                      {workspaceListToggle}
+                    </div>
+                  )}
                   <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
                   <span className="truncate text-text-secondary">{selectedWs || "Workspace"}</span>
                   {activeSession && (
@@ -1208,7 +1252,7 @@ export function WorkspaceChatView({
                     </>
                   )}
                   {activePurpose === "intake" && (
-                    <Chip variant="caption" color="blue" className="ms-1">
+                    <Chip variant="caption" color="blue" className="ms-1 shrink-0">
                       PRD intake
                     </Chip>
                   )}
