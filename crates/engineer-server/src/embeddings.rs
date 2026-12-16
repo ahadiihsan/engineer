@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use engineer_core::config::{
@@ -16,7 +15,7 @@ use engineer_core::embeddings::{
 use engineer_core::rag::{embedding_presets, find_embedding_preset};
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiErr, AppState};
+use crate::{ApiError, AppState};
 
 const MAX_DIMENSIONS: usize = 8192;
 const MAX_TOKENS_LIMIT: usize = 32768;
@@ -283,27 +282,25 @@ fn download_dto(state: Option<&DownloadState>) -> EmbeddingDownloadDto {
     }
 }
 
-fn skip_checks(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
+fn skip_checks(cfg: &EmbeddingConfig) -> Result<(), ApiError> {
     if let Some(dimensions) = cfg.dimensions {
         if dimensions == 0 || dimensions > MAX_DIMENSIONS {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("Embedding dimensions must be between 1 and {MAX_DIMENSIONS}."),
-            ));
+            return Err(ApiError::bad_request(format!(
+                "Embedding dimensions must be between 1 and {MAX_DIMENSIONS}."
+            )));
         }
     }
     if let Some(max_tokens) = cfg.max_tokens {
         if max_tokens == 0 || max_tokens > MAX_TOKENS_LIMIT {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("Max tokens must be between 1 and {MAX_TOKENS_LIMIT}."),
-            ));
+            return Err(ApiError::bad_request(format!(
+                "Max tokens must be between 1 and {MAX_TOKENS_LIMIT}."
+            )));
         }
     }
     Ok(())
 }
 
-fn validate_embedding_config(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
+fn validate_embedding_config(cfg: &EmbeddingConfig) -> Result<(), ApiError> {
     skip_checks(cfg)?;
     if !cfg.enabled {
         return Ok(());
@@ -312,15 +309,13 @@ fn validate_embedding_config(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
         EmbeddingBackend::Fastembed => {
             let model = cfg.model_name();
             if model.is_empty() {
-                return Err(ApiErr(
-                    StatusCode::BAD_REQUEST,
+                return Err(ApiError::bad_request(
                     "Choose a local embedding preset or configure an OpenAI-compatible endpoint."
                         .to_string(),
                 ));
             }
             if find_embedding_preset(model).is_none() {
-                return Err(ApiErr(
-                    StatusCode::BAD_REQUEST,
+                return Err(ApiError::bad_request(
                     format!(
                         "Unknown embedding preset '{model}'. Choose a local preset or configure an OpenAI-compatible endpoint."
                     ),
@@ -329,24 +324,21 @@ fn validate_embedding_config(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
         }
         EmbeddingBackend::OpenAiCompat => {
             if cfg.model_name().is_empty() {
-                return Err(ApiErr(
-                    StatusCode::BAD_REQUEST,
+                return Err(ApiError::bad_request(
                     "OpenAI-compatible endpoint requires a model name.".to_string(),
                 ));
             }
             match cfg.base_url.as_deref() {
                 Some(base_url) if valid_http_url(base_url) => {}
                 _ => {
-                    return Err(ApiErr(
-                        StatusCode::BAD_REQUEST,
+                    return Err(ApiError::bad_request(
                         "OpenAI-compatible endpoint requires an http:// or https:// base_url with a host and no whitespace.".to_string(),
                     ));
                 }
             }
         }
         EmbeddingBackend::Qwen3 => {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "This embedding backend is no longer supported. Choose an EmbeddingGemma/E5 preset or an OpenAI-compatible endpoint.".to_string(),
             ));
         }
@@ -358,7 +350,7 @@ fn apply_patch(
     cfg: &mut EmbeddingConfig,
     patch: &EmbeddingSettingsPatch,
     config_path: &std::path::Path,
-) -> Result<(), ApiErr> {
+) -> Result<(), ApiError> {
     if let Some(enabled) = patch.enabled {
         cfg.enabled = enabled;
     }
@@ -394,7 +386,7 @@ fn apply_patch(
         if !key.is_empty() {
             cfg.api_key_encrypted = Some(
                 encrypt_api_key(config_path, key)
-                    .map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?,
+                    .map_err(|err| ApiError::bad_request(err.to_string()))?,
             );
         }
     }
@@ -406,12 +398,12 @@ fn apply_patch(
     Ok(())
 }
 
-fn build_settings_response(state: &AppState) -> Result<EmbeddingSettingsResponse, ApiErr> {
+fn build_settings_response(state: &AppState) -> Result<EmbeddingSettingsResponse, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let cfg = &global.embeddings;
     let cache_dir = effective_cache_dir(cfg)
         .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let presets = embedding_presets()
         .iter()
         .map(|preset| {
@@ -436,12 +428,11 @@ fn build_settings_response(state: &AppState) -> Result<EmbeddingSettingsResponse
             }
         })
         .collect();
-    let download = state.embedding_runtime.download.lock().map_err(|_| {
-        ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Embedding download lock poisoned".to_string(),
-        )
-    })?;
+    let download = state
+        .embedding_runtime
+        .download
+        .lock()
+        .map_err(|_| ApiError::internal("Embedding download lock poisoned".to_string()))?;
     let download = download_dto(download.as_ref());
     let setup = embedding_setup_state(cfg);
     let device = DEVICE_INFO.get_or_init(detect_device).clone();
@@ -480,16 +471,16 @@ fn build_settings_response(state: &AppState) -> Result<EmbeddingSettingsResponse
 
 pub(crate) async fn get_embedding_settings(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
     Ok(Json(build_settings_response(&state)?))
 }
 
 pub(crate) async fn put_embedding_settings(
     State(state): State<Arc<AppState>>,
     Json(body): Json<EmbeddingSettingsPatch>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
     {
-        let _guard = state.mutations.lock().unwrap();
+        let _guard = crate::http::lock_unpoisoned(&state.mutations);
         let mut global = GlobalConfig::load(&state.global_config_path)?;
         let mut next = global.embeddings.clone();
         apply_patch(&mut next, &body, &state.global_config_path)?;
@@ -504,11 +495,10 @@ pub(crate) async fn put_embedding_settings(
 pub(crate) async fn post_cloud_endpoint(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CloudEndpointInput>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
     let label = body.label.trim().to_string();
     if label.is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Cloud endpoint label is required.".to_string(),
         ));
     }
@@ -525,7 +515,7 @@ pub(crate) async fn post_cloud_endpoint(
     };
     validate_embedding_config(&check)?;
 
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     let explicit_id = body
         .id
@@ -544,10 +534,9 @@ pub(crate) async fn post_cloud_endpoint(
         .find(|endpoint| endpoint.id == id)
         .cloned();
     if explicit_id.is_some() && existing.is_none() {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Cloud endpoint '{id}' not found."),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Cloud endpoint '{id}' not found."
+        )));
     }
     let encrypted = if body.clear_api_key == Some(true) {
         None
@@ -559,7 +548,7 @@ pub(crate) async fn post_cloud_endpoint(
     {
         Some(
             encrypt_api_key(&state.global_config_path, raw)
-                .map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?,
+                .map_err(|err| ApiError::bad_request(err.to_string()))?,
         )
     } else {
         existing
@@ -602,14 +591,14 @@ pub(crate) async fn post_cloud_endpoint(
 pub(crate) async fn post_activate_cloud_endpoint(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     if !global.embeddings.activate_cloud_endpoint(id.trim()) {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Cloud endpoint '{}' not found.", id.trim()),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Cloud endpoint '{}' not found.",
+            id.trim()
+        )));
     }
     global.save(&state.global_config_path)?;
     state.embedding_runtime.cache.invalidate();
@@ -620,8 +609,8 @@ pub(crate) async fn post_activate_cloud_endpoint(
 pub(crate) async fn delete_cloud_endpoint(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     let trimmed = id.trim();
     let Some(position) = global
@@ -630,10 +619,9 @@ pub(crate) async fn delete_cloud_endpoint(
         .iter()
         .position(|endpoint| endpoint.id == trimmed)
     else {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Cloud endpoint '{trimmed}' not found."),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Cloud endpoint '{trimmed}' not found."
+        )));
     };
     let was_active = global.embeddings.active_cloud_endpoint.as_deref() == Some(trimmed)
         && global.embeddings.backend == EmbeddingBackend::OpenAiCompat;
@@ -671,30 +659,27 @@ pub(crate) async fn delete_cloud_endpoint(
 pub(crate) async fn post_download_embedding_model(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DownloadPresetBody>,
-) -> Result<Json<EmbeddingDownloadDto>, ApiErr> {
+) -> Result<Json<EmbeddingDownloadDto>, ApiError> {
     let Some(preset) = find_embedding_preset(body.preset_id.trim()) else {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            format!("Unknown embedding preset '{}'.", body.preset_id.trim()),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "Unknown embedding preset '{}'.",
+            body.preset_id.trim()
+        )));
     };
     if preset.backend != EmbeddingBackend::Fastembed {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Only local model presets can be downloaded.".to_string(),
         ));
     }
     {
-        let mut guard = state.embedding_runtime.download.lock().map_err(|_| {
-            ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding download lock poisoned".to_string(),
-            )
-        })?;
+        let mut guard = state
+            .embedding_runtime
+            .download
+            .lock()
+            .map_err(|_| ApiError::internal("Embedding download lock poisoned".to_string()))?;
         if let Some(existing) = guard.as_ref() {
             if matches!(existing.status, DownloadStatus::Downloading) {
-                return Err(ApiErr(
-                    StatusCode::CONFLICT,
+                return Err(ApiError::conflict(
                     "An embedding model download is already running.".to_string(),
                 ));
             }
@@ -713,7 +698,7 @@ pub(crate) async fn post_download_embedding_model(
     let cache_dir = global
         .embeddings
         .resolved_cache_dir()
-        .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     let runtime = Arc::clone(&state.embedding_runtime);
     let preset_id = preset.id.to_string();
     tokio::spawn(async move {
@@ -752,12 +737,11 @@ pub(crate) async fn post_download_embedding_model(
     });
 
     let current = {
-        let guard = state.embedding_runtime.download.lock().map_err(|_| {
-            ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding download lock poisoned".to_string(),
-            )
-        })?;
+        let guard = state
+            .embedding_runtime
+            .download
+            .lock()
+            .map_err(|_| ApiError::internal("Embedding download lock poisoned".to_string()))?;
         download_dto(guard.as_ref())
     };
     Ok(Json(current))
@@ -766,30 +750,27 @@ pub(crate) async fn post_download_embedding_model(
 pub(crate) async fn post_remove_embedding_model(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DownloadPresetBody>,
-) -> Result<Json<EmbeddingSettingsResponse>, ApiErr> {
+) -> Result<Json<EmbeddingSettingsResponse>, ApiError> {
     let Some(preset) = find_embedding_preset(body.preset_id.trim()) else {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            format!("Unknown embedding preset '{}'.", body.preset_id.trim()),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "Unknown embedding preset '{}'.",
+            body.preset_id.trim()
+        )));
     };
     if preset.backend != EmbeddingBackend::Fastembed {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Only local model presets can be removed.".to_string(),
         ));
     }
     {
-        let guard = state.embedding_runtime.download.lock().map_err(|_| {
-            ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding download lock poisoned".to_string(),
-            )
-        })?;
+        let guard = state
+            .embedding_runtime
+            .download
+            .lock()
+            .map_err(|_| ApiError::internal("Embedding download lock poisoned".to_string()))?;
         if let Some(existing) = guard.as_ref() {
             if matches!(existing.status, DownloadStatus::Downloading) {
-                return Err(ApiErr(
-                    StatusCode::CONFLICT,
+                return Err(ApiError::conflict(
                     "An embedding model download is running.".to_string(),
                 ));
             }
@@ -797,15 +778,14 @@ pub(crate) async fn post_remove_embedding_model(
     }
     let global = GlobalConfig::load(&state.global_config_path)?;
     remove_local_preset(&global.embeddings, preset.id)
-        .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        .map_err(|err| ApiError::internal(err.to_string()))?;
     state.embedding_runtime.cache.invalidate();
     {
-        let mut guard = state.embedding_runtime.download.lock().map_err(|_| {
-            ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Embedding download lock poisoned".to_string(),
-            )
-        })?;
+        let mut guard = state
+            .embedding_runtime
+            .download
+            .lock()
+            .map_err(|_| ApiError::internal("Embedding download lock poisoned".to_string()))?;
         if guard
             .as_ref()
             .map(|existing| existing.preset_id == preset.id)
@@ -820,7 +800,7 @@ pub(crate) async fn post_remove_embedding_model(
 pub(crate) async fn post_test_embedding(
     State(state): State<Arc<AppState>>,
     Json(body): Json<EmbeddingSettingsPatch>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let mut draft = global.embeddings.clone();
     if let Some(endpoint_id) = body.cloud_endpoint_id.as_deref() {
@@ -840,8 +820,7 @@ pub(crate) async fn post_test_embedding(
     validate_embedding_config(&draft)?;
     let setup = embedding_setup_state(&draft);
     if !setup.ready {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             setup
                 .message
                 .unwrap_or_else(|| "Embedding model is not ready.".to_string()),
@@ -862,11 +841,10 @@ pub(crate) async fn post_test_embedding(
             "dimensions": dimensions,
             "elapsed_ms": elapsed_ms,
         }))),
-        Ok(Err(err)) => Err(ApiErr(StatusCode::BAD_REQUEST, err.to_string())),
-        Err(join_err) => Err(ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Embedding test failed: {join_err}"),
-        )),
+        Ok(Err(err)) => Err(ApiError::bad_request(err.to_string())),
+        Err(join_err) => Err(ApiError::internal(format!(
+            "Embedding test failed: {join_err}"
+        ))),
     }
 }
 
@@ -877,6 +855,7 @@ mod tests {
         post_search_context_resources, post_sync_context_resources, SearchResourcesBody,
         SyncResourcesBody,
     };
+    use axum::http::StatusCode;
     use engineer_core::config::init_workspace;
     use engineer_core::embedding_secrets::decrypt_api_key;
     use tempfile::TempDir;
@@ -918,7 +897,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(bad_url, Err(ApiErr(code, _)) if code == StatusCode::BAD_REQUEST));
+        assert!(matches!(bad_url, Err(err) if err.status() == StatusCode::BAD_REQUEST));
 
         let bad_dims = put_embedding_settings(
             State(Arc::clone(&state)),
@@ -928,7 +907,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(bad_dims, Err(ApiErr(code, _)) if code == StatusCode::BAD_REQUEST));
+        assert!(matches!(bad_dims, Err(err) if err.status() == StatusCode::BAD_REQUEST));
 
         let bad_preset = put_embedding_settings(
             State(Arc::clone(&state)),
@@ -940,7 +919,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(bad_preset, Err(ApiErr(code, _)) if code == StatusCode::BAD_REQUEST));
+        assert!(matches!(bad_preset, Err(err) if err.status() == StatusCode::BAD_REQUEST));
 
         let saved = put_embedding_settings(
             State(Arc::clone(&state)),
@@ -1045,7 +1024,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(unknown, Err(ApiErr(code, _)) if code == StatusCode::BAD_REQUEST));
+        assert!(matches!(unknown, Err(err) if err.status() == StatusCode::BAD_REQUEST));
 
         *state.embedding_runtime.download.lock().unwrap() = Some(DownloadState {
             preset_id: "embeddinggemma-300m-q8".to_string(),
@@ -1062,7 +1041,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(busy, Err(ApiErr(code, _)) if code == StatusCode::CONFLICT));
+        assert!(matches!(busy, Err(err) if err.status() == StatusCode::CONFLICT));
     }
 
     #[tokio::test]
@@ -1085,7 +1064,9 @@ mod tests {
         )
         .await;
         let sync_msg = match sync_err {
-            Err(ApiErr(code, message)) => {
+            Err(err) => {
+                let code = err.status();
+                let message = err.to_string();
                 assert_eq!(code, StatusCode::PRECONDITION_FAILED);
                 message
             }
@@ -1103,7 +1084,9 @@ mod tests {
         )
         .await;
         let search_msg = match search_err {
-            Err(ApiErr(code, message)) => {
+            Err(err) => {
+                let code = err.status();
+                let message = err.to_string();
                 assert_eq!(code, StatusCode::PRECONDITION_FAILED);
                 message
             }
@@ -1131,7 +1114,9 @@ mod tests {
         )
         .await;
         let message = match err {
-            Err(ApiErr(code, message)) => {
+            Err(err) => {
+                let code = err.status();
+                let message = err.to_string();
                 assert_eq!(code, StatusCode::BAD_REQUEST);
                 message
             }
@@ -1341,6 +1326,6 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(unknown, Err(ApiErr(code, _)) if code == StatusCode::BAD_REQUEST));
+        assert!(matches!(unknown, Err(err) if err.status() == StatusCode::BAD_REQUEST));
     }
 }

@@ -394,7 +394,7 @@ impl RunningChat {
     }
 
     fn write_if_alive(&self, write: impl FnOnce()) {
-        let _guard = self.disk_writes.lock().unwrap();
+        let _guard = crate::http::lock_unpoisoned(&self.disk_writes);
         if self.alive.load(Ordering::SeqCst) {
             write();
         }
@@ -807,12 +807,12 @@ impl ChatHub {
     }
 
     fn finish(&self, key: &str, chat: &Arc<RunningChat>, item_dir: &Path, session_id: &str) {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = crate::http::lock_unpoisoned(&self.sessions);
         if sessions
             .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, chat))
         {
-            let _disk_guard = chat.disk_writes.lock().unwrap();
+            let _disk_guard = crate::http::lock_unpoisoned(&chat.disk_writes);
             chat.alive.store(false, Ordering::SeqCst);
             let _ = mark_session_closed(item_dir, session_id);
             sessions.remove(key);
@@ -828,7 +828,7 @@ impl ChatHub {
         let _ = mark_session_closed(item_dir, session_id);
         if let Some(running) = entry {
             {
-                let _guard = running.disk_writes.lock().unwrap();
+                let _guard = crate::http::lock_unpoisoned(&running.disk_writes);
                 running.alive.store(false, Ordering::SeqCst);
             }
             let _ = running.turn_tx.send((false, "killed".to_string()));

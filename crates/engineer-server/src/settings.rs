@@ -16,7 +16,7 @@ use engineer_core::sql_mcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{github, github_project, load_ws, ApiErr, AppState};
+use crate::{github, github_project, load_ws, ApiError, AppState};
 
 #[derive(Serialize)]
 pub struct SqlMcpSettingsDto {
@@ -144,12 +144,12 @@ fn build_sql_mcp_dto(global: &GlobalConfig) -> SqlMcpSettingsDto {
     }
 }
 
-pub async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Settings>, ApiErr> {
+pub async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Settings>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     Ok(Json(Settings {
         github_issue_listener: global.github_issue_listener,
         github_error: if global.github_issue_listener {
-            state.github_error.lock().unwrap().clone()
+            crate::http::lock_unpoisoned(&state.github_error).clone()
         } else {
             None
         },
@@ -165,13 +165,13 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Set
 pub async fn put_settings(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ListenerSetting>,
-) -> Result<Json<Settings>, ApiErr> {
+) -> Result<Json<Settings>, ApiError> {
     {
-        let _guard = state.mutations.lock().unwrap();
+        let _guard = crate::http::lock_unpoisoned(&state.mutations);
         let mut global = GlobalConfig::load(&state.global_config_path)?;
         if let Some(v) = body.github_issue_listener {
             global.github_issue_listener = v;
-            *state.github_error.lock().unwrap() = None;
+            *crate::http::lock_unpoisoned(&state.github_error) = None;
             state.github_changed.notify_one();
         }
         if let Some(v) = body.sql_mcp_enabled {
@@ -227,7 +227,7 @@ pub async fn get_agent_models(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<AgentModelsQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if !q.refresh {
         let cache = state.model_cache.lock().await;
         if let Some(models) = cache.get(&id) {
@@ -305,34 +305,26 @@ fn validate_credential_fields(
     host: &str,
     database: &str,
     environment: &str,
-) -> Result<(), ApiErr> {
+) -> Result<(), ApiError> {
     if name.trim().is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Credential name is required.".to_string(),
         ));
     }
     if environment.trim().is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Environment is required.".to_string(),
         ));
     }
     if database.trim().is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            if db_type == DbType::Sqlite {
-                "SQLite database file path is required.".to_string()
-            } else {
-                "Database name is required.".to_string()
-            },
-        ));
+        return Err(ApiError::bad_request(if db_type == DbType::Sqlite {
+            "SQLite database file path is required.".to_string()
+        } else {
+            "Database name is required.".to_string()
+        }));
     }
     if db_type != DbType::Sqlite && host.trim().is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            "Host is required.".to_string(),
-        ));
+        return Err(ApiError::bad_request("Host is required.".to_string()));
     }
     Ok(())
 }
@@ -340,7 +332,7 @@ fn validate_credential_fields(
 pub async fn create_sql_credential(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateSqlCredentialBody>,
-) -> Result<(StatusCode, Json<SqlMcpSettingsDto>), ApiErr> {
+) -> Result<(StatusCode, Json<SqlMcpSettingsDto>), ApiError> {
     validate_credential_fields(
         &body.name,
         body.db_type,
@@ -349,7 +341,7 @@ pub async fn create_sql_credential(
         &body.environment,
     )?;
 
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     let encrypted_password = match body.password {
         Some(pw) if !pw.is_empty() => {
@@ -388,7 +380,7 @@ pub async fn update_sql_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<UpdateSqlCredentialBody>,
-) -> Result<Json<SqlMcpSettingsDto>, ApiErr> {
+) -> Result<Json<SqlMcpSettingsDto>, ApiError> {
     validate_credential_fields(
         &body.name,
         body.db_type,
@@ -397,7 +389,7 @@ pub async fn update_sql_credential(
         &body.environment,
     )?;
 
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     let new_encrypted_password = match body.replace_password {
         Some(pw) if !pw.is_empty() => {
@@ -412,12 +404,7 @@ pub async fn update_sql_credential(
         .credentials
         .iter_mut()
         .find(|c| c.id == id)
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Credential `{id}` not found"),
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Credential `{id}` not found")))?;
 
     record.name = body.name.trim().to_string();
     record.db_type = body.db_type;
@@ -444,16 +431,13 @@ pub async fn update_sql_credential(
 pub async fn delete_sql_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<SqlMcpSettingsDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<SqlMcpSettingsDto>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     let before = global.sql_mcp.credentials.len();
     global.sql_mcp.credentials.retain(|c| c.id != id);
     if global.sql_mcp.credentials.len() == before {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Credential `{id}` not found"),
-        ));
+        return Err(ApiError::not_found(format!("Credential `{id}` not found")));
     }
     global.save(&state.global_config_path)?;
     Ok(Json(build_sql_mcp_dto(&global)))
@@ -469,7 +453,7 @@ pub struct TestConnectionResult {
 pub async fn test_sql_credential(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> Result<Json<TestConnectionResult>, ApiErr> {
+) -> Result<Json<TestConnectionResult>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let cred = global
         .sql_mcp
@@ -477,12 +461,7 @@ pub async fn test_sql_credential(
         .iter()
         .find(|c| c.id == id)
         .cloned()
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Credential `{id}` not found"),
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Credential `{id}` not found")))?;
 
     let password = if let Some(enc) = &cred.encrypted_password {
         let key = load_or_create_master_key(&state.global_config_path)?;
@@ -498,7 +477,7 @@ pub async fn test_sql_credential(
     let outcome =
         tokio::task::spawn_blocking(move || run_sql_mcp_ping(&db_type, &connection_string))
             .await
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?;
     let latency_ms = started.elapsed().as_millis();
 
     match outcome {
@@ -646,7 +625,7 @@ pub async fn put_workspace_settings(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
     Json(body): Json<WorkspaceSettings>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiError> {
     let current = load_ws(&state, &workspace)?;
     let mut next = current.clone();
     next.targets = resolve_folders(body.folders, &current.targets)?;
@@ -654,13 +633,12 @@ pub async fn put_workspace_settings(
     let mut seen = std::collections::HashSet::new();
     for input in body.projects {
         let (organization, number) = github_project::project_slug(&input).ok_or_else(|| {
-            ApiErr(StatusCode::BAD_REQUEST, "Enter a GitHub organization Project URL, such as https://github.com/orgs/my-org/projects/12".to_string())
+            ApiError::bad_request( "Enter a GitHub organization Project URL, such as https://github.com/orgs/my-org/projects/12".to_string())
         })?;
         if !seen.insert((organization.clone(), number)) {
-            return Err(ApiErr(
-                StatusCode::CONFLICT,
-                format!("Project {organization}/projects/{number} is already listed"),
-            ));
+            return Err(ApiError::conflict(format!(
+                "Project {organization}/projects/{number} is already listed"
+            )));
         }
         if let Some(project) = current
             .github_projects
@@ -672,10 +650,9 @@ pub async fn put_workspace_settings(
             let title = github_project::title(&organization, number)
                 .await
                 .map_err(|error| {
-                    ApiErr(
-                        StatusCode::BAD_GATEWAY,
-                        format!("GitHub Project {organization}/projects/{number}: {error}"),
-                    )
+                    ApiError::bad_gateway(format!(
+                        "GitHub Project {organization}/projects/{number}: {error}"
+                    ))
                 })?;
             projects.push(GitHubProject {
                 organization,
@@ -692,11 +669,10 @@ pub async fn put_workspace_settings(
         next.dev_execution = dev_exec;
     }
 
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let latest = load_ws(&state, &workspace)?;
     if latest.targets != current.targets || latest.github_projects != current.github_projects {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Workspace settings changed. Reopen the workspace settings and try again.".to_string(),
         ));
     }
@@ -720,14 +696,13 @@ pub async fn put_workspace_settings(
 pub async fn delete_workspace(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
-) -> Result<StatusCode, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<StatusCode, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let mut global = GlobalConfig::load(&state.global_config_path)?;
     if global.workspaces.remove(&workspace).is_none() {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Workspace `{workspace}` not found"),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Workspace `{workspace}` not found"
+        )));
     }
     if global.active_workspace.as_deref() == Some(workspace.as_str()) {
         global.active_workspace = global.workspaces.keys().next().cloned();
@@ -760,8 +735,8 @@ pub struct CreateWorkspaceBody {
 pub async fn create_workspace(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateWorkspaceBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let canonical_target = match body.target_path.filter(|p| !p.as_os_str().is_empty()) {
         Some(path) => {
             let resolved = path
@@ -769,10 +744,7 @@ pub async fn create_workspace(
                 .ok()
                 .filter(|p| p.is_dir())
                 .ok_or_else(|| {
-                    ApiErr(
-                        StatusCode::BAD_REQUEST,
-                        format!("Folder does not exist: {}", path.display()),
-                    )
+                    ApiError::bad_request(format!("Folder does not exist: {}", path.display()))
                 })?;
             Some(resolved)
         }
@@ -792,25 +764,20 @@ pub async fn create_workspace(
         .filter(|s| !s.is_empty())
         .or(derived_id)
         .ok_or_else(|| {
-            ApiErr(
-                StatusCode::BAD_REQUEST,
-                "Enter a workspace name or pick a folder".to_string(),
-            )
+            ApiError::bad_request("Enter a workspace name or pick a folder".to_string())
         })?
         .to_string();
     if ws_id.contains(['/', '\\']) || ws_id == "." || ws_id == ".." {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Workspace name cannot contain path separators".to_string(),
         ));
     }
 
     let global = GlobalConfig::load(&state.global_config_path)?;
     if global.workspaces.contains_key(&ws_id) {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
-            format!("Workspace `{ws_id}` is already registered"),
-        ));
+        return Err(ApiError::conflict(format!(
+            "Workspace `{ws_id}` is already registered"
+        )));
     }
 
     let default_artifacts = state
@@ -866,7 +833,7 @@ pub async fn create_workspace(
 fn resolve_folders(
     paths: Vec<PathBuf>,
     existing: &[TargetRepo],
-) -> Result<Vec<TargetRepo>, ApiErr> {
+) -> Result<Vec<TargetRepo>, ApiError> {
     let mut names: std::collections::HashSet<_> = existing
         .iter()
         .map(|target| target.name.to_ascii_lowercase())
@@ -883,10 +850,7 @@ fn resolve_folders(
                 .flatten()
                 .filter(|path| path.is_dir())
                 .ok_or_else(|| {
-                    ApiErr(
-                        StatusCode::BAD_REQUEST,
-                        format!("Folder unavailable: {}", path.display()),
-                    )
+                    ApiError::bad_request(format!("Folder unavailable: {}", path.display()))
                 })?;
             if let Some(target) = existing.iter().find(|target| target.path == path) {
                 target.clone()
@@ -916,8 +880,7 @@ fn resolve_folders(
                 .canonicalize()
                 .unwrap_or_else(|_| target.path.clone()),
         ) {
-            return Err(ApiErr(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "This folder is already registered".to_string(),
             ));
         }
@@ -947,7 +910,7 @@ fn default_branch(path: &std::path::Path) -> String {
 
 pub async fn pick_folder_global(
     Json(_request): Json<serde_json::Value>,
-) -> Result<Json<Option<PathBuf>>, ApiErr> {
+) -> Result<Json<Option<PathBuf>>, ApiError> {
     Ok(Json(pick_folder_dialog().await?))
 }
 
@@ -955,12 +918,12 @@ pub async fn pick_folder(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
     Json(_request): Json<serde_json::Value>,
-) -> Result<Json<Option<PathBuf>>, ApiErr> {
+) -> Result<Json<Option<PathBuf>>, ApiError> {
     load_ws(&state, &workspace)?;
     Ok(Json(pick_folder_dialog().await?))
 }
 
-async fn pick_folder_dialog() -> Result<Option<PathBuf>, ApiErr> {
+async fn pick_folder_dialog() -> Result<Option<PathBuf>, ApiError> {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         (
             "osascript",
@@ -984,7 +947,7 @@ end try"#,
             ],
         )
     } else {
-        return Err(ApiErr(
+        return Err(ApiError::with_status(
             StatusCode::NOT_IMPLEMENTED,
             "A native folder picker is not available on this platform".to_string(),
         ));
@@ -995,28 +958,19 @@ end try"#,
         .output()
         .await
         .map_err(|err| {
-            ApiErr(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("Could not open the folder picker: {err}"),
-            )
+            ApiError::service_unavailable(format!("Could not open the folder picker: {err}"))
         })?;
     if cfg!(target_os = "linux") && output.status.code() == Some(1) {
         return Ok(None);
     }
     if !output.status.success() {
-        return Err(ApiErr(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "Could not open the folder picker: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
+        return Err(ApiError::service_unavailable(format!(
+            "Could not open the folder picker: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
     let selection = String::from_utf8(output.stdout).map_err(|_| {
-        ApiErr(
-            StatusCode::BAD_REQUEST,
-            "The selected folder path is not valid UTF-8".to_string(),
-        )
+        ApiError::bad_request("The selected folder path is not valid UTF-8".to_string())
     })?;
     let selection = selection.trim_end_matches(['\r', '\n']);
     if selection.is_empty() {
@@ -1026,12 +980,7 @@ end try"#,
         .canonicalize()
         .ok()
         .filter(|path| path.is_dir())
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::BAD_REQUEST,
-                "The selected folder is unavailable".to_string(),
-            )
-        })?;
+        .ok_or_else(|| ApiError::bad_request("The selected folder is unavailable".to_string()))?;
     Ok(Some(folder))
 }
 
@@ -1044,13 +993,10 @@ pub struct OpenFolderBody {
 pub(crate) fn resolve_workspace_open_target(
     artifacts_dir: &std::path::Path,
     subpath: Option<&str>,
-) -> Result<PathBuf, ApiErr> {
-    let base = artifacts_dir.canonicalize().map_err(|err| {
-        ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Workspace folder is not available: {err}"),
-        )
-    })?;
+) -> Result<PathBuf, ApiError> {
+    let base = artifacts_dir
+        .canonicalize()
+        .map_err(|err| ApiError::not_found(format!("Workspace folder is not available: {err}")))?;
     let Some(raw_sub) = subpath.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(base);
     };
@@ -1060,21 +1006,16 @@ pub(crate) fn resolve_workspace_open_target(
             .components()
             .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Invalid workspace subfolder path".to_string(),
         ));
     }
     let joined = base.join(rel);
     let canon = joined.canonicalize().map_err(|_| {
-        ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Folder `{raw_sub}` does not exist in workspace"),
-        )
+        ApiError::not_found(format!("Folder `{raw_sub}` does not exist in workspace"))
     })?;
     if !canon.starts_with(&base) || !canon.is_dir() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Target path is not a valid workspace folder".to_string(),
         ));
     }
@@ -1085,7 +1026,7 @@ pub async fn open_workspace_folder(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
     body: Option<Json<OpenFolderBody>>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let subpath = body.and_then(|Json(b)| b.subpath);
     let target = resolve_workspace_open_target(&ws.artifacts_dir, subpath.as_deref())?;
@@ -1097,19 +1038,13 @@ pub async fn open_workspace_folder(
             .output()
             .await
             .map_err(|err| {
-                ApiErr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Could not open Finder: {err}"),
-                )
+                ApiError::service_unavailable(format!("Could not open Finder: {err}"))
             })?;
         if !output.status.success() {
-            return Err(ApiErr(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "Could not open Finder: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
+            return Err(ApiError::service_unavailable(format!(
+                "Could not open Finder: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
     }
 
@@ -1120,19 +1055,13 @@ pub async fn open_workspace_folder(
             .output()
             .await
             .map_err(|err| {
-                ApiErr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Could not open file manager: {err}"),
-                )
+                ApiError::service_unavailable(format!("Could not open file manager: {err}"))
             })?;
         if !output.status.success() {
-            return Err(ApiErr(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!(
-                    "Could not open file manager: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
+            return Err(ApiError::service_unavailable(format!(
+                "Could not open file manager: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
     }
 
@@ -1142,16 +1071,13 @@ pub async fn open_workspace_folder(
             .arg(&target)
             .spawn()
             .map_err(|err| {
-                ApiErr(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Could not open Explorer: {err}"),
-                )
+                ApiError::service_unavailable(format!("Could not open Explorer: {err}"))
             })?;
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        return Err(ApiErr(
+        return Err(ApiError::with_status(
             StatusCode::NOT_IMPLEMENTED,
             "Opening the file explorer is not supported on this platform".to_string(),
         ));
@@ -1367,7 +1293,7 @@ pub async fn get_gcloud_status() -> Json<GcloudStatusDto> {
 
 pub async fn post_gcloud_login(
     Json(body): Json<GcloudLoginBody>,
-) -> Result<Json<GcloudLoginResponse>, ApiErr> {
+) -> Result<Json<GcloudLoginResponse>, ApiError> {
     let args: &[&str] = match body.mode {
         GcloudLoginMode::Login => &["auth", "login"],
         GcloudLoginMode::ApplicationDefault => &["auth", "application-default", "login"],

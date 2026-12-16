@@ -23,7 +23,7 @@ use engineer_core::rag_store::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{load_ws, ApiErr, AppState};
+use crate::{load_ws, ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DirectoryQuery {
@@ -160,15 +160,14 @@ fn configured_model_info(cfg: &GlobalConfig) -> ActiveModelInfo {
     }
 }
 
-fn sanitize_upload_filename(raw: &str) -> Result<String, ApiErr> {
+fn sanitize_upload_filename(raw: &str) -> Result<String, ApiError> {
     let base = Path::new(raw)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::trim)
         .unwrap_or("");
     if base.is_empty() || base == "." || base == ".." || base.contains('/') || base.contains('\\') {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Invalid filename for context resource upload.".to_string(),
         ));
     }
@@ -178,7 +177,7 @@ fn sanitize_upload_filename(raw: &str) -> Result<String, ApiErr> {
 fn reconcile_and_purge(
     ws: &WorkspaceConfig,
     recover_stuck: bool,
-) -> Result<ContextResourcesRegistry, ApiErr> {
+) -> Result<ContextResourcesRegistry, ApiError> {
     let mut reg = ContextResourcesRegistry::load(ws)?;
     if recover_stuck {
         reg.recover_stuck_indexing();
@@ -201,7 +200,7 @@ fn build_response(
     state: &AppState,
     ws: &WorkspaceConfig,
     reg: ContextResourcesRegistry,
-) -> Result<ContextResourcesResponseDto, ApiErr> {
+) -> Result<ContextResourcesResponseDto, ApiError> {
     let global_cfg = GlobalConfig::load(&state.global_config_path)?;
     let configured = configured_model_info(&global_cfg);
     let db_path = ContextResourcesRegistry::index_db_path(ws);
@@ -250,7 +249,7 @@ pub(crate) fn unlink_if_linked(
     ws: &WorkspaceConfig,
     source_kind: ResourceSourceKind,
     rel_path: &Path,
-) -> Result<bool, ApiErr> {
+) -> Result<bool, ApiError> {
     let mut reg = ContextResourcesRegistry::load(ws)?;
     let Some(pos) = reg
         .entries
@@ -287,12 +286,12 @@ pub(crate) fn unlink_if_linked(
 pub(crate) async fn get_workspace_diff(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<crate::git_worktree::WorkspaceDiffResponse>, ApiErr> {
+) -> Result<Json<crate::git_worktree::WorkspaceDiffResponse>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let diff =
         tokio::task::spawn_blocking(move || crate::git_worktree::compute_workspace_diff(&ws))
             .await
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(diff))
 }
 
@@ -300,7 +299,7 @@ pub(crate) async fn get_directory(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Query(q): Query<DirectoryQuery>,
-) -> Result<Json<DirectoryListResponseDto>, ApiErr> {
+) -> Result<Json<DirectoryListResponseDto>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let roots: Vec<DirectoryRootDto> = ws
         .targets
@@ -327,8 +326,7 @@ pub(crate) async fn get_directory(
     let rel_path = Path::new(rel);
     let (canon_root, canon_dir) = resolve_target_repo_path(&ws, target_id, rel_path)?;
     if !canon_dir.is_dir() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Requested path is not a directory.".to_string(),
         ));
     }
@@ -350,12 +348,8 @@ pub(crate) async fn get_directory(
         .collect();
 
     let mut entries = Vec::new();
-    let read_dir = fs::read_dir(&canon_dir).map_err(|e| {
-        ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Could not read directory: {e}"),
-        )
-    })?;
+    let read_dir = fs::read_dir(&canon_dir)
+        .map_err(|e| ApiError::internal(format!("Could not read directory: {e}")))?;
     for item in read_dir.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
@@ -431,13 +425,10 @@ fn strip_file_uri_and_line(raw: &str) -> String {
 fn resolve_any_workspace_file(
     ws: &WorkspaceConfig,
     raw_ref: &str,
-) -> Result<(String, String, PathBuf, ResourceSourceKind), ApiErr> {
+) -> Result<(String, String, PathBuf, ResourceSourceKind), ApiError> {
     let cleaned = strip_file_uri_and_line(raw_ref);
     if cleaned.is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            "Empty file reference.".to_string(),
-        ));
+        return Err(ApiError::bad_request("Empty file reference.".to_string()));
     }
 
     let candidate = Path::new(&cleaned);
@@ -445,16 +436,13 @@ fn resolve_any_workspace_file(
     // 1. Absolute path: verify containment within one of the target repos or ws.artifacts_dir.
     if candidate.is_absolute() {
         if !candidate.exists() {
-            return Err(ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Cited file not found: {cleaned}"),
-            ));
+            return Err(ApiError::not_found(format!(
+                "Cited file not found: {cleaned}"
+            )));
         }
-        let canon = fs::canonicalize(candidate)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let canon = fs::canonicalize(candidate).map_err(|e| ApiError::internal(e.to_string()))?;
         if !canon.is_file() {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "Cited path is not a file.".to_string(),
             ));
         }
@@ -480,8 +468,7 @@ fn resolve_any_workspace_file(
                 ));
             }
         }
-        return Err(ApiErr(
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::forbidden(
             "Cited file is outside the active workspace roots.".to_string(),
         ));
     }
@@ -491,8 +478,7 @@ fn resolve_any_workspace_file(
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Invalid relative file reference.".to_string(),
         ));
     }
@@ -554,48 +540,45 @@ fn resolve_any_workspace_file(
         }
     }
 
-    Err(ApiErr(
-        StatusCode::NOT_FOUND,
-        format!("Could not locate cited file in workspace: {cleaned}"),
-    ))
+    Err(ApiError::not_found(format!(
+        "Could not locate cited file in workspace: {cleaned}"
+    )))
 }
 
 pub(crate) async fn get_directory_file(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Query(q): Query<DirectoryQuery>,
-) -> Result<Json<DirectoryFilePreviewDto>, ApiErr> {
+) -> Result<Json<DirectoryFilePreviewDto>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
 
-    let (target_id, rel, abs, source_kind) = if let Some(abs_ref) =
-        q.abs_path.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        resolve_any_workspace_file(&ws, abs_ref)?
-    } else {
-        let target_id = q
-            .target_id
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiErr(StatusCode::BAD_REQUEST, "target_id is required".to_string()))?;
-        let rel = q
-            .path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ApiErr(StatusCode::BAD_REQUEST, "path is required".to_string()))?;
-        let (_root, abs) = resolve_target_repo_path(&ws, target_id, Path::new(rel))?;
-        if !abs.is_file() {
-            return Err(ApiErr(StatusCode::NOT_FOUND, "File not found.".to_string()));
-        }
-        (
-            target_id.to_string(),
-            rel.to_string(),
-            abs,
-            ResourceSourceKind::DirectoryFile,
-        )
-    };
+    let (target_id, rel, abs, source_kind) =
+        if let Some(abs_ref) = q.abs_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            resolve_any_workspace_file(&ws, abs_ref)?
+        } else {
+            let target_id = q
+                .target_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("target_id is required".to_string()))?;
+            let rel = q
+                .path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("path is required".to_string()))?;
+            let (_root, abs) = resolve_target_repo_path(&ws, target_id, Path::new(rel))?;
+            if !abs.is_file() {
+                return Err(ApiError::not_found("File not found.".to_string()));
+            }
+            (
+                target_id.to_string(),
+                rel.to_string(),
+                abs,
+                ResourceSourceKind::DirectoryFile,
+            )
+        };
 
-    let meta =
-        fs::metadata(&abs).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let meta = fs::metadata(&abs).map_err(|e| ApiError::internal(e.to_string()))?;
     let modified_at = meta
         .modified()
         .ok()
@@ -607,8 +590,7 @@ pub(crate) async fn get_directory_file(
     let mime_type = guess_mime_type(&filename);
 
     const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-    let raw =
-        fs::read(&abs).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let raw = fs::read(&abs).map_err(|e| ApiError::internal(e.to_string()))?;
     let truncated = raw.len() > MAX_PREVIEW_BYTES;
     let slice = if truncated {
         &raw[..MAX_PREVIEW_BYTES]
@@ -646,7 +628,7 @@ pub(crate) async fn get_directory_file(
 pub(crate) async fn get_context_resources(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<ContextResourcesResponseDto>, ApiErr> {
+) -> Result<Json<ContextResourcesResponseDto>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let syncing = state
         .rag_sync_in_flight
@@ -660,7 +642,7 @@ pub(crate) async fn get_context_resources(
 pub(crate) async fn get_vector_log(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<ContextResourcesResponseDto>, ApiErr> {
+) -> Result<Json<ContextResourcesResponseDto>, ApiError> {
     get_context_resources(State(state), AxumPath(workspace)).await
 }
 
@@ -668,8 +650,8 @@ pub(crate) async fn post_upload_context_resource(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<UploadResourceBody>,
-) -> Result<Json<UploadResourceResponseDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<UploadResourceResponseDto>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let filename = sanitize_upload_filename(&body.filename)?;
     let raw_b64 = body
@@ -679,19 +661,12 @@ pub(crate) async fn post_upload_context_resource(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| {
-            ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("Invalid base64 payload: {e}"),
-            )
-        })?;
+        .map_err(|e| ApiError::bad_request(format!("Invalid base64 payload: {e}")))?;
 
     let res_dir = ContextResourcesRegistry::resources_dir(&ws);
-    fs::create_dir_all(&res_dir)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    fs::create_dir_all(&res_dir).map_err(|e| ApiError::internal(e.to_string()))?;
     let dest = res_dir.join(&filename);
-    fs::write(&dest, &bytes)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    fs::write(&dest, &bytes).map_err(|e| ApiError::internal(e.to_string()))?;
 
     let mut reg = ContextResourcesRegistry::load(&ws)?;
     let rel = PathBuf::from(&filename);
@@ -731,8 +706,8 @@ pub(crate) async fn post_link_context_resource(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<LinkResourceBody>,
-) -> Result<Json<LinkResourceResponseDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<LinkResourceResponseDto>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let mut reg = ContextResourcesRegistry::load(&ws)?;
     let (entry, created) = reg.link_or_get(
@@ -755,13 +730,12 @@ pub(crate) async fn delete_context_resource(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, id)): AxumPath<(String, String)>,
     Query(q): Query<DeleteResourceQuery>,
-) -> Result<StatusCode, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<StatusCode, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let mut reg = ContextResourcesRegistry::load(&ws)?;
     let Some(pos) = reg.entries.iter().position(|e| e.id == id) else {
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
+        return Err(ApiError::not_found(
             "Context resource not found.".to_string(),
         ));
     };
@@ -772,13 +746,11 @@ pub(crate) async fn delete_context_resource(
         if should_delete {
             let file_path = ContextResourcesRegistry::resources_dir(&ws).join(&entry.path);
             if file_path.exists() {
-                fs::remove_file(&file_path)
-                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                fs::remove_file(&file_path).map_err(|e| ApiError::internal(e.to_string()))?;
             }
             VectorLogAction::Remove
         } else {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
+            return Err(ApiError::bad_request(
                 "Uploaded resources must be deleted with delete_file=true so they are not immediately re-detected as unindexed.".to_string(),
             ));
         }
@@ -815,8 +787,8 @@ pub(crate) async fn delete_context_resource(
 pub(crate) async fn post_prune_missing(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<PruneMissingResponseDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<PruneMissingResponseDto>, ApiError> {
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let mut reg = ContextResourcesRegistry::load(&ws)?;
     let removed_count = reg.prune_missing();
@@ -843,7 +815,7 @@ pub(crate) async fn post_prune_missing(
     }))
 }
 
-fn embedder_api_err(err: EngineerError) -> ApiErr {
+fn embedder_api_err(err: EngineerError) -> ApiError {
     match &err {
         EngineerError::CommandFailed { cmd, .. } if cmd.starts_with("embeddings.") => {
             let code = if cmd.ends_with("not_configured") || cmd.ends_with("not_downloaded") {
@@ -851,18 +823,18 @@ fn embedder_api_err(err: EngineerError) -> ApiErr {
             } else {
                 StatusCode::BAD_REQUEST
             };
-            ApiErr(code, err.to_string())
+            ApiError::with_status(code, err.to_string())
         }
         _ => err.into(),
     }
 }
 
-fn setup_api_err(cfg: &engineer_core::config::EmbeddingConfig) -> Result<(), ApiErr> {
+fn setup_api_err(cfg: &engineer_core::config::EmbeddingConfig) -> Result<(), ApiError> {
     let setup = embedding_setup_state(cfg);
     if setup.ready {
         Ok(())
     } else {
-        Err(ApiErr(
+        Err(ApiError::with_status(
             StatusCode::PRECONDITION_FAILED,
             setup
                 .message
@@ -875,16 +847,15 @@ pub(crate) async fn post_sync_context_resources(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<SyncResourcesBody>,
-) -> Result<Json<SyncSummary>, ApiErr> {
+) -> Result<Json<SyncSummary>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let global_cfg = GlobalConfig::load(&state.global_config_path)?;
     setup_api_err(&global_cfg.embeddings)?;
 
     {
-        let mut active = state.rag_sync_in_flight.lock().unwrap();
+        let mut active = crate::http::lock_unpoisoned(&state.rag_sync_in_flight);
         if !active.insert(ws.id.clone()) {
-            return Err(ApiErr(
-                StatusCode::CONFLICT,
+            return Err(ApiError::conflict(
                 "A vector sync is already running for this workspace.".to_string(),
             ));
         }
@@ -910,28 +881,26 @@ pub(crate) async fn post_sync_context_resources(
         .await;
 
     {
-        let mut active = state_clone.rag_sync_in_flight.lock().unwrap();
+        let mut active = crate::http::lock_unpoisoned(&state_clone.rag_sync_in_flight);
         active.remove(&ws_id);
     }
 
     match result {
         Ok(Ok(summary)) => Ok(Json(summary)),
         Ok(Err(err)) => Err(embedder_api_err(err)),
-        Err(join_err) => Err(ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Sync worker failed: {join_err}"),
-        )),
+        Err(join_err) => Err(ApiError::internal(format!(
+            "Sync worker failed: {join_err}"
+        ))),
     }
 }
 
 pub(crate) async fn post_open_resources_folder(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let dir = ContextResourcesRegistry::resources_dir(&ws);
-    fs::create_dir_all(&dir)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
 
     let status = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(&dir).status()
@@ -943,10 +912,9 @@ pub(crate) async fn post_open_resources_folder(
 
     match status {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(e) => Err(ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Could not open resources folder: {e}"),
-        )),
+        Err(e) => Err(ApiError::internal(format!(
+            "Could not open resources folder: {e}"
+        ))),
     }
 }
 
@@ -954,7 +922,7 @@ pub(crate) async fn post_search_context_resources(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<SearchResourcesBody>,
-) -> Result<Json<SearchResourcesResponseDto>, ApiErr> {
+) -> Result<Json<SearchResourcesResponseDto>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let global_cfg = GlobalConfig::load(&state.global_config_path)?;
     setup_api_err(&global_cfg.embeddings)?;
@@ -981,10 +949,9 @@ pub(crate) async fn post_search_context_resources(
         Ok(Ok(hits)) => hits,
         Ok(Err(err)) => return Err(embedder_api_err(err)),
         Err(join_err) => {
-            return Err(ApiErr(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Search worker failed: {join_err}"),
-            ));
+            return Err(ApiError::internal(format!(
+                "Search worker failed: {join_err}"
+            )));
         }
     };
     Ok(Json(SearchResourcesResponseDto {

@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -21,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::{github_project, load_ws, ApiErr, AppState};
+use crate::{github_project, load_ws, ApiError, AppState};
 
 #[derive(Deserialize)]
 pub struct IssueContent {
@@ -180,7 +179,7 @@ pub async fn folder_repository(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
     Json(request): Json<FolderRepositoryRequest>,
-) -> Result<Json<Option<String>>, ApiErr> {
+) -> Result<Json<Option<String>>, ApiError> {
     load_ws(&state, &workspace)?;
     Ok(Json(folder_repository_name(&request.path).await))
 }
@@ -477,7 +476,7 @@ pub async fn listen(state: Arc<AppState>) {
             Ok(report) => Some(report.errors.join("\n")),
             Err(error) => Some(error.to_string()),
         };
-        *state.github_error.lock().unwrap() = error;
+        *crate::http::lock_unpoisoned(&state.github_error) = error;
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
             _ = state.github_changed.notified() => {}
@@ -567,11 +566,10 @@ pub async fn refresh(
     State(state): State<Arc<AppState>>,
     Path(workspace): Path<String>,
     Json(_request): Json<serde_json::Value>,
-) -> Result<Json<RefreshReport>, ApiErr> {
+) -> Result<Json<RefreshReport>, ApiError> {
     let report = poll(&state, Some(&workspace)).await?;
     if !report.enabled {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Turn on the GitHub issue listener in Settings to refresh drafts.".to_string(),
         ));
     }
@@ -582,27 +580,22 @@ pub async fn refresh_issue(
     State(state): State<Arc<AppState>>,
     Path((workspace, item_id)): Path<(String, String)>,
     Json(_request): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     require_listener(&state)?;
     let ws = load_ws(&state, &workspace)?;
     let item = load_work_item_for_review(&ws, &item_id)?;
     let (id, repo, number) = linked_issue(&item)?.ok_or_else(|| {
-        ApiErr(
-            StatusCode::BAD_REQUEST,
-            "This work item is not linked to a GitHub issue.".to_string(),
-        )
+        ApiError::bad_request("This work item is not linked to a GitHub issue.".to_string())
     })?;
     let (name, issue) = fetch_tracked_issue(id, repo, number).await;
-    let issue =
-        issue.map_err(|error| ApiErr(StatusCode::BAD_GATEWAY, format!("{name}: {error}")))?;
+    let issue = issue.map_err(|error| ApiError::bad_gateway(format!("{name}: {error}")))?;
 
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = crate::http::lock_unpoisoned(&state.mutations);
     require_listener(&state)?;
     let ws = load_ws(&state, &workspace)?;
     let item = load_work_item_for_review(&ws, &item_id)?;
     if linked_issue(&item)?.map(|(id, _, _)| id) != Some(id) {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "The linked GitHub issue changed during refresh.".to_string(),
         ));
     }
@@ -611,10 +604,9 @@ pub async fn refresh_issue(
     Ok(Json(serde_json::json!({ "updated": report.updated > 0 })))
 }
 
-fn require_listener(state: &AppState) -> Result<(), ApiErr> {
+fn require_listener(state: &AppState) -> Result<(), ApiError> {
     if !GlobalConfig::load(&state.global_config_path)?.github_issue_listener {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Turn on the GitHub issue listener in Settings to refresh this issue.".to_string(),
         ));
     }
@@ -647,7 +639,7 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
         };
         let repositories = derive_repositories(&ws.targets, &ws.github_repositories).await;
         if repositories != ws.github_repositories {
-            let _guard = state.mutations.lock().unwrap();
+            let _guard = crate::http::lock_unpoisoned(&state.mutations);
             let Ok(current) = load_ws(state, &id) else {
                 continue;
             };
@@ -693,7 +685,7 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
                 .unwrap_or_else(|| source.connected_at());
             let results = source.issues(since, &tracked).await;
 
-            let _guard = state.mutations.lock().unwrap();
+            let _guard = crate::http::lock_unpoisoned(&state.mutations);
             let enabled = GlobalConfig::load(&state.global_config_path)?.github_issue_listener;
             let Ok(ws) = load_ws(state, &id) else {
                 continue;
@@ -730,7 +722,7 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
             .map(|(id, (repo, number))| fetch_tracked_issue(id, repo, number));
         let mut updates = stream::iter(external).buffer_unordered(4);
         while let Some((name, result)) = updates.next().await {
-            let _guard = state.mutations.lock().unwrap();
+            let _guard = crate::http::lock_unpoisoned(&state.mutations);
             if !GlobalConfig::load(&state.global_config_path)?.github_issue_listener {
                 report.enabled = false;
                 return Ok(report);

@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -41,7 +41,6 @@ use engineer_core::state::{
 use engineer_core::verify::{run_layer1_verify, run_layer1_verify_with_output};
 use futures_util::stream::Stream;
 use notify::{EventKind, RecursiveMode, Watcher};
-use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -51,6 +50,7 @@ mod embeddings;
 mod git_worktree;
 mod github;
 mod github_project;
+mod http;
 mod instance;
 mod mentions;
 mod orchestrator;
@@ -58,9 +58,7 @@ mod pty;
 mod settings;
 mod usage;
 
-#[derive(Embed)]
-#[folder = "../../web/dist"]
-struct WebAssets;
+pub(crate) use http::{lock_unpoisoned, ApiError};
 
 struct AppState {
     pub global_config_path: PathBuf,
@@ -755,43 +753,9 @@ fn router(state: Arc<AppState>) -> Router {
             axum::routing::delete(delete_terminal),
         )
         .route("/api/chat", get(ws_chat))
-        .layer(axum::middleware::from_fn(origin_guard))
-        .fallback(serve_static)
+        .layer(axum::middleware::from_fn(http::middleware::origin_guard))
+        .fallback(http::assets::serve_static)
         .with_state(state)
-}
-
-fn is_local_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
-async fn origin_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !is_local_origin(origin) {
-            return (
-                StatusCode::FORBIDDEN,
-                "Cross-origin requests to the local Control Plane are forbidden",
-            )
-                .into_response();
-        }
-    }
-    next.run(req).await
 }
 
 /// Starts the local Control Plane HTTP + WebSocket server.
@@ -837,7 +801,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
 
 async fn get_workspaces(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<WorkspaceSummaryDto>>, ApiErr> {
+) -> Result<Json<Vec<WorkspaceSummaryDto>>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let mut out = Vec::new();
     for (id, dir) in &global.workspaces {
@@ -876,7 +840,7 @@ async fn get_workspaces(
 
 async fn get_dashboard(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<DashboardSummaryDto>, ApiErr> {
+) -> Result<Json<DashboardSummaryDto>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let mut workspaces = Vec::new();
     let mut runner_map: std::collections::BTreeMap<String, RunnerMetricsDto> =
@@ -1170,7 +1134,7 @@ struct LimitsQuery {
 async fn get_agent_limits(
     State(state): State<Arc<AppState>>,
     Query(q): Query<LimitsQuery>,
-) -> Result<Json<usage::AgentLimitsResponseDto>, ApiErr> {
+) -> Result<Json<usage::AgentLimitsResponseDto>, ApiError> {
     let force = q.refresh.unwrap_or(false);
     if !force {
         let guard = state.limits_cache.lock().await;
@@ -1190,7 +1154,7 @@ async fn get_agent_limits(
     Ok(Json(fresh))
 }
 
-fn list_board_items(ws: &WorkspaceConfig) -> Result<Vec<(WorkItem, bool)>, ApiErr> {
+fn list_board_items(ws: &WorkspaceConfig) -> Result<Vec<(WorkItem, bool)>, ApiError> {
     let active = list_work_items(ws)?;
     let archived = list_archived_work_items(ws)?;
     let active_ids: std::collections::HashSet<_> =
@@ -1210,7 +1174,7 @@ fn list_board_items(ws: &WorkspaceConfig) -> Result<Vec<(WorkItem, bool)>, ApiEr
 async fn get_work_items(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<Vec<WorkItemSummaryDto>>, ApiErr> {
+) -> Result<Json<Vec<WorkItemSummaryDto>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let items = list_board_items(&ws)?
         .into_iter()
@@ -1222,7 +1186,7 @@ async fn get_work_items(
 async fn get_tickets(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<Vec<TicketCardDto>>, ApiErr> {
+) -> Result<Json<Vec<TicketCardDto>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let mut out = Vec::new();
     for (item, _) in list_board_items(&ws)? {
@@ -1286,26 +1250,23 @@ async fn post_ticket_status(
     AxumPath((id, file)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<TicketStatusBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let rel = sanitize_relative_path(&file)?;
     if rel.components().count() != 1 {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            "invalid ticket filename".to_string(),
-        ));
+        return Err(ApiError::bad_request("invalid ticket filename".to_string()));
     }
     if body.status == TicketStatus::InProgress {
         let exec = state
             .orchestrator
             .trigger_manual_in_progress(&q.workspace, &id, &file)
             .await
-            .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+            .map_err(ApiError::bad_request)?;
         return Ok(Json(serde_json::json!({
             "message": format!("Ticket {file} -> {:?}", body.status),
             "execution": exec,
         })));
     }
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     transition_ticket(&mut item, &file, body.status)?;
@@ -1356,7 +1317,7 @@ async fn get_execution(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item(&ws, &id)?;
     let exec = load_execution_state(&item.dir)?;
@@ -1367,12 +1328,12 @@ async fn post_execution_start(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let exec = state
         .orchestrator
         .start_sequence(&q.workspace, &id)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     Ok(Json(exec))
 }
 
@@ -1380,12 +1341,12 @@ async fn post_execution_pause(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let exec = state
         .orchestrator
         .pause_sequence(&q.workspace, &id)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     Ok(Json(exec))
 }
 
@@ -1394,20 +1355,15 @@ async fn patch_ticket_meta(
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<PatchTicketMetaBody>,
-) -> Result<Json<TicketMeta>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<TicketMeta>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item(&ws, &id)?;
     let (file, _) = item
         .load_tickets()?
         .into_iter()
         .find(|(f, d)| d.meta.id == ticket || *f == ticket)
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Ticket `{ticket}` not found"),
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Ticket `{ticket}` not found")))?;
     let path = item.dir.join("tickets").join(&file);
     let mut doc = Document::<TicketMeta>::read_from(&path)?;
     if let Some(p) = body.priority {
@@ -1436,19 +1392,14 @@ async fn get_ticket_diff(
     State(state): State<Arc<AppState>>,
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<git_worktree::TaskDiffResponse>, ApiErr> {
+) -> Result<Json<git_worktree::TaskDiffResponse>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item(&ws, &id)?;
     let (_, doc) = item
         .load_tickets()?
         .into_iter()
         .find(|(f, d)| d.meta.id == ticket || *f == ticket)
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Ticket `{ticket}` not found"),
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Ticket `{ticket}` not found")))?;
     let exec = load_execution_state(&item.dir)?;
     let t_exec = exec.tickets.get(&doc.meta.id);
     let trunk = orchestrator::Orchestrator::trunk_branch(&id);
@@ -1472,8 +1423,8 @@ async fn get_ticket_diff(
         }));
     }
 
-    let diff = git_worktree::compute_task_diff(&wt_path, &trunk, &task_br)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let diff =
+        git_worktree::compute_task_diff(&wt_path, &trunk, &task_br).map_err(ApiError::internal)?;
     Ok(Json(diff))
 }
 
@@ -1481,12 +1432,12 @@ async fn post_approve_merge(
     State(state): State<Arc<AppState>>,
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let (outcome, execution) = state
         .orchestrator
         .approve_and_merge(&q.workspace, &id, &ticket)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     match outcome {
         git_worktree::MergeOutcome::Merged => Ok(Json(serde_json::json!({
             "outcome": "merged",
@@ -1505,12 +1456,12 @@ async fn post_request_changes(
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<RequestChangesBody>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let exec = state
         .orchestrator
         .request_changes(&q.workspace, &id, &ticket, &body.feedback)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     Ok(Json(exec))
 }
 
@@ -1518,12 +1469,12 @@ async fn post_resume_ticket(
     State(state): State<Arc<AppState>>,
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let exec = state
         .orchestrator
         .resume_interrupted(&q.workspace, &id, &ticket)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     Ok(Json(exec))
 }
 
@@ -1537,11 +1488,10 @@ async fn post_fail_verification(
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<FailVerificationBody>,
-) -> Result<Json<WorkItemExecutionState>, ApiErr> {
+) -> Result<Json<WorkItemExecutionState>, ApiError> {
     let reason = body.reason.trim();
     if reason.is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Failure reason is required".to_string(),
         ));
     }
@@ -1549,7 +1499,7 @@ async fn post_fail_verification(
         .orchestrator
         .fail_verification(&q.workspace, &id, &ticket, reason)
         .await
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        .map_err(ApiError::bad_request)?;
     Ok(Json(exec))
 }
 
@@ -1564,16 +1514,15 @@ async fn post_rewind_request(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<RewindRequestBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let reason = body.reason.trim();
     if reason.is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "Rewind reason is required".to_string(),
         ));
     }
     {
-        let _guard = state.mutations.lock().unwrap();
+        let _guard = lock_unpoisoned(&state.mutations);
         let ws = load_ws(&state, &q.workspace)?;
         let mut item = load_work_item(&ws, &id)?;
         request_rewind(&mut item, body.target_stage, reason)?;
@@ -1589,8 +1538,8 @@ async fn post_work_item(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<CreateWorkItemBody>,
-) -> Result<Json<WorkItemSummaryDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<WorkItemSummaryDto>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let item = create_work_item_with_options(
         &ws,
@@ -1609,8 +1558,8 @@ async fn put_work_item_tags(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<UpdateTagsBody>,
-) -> Result<Json<WorkItemSummaryDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<WorkItemSummaryDto>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     set_work_item_tags(&mut item, &body.tags)?;
@@ -1627,8 +1576,8 @@ async fn post_work_items_batch(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<BatchCreateWorkItemsBody>,
-) -> Result<Json<Vec<WorkItemSummaryDto>>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<Vec<WorkItemSummaryDto>>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let mut created = Vec::with_capacity(body.items.len());
     for entry in &body.items {
@@ -1656,7 +1605,7 @@ struct WorkspaceSessionDto {
 async fn get_workspace_sessions(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<Vec<WorkspaceSessionDto>>, ApiErr> {
+) -> Result<Json<Vec<WorkspaceSessionDto>>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let records = list_sessions(&root)?;
@@ -1683,7 +1632,7 @@ async fn post_workspace_session(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<CreateWorkspaceSessionBody>,
-) -> Result<Json<SessionRecord>, ApiErr> {
+) -> Result<Json<SessionRecord>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let runner = body.runner.unwrap_or_else(|| "claude".to_string());
@@ -1710,7 +1659,7 @@ async fn post_workspace_session(
 async fn get_workspace_session_chat(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     validate_session_id(&sid)?;
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
@@ -1721,23 +1670,18 @@ async fn get_workspace_session_chat(
 fn get_usage_for_session(
     item_dir: &std::path::Path,
     sid: &str,
-) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+) -> Result<Json<usage::SessionUsageDto>, ApiError> {
     let record = list_sessions(item_dir)?
         .into_iter()
         .find(|record| record.id == sid)
-        .ok_or_else(|| {
-            ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Session `{sid}` was not found"),
-            )
-        })?;
+        .ok_or_else(|| ApiError::not_found(format!("Session `{sid}` was not found")))?;
     Ok(Json(usage::session_usage(item_dir, &record)))
 }
 
 async fn get_workspace_session_usage(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
-) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+) -> Result<Json<usage::SessionUsageDto>, ApiError> {
     validate_session_id(&sid)?;
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
@@ -1748,7 +1692,7 @@ async fn put_workspace_session_title(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
     Json(body): Json<UpdateSessionTitleBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     update_session_title(&root, &sid, &body.title)?;
@@ -1760,11 +1704,11 @@ async fn put_workspace_session_title(
 async fn delete_workspace_session(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    validate_session_id(&sid).map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_session_id(&sid).map_err(|err| ApiError::bad_request(err.to_string()))?;
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = lock_unpoisoned(&state.mutations);
     let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
     if state.chat_hub.is_alive(&key) {
         return Err(EngineerError::SessionNotDeletable(sid).into());
@@ -1777,10 +1721,10 @@ async fn put_workspace_session_archive(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
     Json(body): Json<ArchiveSessionBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = lock_unpoisoned(&state.mutations);
     if body.archived {
         let chat_key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
         let _ = state.chat_hub.kill(&chat_key, &root, &sid);
@@ -1794,11 +1738,11 @@ async fn put_workspace_session_archive(
 async fn post_kill_workspace_session(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let chat_key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
-    let _guard = state.mutations.lock().unwrap();
+    let _guard = lock_unpoisoned(&state.mutations);
     let killed = state.chat_hub.kill(&chat_key, &root, &sid);
     Ok(Json(serde_json::json!({ "killed": killed, "id": sid })))
 }
@@ -1807,7 +1751,7 @@ async fn post_workspace_attachment(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<UploadAttachmentBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let raw_b64 = body
@@ -1817,12 +1761,7 @@ async fn post_workspace_attachment(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| {
-            ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("Invalid base64 payload: {e}"),
-            )
-        })?;
+        .map_err(|e| ApiError::bad_request(format!("Invalid base64 payload: {e}")))?;
     let meta = save_attachment(&root, &body.filename, &bytes)?;
     let url = format!(
         "/api/workspaces/{}/attachments/{}",
@@ -1851,7 +1790,7 @@ struct SwitchWorkspaceGitBody {
 async fn get_workspace_git(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiErr> {
+) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let Some(target) = ws.targets.first() else {
         return Ok(Json(git_worktree::WorkspaceGitStatus {
@@ -1876,12 +1815,11 @@ async fn post_switch_workspace_git(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<SwitchWorkspaceGitBody>,
-) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let mut ws = load_ws(&state, &workspace)?;
     let Some(target) = ws.targets.first_mut() else {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
+        return Err(ApiError::bad_request(
             "This workspace has no source folder configured".to_string(),
         ));
     };
@@ -1892,7 +1830,7 @@ async fn post_switch_workspace_git(
         body.worktree_path.as_deref(),
         body.create,
     )
-    .map_err(|e| ApiErr(StatusCode::CONFLICT, e))?;
+    .map_err(ApiError::conflict)?;
 
     target.base_branch = outcome.branch.clone();
     target.path = outcome.path.clone();
@@ -1911,20 +1849,19 @@ async fn post_switch_workspace_git(
 async fn get_workspace_attachment(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, filename)): AxumPath<(String, String)>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let path = resolve_attachment_path(&root, &filename)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(attachment_response(&filename, bytes))
 }
 
 async fn delete_workspace_attachment(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, filename)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<StatusCode, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     delete_attachment(&root, &filename)?;
@@ -1939,20 +1876,19 @@ async fn delete_workspace_attachment(
 async fn get_workspace_file(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, filename)): AxumPath<(String, String)>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let path = resolve_workspace_file_path(&root, &filename)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(attachment_response(&filename, bytes))
 }
 
 async fn delete_workspace_file_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, filename)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<StatusCode, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     delete_workspace_file(&root, &filename)?;
@@ -1968,8 +1904,8 @@ async fn post_plan(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<WorkItemSummaryDto>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<WorkItemSummaryDto>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     move_draft_to_planning(&mut item)?;
@@ -1980,7 +1916,7 @@ async fn get_manifest(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let manifest = build_context_manifest(&ws, &item)?;
@@ -1991,7 +1927,7 @@ async fn get_readme(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<ReadmeView>, ApiErr> {
+) -> Result<Json<ReadmeView>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     Ok(Json(ReadmeView::from_document(&item.readme)))
@@ -2002,8 +1938,8 @@ async fn put_readme(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<SaveReadmeBody>,
-) -> Result<Json<ReadmeView>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<ReadmeView>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let mut view = ReadmeView::from_document(&item.readme);
@@ -2031,7 +1967,7 @@ async fn get_artifact(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ArtifactQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let rel = sanitize_relative_path(&q.file)?;
@@ -2048,8 +1984,8 @@ async fn put_artifact(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<SaveArtifactBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let rel = sanitize_relative_path(&body.file)?;
@@ -2086,8 +2022,8 @@ async fn post_approve(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     approve_work_item(&mut item)?;
@@ -2098,8 +2034,8 @@ async fn post_advance(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let next = advance_work_item(&ws, &mut item)?;
@@ -2112,8 +2048,8 @@ async fn post_approve_advance(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     if item.readme.meta.gate == Gate::AwaitingApproval {
@@ -2129,8 +2065,8 @@ async fn post_bypass(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let next = bypass_triage_gate(&ws, &mut item)?;
@@ -2144,8 +2080,8 @@ async fn post_rewind_resolve(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<RewindResolveBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let stage = resolve_rewind(&mut item, body.apply)?;
@@ -2160,16 +2096,15 @@ struct VerificationSlot {
 }
 
 impl VerificationSlot {
-    fn acquire(state: Arc<AppState>, item_dir: &Path) -> Result<Self, ApiErr> {
+    fn acquire(state: Arc<AppState>, item_dir: &Path) -> Result<Self, ApiError> {
         if !state
             .verification_runs
             .lock()
             .unwrap()
             .insert(item_dir.to_owned())
         {
-            return Err(ApiErr(
-                StatusCode::CONFLICT,
-                "Layer 1 verification is already running for this item.".into(),
+            return Err(ApiError::conflict(
+                "Layer 1 verification is already running for this item.",
             ));
         }
         Ok(Self {
@@ -2193,7 +2128,7 @@ async fn post_verify_stream(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item(&ws, &id)?;
     let slot = VerificationSlot::acquire(state, &item.dir)?;
@@ -2235,7 +2170,7 @@ async fn post_verify(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item(&ws, &id)?;
     let slot = VerificationSlot::acquire(state, &item.dir)?;
@@ -2244,7 +2179,7 @@ async fn post_verify(
         run_layer1_verify(&ws, &item)
     })
     .await
-    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(serde_json::json!({
         "message": if report.layer1_passed { "Layer 1 verify PASSED" } else { "Layer 1 verify FAILED" },
         "report": report
@@ -2255,7 +2190,7 @@ async fn get_sessions(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<Vec<SessionRecord>>, ApiErr> {
+) -> Result<Json<Vec<SessionRecord>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let mut sessions = list_sessions(&item.dir)?;
@@ -2312,7 +2247,7 @@ async fn post_kill_session(
     State(state): State<Arc<AppState>>,
     AxumPath((id, sid)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let pty_key = pty::SessionHub::key(&q.workspace, &id, &sid);
@@ -2326,7 +2261,7 @@ async fn get_session_log(
     State(state): State<Arc<AppState>>,
     AxumPath((id, sid)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let log = read_session_log(&item.dir, &sid)?;
@@ -2337,7 +2272,7 @@ async fn get_session_chat(
     State(state): State<Arc<AppState>>,
     AxumPath((id, sid)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     validate_session_id(&sid)?;
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
@@ -2349,7 +2284,7 @@ async fn get_session_usage(
     State(state): State<Arc<AppState>>,
     AxumPath((id, sid)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+) -> Result<Json<usage::SessionUsageDto>, ApiError> {
     validate_session_id(&sid)?;
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
@@ -2367,7 +2302,7 @@ async fn post_attachment(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<UploadAttachmentBody>,
-) -> Result<Json<serde_json::Value>, ApiErr> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let raw_b64 = body
@@ -2377,12 +2312,7 @@ async fn post_attachment(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| {
-            ApiErr(
-                StatusCode::BAD_REQUEST,
-                format!("Invalid base64 payload: {e}"),
-            )
-        })?;
+        .map_err(|e| ApiError::bad_request(format!("Invalid base64 payload: {e}")))?;
     let meta = save_attachment(&item.dir, &body.filename, &bytes)?;
     let url = format!(
         "/api/work-items/{}/attachments/{}?workspace={}",
@@ -2424,12 +2354,11 @@ async fn get_attachment(
     State(state): State<Arc<AppState>>,
     AxumPath((id, filename)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let path = resolve_attachment_path(&item.dir, &filename)?;
-    let bytes = std::fs::read(&path)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(attachment_response(&filename, bytes))
 }
 
@@ -2437,8 +2366,8 @@ async fn delete_attachment_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((id, filename)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<StatusCode, ApiErr> {
-    let _guard = state.mutations.lock().unwrap();
+) -> Result<StatusCode, ApiError> {
+    let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
     let rel_path = item
@@ -2460,7 +2389,7 @@ async fn delete_attachment_handler(
 async fn get_workspace_files(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<WorkspaceFilesResponse>, ApiErr> {
+) -> Result<Json<WorkspaceFilesResponse>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let active = list_work_items(&ws)?.into_iter().map(|item| (item, false));
     let archived = list_archived_work_items(&ws)?
@@ -2565,7 +2494,7 @@ async fn get_workspace_mention_files(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Query(q): Query<MentionQuery>,
-) -> Result<Json<MentionFilesResponse>, ApiErr> {
+) -> Result<Json<MentionFilesResponse>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let targets: Vec<(String, PathBuf)> = ws
         .targets
@@ -2585,20 +2514,20 @@ async fn get_workspace_mention_issues(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Query(q): Query<MentionQuery>,
-) -> Result<Json<MentionIssuesResponse>, ApiErr> {
+) -> Result<Json<MentionIssuesResponse>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let repos = github::workspace_repositories(&ws).await;
     let query = q.q.unwrap_or_default();
     let issues = mentions::search_issues(&state.mention_issues, &repos, &query)
         .await
-        .map_err(|error| ApiErr(StatusCode::BAD_GATEWAY, error))?;
+        .map_err(ApiError::bad_gateway)?;
     Ok(Json(MentionIssuesResponse { issues }))
 }
 
 async fn sse_events(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WorkspaceQuery>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiErr> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let watch_dirs = [ws.active_work_dir(), ws.archive_dir()];
     let (tx, mut rx) = broadcast::channel::<String>(32);
@@ -2689,7 +2618,7 @@ fn prepare_session_launch(
     q: PtyQuery,
     mode: SessionMode,
     default_runner: &str,
-) -> Result<PreparedSession, ApiErr> {
+) -> Result<PreparedSession, ApiError> {
     let previous = q
         .resume_session
         .as_deref()
@@ -2697,12 +2626,7 @@ fn prepare_session_launch(
             list_sessions(&item.dir)?
                 .into_iter()
                 .find(|session| session.id == id)
-                .ok_or_else(|| {
-                    ApiErr(
-                        StatusCode::NOT_FOUND,
-                        format!("Session `{id}` was not found"),
-                    )
-                })
+                .ok_or_else(|| ApiError::not_found(format!("Session `{id}` was not found")))
         })
         .transpose()?;
     let previous_empty = previous
@@ -2725,10 +2649,9 @@ fn prepare_session_launch(
         .or(q.runner)
         .unwrap_or_else(|| default_runner.to_string());
     if mode == SessionMode::Chat && !chat::supports_chat_mode(&runner) {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            format!("Runner `{runner}` does not support Chat Mode"),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "Runner `{runner}` does not support Chat Mode"
+        )));
     }
 
     let (cwd, mut seed_prompt) = if let Some(stage) = stage {
@@ -2739,18 +2662,12 @@ fn prepare_session_launch(
                 .into_iter()
                 .filter_map(Result::ok)
                 .find_map(|(name, doc)| (name == *file || doc.meta.id == *file).then_some(doc))
-                .ok_or_else(|| {
-                    ApiErr(
-                        StatusCode::NOT_FOUND,
-                        format!("Task `{file}` was not found"),
-                    )
-                })?;
+                .ok_or_else(|| ApiError::not_found(format!("Task `{file}` was not found")))?;
             if !matches!(
                 doc.meta.status,
                 TicketStatus::InProgress | TicketStatus::Verification
             ) {
-                return Err(ApiErr(
-                    StatusCode::CONFLICT,
+                return Err(ApiError::conflict(
                     "The task must be in progress or verification to start an agent session"
                         .to_string(),
                 ));
@@ -2763,7 +2680,7 @@ fn prepare_session_launch(
         (cwd, build_stage_seed_prompt(ws, item, stage)?)
     } else {
         let cwd = if let Some(target) = ws.targets.first() {
-            let _guard = state.mutations.lock().unwrap();
+            let _guard = lock_unpoisoned(&state.mutations);
             let branch = orchestrator::Orchestrator::trunk_branch(&item_id);
             let worktree = ws
                 .artifacts_dir
@@ -2771,12 +2688,7 @@ fn prepare_session_launch(
                 .join("work-items")
                 .join(&item_id);
             git_worktree::open_work_trunk(&target.path, &target.base_branch, &branch, &worktree)
-                .map_err(|err| {
-                    ApiErr(
-                        StatusCode::CONFLICT,
-                        format!("Could not open {branch}: {err}"),
-                    )
-                })?
+                .map_err(|err| ApiError::conflict(format!("Could not open {branch}: {err}")))?
         } else {
             item.dir.clone()
         };
@@ -2875,18 +2787,16 @@ async fn ws_pty(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(mut q): Query<PtyQuery>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item_id = q.item.clone().ok_or_else(|| {
-        ApiErr(
-            StatusCode::BAD_REQUEST,
+        ApiError::bad_request(
             "PTY session must be bound to a Work Item (`item` query param)".to_string(),
         )
     })?;
     let mut item = load_work_item_for_review(&ws, &item_id)?;
     if item.readme.meta.draft {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Move the draft to Planning before starting an agent session".to_string(),
         ));
     }
@@ -2897,10 +2807,9 @@ async fn ws_pty(
             return Ok(ws_upgrade
                 .on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
         }
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Running session `{attach_sid}` is no longer active"),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Running session `{attach_sid}` is no longer active"
+        )));
     }
     if let Some(resume_sid) = q.resume_session.as_deref() {
         let key = pty::SessionHub::key(&q.workspace, &item_id, resume_sid);
@@ -2965,7 +2874,7 @@ struct TerminalQuery {
 async fn list_terminals(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(workspace): axum::extract::Path<String>,
-) -> Result<Json<Vec<pty::TerminalInfo>>, ApiErr> {
+) -> Result<Json<Vec<pty::TerminalInfo>>, ApiError> {
     let _ws = load_ws(&state, &workspace)?;
     Ok(Json(state.terminal_hub.list_for_workspace(&workspace)))
 }
@@ -2973,7 +2882,7 @@ async fn list_terminals(
 async fn delete_terminal(
     State(state): State<Arc<AppState>>,
     axum::extract::Path((workspace, id)): axum::extract::Path<(String, String)>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiError> {
     let _ws = load_ws(&state, &workspace)?;
     let _ = state.terminal_hub.kill(&workspace, &id);
     Ok(StatusCode::NO_CONTENT)
@@ -2983,7 +2892,7 @@ async fn ws_terminal(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(q): Query<TerminalQuery>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     if let Some(attach_id) = q.attach.as_deref() {
         if let Some(running) = state.terminal_hub.get(&q.workspace, attach_id) {
@@ -2991,10 +2900,9 @@ async fn ws_terminal(
                 ws_upgrade.on_upgrade(move |socket| pty::attach_terminal_socket(socket, running))
             );
         }
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Terminal `{attach_id}` is no longer active"),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Terminal `{attach_id}` is no longer active"
+        )));
     }
 
     let id =
@@ -3069,7 +2977,7 @@ async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(mut q): Query<PtyQuery>,
-) -> Result<Response, ApiErr> {
+) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     if q.scope.as_deref() == Some("workspace") {
         let workspace_name = q.workspace.clone();
@@ -3082,10 +2990,9 @@ async fn ws_chat(
                     chat::attach_chat_socket(socket, running, workspace_name, item_id)
                 }));
             }
-            return Err(ApiErr(
-                StatusCode::NOT_FOUND,
-                format!("Running workspace chat session `{attach_sid}` is no longer active"),
-            ));
+            return Err(ApiError::not_found(format!(
+                "Running workspace chat session `{attach_sid}` is no longer active"
+            )));
         }
 
         let global = GlobalConfig::load(&state.global_config_path)?;
@@ -3097,14 +3004,12 @@ async fn ws_chat(
                     chat::attach_chat_socket(socket, running, workspace_name, item_id)
                 }));
             }
-            validate_session_id(&sid)
-                .map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
+            validate_session_id(&sid).map_err(|err| ApiError::bad_request(err.to_string()))?;
             let record = get_session_record(&root, &sid)
                 .ok_or_else(|| EngineerError::SessionNotFound(sid.clone()))?;
             if record.archived {
-                return Err(ApiErr(
-                    StatusCode::CONFLICT,
-                    "Unarchive the session before resuming it.".into(),
+                return Err(ApiError::conflict(
+                    "Unarchive the session before resuming it.",
                 ));
             }
             Some(record)
@@ -3182,7 +3087,7 @@ async fn ws_chat(
             let workspace = cfg.workspace.clone();
             let item_id = cfg.item_id.clone();
             let running = {
-                let _guard = state.mutations.lock().unwrap();
+                let _guard = lock_unpoisoned(&state.mutations);
                 let key = chat::ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
                 if let Some(chat) = state.chat_hub.get(&key) {
                     chat
@@ -3204,15 +3109,13 @@ async fn ws_chat(
         }));
     }
     let item_id = q.item.clone().ok_or_else(|| {
-        ApiErr(
-            StatusCode::BAD_REQUEST,
+        ApiError::bad_request(
             "Chat session must be bound to a Work Item (`item` query param)".to_string(),
         )
     })?;
     let mut item = load_work_item_for_review(&ws, &item_id)?;
     if item.readme.meta.draft {
-        return Err(ApiErr(
-            StatusCode::CONFLICT,
+        return Err(ApiError::conflict(
             "Move the draft to Planning before starting an agent session".to_string(),
         ));
     }
@@ -3224,10 +3127,9 @@ async fn ws_chat(
                 chat::attach_chat_socket(socket, running, workspace_name, item_id)
             }));
         }
-        return Err(ApiErr(
-            StatusCode::NOT_FOUND,
-            format!("Running chat session `{attach_sid}` is no longer active"),
-        ));
+        return Err(ApiError::not_found(format!(
+            "Running chat session `{attach_sid}` is no longer active"
+        )));
     }
 
     if let Some(resume_sid) = q.resume_session.as_deref() {
@@ -3306,7 +3208,7 @@ fn resolve_ticket_cwd(
     ws: &WorkspaceConfig,
     item: &WorkItem,
     meta: &TicketMeta,
-) -> Result<PathBuf, ApiErr> {
+) -> Result<PathBuf, ApiError> {
     if let Ok(exec) = load_execution_state(&item.dir) {
         if let Some(wt) = exec
             .tickets
@@ -3350,7 +3252,7 @@ fn build_stage_seed_prompt(
     ws: &WorkspaceConfig,
     item: &WorkItem,
     stage: Stage,
-) -> Result<String, ApiErr> {
+) -> Result<String, ApiError> {
     let manifest = build_context_manifest(ws, item)?;
     let mounted = manifest
         .mounted_files
@@ -3423,37 +3325,7 @@ fn build_stage_seed_prompt(
     ))
 }
 
-async fn serve_static(uri: Uri) -> Response {
-    if uri.path() == "/api" || uri.path().starts_with("/api/") {
-        return ApiErr(
-            StatusCode::NOT_FOUND,
-            "Unknown Engineer API endpoint".to_string(),
-        )
-        .into_response();
-    }
-    let raw_path = uri.path().trim_start_matches('/');
-    let path = if raw_path.is_empty() {
-        "index.html"
-    } else {
-        raw_path
-    };
-    match WebAssets::get(path) {
-        Some(content) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
-        }
-        None => match WebAssets::get("index.html") {
-            Some(content) => (
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                content.data,
-            )
-                .into_response(),
-            None => (StatusCode::NOT_FOUND, "UI assets not found").into_response(),
-        },
-    }
-}
-
-fn load_ws(state: &AppState, name: &str) -> Result<WorkspaceConfig, ApiErr> {
+fn load_ws(state: &AppState, name: &str) -> Result<WorkspaceConfig, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     let dir = global
         .workspaces
@@ -3462,7 +3334,7 @@ fn load_ws(state: &AppState, name: &str) -> Result<WorkspaceConfig, ApiErr> {
     Ok(WorkspaceConfig::load_from_dir(dir)?)
 }
 
-fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto, ApiErr> {
+fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto, ApiError> {
     let candidate_files = [
         "README.md",
         "inquiry.md",
@@ -3541,56 +3413,22 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
     })
 }
 
-fn sanitize_relative_path(raw: &str) -> Result<PathBuf, ApiErr> {
+fn sanitize_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
     if raw.trim().is_empty() {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            "invalid artifact path".to_string(),
-        ));
+        return Err(ApiError::bad_request("invalid artifact path".to_string()));
     }
     let p = Path::new(raw);
     let mut count = 0usize;
     for comp in p.components() {
         if !matches!(comp, Component::Normal(_)) {
-            return Err(ApiErr(
-                StatusCode::BAD_REQUEST,
-                "invalid artifact path".to_string(),
-            ));
+            return Err(ApiError::bad_request("invalid artifact path".to_string()));
         }
         count += 1;
     }
     if count == 0 {
-        return Err(ApiErr(
-            StatusCode::BAD_REQUEST,
-            "invalid artifact path".to_string(),
-        ));
+        return Err(ApiError::bad_request("invalid artifact path".to_string()));
     }
     Ok(p.to_path_buf())
-}
-
-#[derive(Debug)]
-struct ApiErr(StatusCode, String);
-
-impl IntoResponse for ApiErr {
-    fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
-    }
-}
-
-impl From<EngineerError> for ApiErr {
-    fn from(err: EngineerError) -> Self {
-        let code = match &err {
-            EngineerError::WorkspaceNotFound(_)
-            | EngineerError::WorkItemNotFound(_)
-            | EngineerError::SessionNotFound(_) => StatusCode::NOT_FOUND,
-            EngineerError::SessionNotDeletable(_) => StatusCode::CONFLICT,
-            EngineerError::InvalidTransition(_)
-            | EngineerError::MissingArtifact { .. }
-            | EngineerError::Frontmatter { .. } => StatusCode::BAD_REQUEST,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        Self(code, err.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -3947,13 +3785,13 @@ mod api_tests {
                 AxumPath(("demo".into(), session.id.clone())),
             )
         };
-        assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(delete().await.unwrap_err().status(), StatusCode::CONFLICT);
         engineer_core::sessions::mark_session_closed(&root, &session.id).unwrap();
-        assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(delete().await.unwrap_err().status(), StatusCode::CONFLICT);
         set_session_archived(&root, &session.id, true).unwrap();
 
         assert_eq!(delete().await.unwrap().0["id"], session.id);
-        assert_eq!(delete().await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(delete().await.unwrap_err().status(), StatusCode::NOT_FOUND);
         assert_eq!(list_sessions(&root).unwrap(), vec![other.clone()]);
         assert!(session_chat_path(&root, &other.id).exists());
         for path in [&log, &chat, &handoff, &usage] {
