@@ -21,7 +21,7 @@ use engineer_core::execution::{
 };
 use engineer_core::frontmatter::Document;
 use engineer_core::manifest::build_context_manifest;
-use engineer_core::playbook::intake_prompt;
+use engineer_core::playbook::{intake_prompt, workspace_prompt};
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::sessions::{
     create_session, create_session_with_metadata, create_session_with_mode, delete_attachment,
@@ -2712,7 +2712,7 @@ async fn ws_chat(
         let mut instruction = if purpose == "intake" {
             intake_prompt().to_string()
         } else {
-            String::new()
+            workspace_prompt().to_string()
         };
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut instruction, &ws);
         let system_instruction = (!instruction.trim().is_empty()).then_some(instruction);
