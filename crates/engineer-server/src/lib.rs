@@ -993,6 +993,48 @@ async fn get_dashboard(
             }
         }
 
+        let ws_sessions_root = workspace_sessions_root(&ws);
+        if let Ok(sessions) = list_sessions(&ws_sessions_root) {
+            for s in sessions {
+                let live = state
+                    .chat_hub
+                    .is_alive(&chat::ChatHub::key(id, WORKSPACE_SESSION_KEY, &s.id));
+                let title = s
+                    .title
+                    .clone()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| "Workspace chat".to_string());
+                usage_inputs.push((
+                    id.clone(),
+                    String::new(),
+                    title,
+                    ws_sessions_root.clone(),
+                    s.clone(),
+                ));
+                sessions_total += 1;
+                if live {
+                    sessions_running += 1;
+                }
+                let entry = runner_map.entry(s.runner.clone()).or_insert_with(|| {
+                    RunnerMetricsDto {
+                        runner: s.runner.clone(),
+                        total_sessions: 0,
+                        running_sessions: 0,
+                        chat_sessions: 0,
+                        terminal_sessions: 0,
+                    }
+                });
+                entry.total_sessions += 1;
+                if live {
+                    entry.running_sessions += 1;
+                }
+                match s.mode {
+                    SessionMode::Chat => entry.chat_sessions += 1,
+                    SessionMode::Terminal => entry.terminal_sessions += 1,
+                }
+            }
+        }
+
         workspaces.push(WorkspaceMetricsDto {
             id: id.clone(),
             active,
@@ -3855,5 +3897,41 @@ mod api_tests {
             png_resp.headers().get("content-security-policy").unwrap(),
             "default-src 'none'; sandbox"
         );
+    }
+
+    #[tokio::test]
+    async fn dashboard_includes_workspace_chat_usage() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let root = workspace_sessions_root(&ws);
+        let rec = create_session_with_mode(&root, None, None, "commandcode", SessionMode::Chat).unwrap();
+        std::fs::write(
+            root.join("sessions").join(format!("{}.chat.jsonl", rec.id)),
+            r#"{"id":"u1","role":"user","blocks":[{"type":"text","text":"hello"}],"created_at":"21:00:00"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sessions").join(format!("{}.usage.json", rec.id)),
+            r#"{"model":"meta/muse-ember","input_tokens":1000000,"output_tokens":1000000,"cost_usd":0.6}"#,
+        )
+        .unwrap();
+
+        let state = app_state(global_cfg);
+        let summary = get_dashboard(State(state)).await.unwrap().0;
+        assert_eq!(summary.workspaces[0].sessions_total, 1);
+        assert_eq!(summary.runners[0].runner, "commandcode");
+        assert_eq!(summary.runners[0].total_sessions, 1);
+        assert_eq!(summary.ai_usage.totals.total_sessions, 1);
+        assert_eq!(summary.ai_usage.totals.total_tokens, 2_000_000);
+        assert!((summary.ai_usage.totals.estimated_cost_usd - 0.6).abs() < 1e-9);
+        assert_eq!(summary.ai_usage.by_runner[0].runner, "commandcode");
+        assert_eq!(summary.ai_usage.by_runner[0].sessions, 1);
+        assert_eq!(summary.ai_usage.top_sessions[0].work_item_id, "");
+        assert_eq!(summary.ai_usage.top_sessions[0].work_item_title, "Workspace chat");
     }
 }

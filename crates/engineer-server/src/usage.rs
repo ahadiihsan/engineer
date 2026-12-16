@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Local, NaiveDate};
 use engineer_core::config::GlobalConfig;
@@ -114,16 +114,123 @@ pub fn record_session_usage(item_dir: &Path, session_id: &str, delta: StoredSess
     }
 }
 
-fn estimate_cost_usd(
-    runner: &str,
-    model: Option<&str>,
+fn collect_commandcode_models(value: &Value, models: &mut HashMap<String, Value>) {
+    let Some(data) = value.pointer("/body/data").and_then(Value::as_array) else {
+        return;
+    };
+    for model in data {
+        let Some(id) = model.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(pricing) = model.get("pricing") else {
+            continue;
+        };
+        models.insert(id.to_ascii_lowercase(), pricing.clone());
+        if let Some(aliases) = model.get("aliases").and_then(Value::as_array) {
+            for alias in aliases.iter().filter_map(Value::as_str) {
+                models
+                    .entry(alias.to_ascii_lowercase())
+                    .or_insert_with(|| pricing.clone());
+            }
+        }
+    }
+}
+
+fn collect_commandcode_catalog_dir(dir: &Path, models: &mut HashMap<String, Value>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_commandcode_catalog_dir(&path, models);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    collect_commandcode_models(&value, models);
+                }
+            }
+        }
+    }
+}
+
+fn load_commandcode_pricing() -> HashMap<String, Value> {
+    let mut models = HashMap::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = PathBuf::from(home)
+            .join(".commandcode")
+            .join("cache")
+            .join("model-catalog");
+        collect_commandcode_catalog_dir(&dir, &mut models);
+    }
+    models
+}
+
+fn commandcode_rates(
+    catalog: &HashMap<String, Value>,
+    model: &str,
+    context_tokens: u64,
+) -> Option<(f64, f64, f64, f64)> {
+    let pricing = catalog.get(&model.to_ascii_lowercase())?;
+    let tier = pricing
+        .get("contextTiers")
+        .and_then(Value::as_array)
+        .and_then(|tiers| {
+            tiers.iter().find(|tier| {
+                tier.get("maxContext")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|max| context_tokens <= max)
+            })
+        });
+    let rate = |key: &str| -> Option<f64> {
+        tier.and_then(|t| t.get("rates"))
+            .and_then(|rates| rates.get(key))
+            .or_else(|| pricing.get(key))
+            .and_then(Value::as_f64)
+    };
+    let input = rate("inputCost")?;
+    let output = rate("outputCost")?;
+    let cache_read = rate("cacheReadCost").unwrap_or(0.0);
+    let cache_write = rate("cacheWriteCost")
+        .or_else(|| rate("cacheWrite1hCost"))
+        .unwrap_or(0.0);
+    Some((input, output, cache_read, cache_write))
+}
+
+#[derive(Clone, Copy)]
+struct UsageCounts {
     input: u64,
     output: u64,
     cache_read: u64,
     cache_write: u64,
     reasoning: u64,
+}
+
+fn estimate_cost_usd(
+    runner: &str,
+    model: Option<&str>,
+    counts: UsageCounts,
+    commandcode_pricing: &HashMap<String, Value>,
 ) -> f64 {
     let m = model.unwrap_or("").to_ascii_lowercase();
+    let effective_output = counts.output.saturating_add(counts.reasoning);
+    if runner == "commandcode" {
+        if let Some(model) = model {
+            let context_tokens = counts
+                .input
+                .saturating_add(counts.cache_read)
+                .saturating_add(counts.cache_write);
+            if let Some((in_rate, out_rate, cr_rate, cw_rate)) =
+                commandcode_rates(commandcode_pricing, model, context_tokens)
+            {
+                return (counts.input as f64 * in_rate
+                    + effective_output as f64 * out_rate
+                    + counts.cache_read as f64 * cr_rate
+                    + counts.cache_write as f64 * cw_rate)
+                    / 1_000_000.0;
+            }
+        }
+    }
     // Standard per-million token rates (inspired by ai-usage-analyzer's pricing table)
     let (in_rate, out_rate, cr_rate, cw_rate) = if m.contains("opus") {
         (15.0, 75.0, 1.5, 18.75)
@@ -138,11 +245,10 @@ fn estimate_cost_usd(
     } else {
         (2.5, 10.0, 0.25, 0.0)
     };
-    let effective_output = output.saturating_add(reasoning);
-    (input as f64 * in_rate
+    (counts.input as f64 * in_rate
         + effective_output as f64 * out_rate
-        + cache_read as f64 * cr_rate
-        + cache_write as f64 * cw_rate)
+        + counts.cache_read as f64 * cr_rate
+        + counts.cache_write as f64 * cw_rate)
         / 1_000_000.0
 }
 
@@ -178,6 +284,19 @@ pub struct SessionUsageDto {
 }
 
 pub fn session_usage(item_dir: &Path, s: &SessionRecord) -> SessionUsageDto {
+    let commandcode_pricing = if s.runner == "commandcode" {
+        load_commandcode_pricing()
+    } else {
+        HashMap::new()
+    };
+    session_usage_with_pricing(item_dir, s, &commandcode_pricing)
+}
+
+fn session_usage_with_pricing(
+    item_dir: &Path,
+    s: &SessionRecord,
+    commandcode_pricing: &HashMap<String, Value>,
+) -> SessionUsageDto {
     let mut msg_count = 0usize;
     let mut tool_calls = 0usize;
 
@@ -244,6 +363,9 @@ pub fn session_usage(item_dir: &Path, s: &SessionRecord) -> SessionUsageDto {
             || u.reasoning_tokens > 0
     });
     let mut usage = stored.unwrap_or_default();
+    if usage.model.is_none() {
+        usage.model = s.model.clone();
+    }
     if !has_recorded_tokens {
         usage.input_tokens = est_input_chars / 4;
         usage.output_tokens = est_output_chars / 4;
@@ -266,11 +388,14 @@ pub fn session_usage(item_dir: &Path, s: &SessionRecord) -> SessionUsageDto {
         usage.cost_usd = estimate_cost_usd(
             &s.runner,
             usage.model.as_deref(),
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-            usage.reasoning_tokens,
+            UsageCounts {
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                cache_read: usage.cache_read_tokens,
+                cache_write: usage.cache_write_tokens,
+                reasoning: usage.reasoning_tokens,
+            },
+            commandcode_pricing,
         );
     }
     SessionUsageDto {
@@ -284,6 +409,18 @@ pub fn session_usage(item_dir: &Path, s: &SessionRecord) -> SessionUsageDto {
 }
 
 pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSummaryDto {
+    let commandcode_pricing = if sessions.iter().any(|entry| entry.record.runner == "commandcode") {
+        load_commandcode_pricing()
+    } else {
+        HashMap::new()
+    };
+    aggregate_engineer_usage_with_pricing(sessions, &commandcode_pricing)
+}
+
+fn aggregate_engineer_usage_with_pricing(
+    sessions: &[SessionUsageInput<'_>],
+    commandcode_pricing: &HashMap<String, Value>,
+) -> AiUsageSummaryDto {
     let mut totals = AiUsageTotalsDto::default();
     let mut by_runner: BTreeMap<String, RunnerUsageDto> = BTreeMap::new();
     let mut daily_map: BTreeMap<NaiveDate, (usize, u64, f64)> = BTreeMap::new();
@@ -306,7 +443,7 @@ pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSu
             messages: msg_count,
             tool_calls,
             ..
-        } = session_usage(entry.item_dir, s);
+        } = session_usage_with_pricing(entry.item_dir, s, commandcode_pricing);
 
         totals.total_sessions += 1;
         totals.total_messages += msg_count;
@@ -1025,10 +1162,152 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
 #[cfg(test)]
 mod tests {
     use super::{
-        commandcode_monthly_window, commandcode_plan_label, commandcode_quota_windows,
-        format_curl_header_config,
+        aggregate_engineer_usage_with_pricing, collect_commandcode_models, commandcode_monthly_window,
+        commandcode_plan_label, commandcode_quota_windows, estimate_cost_usd,
+        format_curl_header_config, SessionUsageInput, UsageCounts,
     };
+    use engineer_core::sessions::{SessionMode, SessionRecord, SessionStatus};
     use serde_json::json;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    fn commandcode_catalog() -> HashMap<String, serde_json::Value> {
+        let mut models = HashMap::new();
+        collect_commandcode_models(
+            &json!({
+                "body": {
+                    "data": [
+                        {
+                            "id": "meta/muse-ember",
+                            "aliases": ["muse-ember"],
+                            "pricing": {
+                                "inputCost": 0.1,
+                                "outputCost": 0.5,
+                                "cacheReadCost": 0.004
+                            }
+                        },
+                        {
+                            "id": "tiered-model",
+                            "pricing": {
+                                "inputCost": 10.0,
+                                "outputCost": 50.0,
+                                "cacheReadCost": 1.0,
+                                "contextTiers": [
+                                    { "maxContext": 1000, "rates": { "inputCost": 1.0, "outputCost": 2.0 } },
+                                    { "rates": { "inputCost": 2.0, "outputCost": 4.0 } }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }),
+            &mut models,
+        );
+        models
+    }
+
+    #[test]
+    fn estimate_cost_uses_commandcode_catalog_pricing() {
+        let catalog = commandcode_catalog();
+        let million = UsageCounts {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+        };
+        let cost = estimate_cost_usd("commandcode", Some("meta/muse-ember"), million, &catalog);
+        assert!((cost - 0.6).abs() < 1e-9);
+
+        let alias_cost = estimate_cost_usd("commandcode", Some("muse-ember"), million, &catalog);
+        assert!((alias_cost - 0.6).abs() < 1e-9);
+
+        let small = estimate_cost_usd(
+            "commandcode",
+            Some("tiered-model"),
+            UsageCounts {
+                input: 500,
+                output: 100,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            &catalog,
+        );
+        assert!((small - 0.0007).abs() < 1e-9);
+        let large = estimate_cost_usd(
+            "commandcode",
+            Some("tiered-model"),
+            UsageCounts {
+                input: 5000,
+                output: 100,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+            },
+            &catalog,
+        );
+        assert!((large - 0.0104).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aggregate_estimates_commandcode_sessions_with_session_model() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let chat = [
+            json!({
+                "id": "u1",
+                "role": "user",
+                "blocks": [{ "type": "text", "text": "a".repeat(4000) }],
+                "created_at": "21:00:00"
+            }),
+            json!({
+                "id": "a1",
+                "role": "assistant",
+                "blocks": [{ "type": "text", "text": "b".repeat(4000) }],
+                "created_at": "21:00:01"
+            }),
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(sessions.join("sess-001.chat.jsonl"), chat).unwrap();
+
+        let record = SessionRecord {
+            id: "sess-001".to_string(),
+            stage: None,
+            ticket: None,
+            runner: "commandcode".to_string(),
+            created_at: "2026-12-15 21:00:00".to_string(),
+            status: SessionStatus::Closed,
+            log_file: "sess-001.chat.jsonl".to_string(),
+            mode: SessionMode::Chat,
+            title: None,
+            title_source: None,
+            agent_session_id: None,
+            purpose: None,
+            model: Some("meta/muse-ember".to_string()),
+            thinking_level: None,
+            approval_level: None,
+            archived: false,
+            empty: false,
+        };
+        let inputs = [SessionUsageInput {
+            workspace: "ws",
+            work_item_id: "",
+            work_item_title: "Workspace chat",
+            item_dir: tmp.path(),
+            record: &record,
+        }];
+        let summary = aggregate_engineer_usage_with_pricing(&inputs, &commandcode_catalog());
+        assert_eq!(summary.totals.total_tokens, 2000);
+        assert!(summary.totals.has_estimated_sessions);
+        assert!((summary.totals.estimated_cost_usd - 0.0006).abs() < 1e-9);
+        assert_eq!(summary.by_runner[0].cost_usd, summary.totals.estimated_cost_usd);
+        assert_eq!(summary.top_sessions[0].model.as_deref(), Some("meta/muse-ember"));
+    }
 
     #[test]
     fn session_and_dashboard_share_legacy_codex_totals() {
