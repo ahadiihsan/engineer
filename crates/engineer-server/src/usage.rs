@@ -166,6 +166,123 @@ pub struct SessionUsageInput<'a> {
     pub record: &'a SessionRecord,
 }
 
+#[derive(Serialize)]
+pub struct SessionUsageDto {
+    #[serde(flatten)]
+    usage: StoredSessionUsage,
+    total_tokens: u64,
+    is_estimated: bool,
+    tokens_are_estimated: bool,
+    messages: usize,
+    tool_calls: usize,
+}
+
+pub fn session_usage(item_dir: &Path, s: &SessionRecord) -> SessionUsageDto {
+    let mut msg_count = 0usize;
+    let mut tool_calls = 0usize;
+
+    let chat_path = item_dir.join("sessions").join(format!("{}.chat.jsonl", s.id));
+    let mut est_input_chars = 0u64;
+    let mut est_output_chars = 0u64;
+    let mut est_reasoning_chars = 0u64;
+
+    if chat_path.exists() {
+        if let Ok(raw) = std::fs::read_to_string(&chat_path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(msg) = serde_json::from_str::<ChatMessage>(trimmed) {
+                    msg_count += 1;
+                    for block in &msg.blocks {
+                        match block {
+                            crate::chat::ChatBlock::Text { text } => {
+                                if msg.role == "user" {
+                                    est_input_chars += text.len() as u64;
+                                } else {
+                                    est_output_chars += text.len() as u64;
+                                }
+                            }
+                            crate::chat::ChatBlock::Reasoning { text } => {
+                                est_reasoning_chars += text.len() as u64;
+                            }
+                            crate::chat::ChatBlock::ToolCall { input, .. } => {
+                                tool_calls += 1;
+                                est_output_chars += input.to_string().len() as u64;
+                            }
+                            crate::chat::ChatBlock::ToolResult { output, .. } => {
+                                est_input_chars += output.len() as u64;
+                            }
+                            crate::chat::ChatBlock::Image { .. }
+                            | crate::chat::ChatBlock::FileChanges { .. } => {}
+                        }
+                    }
+                }
+            }
+        }
+    } else if s.mode == SessionMode::Terminal {
+        let log_path = item_dir.join("sessions").join(&s.log_file);
+        if let Ok(meta) = std::fs::metadata(&log_path) {
+            // Estimate terminal session tokens conservatively from log byte size
+            est_output_chars = meta.len().min(2_000_000);
+            if meta.len() > 0 {
+                msg_count = 1;
+            }
+        }
+    }
+
+    let usage_path = item_dir.join("sessions").join(format!("{}.usage.json", s.id));
+    let stored = std::fs::read_to_string(&usage_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoredSessionUsage>(&raw).ok());
+    let has_recorded_tokens = stored.as_ref().is_some_and(|u| {
+        u.input_tokens > 0
+            || u.output_tokens > 0
+            || u.cache_read_tokens > 0
+            || u.cache_write_tokens > 0
+            || u.reasoning_tokens > 0
+    });
+    let mut usage = stored.unwrap_or_default();
+    if !has_recorded_tokens {
+        usage.input_tokens = est_input_chars / 4;
+        usage.output_tokens = est_output_chars / 4;
+        usage.reasoning_tokens = est_reasoning_chars / 4;
+    } else if s.runner == "codex" {
+        // Codex reports cached input and reasoning output as subsets.
+        usage.input_tokens = usage.input_tokens
+            .saturating_sub(usage.cache_read_tokens)
+            .saturating_sub(usage.cache_write_tokens);
+        usage.output_tokens = usage.output_tokens.saturating_sub(usage.reasoning_tokens);
+    }
+
+    let total_tokens = usage.input_tokens
+        + usage.output_tokens
+        + usage.cache_read_tokens
+        + usage.cache_write_tokens
+        + usage.reasoning_tokens;
+    let is_estimated = usage.cost_usd <= 0.0 && total_tokens > 0;
+    if is_estimated {
+        usage.cost_usd = estimate_cost_usd(
+            &s.runner,
+            usage.model.as_deref(),
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            usage.reasoning_tokens,
+        );
+    }
+    SessionUsageDto {
+        usage,
+        total_tokens,
+        is_estimated,
+        tokens_are_estimated: !has_recorded_tokens && total_tokens > 0,
+        messages: msg_count,
+        tool_calls,
+    }
+}
+
 pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSummaryDto {
     let mut totals = AiUsageTotalsDto::default();
     let mut by_runner: BTreeMap<String, RunnerUsageDto> = BTreeMap::new();
@@ -174,108 +291,22 @@ pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSu
 
     for entry in sessions {
         let s = entry.record;
-        let mut msg_count = 0usize;
-        let mut tool_calls = 0usize;
-
-        let chat_path = entry.item_dir.join("sessions").join(format!("{}.chat.jsonl", s.id));
-        let mut est_input_chars = 0u64;
-        let mut est_output_chars = 0u64;
-        let mut est_reasoning_chars = 0u64;
-
-        if chat_path.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&chat_path) {
-                for line in raw.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(msg) = serde_json::from_str::<ChatMessage>(trimmed) {
-                        msg_count += 1;
-                        for block in &msg.blocks {
-                            match block {
-                                crate::chat::ChatBlock::Text { text } => {
-                                    if msg.role == "user" {
-                                        est_input_chars += text.len() as u64;
-                                    } else {
-                                        est_output_chars += text.len() as u64;
-                                    }
-                                }
-                                crate::chat::ChatBlock::Reasoning { text } => {
-                                    est_reasoning_chars += text.len() as u64;
-                                }
-                                crate::chat::ChatBlock::ToolCall { input, .. } => {
-                                    tool_calls += 1;
-                                    est_output_chars += input.to_string().len() as u64;
-                                }
-                                crate::chat::ChatBlock::ToolResult { output, .. } => {
-                                    est_input_chars += output.len() as u64;
-                                }
-                                crate::chat::ChatBlock::Image { .. }
-                                | crate::chat::ChatBlock::FileChanges { .. } => {}
-                            }
-                        }
-                    }
-                }
-            }
-        } else if s.mode == SessionMode::Terminal {
-            let log_path = entry.item_dir.join("sessions").join(&s.log_file);
-            if let Ok(meta) = std::fs::metadata(&log_path) {
-                // Estimate terminal session tokens conservatively from log byte size
-                est_output_chars = meta.len().min(2_000_000);
-                if meta.len() > 0 {
-                    msg_count = 1;
-                }
-            }
-        }
-
-        let usage_path = entry.item_dir.join("sessions").join(format!("{}.usage.json", s.id));
-        let stored = std::fs::read_to_string(&usage_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<StoredSessionUsage>(&raw).ok());
-
-        let (input_tokens, output_tokens, cache_read, cache_write, reasoning_tokens, cost_usd, model, is_estimated) =
-            if let Some(u) = stored {
-                let total_u = u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens + u.reasoning_tokens;
-                if total_u > 0 {
-                    let cost = if u.cost_usd > 0.0 {
-                        u.cost_usd
-                    } else {
-                        estimate_cost_usd(
-                            &s.runner,
-                            u.model.as_deref(),
-                            u.input_tokens,
-                            u.output_tokens,
-                            u.cache_read_tokens,
-                            u.cache_write_tokens,
-                            u.reasoning_tokens,
-                        )
-                    };
-                    (
-                        u.input_tokens,
-                        u.output_tokens,
-                        u.cache_read_tokens,
-                        u.cache_write_tokens,
-                        u.reasoning_tokens,
-                        cost,
-                        u.model,
-                        false,
-                    )
-                } else {
-                    let inp = est_input_chars / 4;
-                    let out = est_output_chars / 4;
-                    let rsn = est_reasoning_chars / 4;
-                    let cost = estimate_cost_usd(&s.runner, None, inp, out, 0, 0, rsn);
-                    (inp, out, 0, 0, rsn, cost, None, true)
-                }
-            } else {
-                let inp = est_input_chars / 4;
-                let out = est_output_chars / 4;
-                let rsn = est_reasoning_chars / 4;
-                let cost = estimate_cost_usd(&s.runner, None, inp, out, 0, 0, rsn);
-                (inp, out, 0, 0, rsn, cost, None, true)
-            };
-
-        let session_total = input_tokens + output_tokens + cache_read + cache_write + reasoning_tokens;
+        let SessionUsageDto {
+            usage: StoredSessionUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens,
+                cost_usd,
+                model,
+            },
+            total_tokens: session_total,
+            is_estimated,
+            messages: msg_count,
+            tool_calls,
+            ..
+        } = session_usage(entry.item_dir, s);
 
         totals.total_sessions += 1;
         totals.total_messages += msg_count;
@@ -998,6 +1029,43 @@ mod tests {
         format_curl_header_config,
     };
     use serde_json::json;
+
+    #[test]
+    fn session_and_dashboard_share_legacy_codex_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = engineer_core::sessions::create_session_with_mode(
+            dir.path(),
+            None,
+            None,
+            "codex",
+            super::SessionMode::Chat,
+        )
+        .unwrap();
+        let path = dir.path().join("sessions").join(format!("{}.usage.json", record.id));
+        std::fs::write(
+            path,
+            r#"{"input_tokens":1000,"output_tokens":200,"cache_read_tokens":800,"reasoning_tokens":150}"#,
+        )
+        .unwrap();
+
+        let details = super::session_usage(dir.path(), &record);
+        assert_eq!(details.total_tokens, 1200);
+        assert_eq!(details.usage.input_tokens, 200);
+        assert_eq!(details.usage.output_tokens, 50);
+        assert!(details.usage.model.is_none());
+        assert!(details.is_estimated);
+        assert!(!details.tokens_are_estimated);
+
+        let dashboard = super::aggregate_engineer_usage(&[super::SessionUsageInput {
+            workspace: "workspace",
+            work_item_id: "item",
+            work_item_title: "Item",
+            item_dir: dir.path(),
+            record: &record,
+        }]);
+        assert_eq!(dashboard.totals.total_tokens, details.total_tokens);
+        assert_eq!(dashboard.totals.estimated_cost_usd, details.usage.cost_usd);
+    }
 
     #[test]
     fn commandcode_windows_map_spend_caps_to_percentages() {

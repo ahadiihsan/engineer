@@ -1335,6 +1335,9 @@ export function WorkspaceChatView({
             ) : (
               <AgentChatView
                 workspace={selectedWs}
+                sessionUsageUrl={activeSessionId
+                  ? `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/usage`
+                  : undefined}
                 branch={(() => {
                   const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
                   return target?.current_branch ?? target?.base_branch ?? undefined;
