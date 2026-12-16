@@ -4626,6 +4626,9 @@ export function App() {
                             </div>
                             <AgentChatView
                               workspace={activeWs}
+                              sessionUsageUrl={liveSessionId
+                                ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(activeWs)}`
+                                : undefined}
                               branch={
                                 selectedTask?.work_branch ??
                                 (() => {

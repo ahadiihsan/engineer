@@ -270,6 +270,7 @@ pub async fn run_claude_driver(
     let mut pending_permissions: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut selected_model: Option<String> = cfg.model.clone();
+    let mut usage_model = None;
     let mut pending_set_model_reqs: HashMap<String, (String, Option<String>)> = HashMap::new();
 
     loop {
@@ -466,9 +467,10 @@ pub async fn run_claude_driver(
                         }
                     }
                     "assistant" => {
-                        if selected_model.is_none() {
-                            if let Some(m) = val.pointer("/message/model").and_then(|v| v.as_str()) {
-                                emitter.set_current_model(Some(m.to_string())).await;
+                        if let Some(model) = val.pointer("/message/model").and_then(Value::as_str) {
+                            usage_model = Some(model.to_string());
+                            if selected_model.is_none() {
+                                emitter.set_current_model(usage_model.clone()).await;
                             }
                         }
                         if let Some(content) = val.pointer("/message/content").and_then(|v| v.as_array()) {
@@ -549,7 +551,7 @@ pub async fn run_claude_driver(
                             if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0 {
                                 emitter
                                     .record_usage(crate::usage::StoredSessionUsage {
-                                        model: None,
+                                        model: usage_model.take().or_else(|| selected_model.clone()),
                                         input_tokens,
                                         output_tokens,
                                         cache_read_tokens,
