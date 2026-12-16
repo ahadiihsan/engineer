@@ -154,7 +154,7 @@ export interface CloudEmbeddingEndpoint {
 export interface EmbeddingConfigDto {
   enabled: boolean;
   backend: EmbeddingBackend;
-  model: string;
+  model: string | null;
   dimensions: number | null;
   max_tokens: number | null;
   query_prefix: string | null;

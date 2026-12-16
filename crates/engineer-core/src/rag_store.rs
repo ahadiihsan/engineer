@@ -726,13 +726,14 @@ mod tests {
 
         let cfg = EmbeddingConfig {
             enabled: true,
+            model: Some("embeddinggemma-300m-q8".to_string()),
             dimensions: Some(4),
             ..Default::default()
         };
         let embedder = FakeEmbedder {
             spec: EmbedderSpec {
                 backend: EmbeddingBackend::Fastembed,
-                model: cfg.model.clone(),
+                model: cfg.model_name().to_string(),
                 dimensions: 4,
                 max_tokens: 8192,
             },

@@ -109,11 +109,14 @@ const errorMessage = (error: unknown) =>
 function draftFromResponse(data: EmbeddingSettingsResponse): Draft {
   const cfg = data.config;
   const backend: Provider = cfg.backend === "open_ai_compat" ? "open_ai_compat" : "fastembed";
-  const preset = data.presets.find((p) => p.id === cfg.model);
+  const preset =
+    data.presets.find((p) => p.id === cfg.model) ??
+    data.presets.find((p) => p.id === data.device.recommended_preset_id) ??
+    data.presets[0];
   return {
     backend,
-    presetId: preset?.id ?? data.presets[0]?.id ?? "",
-    model: backend === "open_ai_compat" ? cfg.model : "",
+    presetId: preset?.id ?? "",
+    model: backend === "open_ai_compat" ? (cfg.model ?? "") : "",
     dimensions: String(cfg.dimensions ?? preset?.dimensions ?? data.presets[0]?.dimensions ?? 768),
     maxTokens: String(cfg.max_tokens ?? preset?.max_tokens ?? 2048),
     queryPrefix: cfg.query_prefix ?? "",

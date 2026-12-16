@@ -7,14 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EngineerError, Result};
 use crate::sql_mcp::SqlMcpConfig;
 
-fn default_embedding_model() -> String {
-    "embeddinggemma-300m-q8".to_string()
-}
-
-fn default_embedding_dimensions() -> Option<usize> {
-    None
-}
-
 /// Embedding backend selector for local Context Resources RAG.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -56,9 +48,9 @@ pub struct EmbeddingConfig {
     pub enabled: bool,
     #[serde(default)]
     pub backend: EmbeddingBackend,
-    #[serde(default = "default_embedding_model")]
-    pub model: String,
-    #[serde(default = "default_embedding_dimensions")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
@@ -85,8 +77,8 @@ impl Default for EmbeddingConfig {
         Self {
             enabled: false,
             backend: EmbeddingBackend::default(),
-            model: default_embedding_model(),
-            dimensions: default_embedding_dimensions(),
+            model: None,
+            dimensions: None,
             max_tokens: None,
             query_prefix: None,
             document_prefix: None,
@@ -101,6 +93,11 @@ impl Default for EmbeddingConfig {
 }
 
 impl EmbeddingConfig {
+    /// Configured model name, trimmed, or empty when unset.
+    pub fn model_name(&self) -> &str {
+        self.model.as_deref().map(str::trim).unwrap_or("")
+    }
+
     /// Returns the directory containing downloaded/cached local model weights.
     pub fn resolved_cache_dir(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.cache_dir {
@@ -115,7 +112,7 @@ impl EmbeddingConfig {
 
     /// Copies endpoint fields into the active config values.
     pub fn apply_cloud_endpoint_values(&mut self, endpoint: &CloudEmbeddingEndpoint) {
-        self.model = endpoint.model.clone();
+        self.model = Some(endpoint.model.clone());
         self.base_url = Some(endpoint.base_url.clone());
         self.dimensions = endpoint.dimensions;
         self.max_tokens = endpoint.max_tokens;
@@ -143,11 +140,10 @@ impl EmbeddingConfig {
     }
 }
 
-/// Rewrites configs saved with the removed nomic default to the EmbeddingGemma default.
+/// Clears the removed nomic model and splits single-endpoint cloud configs into saved endpoints.
 fn migrate_legacy_embeddings(cfg: &mut GlobalConfig) {
-    let model = cfg.embeddings.model.trim();
-    if model == "nomic-embed-text-v1.5-q" {
-        cfg.embeddings.model = default_embedding_model();
+    if cfg.embeddings.model_name() == "nomic-embed-text-v1.5-q" {
+        cfg.embeddings.model = None;
         cfg.embeddings.backend = EmbeddingBackend::Fastembed;
         cfg.embeddings.dimensions = None;
         cfg.embeddings.max_tokens = None;
@@ -157,22 +153,23 @@ fn migrate_legacy_embeddings(cfg: &mut GlobalConfig) {
     if cfg.embeddings.cloud_endpoints.is_empty()
         && cfg.embeddings.backend == EmbeddingBackend::OpenAiCompat
         && cfg.embeddings.base_url.is_some()
-        && !cfg.embeddings.model.trim().is_empty()
+        && !cfg.embeddings.model_name().is_empty()
     {
         let id = "cloud-default".to_string();
-        let label = cfg.embeddings.model.trim().to_string();
-        cfg.embeddings.cloud_endpoints.push(CloudEmbeddingEndpoint {
+        let model = cfg.embeddings.model_name().to_string();
+        let endpoint = CloudEmbeddingEndpoint {
             id: id.clone(),
-            label,
+            label: model.clone(),
             base_url: cfg.embeddings.base_url.clone().unwrap_or_default(),
-            model: cfg.embeddings.model.clone(),
+            model,
             dimensions: cfg.embeddings.dimensions,
             max_tokens: cfg.embeddings.max_tokens,
             query_prefix: cfg.embeddings.query_prefix.clone(),
             document_prefix: cfg.embeddings.document_prefix.clone(),
             api_key_env: cfg.embeddings.api_key_env.clone(),
             api_key_encrypted: cfg.embeddings.api_key_encrypted.clone(),
-        });
+        };
+        cfg.embeddings.cloud_endpoints.push(endpoint);
         cfg.embeddings.active_cloud_endpoint = Some(id);
     }
 }
@@ -795,15 +792,15 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn default_embedding_model_is_embeddinggemma_q8() {
+    fn default_embedding_config_has_no_model() {
         let cfg = GlobalConfig::default();
-        assert_eq!(cfg.embeddings.model, "embeddinggemma-300m-q8");
+        assert_eq!(cfg.embeddings.model, None);
         assert_eq!(cfg.embeddings.dimensions, None);
         assert_eq!(cfg.embeddings.backend, EmbeddingBackend::Fastembed);
     }
 
     #[test]
-    fn load_migrates_legacy_nomic_embedding_config() {
+    fn load_clears_removed_nomic_embedding_model() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("config.yaml");
         std::fs::write(
@@ -812,7 +809,7 @@ mod tests {
         )
         .unwrap();
         let cfg = GlobalConfig::load(&path).unwrap();
-        assert_eq!(cfg.embeddings.model, "embeddinggemma-300m-q8");
+        assert_eq!(cfg.embeddings.model, None);
         assert_eq!(cfg.embeddings.dimensions, None);
         assert_eq!(cfg.embeddings.max_tokens, None);
         assert_eq!(cfg.embeddings.query_prefix, None);

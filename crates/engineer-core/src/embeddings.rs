@@ -52,7 +52,10 @@ pub fn embedding_setup_state(cfg: &EmbeddingConfig) -> EmbeddingSetupState {
     }
     match cfg.backend {
         EmbeddingBackend::Fastembed => {
-            let model = cfg.model.trim();
+            let model = cfg.model_name();
+            if model.is_empty() {
+                return EmbeddingSetupState::not_ready(NOT_CONFIGURED_MESSAGE);
+            }
             let Some(preset) = find_embedding_preset(model) else {
                 return EmbeddingSetupState::not_ready(format!(
                     "Unknown embedding preset '{model}'. Open Settings > Embeddings and select a model."
@@ -67,7 +70,7 @@ pub fn embedding_setup_state(cfg: &EmbeddingConfig) -> EmbeddingSetupState {
             EmbeddingSetupState::ready()
         }
         EmbeddingBackend::OpenAiCompat => {
-            if cfg.model.trim().is_empty() {
+            if cfg.model_name().is_empty() {
                 return EmbeddingSetupState::not_ready(
                     "OpenAI-compatible endpoint needs a model name. Open Settings > Embeddings to configure it.",
                 );
@@ -195,7 +198,7 @@ fn required_files(preset: &EmbeddingPreset) -> impl Iterator<Item = &'static str
 
 /// Returns true when all local files for the configured preset exist in the Hugging Face cache.
 pub fn preset_downloaded(cfg: &EmbeddingConfig) -> bool {
-    let Some(preset) = find_embedding_preset(&cfg.model) else {
+    let Some(preset) = find_embedding_preset(cfg.model_name()) else {
         return false;
     };
     preset_downloaded_for(cfg, preset)
@@ -486,11 +489,17 @@ fn build_fastembed_embedder(
     cfg: &EmbeddingConfig,
     resolved: &ResolvedModelPreset,
 ) -> Result<Arc<dyn Embedder>> {
-    let preset = find_embedding_preset(&cfg.model).ok_or_else(|| EngineerError::CommandFailed {
+    let model = cfg.model_name();
+    if model.is_empty() {
+        return Err(EngineerError::CommandFailed {
+            cmd: "embeddings.not_configured".to_string(),
+            reason: NOT_CONFIGURED_MESSAGE.to_string(),
+        });
+    }
+    let preset = find_embedding_preset(model).ok_or_else(|| EngineerError::CommandFailed {
         cmd: "embeddings.not_configured".to_string(),
         reason: format!(
-            "Unknown embedding preset '{}'. Open Settings > Embeddings and select a model.",
-            cfg.model.trim()
+            "Unknown embedding preset '{model}'. Open Settings > Embeddings and select a model."
         ),
     })?;
     if !preset_downloaded(cfg) {
@@ -694,7 +703,7 @@ pub fn build_embedder(cfg: &EmbeddingConfig, config_path: &Path) -> Result<Arc<d
     match cfg.backend {
         EmbeddingBackend::Fastembed => build_fastembed_embedder(cfg, &resolved),
         EmbeddingBackend::OpenAiCompat => {
-            let model = cfg.model.trim();
+            let model = cfg.model_name();
             if model.is_empty() {
                 return Err(EngineerError::CommandFailed {
                     cmd: "embeddings.not_configured".to_string(),
@@ -890,7 +899,7 @@ mod tests {
         EmbeddingConfig {
             enabled: true,
             backend: EmbeddingBackend::OpenAiCompat,
-            model: "mock-model".to_string(),
+            model: Some("mock-model".to_string()),
             dimensions: Some(4),
             max_tokens: Some(128),
             query_prefix: Some("Q: ".to_string()),
@@ -902,15 +911,24 @@ mod tests {
     }
 
     #[test]
-    fn setup_state_reports_disabled_and_missing_local_model() {
+    fn setup_state_reports_disabled_unset_and_missing_local_model() {
         let cfg = EmbeddingConfig::default();
         let state = embedding_setup_state(&cfg);
         assert!(!state.ready);
         assert!(state.message.unwrap().contains("Settings > Embeddings"));
 
+        let enabled_unset = EmbeddingConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let state = embedding_setup_state(&enabled_unset);
+        assert!(!state.ready);
+        assert!(state.message.unwrap().contains("not configured"));
+
         let tmp = TempDir::new().unwrap();
         let cfg = EmbeddingConfig {
             enabled: true,
+            model: Some("embeddinggemma-300m-q8".to_string()),
             cache_dir: Some(tmp.path().join("models")),
             ..Default::default()
         };
@@ -925,6 +943,7 @@ mod tests {
         let config_path = tmp.path().join("config.yaml");
         let cfg = EmbeddingConfig {
             enabled: true,
+            model: Some("embeddinggemma-300m-q8".to_string()),
             cache_dir: Some(tmp.path().join("models")),
             ..Default::default()
         };
@@ -1013,7 +1032,7 @@ mod tests {
         let cfg = EmbeddingConfig {
             enabled: true,
             backend: EmbeddingBackend::OpenAiCompat,
-            model: "mock-model".to_string(),
+            model: Some("mock-model".to_string()),
             base_url: Some("http://127.0.0.1:1/v1".to_string()),
             ..Default::default()
         };

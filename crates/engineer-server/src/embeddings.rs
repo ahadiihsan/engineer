@@ -58,7 +58,7 @@ static DEVICE_INFO: OnceLock<DeviceInfoDto> = OnceLock::new();
 pub(crate) struct EmbeddingConfigDto {
     pub enabled: bool,
     pub backend: EmbeddingBackend,
-    pub model: String,
+    pub model: Option<String>,
     pub dimensions: Option<usize>,
     pub max_tokens: Option<usize>,
     pub query_prefix: Option<String>,
@@ -305,20 +305,30 @@ fn skip_checks(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
 
 fn validate_embedding_config(cfg: &EmbeddingConfig) -> Result<(), ApiErr> {
     skip_checks(cfg)?;
+    if !cfg.enabled {
+        return Ok(());
+    }
     match cfg.backend {
         EmbeddingBackend::Fastembed => {
-            if find_embedding_preset(&cfg.model).is_none() {
+            let model = cfg.model_name();
+            if model.is_empty() {
+                return Err(ApiErr(
+                    StatusCode::BAD_REQUEST,
+                    "Choose a local embedding preset or configure an OpenAI-compatible endpoint."
+                        .to_string(),
+                ));
+            }
+            if find_embedding_preset(model).is_none() {
                 return Err(ApiErr(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "Unknown embedding preset '{}'. Choose a local preset or configure an OpenAI-compatible endpoint.",
-                        cfg.model.trim()
+                        "Unknown embedding preset '{model}'. Choose a local preset or configure an OpenAI-compatible endpoint."
                     ),
                 ));
             }
         }
         EmbeddingBackend::OpenAiCompat => {
-            if cfg.model.trim().is_empty() {
+            if cfg.model_name().is_empty() {
                 return Err(ApiErr(
                     StatusCode::BAD_REQUEST,
                     "OpenAI-compatible endpoint requires a model name.".to_string(),
@@ -356,7 +366,7 @@ fn apply_patch(
         cfg.backend = backend;
     }
     if let Some(model) = &patch.model {
-        cfg.model = model.trim().to_string();
+        cfg.model = clean_optional(Some(model.clone()));
     }
     if let Some(dimensions) = patch.dimensions {
         cfg.dimensions = Some(dimensions);
@@ -389,8 +399,8 @@ fn apply_patch(
         }
     }
     if cfg.backend == EmbeddingBackend::Fastembed {
-        if let Some(preset) = find_embedding_preset(&cfg.model) {
-            cfg.model = preset.id.to_string();
+        if let Some(preset) = find_embedding_preset(cfg.model_name()) {
+            cfg.model = Some(preset.id.to_string());
         }
     }
     Ok(())
@@ -507,7 +517,7 @@ pub(crate) async fn post_cloud_endpoint(
     let check = EmbeddingConfig {
         enabled: true,
         backend: EmbeddingBackend::OpenAiCompat,
-        model: model.clone(),
+        model: Some(model.clone()),
         base_url: Some(base_url.clone()),
         dimensions: body.dimensions,
         max_tokens: body.max_tokens,
@@ -640,7 +650,7 @@ pub(crate) async fn delete_cloud_endpoint(
             } else {
                 global.embeddings.enabled = false;
                 global.embeddings.backend = EmbeddingBackend::Fastembed;
-                global.embeddings.model = "embeddinggemma-300m-q8".to_string();
+                global.embeddings.model = None;
                 global.embeddings.base_url = None;
                 global.embeddings.dimensions = None;
                 global.embeddings.max_tokens = None;
@@ -883,7 +893,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(initial.config.model, "embeddinggemma-300m-q8");
+        assert_eq!(initial.config.model, None);
         assert_eq!(initial.presets.len(), 4);
         assert!(initial
             .presets
@@ -1205,7 +1215,10 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(activated.config.backend, EmbeddingBackend::OpenAiCompat);
-        assert_eq!(activated.config.model, "text-embedding-3-small");
+        assert_eq!(
+            activated.config.model.as_deref(),
+            Some("text-embedding-3-small")
+        );
         assert_eq!(activated.active_cloud_endpoint.as_deref(), Some(second_id.as_str()));
         assert!(activated.ready);
 
@@ -1228,7 +1241,10 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(updated.config.model, "text-embedding-3-large");
+        assert_eq!(
+            updated.config.model.as_deref(),
+            Some("text-embedding-3-large")
+        );
         assert!(updated
             .cloud_endpoints
             .iter()
@@ -1246,7 +1262,7 @@ mod tests {
         assert_eq!(after_delete.cloud_endpoints.len(), 1);
         assert_eq!(after_delete.active_cloud_endpoint.as_deref(), Some(first_id.as_str()));
         assert_eq!(after_delete.config.backend, EmbeddingBackend::OpenAiCompat);
-        assert_eq!(after_delete.config.model, "bge-m3");
+        assert_eq!(after_delete.config.model.as_deref(), Some("bge-m3"));
 
         let last = delete_cloud_endpoint(State(Arc::clone(&state)), AxumPath(first_id))
             .await
@@ -1254,6 +1270,7 @@ mod tests {
             .0;
         assert!(last.cloud_endpoints.is_empty());
         assert!(!last.config.enabled);
+        assert_eq!(last.config.model, None);
         assert!(last.active_cloud_endpoint.is_none());
     }
 
