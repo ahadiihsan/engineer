@@ -391,7 +391,9 @@ export function WorkspaceChatView({
     }
   }, [workspaces, fetchSessions]);
 
+  const chatSelection = useRef(0);
   const closeSocket = useCallback(() => {
+    chatSelection.current += 1;
     if (socketRef.current) {
       try {
         socketRef.current.close();
@@ -419,6 +421,7 @@ export function WorkspaceChatView({
       setWsError("");
       setPanelMode({ kind: "chat" });
       setSelectedWs(opts.wsId);
+      setActiveSessionId(opts.resumeSession ?? null);
       setActiveRunner(opts.runner);
       setActivePurpose(opts.purpose);
 
@@ -437,11 +440,6 @@ export function WorkspaceChatView({
       const ws = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
       socketRef.current = ws;
 
-      ws.onopen = () => {
-        if (socketRef.current !== ws) return;
-        setConnected(true);
-      };
-
       ws.onmessage = (event) => {
         if (socketRef.current !== ws) return;
         try {
@@ -450,6 +448,7 @@ export function WorkspaceChatView({
             case "snapshot": {
               const sid = typeof msg.session_id === "string" ? msg.session_id : null;
               if (sid) setActiveSessionId(sid);
+              setConnected(true);
               if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
@@ -630,6 +629,7 @@ export function WorkspaceChatView({
   const openExistingSession = useCallback(
     async (wsId: string, session: SessionRecord) => {
       closeSocket();
+      const selection = chatSelection.current;
       setPanelMode({ kind: "chat" });
       setSelectedWs(wsId);
       setActiveSessionId(session.id);
@@ -643,12 +643,13 @@ export function WorkspaceChatView({
         );
         if (res.ok) {
           const data = (await res.json()) as { messages?: ChatMessage[] };
-          setMessages(Array.isArray(data.messages) ? data.messages : []);
+          if (chatSelection.current === selection) setMessages(Array.isArray(data.messages) ? data.messages : []);
         }
       } catch {
-        setMessages([]);
+        if (chatSelection.current === selection) setMessages([]);
       }
 
+      if (chatSelection.current !== selection) return;
       connectWorkspaceSocket({
         wsId,
         runner: session.runner,
@@ -961,6 +962,11 @@ export function WorkspaceChatView({
                     <button
                       type="button"
                       onClick={() => {
+                        if (ws.id !== selectedWs) {
+                          closeSocket();
+                          setActiveSessionId(null);
+                          setMessages([]);
+                        }
                         setPanelMode({ kind: "chat" });
                         setSelectedWs(ws.id);
                       }}
@@ -993,7 +999,6 @@ export function WorkspaceChatView({
                               type="button"
                               onClick={() => {
                                 setMenuOpenWs(null);
-                                setSelectedWs(ws.id);
                                 setPanelMode({ kind: "settings", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1005,7 +1010,6 @@ export function WorkspaceChatView({
                               type="button"
                               onClick={() => {
                                 setMenuOpenWs(null);
-                                setSelectedWs(ws.id);
                                 setPanelMode({ kind: "files", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1290,6 +1294,8 @@ export function WorkspaceChatView({
               </div>
             ) : (
               <AgentChatView
+                key={JSON.stringify([selectedWs, activeSessionId])}
+                sessionId={activeSessionId}
                 workspace={selectedWs}
                 branch={(() => {
                   const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];

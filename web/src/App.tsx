@@ -4650,6 +4650,8 @@ export function App() {
                               </span>
                             </div>
                             <AgentChatView
+                              key={JSON.stringify([activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
+                              sessionId={selectedSessionId === "live" ? liveSessionId : inspectedSess?.id ?? null}
                               workspace={activeWs}
                               branch={selectedSessionId === "live" ? chatBranch : undefined}
                               itemId={selectedItem.id}
