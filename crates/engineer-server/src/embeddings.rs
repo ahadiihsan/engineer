@@ -1056,7 +1056,7 @@ mod tests {
 
         let sync_err = post_sync_context_resources(
             State(Arc::clone(&state)),
-            crate::AxumPath("demo".to_string()),
+            AxumPath("demo".to_string()),
             Json(SyncResourcesBody {
                 resource_ids: None,
                 force_rebuild: false,
@@ -1076,7 +1076,7 @@ mod tests {
 
         let search_err = post_search_context_resources(
             State(Arc::clone(&state)),
-            crate::AxumPath("demo".to_string()),
+            AxumPath("demo".to_string()),
             Json(SearchResourcesBody {
                 query: "hello".to_string(),
                 limit: None,
