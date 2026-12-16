@@ -312,6 +312,7 @@ export function App() {
   const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
   const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
+  const [chatBranch, setChatBranch] = useState<string | undefined>();
   const [chatCurrentRunner, setChatCurrentRunner] = useState<string>("claude");
   const [chatThinkingLevel, setChatThinkingLevel] = useState<string | null>(null);
   const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
@@ -884,6 +885,7 @@ export function App() {
     setSessionViewMode("chat");
     setChatConnected(false);
     setChatCurrentRunner(params.get("runner") ?? "claude");
+    setChatBranch(undefined);
     setChatApprovalLevel("ask");
     setChatThinkingLevel(null);
     setChatMessages([]);
@@ -912,6 +914,7 @@ export function App() {
       switch (data.type) {
         case "snapshot":
           receivedSnapshot = true;
+          setChatBranch(typeof data.branch === "string" ? data.branch : undefined);
           setLiveSessionId(data.session_id);
           setChatConnected(true);
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
@@ -4626,13 +4629,7 @@ export function App() {
                             </div>
                             <AgentChatView
                               workspace={activeWs}
-                              branch={
-                                selectedTask?.work_branch ??
-                                (() => {
-                                  const target = workspaces.find((w) => w.id === activeWs)?.targets?.[0];
-                                  return target?.current_branch ?? target?.base_branch ?? undefined;
-                                })()
-                              }
+                              branch={selectedSessionId === "live" ? chatBranch : undefined}
                               itemId={selectedItem.id}
                               theme={theme}
                               messages={chatMessages}
