@@ -16,6 +16,7 @@ import {
   RiImageLine,
   RiMicLine,
   RiShieldCheckLine,
+  RiSparklingLine,
   RiStopFill,
   RiTableLine,
   RiVideoLine,
@@ -58,6 +59,11 @@ export interface ComposerAttachmentItem {
   uploaded?: ChatAttachmentRef;
 }
 
+export interface AgentChatSuggestion {
+  label: string;
+  prompt: string;
+}
+
 interface AgentChatViewProps {
   workspace: string;
   branch?: string;
@@ -88,6 +94,7 @@ interface AgentChatViewProps {
   branchControl?: ReactNode;
   resourcesControl?: ReactNode;
   footerSlot?: ReactNode;
+  suggestions?: AgentChatSuggestion[];
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
   onReviewChanges?: (focusKey?: string) => void;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
@@ -525,6 +532,7 @@ export function AgentChatView({
   branchControl,
   resourcesControl,
   footerSlot,
+  suggestions,
   onOpenLocalFile,
   onReviewChanges,
   renderToolCall,
@@ -697,12 +705,8 @@ export function AgentChatView({
   const canSend =
     !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
-  const submitMessage = () => {
-    if (!canSend) return;
-    onSendMessage(
-      draftText.trim(),
-      readyAttachments.map((a) => a.filename)
-    );
+  const dispatchMessage = (text: string, attachmentFilenames: string[]) => {
+    onSendMessage(text, attachmentFilenames);
     mentionEditorRef.current?.clear();
     setDraftText("");
     setMentionQuery(null);
@@ -710,6 +714,16 @@ export function AgentChatView({
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
     setAttachments([]);
+  };
+
+  const submitMessage = () => {
+    if (!canSend) return;
+    dispatchMessage(draftText.trim(), readyAttachments.map((a) => a.filename));
+  };
+
+  const sendSuggestion = (prompt: string) => {
+    if (!connected || readOnly || uploadingAny) return;
+    dispatchMessage(prompt, readyAttachments.map((a) => a.filename));
   };
 
   const handleEditorChange = (segments: Segment[]) => {
@@ -745,6 +759,22 @@ export function AgentChatView({
               <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
                 <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
                 <span>Send a message or paste/drop an image to start collaborating.</span>
+                {!readOnly && suggestions && suggestions.length > 0 && (
+                  <div className="mt-2 flex flex-wrap justify-center gap-2">
+                    {suggestions.map((suggestion) => (
+                      <Button
+                        key={suggestion.label}
+                        variant="secondary"
+                        size="small"
+                        leadingIcon={RiSparklingLine}
+                        disabled={!connected || uploadingAny}
+                        onClick={() => sendSuggestion(suggestion.prompt)}
+                      >
+                        {suggestion.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

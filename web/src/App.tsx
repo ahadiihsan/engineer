@@ -54,7 +54,7 @@ import { Textarea } from "@/components/base/textarea/textarea";
 import { ThemeToggle, useThemeMode } from "@/components/application/theme/theme-toggle";
 import { cx } from "@/utils/cx";
 import { AgentIcon, agentLabel } from "./components/AgentIcon";
-import { AgentChatView } from "./components/AgentChatView";
+import { AgentChatView, type AgentChatSuggestion } from "./components/AgentChatView";
 import { AgentPickerModal } from "./components/AgentPickerModal";
 import { NewWorkItemModal, type PendingWorkItemFile } from "./components/NewWorkItemModal";
 import { ReviewBoardView } from "./components/ReviewBoardView";
@@ -268,6 +268,7 @@ export function App() {
   const [fileContent, setFileContent] = useState<string>("");
   const [readmeView, setReadmeView] = useState<ReadmeView | null>(null);
   const [workTab, setWorkTab] = useState<WorkTab>("overview");
+  const [stageVisit, setStageVisit] = useState(0);
   const [artifactMode, setArtifactMode] = useState<"hybrid" | "raw">("hybrid");
   const [rawEditing, setRawEditing] = useState<boolean>(false);
   const [docSearchQuery, setDocSearchQuery] = useState<string>("");
@@ -327,6 +328,7 @@ export function App() {
   const replayFitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const chatWsRef = useRef<WebSocket | null>(null);
+  const stageAutoOpenVisitRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (workspacesLoaded) {
@@ -466,13 +468,17 @@ export function App() {
     if (res.ok) setManifest(await res.json());
   }, []);
 
-  const fetchSessions = useCallback(async (wsId: string, itemId: string) => {
-    const res = await fetch(
-      `/api/work-items/${encodeURIComponent(itemId)}/sessions?workspace=${encodeURIComponent(wsId)}`
-    );
-    if (res.ok) {
+  const fetchSessions = useCallback(async (wsId: string, itemId: string): Promise<SessionRecord[] | null> => {
+    try {
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(itemId)}/sessions?workspace=${encodeURIComponent(wsId)}`
+      );
+      if (!res.ok) return null;
       const records: SessionRecord[] = await res.json();
       if (activeWsRef.current === wsId && selectedIdRef.current === itemId) setSessions(records);
+      return records;
+    } catch {
+      return null;
     }
   }, []);
 
@@ -1121,16 +1127,16 @@ export function App() {
     connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${selectedId}…`);
   };
 
-  const chooseAgent = (scope: AgentScope) => {
-    panelTriggerRef.current = document.activeElement as HTMLElement | null;
-    setSessionReopenFilter("stage");
-    setSessionSearchQuery("");
-    setPendingAgentScope(scope);
-  };
-
   const attachPtySession = (sess: SessionRecord) => {
     if (!activeWs || !selectedId) return;
     setRunner(sess.runner);
+    setAgentScope(
+      sess.ticket
+        ? { kind: "ticket", file: sess.ticket }
+        : sess.stage
+          ? { kind: "stage" }
+          : { kind: "work" }
+    );
     const params = new URLSearchParams({
       workspace: activeWs,
       runner: sess.runner,
@@ -1142,6 +1148,40 @@ export function App() {
     } else {
       connectPtySocket(params);
     }
+  };
+
+  const chooseAgent = async (scope: AgentScope) => {
+    panelTriggerRef.current = document.activeElement as HTMLElement | null;
+    setSessionReopenFilter("stage");
+    setSessionSearchQuery("");
+    if (activeWs && selectedId && selectedItem) {
+      const fresh = await fetchSessions(activeWs, selectedId);
+      const list = fresh ?? sessions;
+      const matchesScope = (session: SessionRecord) => {
+        if (scope.kind === "work") return !session.stage;
+        if (scope.kind === "stage") {
+          return session.stage === selectedItem.stage && !session.ticket;
+        }
+        const matchingTask = ticketCards.find(
+          (ticket) => ticket.parent_id === selectedItem.id && ticket.file === scope.file
+        );
+        return session.ticket === scope.file || (matchingTask ? session.ticket === matchingTask.id : false);
+      };
+      const latest = list.find((session) => !session.archived && matchesScope(session));
+      if (latest?.empty) {
+        setPendingAgentScope(null);
+        const latestMode: SessionMode =
+          latest.mode ?? (latest.log_file.endsWith(".chat.jsonl") ? "chat" : "terminal");
+        if (selectedSessionId === "live" && liveSessionId === latest.id) {
+          setDetailPane("sessions");
+        } else {
+          setRunner(latest.runner);
+          startPtySession(scope, latest.runner, latest, latestMode);
+        }
+        return;
+      }
+    }
+    setPendingAgentScope(scope);
   };
 
   const inspectPastSession = async (sess: SessionRecord) => {
@@ -1209,6 +1249,7 @@ export function App() {
     const item = itemOverride ?? selectedItem;
     if (!item) return;
     setWorkTab(tab);
+    setStageVisit((v) => v + 1);
     setArtifactMode("hybrid");
     setRawEditing(false);
     setDocSearchQuery("");
@@ -1276,6 +1317,7 @@ export function App() {
     (file: string) => {
       if (!selectedItem) return;
       setWorkTab("brief");
+      setStageVisit((v) => v + 1);
       setArtifactMode(/\.md$/i.test(file) ? "hybrid" : "raw");
       setRawEditing(false);
       void loadArtifact(activeWs, selectedItem.id, file);
@@ -1323,6 +1365,7 @@ export function App() {
       selectWorkTab("tasks", parent, ticket.file);
     } else {
       setWorkTab("tasks");
+      setStageVisit((v) => v + 1);
       loadArtifact(activeWs, ticket.parent_id, `tickets/${ticket.file}`);
     }
     fetchSessions(activeWs, ticket.parent_id);
@@ -1654,6 +1697,53 @@ export function App() {
     return () => request.abort();
   }, [activeSection, activeView, activeWs, reviewFile, reviewItemId, reviewKey]);
 
+  useEffect(() => {
+    if (!drawerOpen || !selectedItem || selectedDraft || selectedItem.archived) return;
+    if (tabForStage(selectedItem.stage) !== workTab) return;
+    if (stageAutoOpenVisitRef.current === stageVisit) return;
+    if (selectedItem.stage === "tickets" || selectedItem.stage === "dev") {
+      if (selectedItem.tickets.length > 0) return;
+    } else if (
+      selectedItem.stage === "triage" ||
+      selectedItem.stage === "brief" ||
+      selectedItem.stage === "spec" ||
+      selectedItem.stage === "design" ||
+      selectedItem.stage === "verification"
+    ) {
+      if (artifactLoading || fileContent.trim().length > 0) return;
+    } else {
+      return;
+    }
+    const activeStageSession = sessions.find(
+      (session) =>
+        !session.archived &&
+        session.stage === selectedItem.stage &&
+        !session.ticket &&
+        session.status === "running"
+    );
+    if (!activeStageSession) return;
+    stageAutoOpenVisitRef.current = stageVisit;
+    if (selectedSessionId === "live" && (!liveSessionId || liveSessionId === activeStageSession.id)) {
+      return;
+    }
+    const activeMode: SessionMode =
+      activeStageSession.mode ??
+      (activeStageSession.log_file.endsWith(".chat.jsonl") ? "chat" : "terminal");
+    setRunner(activeStageSession.runner);
+    startPtySession({ kind: "stage" }, activeStageSession.runner, activeStageSession, activeMode);
+  }, [
+    drawerOpen,
+    selectedItem,
+    selectedDraft,
+    workTab,
+    artifactLoading,
+    fileContent,
+    sessions,
+    stageVisit,
+    selectedSessionId,
+    liveSessionId,
+  ]);
+
   const changeNewModal = (open: boolean) => {
     if (open && workspaces.length === 0) return;
     if (!open && creating) return;
@@ -1753,6 +1843,25 @@ export function App() {
       delivery: "Work item delivered — review archived artifacts or session transcripts.",
     };
     return map[stage];
+  };
+
+  const stageSuggestions = (stage: Stage): AgentChatSuggestion[] => {
+    if (stage === "triage" || stage === "brief") {
+      return [{ label: "Generate brief", prompt: "Generate the brief for this work item." }];
+    }
+    if (stage === "spec") {
+      return [{ label: "Generate specification", prompt: "Generate the specification for this work item." }];
+    }
+    if (stage === "design") {
+      return [{ label: "Generate design", prompt: "Generate the design for this work item." }];
+    }
+    if (stage === "tickets") {
+      return [{ label: "Generate tasks", prompt: "Generate the tasks for this work item." }];
+    }
+    if (stage === "verification") {
+      return [{ label: "Verify implementation", prompt: "Verify the implementation for this work item." }];
+    }
+    return [];
   };
 
   const currentStage = selectedItem?.stage;
@@ -4262,6 +4371,20 @@ export function App() {
                       : selectedSessionId !== "home"
                         ? sessions.find((s) => s.id === selectedSessionId)
                         : undefined;
+                  const chatSuggestions: AgentChatSuggestion[] = (() => {
+                    const isTicketSession = inspectedSess
+                      ? Boolean(inspectedSess.ticket)
+                      : agentScope.kind === "ticket";
+                    if (isTicketSession) {
+                      return [{ label: "Implement task", prompt: "Implement this task." }];
+                    }
+                    const suggestStage = inspectedSess
+                      ? inspectedSess.stage
+                      : agentScope.kind === "stage"
+                        ? selectedItem.stage
+                        : null;
+                    return suggestStage ? stageSuggestions(suggestStage) : [];
+                  })();
 
                   if (selectedSessionId === "home") {
                     return (
@@ -4646,6 +4769,7 @@ export function App() {
                               liveText={chatLiveText}
                               connected={chatConnected}
                               readOnly={selectedSessionId !== "live"}
+                              suggestions={chatSuggestions}
                               onChangeRunner={(runner) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
                                   chatWsRef.current.send(
