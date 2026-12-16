@@ -10,11 +10,13 @@ import {
   RiFolder3Line,
   RiFolderOpenLine,
   RiInboxUnarchiveLine,
+  RiMenuLine,
   RiMore2Line,
   RiSettings3Line,
   RiSparklingLine,
   RiTerminalBoxLine,
 } from "@remixicon/react";
+import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/badges/chip";
 import { StatusDot } from "@/components/base/badges/status-dot";
@@ -70,6 +72,7 @@ function shortTime(createdAt: string): string {
 }
 
 export function WorkspaceChatView({
+  isVisible,
   workspaces,
   activeWorkspace,
   defaultRunner,
@@ -82,6 +85,7 @@ export function WorkspaceChatView({
   onAddWorkspace,
   theme = "light",
 }: {
+  isVisible: boolean;
   workspaces: WorkspaceSummary[];
   activeWorkspace: string;
   defaultRunner: string;
@@ -102,6 +106,7 @@ export function WorkspaceChatView({
   >({ kind: "chat" });
   const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionRecord[]>>({});
   const [loadingWs, setLoadingWs] = useState<Record<string, boolean>>({});
+  const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activePurpose, setActivePurpose] = useState<"general" | "intake">("general");
   const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
@@ -111,6 +116,9 @@ export function WorkspaceChatView({
   const [pickerQuery, setPickerQuery] = useState("");
   const [menuOpenWs, setMenuOpenWs] = useState<string | null>(null);
   const [showArchivedByWs, setShowArchivedByWs] = useState<Record<string, boolean>>({});
+  const [deleteTargetSession, setDeleteTargetSession] = useState<{ wsId: string; session: SessionRecord } | null>(null);
+  const [deletingSession, setDeletingSession] = useState(false);
+  const [deleteSessionError, setDeleteSessionError] = useState("");
   const [deleteTargetWs, setDeleteTargetWs] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -370,18 +378,29 @@ export function WorkspaceChatView({
     }
   }, [activeWorkspace, workspaces, selectedWs]);
 
-  const fetchSessions = useCallback(async (wsId: string) => {
+  const sessionRequests = useRef(new Map<string, AbortController>());
+  const fetchSessions = useCallback(async (wsId: string, background = false) => {
     if (!wsId) return;
-    setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
+    const previous = sessionRequests.current.get(wsId);
+    if (background && previous) return;
+    previous?.abort();
+    const request = new AbortController();
+    sessionRequests.current.set(wsId, request);
+    if (!background) setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
     try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`);
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`, {
+        signal: request.signal,
+      });
       if (!res.ok) return;
       const data = (await res.json()) as SessionRecord[];
-      setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
+      if (!request.signal.aborted) setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
     } catch {
       // ignore transient network errors
     } finally {
-      setLoadingWs((prev) => ({ ...prev, [wsId]: false }));
+      if (sessionRequests.current.get(wsId) === request) {
+        sessionRequests.current.delete(wsId);
+        if (!background) setLoadingWs((prev) => ({ ...prev, [wsId]: false }));
+      }
     }
   }, []);
 
@@ -391,7 +410,24 @@ export function WorkspaceChatView({
     }
   }, [workspaces, fetchSessions]);
 
+  useEffect(() => {
+    if (!isVisible) return;
+    const refresh = () => {
+      if (document.hidden) return;
+      for (const ws of workspaces) void fetchSessions(ws.id, true);
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 1000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [isVisible, workspaces, fetchSessions]);
+
+  const chatSelection = useRef(0);
   const closeSocket = useCallback(() => {
+    chatSelection.current += 1;
     if (socketRef.current) {
       try {
         socketRef.current.close();
@@ -401,6 +437,7 @@ export function WorkspaceChatView({
       socketRef.current = null;
     }
     setConnected(false);
+    setActiveTurn(false);
   }, []);
 
   useEffect(() => closeSocket, [closeSocket]);
@@ -416,6 +453,7 @@ export function WorkspaceChatView({
       title?: string;
     }) => {
       closeSocket();
+      setWorkspaceListOpen(false);
       setWsError("");
       setPanelMode({ kind: "chat" });
       setSelectedWs(opts.wsId);
@@ -630,6 +668,12 @@ export function WorkspaceChatView({
   const openExistingSession = useCallback(
     async (wsId: string, session: SessionRecord) => {
       closeSocket();
+      setWorkspaceListOpen(false);
+      const selection = chatSelection.current;
+      setMessages([]);
+      setPendingApprovals([]);
+      setLiveThinking("");
+      setLiveText("");
       setPanelMode({ kind: "chat" });
       setSelectedWs(wsId);
       setActiveSessionId(session.id);
@@ -643,12 +687,15 @@ export function WorkspaceChatView({
         );
         if (res.ok) {
           const data = (await res.json()) as { messages?: ChatMessage[] };
-          setMessages(Array.isArray(data.messages) ? data.messages : []);
+          if (chatSelection.current === selection) {
+            setMessages(Array.isArray(data.messages) ? data.messages : []);
+          }
         }
       } catch {
-        setMessages([]);
+        if (chatSelection.current === selection) setWsError("Could not load chat history.");
       }
 
+      if (chatSelection.current !== selection || session.archived) return;
       connectWorkspaceSocket({
         wsId,
         runner: session.runner,
@@ -792,7 +839,7 @@ export function WorkspaceChatView({
         const body = await res.json().catch(() => null);
         throw new Error(body?.error || "Could not update session archive state.");
       }
-      if (nextArchived && selectedWs === wsId && activeSessionId === sess.id) {
+      if (selectedWs === wsId && activeSessionId === sess.id) {
         closeSocket();
         setActiveSessionId(null);
         setMessages([]);
@@ -800,6 +847,38 @@ export function WorkspaceChatView({
       await fetchSessions(wsId);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Could not archive session.");
+    }
+  };
+
+  const confirmDeleteSession = async () => {
+    if (!deleteTargetSession || deletingSession) return;
+    const { wsId, session } = deleteTargetSession;
+    setDeletingSession(true);
+    setDeleteSessionError("");
+    try {
+      const res = await fetch(
+        `/api/workspaces/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(session.id)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok && res.status !== 404) {
+        const body = await res.json().catch(() => null);
+        throw new Error(body?.error || "Could not delete session.");
+      }
+      if (selectedWs === wsId && activeSessionId === session.id) {
+        closeSocket();
+        setActiveSessionId(null);
+        setMessages([]);
+      }
+      setSessionsByWs((prev) => ({
+        ...prev,
+        [wsId]: (prev[wsId] ?? []).filter((item) => item.id !== session.id),
+      }));
+      setDeleteTargetSession(null);
+      await fetchSessions(wsId);
+    } catch (err) {
+      setDeleteSessionError(err instanceof Error ? err.message : "Could not delete session.");
+    } finally {
+      setDeletingSession(false);
     }
   };
 
@@ -865,9 +944,36 @@ export function WorkspaceChatView({
     [workspaces, pickerQuery],
   );
 
+  const workspaceListToggle = (
+    <Button
+      variant="ghost"
+      size="small"
+      iconOnly
+      leadingIcon={RiMenuLine}
+      className="shrink-0"
+      aria-expanded={workspaceListOpen}
+      aria-controls="workspace-chat-list"
+      aria-label={workspaceListOpen ? "Hide workspace list" : "Show workspace list"}
+      title={workspaceListOpen ? "Hide workspace list" : "Show workspace list"}
+      onClick={() => setWorkspaceListOpen((open) => !open)}
+    />
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 overflow-hidden bg-background-full">
-      <aside className="flex w-64 shrink-0 flex-col border-e border-separator-border bg-background-secondary-default">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full @min-[42rem]/shell:flex-row">
+      {(workspaceListOpen || panelMode.kind !== "chat") && (
+        <div className="shrink-0 border-b border-separator-border bg-background-primary-default px-3 py-2 @min-[42rem]/shell:hidden">
+          {workspaceListToggle}
+        </div>
+      )}
+      <aside
+        id="workspace-chat-list"
+        aria-label="Workspace chats"
+        className={cx(
+          "min-h-0 min-w-0 flex-1 flex-col bg-background-secondary-default @min-[42rem]/shell:flex @min-[42rem]/shell:w-64 @min-[42rem]/shell:flex-none @min-[42rem]/shell:border-e @min-[42rem]/shell:border-separator-border",
+          workspaceListOpen ? "flex" : "hidden",
+        )}
+      >
         <div className="flex flex-col gap-1.5 border-b border-separator-border p-3">
           <PopoverTrigger
             isOpen={newChatPicker.open}
@@ -961,6 +1067,7 @@ export function WorkspaceChatView({
                     <button
                       type="button"
                       onClick={() => {
+                        setWorkspaceListOpen(false);
                         setPanelMode({ kind: "chat" });
                         setSelectedWs(ws.id);
                       }}
@@ -973,7 +1080,7 @@ export function WorkspaceChatView({
                     <div
                       className={cx(
                         "flex shrink-0 items-center gap-0.5 transition-opacity duration-150",
-                        isMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                        isMenuOpen ? "opacity-100" : "@min-[42rem]/shell:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
                       )}
                     >
                       <PopoverTrigger
@@ -994,6 +1101,7 @@ export function WorkspaceChatView({
                               onClick={() => {
                                 setMenuOpenWs(null);
                                 setSelectedWs(ws.id);
+                                setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "settings", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1006,6 +1114,7 @@ export function WorkspaceChatView({
                               onClick={() => {
                                 setMenuOpenWs(null);
                                 setSelectedWs(ws.id);
+                                setWorkspaceListOpen(false);
                                 setPanelMode({ kind: "files", wsId: ws.id });
                               }}
                               className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-start text-body-2-regular text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
@@ -1058,6 +1167,7 @@ export function WorkspaceChatView({
                       const renderSessionRow = (sess: SessionRecord) => {
                         const active = panelMode.kind === "chat" && selectedWs === ws.id && activeSessionId === sess.id;
                         const isArchived = Boolean(sess.archived);
+                        const isWorking = !isArchived && (active && connected ? activeTurn : sess.active_turn);
                         return (
                           <div
                             key={sess.id}
@@ -1082,9 +1192,19 @@ export function WorkspaceChatView({
                                 {shortSessionTitle(sess)}
                               </span>
                             </button>
-                            <span className="shrink-0 text-caption-2-regular text-text-tertiary group-hover/sess:hidden group-focus-within/sess:hidden">
-                              {shortTime(sess.created_at)}
-                            </span>
+                            {isWorking ? (
+                              <AgentThinking
+                                variant="spin"
+                                label={`${shortSessionTitle(sess)} is working`}
+                                hideLabel
+                                showTimer={false}
+                                className="shrink-0"
+                              />
+                            ) : (
+                              <span className="shrink-0 text-caption-2-regular text-text-tertiary group-hover/sess:hidden group-focus-within/sess:hidden">
+                                {shortTime(sess.created_at)}
+                              </span>
+                            )}
                             <button
                               type="button"
                               aria-label={isArchived ? `Unarchive ${shortSessionTitle(sess)}` : `Archive ${shortSessionTitle(sess)}`}
@@ -1098,6 +1218,21 @@ export function WorkspaceChatView({
                                 <RiArchiveLine aria-hidden className="size-3.5" />
                               )}
                             </button>
+                            {isArchived && sess.status === "closed" && (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                iconOnly
+                                leadingIcon={RiDeleteBinLine}
+                                aria-label={`Delete ${shortSessionTitle(sess)}`}
+                                title="Delete session"
+                                className="size-5 rounded-md bg-transparent text-foreground-icon-tertiary hover:bg-background-primary-hover hover:text-text-primary active:bg-background-primary-active focus-visible:ring-foreground-icon-secondary focus-visible:ring-offset-0"
+                                onClick={() => {
+                                  setDeleteSessionError("");
+                                  setDeleteTargetSession({ wsId: ws.id, session: sess });
+                                }}
+                              />
+                            )}
                           </div>
                         );
                       };
@@ -1160,7 +1295,12 @@ export function WorkspaceChatView({
         )}
       </aside>
 
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default">
+      <section
+        className={cx(
+          "min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[42rem]/shell:flex",
+          workspaceListOpen ? "hidden" : "flex",
+        )}
+      >
         {panelMode.kind === "settings" && settingsTarget ? (
           <>
             <div className="flex shrink-0 items-center gap-2 border-b border-separator-border px-4 py-2.5">
@@ -1199,6 +1339,11 @@ export function WorkspaceChatView({
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <div className="flex h-[45px] shrink-0 items-center justify-between gap-2 border-b border-separator-border px-4">
                 <div className="flex min-w-0 items-center gap-1.5 text-body-2-medium">
+                  {!workspaceListOpen && (
+                    <div className="shrink-0 @min-[42rem]/shell:hidden">
+                      {workspaceListToggle}
+                    </div>
+                  )}
                   <RiFolder3Line aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
                   <span className="truncate text-text-secondary">{selectedWs || "Workspace"}</span>
                   {activeSession && (
@@ -1208,7 +1353,7 @@ export function WorkspaceChatView({
                     </>
                   )}
                   {activePurpose === "intake" && (
-                    <Chip variant="caption" color="blue" className="ms-1">
+                    <Chip variant="caption" color="blue" className="ms-1 shrink-0">
                       PRD intake
                     </Chip>
                   )}
@@ -1291,6 +1436,9 @@ export function WorkspaceChatView({
             ) : (
               <AgentChatView
                 workspace={selectedWs}
+                sessionUsageUrl={activeSessionId
+                  ? `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/usage`
+                  : undefined}
                 branch={(() => {
                   const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
                   return target?.current_branch ?? target?.base_branch ?? undefined;
@@ -1336,6 +1484,7 @@ export function WorkspaceChatView({
                 activeTurn={activeTurn}
                 liveThinking={liveThinking}
                 liveText={liveText}
+                readOnly={Boolean(activeSession?.archived)}
                 connected={connected}
                 attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
                 onSendMessage={sendMessage}
@@ -1501,6 +1650,32 @@ export function WorkspaceChatView({
             })}
           </div>
         </ModalBody>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(deleteTargetSession)}
+        onOpenChange={(open) => {
+          if (!open && !deletingSession) setDeleteTargetSession(null);
+        }}
+        size="sm"
+      >
+        <ModalHeader
+          title={deleteTargetSession ? `Delete "${shortSessionTitle(deleteTargetSession.session)}"?` : "Delete chat?"}
+          description="This permanently deletes the chat and its local history."
+        />
+        {deleteSessionError && (
+          <ModalBody>
+            <p role="alert" className="text-body-2-regular text-text-error-primary">{deleteSessionError}</p>
+          </ModalBody>
+        )}
+        <ModalFooter>
+          <Button variant="secondary" disabled={deletingSession} onClick={() => setDeleteTargetSession(null)}>
+            Cancel
+          </Button>
+          <Button variant="danger" disabled={deletingSession} onClick={() => void confirmDeleteSession()}>
+            {deletingSession ? "Deleting…" : "Delete chat"}
+          </Button>
+        </ModalFooter>
       </Modal>
 
       <Modal

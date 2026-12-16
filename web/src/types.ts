@@ -307,6 +307,7 @@ export interface SessionRecord {
   purpose?: string | null;
   archived?: boolean;
   empty?: boolean;
+  active_turn?: boolean;
 }
 
 export interface ProposedWorkItem {

@@ -2733,6 +2733,7 @@ export function App() {
             }
           >
             <WorkspaceChatView
+              isVisible={activeSection === "workspaces"}
               workspaces={workspaces}
               activeWorkspace={activeWs}
               defaultRunner={visibleCommandRunners[0] ?? commandRunner}
@@ -4748,6 +4749,9 @@ export function App() {
                             </div>
                             <AgentChatView
                               workspace={activeWs}
+                              sessionUsageUrl={liveSessionId
+                                ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(activeWs)}`
+                                : undefined}
                               branch={
                                 selectedTask?.work_branch ??
                                 (() => {

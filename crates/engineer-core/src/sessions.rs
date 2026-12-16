@@ -132,7 +132,13 @@ pub fn create_session_with_metadata(
         Vec::new()
     };
 
-    let next_num = existing.len() + 1;
+    let next_num = existing
+        .iter()
+        .filter_map(|record| session_number(&record.id))
+        .max()
+        .unwrap_or(0)
+        .max(deleted_session_number(&sessions_dir)?)
+        + 1;
     let id = format!("sess-{next_num:03}");
     let log_file = match mode {
         SessionMode::Terminal => format!("{id}.log"),
@@ -377,6 +383,78 @@ pub fn set_session_archived(item_dir: &Path, session_id: &str, archived: bool) -
         }
     }
     write_index(&index_path, &records)
+}
+
+/// Permanently removes an archived, stopped session and its local data.
+pub fn delete_session(item_dir: &Path, session_id: &str) -> Result<()> {
+    validate_session_id(session_id)?;
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let sessions_dir = item_dir.join("sessions");
+    let index_path = sessions_dir.join("index.json");
+    let raw = match std::fs::read_to_string(&index_path) {
+        Ok(raw) => raw,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(EngineerError::SessionNotFound(session_id.into()));
+        }
+        Err(source) => return Err(EngineerError::Io { path: index_path, source }),
+    };
+    let mut records: Vec<SessionRecord> =
+        serde_json::from_str(&raw).map_err(|err| EngineerError::CommandFailed {
+            cmd: "parse sessions/index.json".into(),
+            reason: err.to_string(),
+        })?;
+    let position = records
+        .iter()
+        .position(|record| record.id == session_id)
+        .ok_or_else(|| EngineerError::SessionNotFound(session_id.into()))?;
+    let record = &records[position];
+    if !record.archived || record.status != SessionStatus::Closed {
+        return Err(EngineerError::SessionNotDeletable(session_id.into()));
+    }
+
+    // Keep IDs unique even if the newest session is deleted.
+    if let Some(number) = session_number(session_id) {
+        if number > deleted_session_number(&sessions_dir)? {
+            crate::config::write_atomic(
+                &sessions_dir.join("deleted-session-number"),
+                number.to_string().as_bytes(),
+            )?;
+        }
+    }
+
+    // Keep the index entry until cleanup succeeds so a partial failure can be retried.
+    for path in [
+        session_log_path(item_dir, session_id),
+        session_chat_path(item_dir, session_id),
+        session_handoff_path(item_dir, session_id),
+        sessions_dir.join(format!("{session_id}.usage.json")),
+    ] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(EngineerError::Io { path, source }),
+        }
+    }
+    records.remove(position);
+    write_index(&index_path, &records)
+}
+
+fn session_number(session_id: &str) -> Option<usize> {
+    session_id.strip_prefix("sess-")?.parse().ok()
+}
+
+fn deleted_session_number(sessions_dir: &Path) -> Result<usize> {
+    let path = sessions_dir.join("deleted-session-number");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => raw.trim().parse().map_err(|err: std::num::ParseIntError| {
+            EngineerError::CommandFailed {
+                cmd: "parse deleted-session-number".into(),
+                reason: err.to_string(),
+            }
+        }),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(source) => Err(EngineerError::Io { path, source }),
+    }
 }
 
 /// Marks a session as `closed` in `sessions/index.json`.
