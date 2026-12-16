@@ -2624,6 +2624,7 @@ export function App() {
             }
           >
             <WorkspaceChatView
+              isVisible={activeSection === "workspaces"}
               workspaces={workspaces}
               activeWorkspace={activeWs}
               defaultRunner={visibleCommandRunners[0] ?? commandRunner}

@@ -32,6 +32,12 @@ pub enum EngineerError {
     #[error("Target repo '{0}' not found in workspace")]
     TargetNotFound(String),
 
+    #[error("Session '{0}' not found")]
+    SessionNotFound(String),
+
+    #[error("Session '{0}' must be archived and stopped before it can be deleted")]
+    SessionNotDeletable(String),
+
     #[error("Invalid state transition: {0}")]
     InvalidTransition(String),
 
