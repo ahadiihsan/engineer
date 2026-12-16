@@ -50,8 +50,7 @@ pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<St
                                 .and_then(|v| v.as_str())?
                                 .to_string();
                             let label = item
-                                .get("description")
-                                .or_else(|| item.get("name"))
+                                .get("name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
@@ -1335,7 +1334,7 @@ mod tests {
         assert_eq!(x.id, "gpt-x");
         let values: Vec<&str> = x.efforts.iter().map(|e| e.value.as_str()).collect();
         assert_eq!(values, vec!["low", "medium", "high", "xhigh", "max", "ultra"]);
-        assert_eq!(x.efforts[0].label, "Fastest");
+        assert!(x.efforts[0].label.is_empty());
         assert_eq!(x.efforts[0].order, 1);
         assert_eq!(defaults.get("gpt-x").map(String::as_str), Some("high"));
 

@@ -17,6 +17,11 @@ pub fn intake_prompt() -> &'static str {
     include_str!("../prompts/intake.md")
 }
 
+/// Returns the compiled-in general workspace prompt (board-aware Engineer chat).
+pub fn workspace_prompt() -> &'static str {
+    include_str!("../prompts/workspace.md")
+}
+
 /// Returns the compiled-in default prompt for a stage.
 pub fn default_prompt(stage: Stage) -> &'static str {
     match stage {
