@@ -4252,7 +4252,11 @@ export function App() {
                   const scopeLabel = agentScope.kind === "work" ? "Whole Work" : agentScope.kind === "ticket" ? "This Task" : "This Stage";
                   const canStartAgent = agentScope.kind !== "ticket" ||
                     (!selectedItem.archived && ticketCards.some((ticket) => ticket.parent_id === selectedItem.id && ticket.file === agentScope.file && ticket.status !== "done"));
-                  const activeSessions = selectedItem.archived ? [] : sessions.filter((s) => s.status === "running");
+                  const canOpenSession = (session: SessionRecord) =>
+                    !selectedItem.archived || (!session.stage && !session.ticket);
+                  const canReattachSession = (session: SessionRecord) =>
+                    session.status === "running" && canOpenSession(session);
+                  const activeSessions = sessions.filter(canReattachSession);
                   const baseSessions =
                     sessionReopenFilter === "stage"
                       ? scopedSessions
@@ -4269,7 +4273,7 @@ export function App() {
                       )
                     : baseSessions;
                   const canResumeSession = (session: SessionRecord) =>
-                    session.status === "closed" && !selectedItem.archived &&
+                    session.status === "closed" && canOpenSession(session) &&
                     (!session.ticket || ticketCards.some((ticket) =>
                       ticket.parent_id === selectedItem.id &&
                       (ticket.file === session.ticket || ticket.id === session.ticket) &&
@@ -4344,9 +4348,9 @@ export function App() {
                             <div className="max-h-56 overflow-y-auto rounded-xl border border-separator-border bg-background-secondary-default divide-y divide-separator-border">
                               {visibleSessions.map((s) => (
                                 <div key={s.id} className="flex items-center">
-                                  <button type="button" aria-label={`${!selectedItem.archived && s.status === "running" ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
+                                  <button type="button" aria-label={`${canReattachSession(s) ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
                                     onClick={() => {
-                                      if (!selectedItem.archived && s.status === "running") attachPtySession(s);
+                                      if (canReattachSession(s)) attachPtySession(s);
                                       else inspectPastSession(s);
                                     }}
                                     className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
@@ -4376,7 +4380,7 @@ export function App() {
                                         <span>{agentLabel(s.runner)}</span>
                                       </span>
                                       <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
-                                        {!selectedItem.archived && s.status === "running" ? "Reattach →" : "View Logs"}
+                                        {canReattachSession(s) ? "Reattach →" : "View Logs"}
                                       </span>
                                     </span>
                                   </button>
@@ -4496,7 +4500,7 @@ export function App() {
                             onSelectionChange={(k) => {
                               const found = sessions.find((x) => x.id === String(k));
                               if (!found) return;
-                              if (!selectedItem.archived && found.status === "running") attachPtySession(found);
+                              if (canReattachSession(found)) attachPtySession(found);
                               else inspectPastSession(found);
                             }}
                           >
