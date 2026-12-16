@@ -128,13 +128,22 @@ pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinki
 }
 
 fn acp_model_option(container: &Value) -> Option<&Value> {
-    container.get("configOptions")?.as_array()?.iter().find(|opt| {
-        opt.get("category").and_then(Value::as_str) == Some("model")
-            || opt.get("id").and_then(Value::as_str) == Some("model")
-    })
+    container
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
 }
 
-fn model_selection_request(id: u64, session_id: &str, model: &str, config_id: Option<&str>) -> Value {
+fn model_selection_request(
+    id: u64,
+    session_id: &str,
+    model: &str,
+    config_id: Option<&str>,
+) -> Value {
     if let Some(config_id) = config_id {
         json!({
             "jsonrpc": "2.0",
@@ -301,7 +310,8 @@ pub async fn run_acp_driver(
     let mut apply_startup_effort = true;
     let mut model_config_id = None;
     let mut active_prompt_req_id: Option<u64> = None;
-    let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> = HashMap::new();
+    let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> =
+        HashMap::new();
     let mut buffered_text = String::new();
     let mut buffered_thinking = String::new();
     let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();

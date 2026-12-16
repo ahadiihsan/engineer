@@ -868,7 +868,12 @@ mod tests {
         assert_eq!(folder_repository_name(dir.path()).await, None);
         git(&["init", "-q"]);
         assert_eq!(folder_repository_name(dir.path()).await, None);
-        git(&["remote", "add", "upstream", "git@github.com:Org/Boilerplate.git"]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "git@github.com:Org/Boilerplate.git",
+        ]);
         assert_eq!(
             folder_repository_name(dir.path()).await,
             Some("org/boilerplate".to_string())

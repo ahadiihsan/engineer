@@ -181,8 +181,24 @@ mod tests {
     #[test]
     fn dependency_gating_blocks_until_merged_or_verification() {
         let tickets = vec![
-            ticket("T1", TicketStatus::InProgress, TicketPriority::Medium, TicketSeverity::Minor, 1, true, vec![]),
-            ticket("T2", TicketStatus::Ready, TicketPriority::High, TicketSeverity::Critical, 2, true, vec!["T1"]),
+            ticket(
+                "T1",
+                TicketStatus::InProgress,
+                TicketPriority::Medium,
+                TicketSeverity::Minor,
+                1,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T2",
+                TicketStatus::Ready,
+                TicketPriority::High,
+                TicketSeverity::Critical,
+                2,
+                true,
+                vec!["T1"],
+            ),
         ];
 
         let mut state = WorkItemExecutionState::default();
@@ -205,27 +221,97 @@ mod tests {
     #[test]
     fn ordering_uses_priority_then_severity_then_order() {
         let tickets = vec![
-            ticket("T-low", TicketStatus::Ready, TicketPriority::Low, TicketSeverity::Critical, 0, true, vec![]),
-            ticket("T-high-minor", TicketStatus::Ready, TicketPriority::High, TicketSeverity::Minor, 0, true, vec![]),
-            ticket("T-high-crit-2", TicketStatus::Ready, TicketPriority::High, TicketSeverity::Critical, 2, true, vec![]),
-            ticket("T-high-crit-1", TicketStatus::Ready, TicketPriority::High, TicketSeverity::Critical, 1, true, vec![]),
-            ticket("T-urgent", TicketStatus::Ready, TicketPriority::Urgent, TicketSeverity::Trivial, 10, true, vec![]),
+            ticket(
+                "T-low",
+                TicketStatus::Ready,
+                TicketPriority::Low,
+                TicketSeverity::Critical,
+                0,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T-high-minor",
+                TicketStatus::Ready,
+                TicketPriority::High,
+                TicketSeverity::Minor,
+                0,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T-high-crit-2",
+                TicketStatus::Ready,
+                TicketPriority::High,
+                TicketSeverity::Critical,
+                2,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T-high-crit-1",
+                TicketStatus::Ready,
+                TicketPriority::High,
+                TicketSeverity::Critical,
+                1,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T-urgent",
+                TicketStatus::Ready,
+                TicketPriority::Urgent,
+                TicketSeverity::Trivial,
+                10,
+                true,
+                vec![],
+            ),
         ];
 
         let state = WorkItemExecutionState::default();
         let selected = select_next_tasks(&tickets, &state, 0, 5);
         assert_eq!(
             selected,
-            vec!["T-urgent", "T-high-crit-1", "T-high-crit-2", "T-high-minor", "T-low"]
+            vec![
+                "T-urgent",
+                "T-high-crit-1",
+                "T-high-crit-2",
+                "T-high-minor",
+                "T-low"
+            ]
         );
     }
 
     #[test]
     fn concurrency_cap_and_auto_work_respected() {
         let tickets = vec![
-            ticket("T1", TicketStatus::Ready, TicketPriority::Urgent, TicketSeverity::Critical, 1, false, vec![]),
-            ticket("T2", TicketStatus::Ready, TicketPriority::High, TicketSeverity::Major, 2, true, vec![]),
-            ticket("T3", TicketStatus::Ready, TicketPriority::Medium, TicketSeverity::Minor, 3, true, vec![]),
+            ticket(
+                "T1",
+                TicketStatus::Ready,
+                TicketPriority::Urgent,
+                TicketSeverity::Critical,
+                1,
+                false,
+                vec![],
+            ),
+            ticket(
+                "T2",
+                TicketStatus::Ready,
+                TicketPriority::High,
+                TicketSeverity::Major,
+                2,
+                true,
+                vec![],
+            ),
+            ticket(
+                "T3",
+                TicketStatus::Ready,
+                TicketPriority::Medium,
+                TicketSeverity::Minor,
+                3,
+                true,
+                vec![],
+            ),
         ];
 
         let state = WorkItemExecutionState::default();
@@ -243,7 +329,9 @@ mod tests {
             sequence_active: true,
             ..Default::default()
         };
-        state.work_trunks.insert("app".to_string(), "work/FEAT-1".to_string());
+        state
+            .work_trunks
+            .insert("app".to_string(), "work/FEAT-1".to_string());
         state.tickets.insert(
             "T1".to_string(),
             TicketExecutionState {

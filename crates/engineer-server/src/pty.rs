@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -58,7 +58,10 @@ impl SessionHub {
 
     pub fn get(&self, key: &str) -> Option<Arc<RunningPty>> {
         let guard = self.sessions.lock().ok()?;
-        guard.get(key).filter(|s| s.alive.load(Ordering::SeqCst)).cloned()
+        guard
+            .get(key)
+            .filter(|s| s.alive.load(Ordering::SeqCst))
+            .cloned()
     }
 
     pub fn is_alive(&self, key: &str) -> bool {
@@ -77,7 +80,7 @@ impl SessionHub {
         }
     }
 
-    pub fn kill(&self, key: &str, item_dir: &PathBuf, session_id: &str) -> bool {
+    pub fn kill(&self, key: &str, item_dir: &Path, session_id: &str) -> bool {
         let entry = if let Ok(mut guard) = self.sessions.lock() {
             guard.remove(key)
         } else {
@@ -101,7 +104,11 @@ pub async fn attach_pty_socket(socket: WebSocket, running: Arc<RunningPty>, sess
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut rx = running.tx.subscribe();
     let attached = serde_json::json!({ "session_id": session_id });
-    if ws_tx.send(Message::Text(attached.to_string().into())).await.is_err() {
+    if ws_tx
+        .send(Message::Text(attached.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -109,7 +116,11 @@ pub async fn attach_pty_socket(socket: WebSocket, running: Arc<RunningPty>, sess
     if let Ok(existing) = std::fs::read(&running.log_path) {
         if !existing.is_empty() {
             for chunk in existing.chunks(16 * 1024) {
-                if ws_tx.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+                if ws_tx
+                    .send(Message::Binary(chunk.to_vec().into()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -164,11 +175,7 @@ pub async fn attach_pty_socket(socket: WebSocket, running: Arc<RunningPty>, sess
 }
 
 /// Spawns a new interactive `portable-pty` session registered in `SessionHub` and attaches the socket.
-pub async fn handle_pty_socket(
-    mut socket: WebSocket,
-    cfg: PtyLaunchConfig,
-    hub: Arc<SessionHub>,
-) {
+pub async fn handle_pty_socket(mut socket: WebSocket, cfg: PtyLaunchConfig, hub: Arc<SessionHub>) {
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows: 24,
@@ -179,7 +186,9 @@ pub async fn handle_pty_socket(
         Ok(p) => p,
         Err(e) => {
             let err_msg = format!("\r\n\x1b[31m[engineer] failed to open PTY: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             let _ = mark_session_closed(&cfg.item_dir, &cfg.session_id);
             return;
         }
@@ -193,7 +202,9 @@ pub async fn handle_pty_socket(
                 "\r\n\x1b[31m[engineer] failed to spawn '{}': {e}\x1b[0m\r\n",
                 cfg.runner
             );
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             let _ = mark_session_closed(&cfg.item_dir, &cfg.session_id);
             return;
         }
@@ -203,8 +214,11 @@ pub async fn handle_pty_socket(
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to attach PTY reader: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to attach PTY reader: {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             let _ = mark_session_closed(&cfg.item_dir, &cfg.session_id);
             return;
         }
@@ -212,8 +226,11 @@ pub async fn handle_pty_socket(
     let writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to attach PTY writer: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to attach PTY writer: {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             let _ = mark_session_closed(&cfg.item_dir, &cfg.session_id);
             return;
         }
@@ -241,7 +258,11 @@ pub async fn handle_pty_socket(
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        let mut log_file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+        let mut log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -471,7 +492,10 @@ mod tests {
     #[test]
     fn terminal_hub_key_is_scoped_by_workspace() {
         assert_eq!(TerminalHub::key("eng", "t-1"), "eng:t-1");
-        assert_ne!(TerminalHub::key("ws-a", "t-1"), TerminalHub::key("ws-b", "t-1"));
+        assert_ne!(
+            TerminalHub::key("ws-a", "t-1"),
+            TerminalHub::key("ws-b", "t-1")
+        );
     }
 }
 
@@ -570,7 +594,10 @@ impl TerminalHub {
     pub fn get(&self, workspace: &str, id: &str) -> Option<Arc<RunningTerminal>> {
         let key = Self::key(workspace, id);
         let guard = self.terminals.lock().ok()?;
-        guard.get(&key).filter(|t| t.alive.load(Ordering::SeqCst)).cloned()
+        guard
+            .get(&key)
+            .filter(|t| t.alive.load(Ordering::SeqCst))
+            .cloned()
     }
 
     pub fn list_for_workspace(&self, workspace: &str) -> Vec<TerminalInfo> {
@@ -582,7 +609,11 @@ impl TerminalHub {
             .filter(|t| t.workspace == workspace && t.alive.load(Ordering::SeqCst))
             .map(|t| t.info())
             .collect();
-        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        items.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items
     }
 
@@ -625,7 +656,11 @@ pub async fn attach_terminal_socket(socket: WebSocket, running: Arc<RunningTermi
         "type": "ready",
         "terminal": running.info(),
     });
-    if ws_tx.send(Message::Text(ready.to_string().into())).await.is_err() {
+    if ws_tx
+        .send(Message::Text(ready.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -636,7 +671,11 @@ pub async fn attach_terminal_socket(socket: WebSocket, running: Arc<RunningTermi
         .unwrap_or_default();
     if !snapshot.is_empty() {
         for chunk in snapshot.chunks(16 * 1024) {
-            if ws_tx.send(Message::Binary(chunk.to_vec().into())).await.is_err() {
+            if ws_tx
+                .send(Message::Binary(chunk.to_vec().into()))
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -702,8 +741,11 @@ pub async fn handle_terminal_socket(
     }) {
         Ok(p) => p,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to open terminal PTY: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to open terminal PTY: {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             return;
         }
     };
@@ -718,8 +760,11 @@ pub async fn handle_terminal_socket(
     let child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to spawn '{shell}': {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to spawn '{shell}': {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             return;
         }
     };
@@ -728,16 +773,22 @@ pub async fn handle_terminal_socket(
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to attach terminal reader: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to attach terminal reader: {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             return;
         }
     };
     let writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
-            let err_msg = format!("\r\n\x1b[31m[engineer] failed to attach terminal writer: {e}\x1b[0m\r\n");
-            let _ = socket.send(Message::Binary(err_msg.into_bytes().into())).await;
+            let err_msg =
+                format!("\r\n\x1b[31m[engineer] failed to attach terminal writer: {e}\x1b[0m\r\n");
+            let _ = socket
+                .send(Message::Binary(err_msg.into_bytes().into()))
+                .await;
             return;
         }
     };

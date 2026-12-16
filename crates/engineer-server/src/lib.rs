@@ -25,10 +25,10 @@ use engineer_core::playbook::{intake_prompt, workspace_prompt};
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::sessions::{
     create_session, create_session_with_metadata, create_session_with_mode, delete_attachment,
-    delete_session, delete_workspace_file, detect_attachment_mime, get_session_record, list_attachments,
-    list_sessions, list_workspace_files, read_session_log, reopen_session, resolve_attachment_path,
-    resolve_workspace_file_path, save_attachment, set_session_archived, update_session_title,
-    validate_session_id, SessionMode, SessionRecord, SessionStatus,
+    delete_session, delete_workspace_file, detect_attachment_mime, get_session_record,
+    list_attachments, list_sessions, list_workspace_files, read_session_log, reopen_session,
+    resolve_attachment_path, resolve_workspace_file_path, save_attachment, set_session_archived,
+    update_session_title, validate_session_id, SessionMode, SessionRecord, SessionStatus,
 };
 use engineer_core::state::{
     advance_work_item, append_revision_log, approve_work_item, bypass_triage_gate,
@@ -49,10 +49,10 @@ mod chat;
 mod context_resources;
 mod embeddings;
 mod git_worktree;
-mod mentions;
 mod github;
 mod github_project;
 mod instance;
+mod mentions;
 mod orchestrator;
 mod pty;
 mod settings;
@@ -110,7 +110,13 @@ fn detect_git_branch(path: &Path) -> Option<String> {
         }
     }
     let output = std::process::Command::new("git")
-        .args(["-C", &path.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+        .args([
+            "-C",
+            &path.to_string_lossy(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -122,7 +128,13 @@ fn detect_git_branch(path: &Path) -> Option<String> {
     }
     if branch == "HEAD" {
         let short = std::process::Command::new("git")
-            .args(["-C", &path.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+            .args([
+                "-C",
+                &path.to_string_lossy(),
+                "rev-parse",
+                "--short",
+                "HEAD",
+            ])
             .output()
             .ok()?;
         if short.status.success() {
@@ -442,11 +454,17 @@ fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
 
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/api/workspaces", get(get_workspaces).post(settings::create_workspace))
+        .route(
+            "/api/workspaces",
+            get(get_workspaces).post(settings::create_workspace),
+        )
         .route("/api/pick-folder", post(settings::pick_folder_global))
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/agents/limits", get(get_agent_limits))
-        .route("/api/settings", get(settings::get_settings).put(settings::put_settings))
+        .route(
+            "/api/settings",
+            get(settings::get_settings).put(settings::put_settings),
+        )
         .route(
             "/api/settings/embeddings",
             get(embeddings::get_embedding_settings).put(embeddings::put_embedding_settings),
@@ -475,10 +493,22 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/settings/embeddings/test",
             post(embeddings::post_test_embedding),
         )
-        .route("/api/settings/agents/{id}/models", get(settings::get_agent_models))
-        .route("/api/settings/gcloud/status", get(settings::get_gcloud_status))
-        .route("/api/settings/gcloud/login", post(settings::post_gcloud_login))
-        .route("/api/settings/sql-mcp/credentials", post(settings::create_sql_credential))
+        .route(
+            "/api/settings/agents/{id}/models",
+            get(settings::get_agent_models),
+        )
+        .route(
+            "/api/settings/gcloud/status",
+            get(settings::get_gcloud_status),
+        )
+        .route(
+            "/api/settings/gcloud/login",
+            post(settings::post_gcloud_login),
+        )
+        .route(
+            "/api/settings/sql-mcp/credentials",
+            post(settings::create_sql_credential),
+        )
         .route(
             "/api/settings/sql-mcp/credentials/{id}",
             put(settings::update_sql_credential).delete(settings::delete_sql_credential),
@@ -487,12 +517,30 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/settings/sql-mcp/credentials/{id}/test",
             post(settings::test_sql_credential),
         )
-        .route("/api/workspaces/{workspace}", axum::routing::delete(settings::delete_workspace))
-        .route("/api/workspaces/{workspace}/settings", put(settings::put_workspace_settings))
-        .route("/api/workspaces/{workspace}/pick-folder", post(settings::pick_folder))
-        .route("/api/workspaces/{workspace}/open-folder", post(settings::open_workspace_folder))
-        .route("/api/workspaces/{workspace}/folder-repository", post(github::folder_repository))
-        .route("/api/workspaces/{workspace}/files", get(get_workspace_files))
+        .route(
+            "/api/workspaces/{workspace}",
+            axum::routing::delete(settings::delete_workspace),
+        )
+        .route(
+            "/api/workspaces/{workspace}/settings",
+            put(settings::put_workspace_settings),
+        )
+        .route(
+            "/api/workspaces/{workspace}/pick-folder",
+            post(settings::pick_folder),
+        )
+        .route(
+            "/api/workspaces/{workspace}/open-folder",
+            post(settings::open_workspace_folder),
+        )
+        .route(
+            "/api/workspaces/{workspace}/folder-repository",
+            post(github::folder_repository),
+        )
+        .route(
+            "/api/workspaces/{workspace}/files",
+            get(get_workspace_files),
+        )
         .route(
             "/api/workspaces/{workspace}/files/{filename}",
             get(get_workspace_file).delete(delete_workspace_file_handler),
@@ -541,20 +589,47 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/workspaces/{workspace}/context-resources/{id}",
             axum::routing::delete(context_resources::delete_context_resource),
         )
-        .route("/api/workspaces/{workspace}/mention-files", get(get_workspace_mention_files))
-        .route("/api/workspaces/{workspace}/mention-issues", get(get_workspace_mention_issues))
-        .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
-        .route("/api/workspaces/{workspace}/sessions/{sid}", axum::routing::delete(delete_workspace_session))
-        .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
-        .route("/api/workspaces/{workspace}/sessions/{sid}/usage", get(get_workspace_session_usage))
-        .route("/api/workspaces/{workspace}/sessions/{sid}/title", put(put_workspace_session_title))
-        .route("/api/workspaces/{workspace}/sessions/{sid}/archive", put(put_workspace_session_archive))
-        .route("/api/workspaces/{workspace}/sessions/{sid}/kill", post(post_kill_workspace_session))
-        .route("/api/workspaces/{workspace}/attachments", post(post_workspace_attachment))
         .route(
-            "/api/workspaces/{workspace}/git",
-            get(get_workspace_git),
+            "/api/workspaces/{workspace}/mention-files",
+            get(get_workspace_mention_files),
         )
+        .route(
+            "/api/workspaces/{workspace}/mention-issues",
+            get(get_workspace_mention_issues),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions",
+            get(get_workspace_sessions).post(post_workspace_session),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}",
+            axum::routing::delete(delete_workspace_session),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}/chat",
+            get(get_workspace_session_chat),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}/usage",
+            get(get_workspace_session_usage),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}/title",
+            put(put_workspace_session_title),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}/archive",
+            put(put_workspace_session_archive),
+        )
+        .route(
+            "/api/workspaces/{workspace}/sessions/{sid}/kill",
+            post(post_kill_workspace_session),
+        )
+        .route(
+            "/api/workspaces/{workspace}/attachments",
+            post(post_workspace_attachment),
+        )
+        .route("/api/workspaces/{workspace}/git", get(get_workspace_git))
         .route(
             "/api/workspaces/{workspace}/git/diff",
             get(context_resources::get_workspace_diff),
@@ -567,21 +642,27 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/workspaces/{workspace}/attachments/{filename}",
             get(get_workspace_attachment).delete(delete_workspace_attachment),
         )
-        .route("/api/workspaces/{workspace}/work-items/batch", post(post_work_items_batch))
-        .route("/api/workspaces/{workspace}/drafts/refresh", post(github::refresh))
+        .route(
+            "/api/workspaces/{workspace}/work-items/batch",
+            post(post_work_items_batch),
+        )
+        .route(
+            "/api/workspaces/{workspace}/drafts/refresh",
+            post(github::refresh),
+        )
         .route("/api/work-items/{id}/plan", post(post_plan))
         .route("/api/work-items/{id}/tags", put(put_work_item_tags))
-        .route("/api/workspaces/{workspace}/work-items/{id}/github/refresh", post(github::refresh_issue))
+        .route(
+            "/api/workspaces/{workspace}/work-items/{id}/github/refresh",
+            post(github::refresh_issue),
+        )
         .route("/api/work-items", get(get_work_items).post(post_work_item))
         .route("/api/tickets", get(get_tickets))
         .route(
             "/api/work-items/{id}/tickets/{file}/status",
             post(post_ticket_status),
         )
-        .route(
-            "/api/work-items/{id}/execution",
-            get(get_execution),
-        )
+        .route("/api/work-items/{id}/execution", get(get_execution))
         .route(
             "/api/work-items/{id}/execution/start",
             post(post_execution_start),
@@ -614,10 +695,7 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/work-items/{id}/tickets/{ticket}/fail-verification",
             post(post_fail_verification),
         )
-        .route(
-            "/api/work-items/{id}/rewind",
-            post(post_rewind_request),
-        )
+        .route("/api/work-items/{id}/rewind", post(post_rewind_request))
         .route("/api/work-items/{id}/manifest", get(get_manifest))
         .route(
             "/api/work-items/{id}/readme",
@@ -629,16 +707,37 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/work-items/{id}/approve", post(post_approve))
         .route("/api/work-items/{id}/advance", post(post_advance))
-        .route("/api/work-items/{id}/approve-advance", post(post_approve_advance))
+        .route(
+            "/api/work-items/{id}/approve-advance",
+            post(post_approve_advance),
+        )
         .route("/api/work-items/{id}/bypass", post(post_bypass))
-        .route("/api/work-items/{id}/rewind-resolve", post(post_rewind_resolve))
+        .route(
+            "/api/work-items/{id}/rewind-resolve",
+            post(post_rewind_resolve),
+        )
         .route("/api/work-items/{id}/verify", post(post_verify))
-        .route("/api/work-items/{id}/verify/stream", post(post_verify_stream))
+        .route(
+            "/api/work-items/{id}/verify/stream",
+            post(post_verify_stream),
+        )
         .route("/api/work-items/{id}/sessions", get(get_sessions))
-        .route("/api/work-items/{id}/sessions/{sid}/log", get(get_session_log))
-        .route("/api/work-items/{id}/sessions/{sid}/chat", get(get_session_chat))
-        .route("/api/work-items/{id}/sessions/{sid}/usage", get(get_session_usage))
-        .route("/api/work-items/{id}/sessions/{sid}/kill", post(post_kill_session))
+        .route(
+            "/api/work-items/{id}/sessions/{sid}/log",
+            get(get_session_log),
+        )
+        .route(
+            "/api/work-items/{id}/sessions/{sid}/chat",
+            get(get_session_chat),
+        )
+        .route(
+            "/api/work-items/{id}/sessions/{sid}/usage",
+            get(get_session_usage),
+        )
+        .route(
+            "/api/work-items/{id}/sessions/{sid}/kill",
+            post(post_kill_session),
+        )
         .route(
             "/api/work-items/{id}/attachments",
             post(post_attachment).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
@@ -678,10 +777,7 @@ fn is_local_origin(origin: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-async fn origin_guard(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+async fn origin_guard(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     if let Some(origin) = req
         .headers()
         .get(header::ORIGIN)
@@ -763,10 +859,14 @@ async fn get_workspaces(
                 artifacts_dir: ws.artifacts_dir,
                 active: global.active_workspace.as_deref() == Some(id.as_str()),
                 targets,
-                github_projects: ws.github_projects.into_iter().map(|project| GitHubProjectDto {
-                    url: project.url(),
-                    title: project.title,
-                }).collect(),
+                github_projects: ws
+                    .github_projects
+                    .into_iter()
+                    .map(|project| GitHubProjectDto {
+                        url: project.url(),
+                        title: project.title,
+                    })
+                    .collect(),
                 dev_execution: ws.dev_execution,
             });
         }
@@ -905,7 +1005,10 @@ async fn get_dashboard(
                                             tickets_awaiting_review += 1;
                                         }
                                         attention_queue.push(DashboardAttentionDto {
-                                            key: format!("review-{id}-{}-{}", item.readme.meta.id, doc.meta.id),
+                                            key: format!(
+                                                "review-{id}-{}-{}",
+                                                item.readme.meta.id, doc.meta.id
+                                            ),
                                             kind: "review".to_string(),
                                             title,
                                             subtitle: format!("{id} · {}", item.readme.meta.title),
@@ -924,7 +1027,10 @@ async fn get_dashboard(
                                             _ => "Interrupted",
                                         };
                                         attention_queue.push(DashboardAttentionDto {
-                                            key: format!("blocked-{id}-{}-{}", item.readme.meta.id, doc.meta.id),
+                                            key: format!(
+                                                "blocked-{id}-{}-{}",
+                                                item.readme.meta.id, doc.meta.id
+                                            ),
                                             kind: "blocked".to_string(),
                                             title,
                                             subtitle: format!("{id} · {}", item.readme.meta.title),
@@ -1017,20 +1123,26 @@ async fn get_dashboard(
     }
 
     let mut runners: Vec<RunnerMetricsDto> = runner_map.into_values().collect();
-    runners.sort_by(|a, b| b.total_sessions.cmp(&a.total_sessions).then_with(|| a.runner.cmp(&b.runner)));
+    runners.sort_by(|a, b| {
+        b.total_sessions
+            .cmp(&a.total_sessions)
+            .then_with(|| a.runner.cmp(&b.runner))
+    });
 
     recent_sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     recent_sessions.truncate(15);
 
     let usage_refs: Vec<usage::SessionUsageInput<'_>> = usage_inputs
         .iter()
-        .map(|(ws_id, item_id, item_title, item_dir, rec)| usage::SessionUsageInput {
-            workspace: ws_id,
-            work_item_id: item_id,
-            work_item_title: item_title,
-            item_dir,
-            record: rec,
-        })
+        .map(
+            |(ws_id, item_id, item_title, item_dir, rec)| usage::SessionUsageInput {
+                workspace: ws_id,
+                work_item_id: item_id,
+                work_item_title: item_title,
+                item_dir,
+                record: rec,
+            },
+        )
         .collect();
     let ai_usage = usage::aggregate_engineer_usage(&usage_refs);
 
@@ -1220,7 +1332,9 @@ async fn post_ticket_status(
             }
         }
     }
-    Ok(Json(serde_json::json!({ "message": format!("Ticket {file} -> {:?}", body.status) })))
+    Ok(Json(
+        serde_json::json!({ "message": format!("Ticket {file} -> {:?}", body.status) }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1378,13 +1492,11 @@ async fn post_approve_merge(
             "outcome": "merged",
             "execution": execution,
         }))),
-        git_worktree::MergeOutcome::Conflict { conflicted_files } => {
-            Ok(Json(serde_json::json!({
-                "outcome": "conflict",
-                "conflicted_files": conflicted_files,
-                "execution": execution,
-            })))
-        }
+        git_worktree::MergeOutcome::Conflict { conflicted_files } => Ok(Json(serde_json::json!({
+            "outcome": "conflict",
+            "conflicted_files": conflicted_files,
+            "execution": execution,
+        }))),
     }
 }
 
@@ -1559,7 +1671,10 @@ async fn get_workspace_sessions(
             false
         };
         record.empty = session_is_empty(&root, &record);
-        sessions.push(WorkspaceSessionDto { record, active_turn });
+        sessions.push(WorkspaceSessionDto {
+            record,
+            active_turn,
+        });
     }
     Ok(Json(sessions))
 }
@@ -1610,7 +1725,12 @@ fn get_usage_for_session(
     let record = list_sessions(item_dir)?
         .into_iter()
         .find(|record| record.id == sid)
-        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{sid}` was not found")))?;
+        .ok_or_else(|| {
+            ApiErr(
+                StatusCode::NOT_FOUND,
+                format!("Session `{sid}` was not found"),
+            )
+        })?;
     Ok(Json(usage::session_usage(item_dir, &record)))
 }
 
@@ -1632,7 +1752,9 @@ async fn put_workspace_session_title(
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     update_session_title(&root, &sid, &body.title)?;
-    Ok(Json(serde_json::json!({ "id": sid, "title": body.title.trim() })))
+    Ok(Json(
+        serde_json::json!({ "id": sid, "title": body.title.trim() }),
+    ))
 }
 
 async fn delete_workspace_session(
@@ -1664,7 +1786,9 @@ async fn put_workspace_session_archive(
         let _ = state.chat_hub.kill(&chat_key, &root, &sid);
     }
     set_session_archived(&root, &sid, body.archived)?;
-    Ok(Json(serde_json::json!({ "id": sid, "archived": body.archived })))
+    Ok(Json(
+        serde_json::json!({ "id": sid, "archived": body.archived }),
+    ))
 }
 
 async fn post_kill_workspace_session(
@@ -1693,9 +1817,17 @@ async fn post_workspace_attachment(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, format!("Invalid base64 payload: {e}")))?;
+        .map_err(|e| {
+            ApiErr(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid base64 payload: {e}"),
+            )
+        })?;
     let meta = save_attachment(&root, &body.filename, &bytes)?;
-    let url = format!("/api/workspaces/{}/attachments/{}", workspace, meta.filename);
+    let url = format!(
+        "/api/workspaces/{}/attachments/{}",
+        workspace, meta.filename
+    );
     Ok(Json(serde_json::json!({
         "id": meta.id,
         "filename": meta.filename,
@@ -1904,11 +2036,11 @@ async fn get_artifact(
     let item = load_work_item_for_review(&ws, &id)?;
     let rel = sanitize_relative_path(&q.file)?;
     let full = item.dir.join(rel);
-    let content = std::fs::read_to_string(&full).map_err(|source| EngineerError::Io {
-        path: full,
-        source,
-    })?;
-    Ok(Json(serde_json::json!({ "file": q.file, "content": content })))
+    let content = std::fs::read_to_string(&full)
+        .map_err(|source| EngineerError::Io { path: full, source })?;
+    Ok(Json(
+        serde_json::json!({ "file": q.file, "content": content }),
+    ))
 }
 
 async fn put_artifact(
@@ -1929,10 +2061,8 @@ async fn put_artifact(
         })?;
     }
     let prev = std::fs::read_to_string(&full).unwrap_or_default();
-    std::fs::write(&full, &body.content).map_err(|source| EngineerError::Io {
-        path: full,
-        source,
-    })?;
+    std::fs::write(&full, &body.content)
+        .map_err(|source| EngineerError::Io { path: full, source })?;
     if rel == Path::new("brief.md") || rel.starts_with(EVIDENCE_DIR) {
         sync_brief_additional_notes(&item)?;
     }
@@ -1973,7 +2103,9 @@ async fn post_advance(
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let next = advance_work_item(&ws, &mut item)?;
-    Ok(Json(serde_json::json!({ "message": format!("Advanced to {next}") })))
+    Ok(Json(
+        serde_json::json!({ "message": format!("Advanced to {next}") }),
+    ))
 }
 
 async fn post_approve_advance(
@@ -1988,7 +2120,9 @@ async fn post_approve_advance(
         approve_work_item(&mut item)?;
     }
     let next = advance_work_item(&ws, &mut item)?;
-    Ok(Json(serde_json::json!({ "message": format!("Approved & advanced to {next}") })))
+    Ok(Json(
+        serde_json::json!({ "message": format!("Approved & advanced to {next}") }),
+    ))
 }
 
 async fn post_bypass(
@@ -2000,7 +2134,9 @@ async fn post_bypass(
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let next = bypass_triage_gate(&ws, &mut item)?;
-    Ok(Json(serde_json::json!({ "message": format!("Bypassed playbook -> {next}") })))
+    Ok(Json(
+        serde_json::json!({ "message": format!("Bypassed playbook -> {next}") }),
+    ))
 }
 
 async fn post_rewind_resolve(
@@ -2013,7 +2149,9 @@ async fn post_rewind_resolve(
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     let stage = resolve_rewind(&mut item, body.apply)?;
-    Ok(Json(serde_json::json!({ "message": format!("Rewind resolved -> {stage}") })))
+    Ok(Json(
+        serde_json::json!({ "message": format!("Rewind resolved -> {stage}") }),
+    ))
 }
 
 struct VerificationSlot {
@@ -2023,16 +2161,31 @@ struct VerificationSlot {
 
 impl VerificationSlot {
     fn acquire(state: Arc<AppState>, item_dir: &Path) -> Result<Self, ApiErr> {
-        if !state.verification_runs.lock().unwrap().insert(item_dir.to_owned()) {
-            return Err(ApiErr(StatusCode::CONFLICT, "Layer 1 verification is already running for this item.".into()));
+        if !state
+            .verification_runs
+            .lock()
+            .unwrap()
+            .insert(item_dir.to_owned())
+        {
+            return Err(ApiErr(
+                StatusCode::CONFLICT,
+                "Layer 1 verification is already running for this item.".into(),
+            ));
         }
-        Ok(Self { state, item_dir: item_dir.to_owned() })
+        Ok(Self {
+            state,
+            item_dir: item_dir.to_owned(),
+        })
     }
 }
 
 impl Drop for VerificationSlot {
     fn drop(&mut self) {
-        self.state.verification_runs.lock().unwrap().remove(&self.item_dir);
+        self.state
+            .verification_runs
+            .lock()
+            .unwrap()
+            .remove(&self.item_dir);
     }
 }
 
@@ -2068,7 +2221,14 @@ async fn post_verify_stream(
             yield Ok::<_, Infallible>(format!("{event}\n"));
         }
     };
-    Ok(([(header::CONTENT_TYPE, "application/x-ndjson"), (header::CACHE_CONTROL, "no-store")], Body::from_stream(events)).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(events),
+    )
+        .into_response())
 }
 
 async fn post_verify(
@@ -2083,8 +2243,8 @@ async fn post_verify(
         let _slot = slot;
         run_layer1_verify(&ws, &item)
     })
-        .await
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    .await
+    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(serde_json::json!({
         "message": if report.layer1_passed { "Layer 1 verify PASSED" } else { "Layer 1 verify FAILED" },
         "report": report
@@ -2138,9 +2298,10 @@ fn latest_empty_session_for_launch(
     } else {
         (Some(item.readme.meta.stage), None)
     };
-    let latest = list_sessions(item_dir).ok()?.into_iter().find(|s| {
-        !s.archived && s.stage == stage && s.ticket == ticket
-    })?;
+    let latest = list_sessions(item_dir)
+        .ok()?
+        .into_iter()
+        .find(|s| !s.archived && s.stage == stage && s.ticket == ticket)?;
     if latest.mode != mode {
         return None;
     }
@@ -2216,7 +2377,12 @@ async fn post_attachment(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, format!("Invalid base64 payload: {e}")))?;
+        .map_err(|e| {
+            ApiErr(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid base64 payload: {e}"),
+            )
+        })?;
     let meta = save_attachment(&item.dir, &body.filename, &bytes)?;
     let url = format!(
         "/api/work-items/{}/attachments/{}?workspace={}",
@@ -2296,9 +2462,7 @@ async fn get_workspace_files(
     AxumPath(workspace): AxumPath<String>,
 ) -> Result<Json<WorkspaceFilesResponse>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
-    let active = list_work_items(&ws)?
-        .into_iter()
-        .map(|item| (item, false));
+    let active = list_work_items(&ws)?.into_iter().map(|item| (item, false));
     let archived = list_archived_work_items(&ws)?
         .into_iter()
         .map(|item| (item, true));
@@ -2351,7 +2515,11 @@ async fn get_workspace_files(
     for (item, is_archived) in active.chain(archived) {
         let work_item_id = item.readme.meta.id.clone();
         let work_item_title = item.readme.meta.title.clone();
-        let bucket = if is_archived { "archive" } else { "active-work" };
+        let bucket = if is_archived {
+            "archive"
+        } else {
+            "active-work"
+        };
         for att in list_attachments(&item.dir) {
             total_size = total_size.saturating_add(att.size);
             let modified_at = std::fs::metadata(&att.path)
@@ -2438,16 +2606,17 @@ async fn sse_events(
 
     std::thread::spawn(move || {
         let tx_clone = tx.clone();
-        let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                if !matches!(ev.kind, EventKind::Access(_)) {
-                    let _ = tx_clone.send("change".to_string());
+        let mut watcher =
+            match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    if !matches!(ev.kind, EventKind::Access(_)) {
+                        let _ = tx_clone.send("change".to_string());
+                    }
                 }
-            }
-        }) {
-            Ok(w) => w,
-            Err(_) => return,
-        };
+            }) {
+                Ok(w) => w,
+                Err(_) => return,
+            };
         for dir in watch_dirs {
             if dir.exists() {
                 let _ = watcher.watch(&dir, RecursiveMode::Recursive);
@@ -2468,7 +2637,9 @@ async fn sse_events(
                     if tx_exec.receiver_count() == 0 {
                         break;
                     }
-                    if ev.workspace == ws_name && tx_exec.send("execution_updated".to_string()).is_err() {
+                    if ev.workspace == ws_name
+                        && tx_exec.send("execution_updated".to_string()).is_err()
+                    {
                         break;
                     }
                 }
@@ -2526,7 +2697,12 @@ fn prepare_session_launch(
             list_sessions(&item.dir)?
                 .into_iter()
                 .find(|session| session.id == id)
-                .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{id}` was not found")))
+                .ok_or_else(|| {
+                    ApiErr(
+                        StatusCode::NOT_FOUND,
+                        format!("Session `{id}` was not found"),
+                    )
+                })
         })
         .transpose()?;
     let previous_empty = previous
@@ -2563,11 +2739,20 @@ fn prepare_session_launch(
                 .into_iter()
                 .filter_map(Result::ok)
                 .find_map(|(name, doc)| (name == *file || doc.meta.id == *file).then_some(doc))
-                .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Task `{file}` was not found")))?;
-            if !matches!(doc.meta.status, TicketStatus::InProgress | TicketStatus::Verification) {
+                .ok_or_else(|| {
+                    ApiErr(
+                        StatusCode::NOT_FOUND,
+                        format!("Task `{file}` was not found"),
+                    )
+                })?;
+            if !matches!(
+                doc.meta.status,
+                TicketStatus::InProgress | TicketStatus::Verification
+            ) {
                 return Err(ApiErr(
                     StatusCode::CONFLICT,
-                    "The task must be in progress or verification to start an agent session".to_string(),
+                    "The task must be in progress or verification to start an agent session"
+                        .to_string(),
                 ));
             }
             item.readme.meta.active_ticket = Some(file.clone());
@@ -2580,9 +2765,18 @@ fn prepare_session_launch(
         let cwd = if let Some(target) = ws.targets.first() {
             let _guard = state.mutations.lock().unwrap();
             let branch = orchestrator::Orchestrator::trunk_branch(&item_id);
-            let worktree = ws.artifacts_dir.join(".worktrees").join("work-items").join(&item_id);
+            let worktree = ws
+                .artifacts_dir
+                .join(".worktrees")
+                .join("work-items")
+                .join(&item_id);
             git_worktree::open_work_trunk(&target.path, &target.base_branch, &branch, &worktree)
-                .map_err(|err| ApiErr(StatusCode::CONFLICT, format!("Could not open {branch}: {err}")))?
+                .map_err(|err| {
+                    ApiErr(
+                        StatusCode::CONFLICT,
+                        format!("Could not open {branch}: {err}"),
+                    )
+                })?
         } else {
             item.dir.clone()
         };
@@ -2618,7 +2812,11 @@ fn prepare_session_launch(
     );
 
     let extra_source_dirs = if stage.is_none() {
-        ws.targets.iter().skip(1).map(|target| target.path.clone()).collect()
+        ws.targets
+            .iter()
+            .skip(1)
+            .map(|target| target.path.clone())
+            .collect()
     } else {
         Vec::new()
     };
@@ -2640,7 +2838,12 @@ fn prepare_session_launch(
             q.thinking_level
                 .map(|level| level.trim().to_owned())
                 .filter(|level| !level.is_empty())
-                .or_else(|| global.agents.default_thinking_level(&runner).map(str::to_owned)),
+                .or_else(|| {
+                    global
+                        .agents
+                        .default_thinking_level(&runner)
+                        .map(str::to_owned)
+                }),
         )
     };
 
@@ -2682,13 +2885,17 @@ async fn ws_pty(
     })?;
     let mut item = load_work_item_for_review(&ws, &item_id)?;
     if item.readme.meta.draft {
-        return Err(ApiErr(StatusCode::CONFLICT, "Move the draft to Planning before starting an agent session".to_string()));
+        return Err(ApiErr(
+            StatusCode::CONFLICT,
+            "Move the draft to Planning before starting an agent session".to_string(),
+        ));
     }
     if let Some(attach_sid) = q.attach.as_deref() {
         let key = pty::SessionHub::key(&q.workspace, &item_id, attach_sid);
         if let Some(running) = state.hub.get(&key) {
             let session_id = attach_sid.to_string();
-            return Ok(ws_upgrade.on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
+            return Ok(ws_upgrade
+                .on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
         }
         return Err(ApiErr(
             StatusCode::NOT_FOUND,
@@ -2699,7 +2906,8 @@ async fn ws_pty(
         let key = pty::SessionHub::key(&q.workspace, &item_id, resume_sid);
         if let Some(running) = state.hub.get(&key) {
             let session_id = resume_sid.to_string();
-            return Ok(ws_upgrade.on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
+            return Ok(ws_upgrade
+                .on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
         }
     }
     if q.resume_session.is_none() {
@@ -2716,7 +2924,15 @@ async fn ws_pty(
         }
     }
 
-    let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Terminal, "shell")?;
+    let prep = prepare_session_launch(
+        &state,
+        &ws,
+        &mut item,
+        item_id,
+        q,
+        SessionMode::Terminal,
+        "shell",
+    )?;
     let cfg = pty::PtyLaunchConfig {
         workspace: prep.workspace_name,
         cwd: prep.cwd,
@@ -2771,8 +2987,9 @@ async fn ws_terminal(
     let ws = load_ws(&state, &q.workspace)?;
     if let Some(attach_id) = q.attach.as_deref() {
         if let Some(running) = state.terminal_hub.get(&q.workspace, attach_id) {
-            return Ok(ws_upgrade
-                .on_upgrade(move |socket| pty::attach_terminal_socket(socket, running)));
+            return Ok(
+                ws_upgrade.on_upgrade(move |socket| pty::attach_terminal_socket(socket, running))
+            );
         }
         return Err(ApiErr(
             StatusCode::NOT_FOUND,
@@ -2780,11 +2997,10 @@ async fn ws_terminal(
         ));
     }
 
-    let id = q
-        .id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("term-{}", chrono::Utc::now().timestamp_millis()));
+    let id =
+        q.id.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("term-{}", chrono::Utc::now().timestamp_millis()));
 
     if let Some(existing) = state.terminal_hub.get(&q.workspace, &id) {
         return Ok(
@@ -2881,11 +3097,15 @@ async fn ws_chat(
                     chat::attach_chat_socket(socket, running, workspace_name, item_id)
                 }));
             }
-            validate_session_id(&sid).map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
+            validate_session_id(&sid)
+                .map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
             let record = get_session_record(&root, &sid)
                 .ok_or_else(|| EngineerError::SessionNotFound(sid.clone()))?;
             if record.archived {
-                return Err(ApiErr(StatusCode::CONFLICT, "Unarchive the session before resuming it.".into()));
+                return Err(ApiErr(
+                    StatusCode::CONFLICT,
+                    "Unarchive the session before resuming it.".into(),
+                ));
             }
             Some(record)
         } else {
@@ -3034,7 +3254,15 @@ async fn ws_chat(
         }
     }
 
-    let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Chat, "claude")?;
+    let prep = prepare_session_launch(
+        &state,
+        &ws,
+        &mut item,
+        item_id,
+        q,
+        SessionMode::Chat,
+        "claude",
+    )?;
     let mention_targets = ws
         .targets
         .iter()
@@ -3197,19 +3425,29 @@ fn build_stage_seed_prompt(
 
 async fn serve_static(uri: Uri) -> Response {
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
-        return ApiErr(StatusCode::NOT_FOUND, "Unknown Engineer API endpoint".to_string()).into_response();
+        return ApiErr(
+            StatusCode::NOT_FOUND,
+            "Unknown Engineer API endpoint".to_string(),
+        )
+        .into_response();
     }
     let raw_path = uri.path().trim_start_matches('/');
-    let path = if raw_path.is_empty() { "index.html" } else { raw_path };
+    let path = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
     match WebAssets::get(path) {
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
         }
         None => match WebAssets::get("index.html") {
-            Some(content) => {
-                ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], content.data).into_response()
-            }
+            Some(content) => (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                content.data,
+            )
+                .into_response(),
             None => (StatusCode::NOT_FOUND, "UI assets not found").into_response(),
         },
     }
@@ -3374,7 +3612,16 @@ mod api_tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             &["init", "-b", "main"][..],
-            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial"],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
             &["checkout", "-b", "epic/square"],
         ] {
             let output = std::process::Command::new("git")
@@ -3382,19 +3629,32 @@ mod api_tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         let ws = init_workspace(
-            "demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config,
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            &repo,
+            "main",
+            None,
+            &config,
         )
         .unwrap();
         let mut global = GlobalConfig::load(&config).unwrap();
         global.agents.set_default_model("agy", Some("neon"));
-        global.agents.set_default_thinking_level("agy", Some("high"));
+        global
+            .agents
+            .set_default_thinking_level("agy", Some("high"));
         global.save(&config).unwrap();
         let state = app_state(config);
         let mut item = create_work_item(&ws, "FEAT-1", "Work chat", WorkType::Feature).unwrap();
-        let session = create_session_with_mode(&item.dir, None, None, "agy", SessionMode::Chat).unwrap();
+        let session =
+            create_session_with_mode(&item.dir, None, None, "agy", SessionMode::Chat).unwrap();
         update_session_model(&item.dir, &session.id, Some("gemini-4-hydrogen-low")).unwrap();
         update_session_thinking_level(&item.dir, &session.id, Some("low")).unwrap();
 
@@ -3407,24 +3667,46 @@ mod api_tests {
                 "thinking_level": "high",
             }))
             .unwrap();
-            prepare_session_launch(&state, &ws, item, "FEAT-1".into(), query, SessionMode::Chat, "claude")
-                .unwrap()
+            prepare_session_launch(
+                &state,
+                &ws,
+                item,
+                "FEAT-1".into(),
+                query,
+                SessionMode::Chat,
+                "claude",
+            )
+            .unwrap()
         };
         let saved = resume(&mut item);
-        assert_eq!(detect_git_branch(&saved.cwd).as_deref(), Some("work/FEAT-1"));
+        assert_eq!(
+            detect_git_branch(&saved.cwd).as_deref(),
+            Some("work/FEAT-1")
+        );
         assert_eq!(detect_git_branch(&repo).as_deref(), Some("epic/square"));
         assert_eq!(resume(&mut item).cwd, saved.cwd);
         let fresh_query = serde_json::from_value(serde_json::json!({
             "workspace": "demo",
             "work_scope": true,
-        })).unwrap();
+        }))
+        .unwrap();
         let fresh = prepare_session_launch(
-            &state, &ws, &mut item, "FEAT-1".into(), fresh_query, SessionMode::Terminal, "shell",
-        ).unwrap();
+            &state,
+            &ws,
+            &mut item,
+            "FEAT-1".into(),
+            fresh_query,
+            SessionMode::Terminal,
+            "shell",
+        )
+        .unwrap();
         assert_eq!(fresh.cwd, saved.cwd);
         assert_eq!(saved.session_id, session.id);
         assert_eq!(saved.runner, "agy");
-        assert_eq!(saved.effective_model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(
+            saved.effective_model.as_deref(),
+            Some("gemini-4-hydrogen-low")
+        );
         assert_eq!(saved.effective_thinking_level.as_deref(), Some("low"));
 
         update_session_thinking_level(&item.dir, &session.id, None).unwrap();
@@ -3446,21 +3728,31 @@ mod api_tests {
         for (runner, model) in runners {
             assert!(chat::supports_chat_mode(runner));
             global.agents.set_default_model(runner, Some(model));
-            global.agents.set_default_thinking_level(runner, Some("low"));
+            global
+                .agents
+                .set_default_thinking_level(runner, Some("low"));
         }
         global.save(&path).unwrap();
         let global = GlobalConfig::load(&path).unwrap();
         for (runner, model) in runners {
-            let launch = serde_json::json!({ "workspace": "demo", "scope": "workspace", "runner": runner });
+            let launch =
+                serde_json::json!({ "workspace": "demo", "scope": "workspace", "runner": runner });
             let mut query: PtyQuery = serde_json::from_value(launch).unwrap();
             let expected = (Some(model.to_owned()), Some("low".to_owned()));
-            assert_eq!(workspace_chat_preferences(&global, runner, &query, None), expected);
+            assert_eq!(
+                workspace_chat_preferences(&global, runner, &query, None),
+                expected
+            );
             query.model = Some("  ".into());
             query.thinking_level = Some("  ".into());
-            assert_eq!(workspace_chat_preferences(&global, runner, &query, None), expected);
+            assert_eq!(
+                workspace_chat_preferences(&global, runner, &query, None),
+                expected
+            );
 
             let mut previous =
-                create_session_with_mode(tmp.path(), None, None, runner, SessionMode::Chat).unwrap();
+                create_session_with_mode(tmp.path(), None, None, runner, SessionMode::Chat)
+                    .unwrap();
             previous.model = Some("previous-model".into());
             previous.thinking_level = Some("medium".into());
             assert_eq!(
@@ -3484,7 +3776,8 @@ mod api_tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let item = create_work_item(&ws, "FEAT-1", "API Test", WorkType::Feature).unwrap();
         std::fs::create_dir_all(item.dir.join("tickets")).unwrap();
         std::fs::write(
@@ -3584,7 +3877,8 @@ mod api_tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "FEAT-2", "Auto deliver", WorkType::Feature).unwrap();
         item.readme.meta.stage = Stage::Dev;
         item.save_readme().unwrap();
@@ -3621,24 +3915,38 @@ mod api_tests {
         let config = tmp.path().join("config.yaml");
         let repo = tmp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        let ws = init_workspace("demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config)
-            .unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            &repo,
+            "main",
+            None,
+            &config,
+        )
+        .unwrap();
         let state = app_state(config);
         let root = workspace_sessions_root(&ws);
-        let other = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
-        let session = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        let other =
+            create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        let session =
+            create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
         let log = session_log_path(&root, &session.id);
         let chat = session_chat_path(&root, &session.id);
         let handoff = session_handoff_path(&root, &session.id);
-        let usage = root.join("sessions").join(format!("{}.usage.json", session.id));
+        let usage = root
+            .join("sessions")
+            .join(format!("{}.usage.json", session.id));
         for path in [&log, &chat, &handoff, &usage] {
             std::fs::write(path, "history").unwrap();
         }
 
-        let delete = || delete_workspace_session(
-            State(Arc::clone(&state)),
-            AxumPath(("demo".into(), session.id.clone())),
-        );
+        let delete = || {
+            delete_workspace_session(
+                State(Arc::clone(&state)),
+                AxumPath(("demo".into(), session.id.clone())),
+            )
+        };
         assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
         engineer_core::sessions::mark_session_closed(&root, &session.id).unwrap();
         assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
@@ -3652,7 +3960,8 @@ mod api_tests {
             assert!(!path.exists());
         }
 
-        let next = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        let next =
+            create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
         assert_eq!(next.id, "sess-003");
     }
 
@@ -3664,7 +3973,8 @@ mod api_tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let item = create_work_item(&ws, "FEAT-3", "Files test", WorkType::Feature).unwrap();
         let state = app_state(global_cfg);
 
@@ -3710,7 +4020,11 @@ mod api_tests {
             .await
             .unwrap();
         assert_eq!(files.0.files.len(), 3);
-        assert!(files.0.files.iter().any(|f| f.work_item_id == "FEAT-3" && f.filename == saved_name));
+        assert!(files
+            .0
+            .files
+            .iter()
+            .any(|f| f.work_item_id == "FEAT-3" && f.filename == saved_name));
         assert!(files.0.files.iter().any(|f| {
             f.work_item_id == WORKSPACE_SESSION_KEY
                 && f.filename == prd_name
@@ -3734,8 +4048,14 @@ mod api_tests {
         )
         .await
         .unwrap();
-        assert_eq!(md_resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/markdown");
-        assert_eq!(md_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            md_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/markdown"
+        );
+        assert_eq!(
+            md_resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
         assert_eq!(
             md_resp.headers().get("content-security-policy").unwrap(),
             "default-src 'none'; sandbox"
@@ -3765,8 +4085,12 @@ mod api_tests {
 
         // Safe open target resolves artifacts dir and rejects traversal
         assert!(settings::resolve_workspace_open_target(&ws.artifacts_dir, None).is_ok());
-        assert!(settings::resolve_workspace_open_target(&ws.artifacts_dir, Some("active-work")).is_ok());
-        assert!(settings::resolve_workspace_open_target(&ws.artifacts_dir, Some("../repo")).is_err());
+        assert!(
+            settings::resolve_workspace_open_target(&ws.artifacts_dir, Some("active-work")).is_ok()
+        );
+        assert!(
+            settings::resolve_workspace_open_target(&ws.artifacts_dir, Some("../repo")).is_err()
+        );
 
         // Delete attachment removes it
         let status = delete_attachment_handler(
@@ -3796,7 +4120,8 @@ mod api_tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let _item = create_work_item(&ws, "FEAT-4", "Headers test", WorkType::Feature).unwrap();
         let state = app_state(global_cfg);
 
@@ -3820,9 +4145,18 @@ mod api_tests {
         )
         .await
         .unwrap();
-        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/svg+xml");
-        assert_eq!(resp.headers().get(header::CONTENT_DISPOSITION).unwrap(), "attachment");
-        assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment"
+        );
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
         assert_eq!(
             resp.headers().get("content-security-policy").unwrap(),
             "default-src 'none'; sandbox"
@@ -3848,9 +4182,18 @@ mod api_tests {
         )
         .await
         .unwrap();
-        assert_eq!(png_resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
-        assert_eq!(png_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(), "inline");
-        assert_eq!(png_resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            png_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            png_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "inline"
+        );
+        assert_eq!(
+            png_resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
         assert_eq!(
             png_resp.headers().get("content-security-policy").unwrap(),
             "default-src 'none'; sandbox"

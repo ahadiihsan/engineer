@@ -383,7 +383,11 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
             let allow_auto = !is_question && mode != "url";
             let auto_key = tool_hint.unwrap_or(&tool_name).to_string();
             ClassifiedServerRequest {
-                kind: if is_question { "question" } else { "permission" },
+                kind: if is_question {
+                    "question"
+                } else {
+                    "permission"
+                },
                 tool_name,
                 summary,
                 questions,
@@ -408,7 +412,10 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
     }
 }
 
-fn can_auto_approve_codex_request(level: ChatApprovalLevel, info: &ClassifiedServerRequest) -> bool {
+fn can_auto_approve_codex_request(
+    level: ChatApprovalLevel,
+    info: &ClassifiedServerRequest,
+) -> bool {
     info.allow_auto_approve && should_auto_approve(level, &info.auto_approve_key)
 }
 
@@ -517,12 +524,9 @@ fn build_elicitation_content(params: &Value, answers: Option<&Value>) -> Option<
     {
         return None;
     }
-    let Some(props) = params
+    let props = params
         .pointer("/requestedSchema/properties")
-        .and_then(|v| v.as_object())
-    else {
-        return None;
-    };
+        .and_then(|v| v.as_object())?;
     let mut content = serde_json::Map::new();
     let ans_obj = answers.and_then(|v| v.as_object());
     for (key, prop) in props {
@@ -532,13 +536,11 @@ fn build_elicitation_content(params: &Value, answers: Option<&Value>) -> Option<
             .and_then(|v| v.as_str())
             .unwrap_or(key);
         let raw_val = ans_obj.and_then(|m| {
-            m.get(key)
-                .or_else(|| m.get(lookup_key_desc))
-                .or_else(|| {
-                    prop.get("title")
-                        .and_then(|t| t.as_str())
-                        .and_then(|t| m.get(t))
-                })
+            m.get(key).or_else(|| m.get(lookup_key_desc)).or_else(|| {
+                prop.get("title")
+                    .and_then(|t| t.as_str())
+                    .and_then(|t| m.get(t))
+            })
         });
         if let Some(v) = raw_val {
             if let Some(s) = v.as_str() {
@@ -636,7 +638,10 @@ pub async fn run_codex_driver(
     let mut cmd = Command::new("codex");
     cmd.args(["app-server", "--stdio"]);
     if let Ok(exe) = std::env::current_exe() {
-        let exe_str = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let exe_str = exe
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         cmd.args([
             "-c",
             &format!("mcp_servers.engineer.command=\"{exe_str}\""),
@@ -1176,8 +1181,14 @@ mod tests {
         assert_eq!(info.kind, "permission");
         assert_eq!(info.tool_name, "mcp:engineer/list_work_items");
         assert_eq!(info.summary, "Allow engineer to call list_work_items?");
-        assert!(can_auto_approve_codex_request(ChatApprovalLevel::Auto, &info));
-        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Ask, &info));
+        assert!(can_auto_approve_codex_request(
+            ChatApprovalLevel::Auto,
+            &info
+        ));
+        assert!(!can_auto_approve_codex_request(
+            ChatApprovalLevel::Ask,
+            &info
+        ));
 
         let accept = build_codex_server_response(
             "mcpServer/elicitation/request",
@@ -1188,13 +1199,9 @@ mod tests {
         .unwrap();
         assert_eq!(accept, json!({ "action": "accept" }));
 
-        let decline = build_codex_server_response(
-            "mcpServer/elicitation/request",
-            &params,
-            "deny",
-            None,
-        )
-        .unwrap();
+        let decline =
+            build_codex_server_response("mcpServer/elicitation/request", &params, "deny", None)
+                .unwrap();
         assert_eq!(decline, json!({ "action": "decline" }));
     }
 
@@ -1225,7 +1232,10 @@ mod tests {
         let info = classify_codex_server_request("mcpServer/elicitation/request", &form_params);
         assert_eq!(info.kind, "question");
         assert_eq!(info.questions.len(), 2);
-        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Auto, &info));
+        assert!(!can_auto_approve_codex_request(
+            ChatApprovalLevel::Auto,
+            &info
+        ));
 
         let answers = json!({
             "Target environment": "staging",
@@ -1257,7 +1267,10 @@ mod tests {
         let url_info = classify_codex_server_request("mcpServer/elicitation/request", &url_params);
         assert_eq!(url_info.kind, "permission");
         assert!(url_info.summary.contains("https://example.com/auth"));
-        assert!(!can_auto_approve_codex_request(ChatApprovalLevel::Auto, &url_info));
+        assert!(!can_auto_approve_codex_request(
+            ChatApprovalLevel::Auto,
+            &url_info
+        ));
     }
 
     #[test]
@@ -1333,7 +1346,10 @@ mod tests {
         let x = &models[0];
         assert_eq!(x.id, "gpt-x");
         let values: Vec<&str> = x.efforts.iter().map(|e| e.value.as_str()).collect();
-        assert_eq!(values, vec!["low", "medium", "high", "xhigh", "max", "ultra"]);
+        assert_eq!(
+            values,
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
         assert!(x.efforts[0].label.is_empty());
         assert_eq!(x.efforts[0].order, 1);
         assert_eq!(defaults.get("gpt-x").map(String::as_str), Some("high"));

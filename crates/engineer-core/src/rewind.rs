@@ -142,7 +142,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "FEAT-5", "Rewind test", WorkType::Feature).unwrap();
         item.readme.meta.stage = Stage::Design;
         item.save_readme().unwrap();
@@ -173,7 +174,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "FEAT-6", "Override test", WorkType::Feature).unwrap();
         item.readme.meta.stage = Stage::Design;
         item.save_readme().unwrap();

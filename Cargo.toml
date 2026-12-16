@@ -37,3 +37,9 @@ thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 mime_guess = "2.0"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

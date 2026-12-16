@@ -218,7 +218,10 @@ fn build_response(
         .unwrap_or(false);
 
     let counts = reg.counts();
-    let active_model = reg.active_model.clone().unwrap_or_else(|| configured.clone());
+    let active_model = reg
+        .active_model
+        .clone()
+        .unwrap_or_else(|| configured.clone());
     let setup = embedding_setup_state(&global_cfg.embeddings);
 
     Ok(ContextResourcesResponseDto {
@@ -286,9 +289,10 @@ pub(crate) async fn get_workspace_diff(
     AxumPath(workspace): AxumPath<String>,
 ) -> Result<Json<crate::git_worktree::WorkspaceDiffResponse>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
-    let diff = tokio::task::spawn_blocking(move || crate::git_worktree::compute_workspace_diff(&ws))
-        .await
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let diff =
+        tokio::task::spawn_blocking(move || crate::git_worktree::compute_workspace_diff(&ws))
+            .await
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(diff))
 }
 
@@ -337,7 +341,12 @@ pub(crate) async fn get_directory(
             e.source_kind == ResourceSourceKind::DirectoryFile
                 && e.target_id.as_deref() == Some(target_id)
         })
-        .map(|e| (e.path.to_string_lossy().into_owned(), (e.id.as_str(), e.status)))
+        .map(|e| {
+            (
+                e.path.to_string_lossy().into_owned(),
+                (e.id.as_str(), e.status),
+            )
+        })
         .collect();
 
     let mut entries = Vec::new();
@@ -402,10 +411,7 @@ fn strip_file_uri_and_line(raw: &str) -> String {
         .strip_prefix("file://localhost")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    let without_hash = without_scheme
-        .split('#')
-        .next()
-        .unwrap_or(without_scheme);
+    let without_hash = without_scheme.split('#').next().unwrap_or(without_scheme);
     // Strip trailing `:line` or `:line:col` suffixes (preserving Windows drive letters if any).
     let mut candidate = without_hash;
     for _ in 0..2 {
@@ -444,9 +450,8 @@ fn resolve_any_workspace_file(
                 format!("Cited file not found: {cleaned}"),
             ));
         }
-        let canon = fs::canonicalize(candidate).map_err(|e| {
-            ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
+        let canon = fs::canonicalize(candidate)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if !canon.is_file() {
             return Err(ApiErr(
                 StatusCode::BAD_REQUEST,
@@ -579,10 +584,7 @@ pub(crate) async fn get_directory_file(
             .ok_or_else(|| ApiErr(StatusCode::BAD_REQUEST, "path is required".to_string()))?;
         let (_root, abs) = resolve_target_repo_path(&ws, target_id, Path::new(rel))?;
         if !abs.is_file() {
-            return Err(ApiErr(
-                StatusCode::NOT_FOUND,
-                "File not found.".to_string(),
-            ));
+            return Err(ApiErr(StatusCode::NOT_FOUND, "File not found.".to_string()));
         }
         (
             target_id.to_string(),
@@ -592,8 +594,8 @@ pub(crate) async fn get_directory_file(
         )
     };
 
-    let meta = fs::metadata(&abs)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let meta =
+        fs::metadata(&abs).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let modified_at = meta
         .modified()
         .ok()
@@ -605,10 +607,14 @@ pub(crate) async fn get_directory_file(
     let mime_type = guess_mime_type(&filename);
 
     const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-    let raw = fs::read(&abs)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let raw =
+        fs::read(&abs).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let truncated = raw.len() > MAX_PREVIEW_BYTES;
-    let slice = if truncated { &raw[..MAX_PREVIEW_BYTES] } else { &raw[..] };
+    let slice = if truncated {
+        &raw[..MAX_PREVIEW_BYTES]
+    } else {
+        &raw[..]
+    };
     let content = String::from_utf8_lossy(slice).into_owned();
 
     let reg = ContextResourcesRegistry::load(&ws)?;
@@ -673,7 +679,12 @@ pub(crate) async fn post_upload_context_resource(
         .unwrap_or(&body.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw_b64.trim())
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, format!("Invalid base64 payload: {e}")))?;
+        .map_err(|e| {
+            ApiErr(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid base64 payload: {e}"),
+            )
+        })?;
 
     let res_dir = ContextResourcesRegistry::resources_dir(&ws);
     fs::create_dir_all(&res_dir)
@@ -761,9 +772,8 @@ pub(crate) async fn delete_context_resource(
         if should_delete {
             let file_path = ContextResourcesRegistry::resources_dir(&ws).join(&entry.path);
             if file_path.exists() {
-                fs::remove_file(&file_path).map_err(|e| {
-                    ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                })?;
+                fs::remove_file(&file_path)
+                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
             VectorLogAction::Remove
         } else {
@@ -884,19 +894,20 @@ pub(crate) async fn post_sync_context_resources(
     let state_clone = Arc::clone(&state);
     let runtime = Arc::clone(&state.embedding_runtime);
     let config_path = state.global_config_path.clone();
-    let result = tokio::task::spawn_blocking(move || -> engineer_core::error::Result<SyncSummary> {
-        let embedder = runtime
-            .cache
-            .get_or_build(&global_cfg.embeddings, &config_path)?;
-        sync_workspace_resources(
-            &ws,
-            &global_cfg.embeddings,
-            Some(embedder.as_ref()),
-            body.resource_ids.as_deref(),
-            body.force_rebuild,
-        )
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || -> engineer_core::error::Result<SyncSummary> {
+            let embedder = runtime
+                .cache
+                .get_or_build(&global_cfg.embeddings, &config_path)?;
+            sync_workspace_resources(
+                &ws,
+                &global_cfg.embeddings,
+                Some(embedder.as_ref()),
+                body.resource_ids.as_deref(),
+                body.force_rebuild,
+            )
+        })
+        .await;
 
     {
         let mut active = state_clone.rag_sync_in_flight.lock().unwrap();

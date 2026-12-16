@@ -93,7 +93,7 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
 }
 
-fn find_binary_in_dirs<'a>(binary: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
+fn find_binary_in_dirs(binary: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<String> {
     for dir in dirs {
         let candidate = dir.join(binary);
         if is_executable_file(&candidate) {
@@ -234,7 +234,9 @@ pub async fn get_agent_models(
             return Ok(Json(serde_json::json!({ "id": id, "models": models })));
         }
     }
-    let models = crate::chat::probe_runner_models(&id).await.unwrap_or_default();
+    let models = crate::chat::probe_runner_models(&id)
+        .await
+        .unwrap_or_default();
     if !models.is_empty() {
         let mut cache = state.model_cache.lock().await;
         cache.insert(id.clone(), models.clone());
@@ -305,10 +307,16 @@ fn validate_credential_fields(
     environment: &str,
 ) -> Result<(), ApiErr> {
     if name.trim().is_empty() {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, "Credential name is required.".to_string()));
+        return Err(ApiErr(
+            StatusCode::BAD_REQUEST,
+            "Credential name is required.".to_string(),
+        ));
     }
     if environment.trim().is_empty() {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, "Environment is required.".to_string()));
+        return Err(ApiErr(
+            StatusCode::BAD_REQUEST,
+            "Environment is required.".to_string(),
+        ));
     }
     if database.trim().is_empty() {
         return Err(ApiErr(
@@ -321,7 +329,10 @@ fn validate_credential_fields(
         ));
     }
     if db_type != DbType::Sqlite && host.trim().is_empty() {
-        return Err(ApiErr(StatusCode::BAD_REQUEST, "Host is required.".to_string()));
+        return Err(ApiErr(
+            StatusCode::BAD_REQUEST,
+            "Host is required.".to_string(),
+        ));
     }
     Ok(())
 }
@@ -330,7 +341,13 @@ pub async fn create_sql_credential(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateSqlCredentialBody>,
 ) -> Result<(StatusCode, Json<SqlMcpSettingsDto>), ApiErr> {
-    validate_credential_fields(&body.name, body.db_type, &body.host, &body.database, &body.environment)?;
+    validate_credential_fields(
+        &body.name,
+        body.db_type,
+        &body.host,
+        &body.database,
+        &body.environment,
+    )?;
 
     let _guard = state.mutations.lock().unwrap();
     let mut global = GlobalConfig::load(&state.global_config_path)?;
@@ -372,7 +389,13 @@ pub async fn update_sql_credential(
     Path(id): Path<String>,
     Json(body): Json<UpdateSqlCredentialBody>,
 ) -> Result<Json<SqlMcpSettingsDto>, ApiErr> {
-    validate_credential_fields(&body.name, body.db_type, &body.host, &body.database, &body.environment)?;
+    validate_credential_fields(
+        &body.name,
+        body.db_type,
+        &body.host,
+        &body.database,
+        &body.environment,
+    )?;
 
     let _guard = state.mutations.lock().unwrap();
     let mut global = GlobalConfig::load(&state.global_config_path)?;
@@ -389,7 +412,12 @@ pub async fn update_sql_credential(
         .credentials
         .iter_mut()
         .find(|c| c.id == id)
-        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Credential `{id}` not found")))?;
+        .ok_or_else(|| {
+            ApiErr(
+                StatusCode::NOT_FOUND,
+                format!("Credential `{id}` not found"),
+            )
+        })?;
 
     record.name = body.name.trim().to_string();
     record.db_type = body.db_type;
@@ -422,7 +450,10 @@ pub async fn delete_sql_credential(
     let before = global.sql_mcp.credentials.len();
     global.sql_mcp.credentials.retain(|c| c.id != id);
     if global.sql_mcp.credentials.len() == before {
-        return Err(ApiErr(StatusCode::NOT_FOUND, format!("Credential `{id}` not found")));
+        return Err(ApiErr(
+            StatusCode::NOT_FOUND,
+            format!("Credential `{id}` not found"),
+        ));
     }
     global.save(&state.global_config_path)?;
     Ok(Json(build_sql_mcp_dto(&global)))
@@ -446,7 +477,12 @@ pub async fn test_sql_credential(
         .iter()
         .find(|c| c.id == id)
         .cloned()
-        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Credential `{id}` not found")))?;
+        .ok_or_else(|| {
+            ApiErr(
+                StatusCode::NOT_FOUND,
+                format!("Credential `{id}` not found"),
+            )
+        })?;
 
     let password = if let Some(enc) = &cred.encrypted_password {
         let key = load_or_create_master_key(&state.global_config_path)?;
@@ -459,9 +495,10 @@ pub async fn test_sql_credential(
     let redact_dsn = connection_string.clone();
 
     let started = std::time::Instant::now();
-    let outcome = tokio::task::spawn_blocking(move || run_sql_mcp_ping(&db_type, &connection_string))
-        .await
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let outcome =
+        tokio::task::spawn_blocking(move || run_sql_mcp_ping(&db_type, &connection_string))
+            .await
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let latency_ms = started.elapsed().as_millis();
 
     match outcome {
@@ -575,12 +612,15 @@ fn run_sql_mcp_ping(db_type: &str, connection_string: &str) -> Result<(), String
     let _ = child.kill();
     let _ = child.wait();
 
-    let resp = tool_response
-        .ok_or_else(|| "sql-mcp exited without returning a response".to_string())?;
+    let resp =
+        tool_response.ok_or_else(|| "sql-mcp exited without returning a response".to_string())?;
     if let Some(err) = resp.get("error") {
         return Err(err.to_string());
     }
-    let result = resp.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    let result = resp
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
         let msg = result
             .get("content")
@@ -724,12 +764,16 @@ pub async fn create_workspace(
     let _guard = state.mutations.lock().unwrap();
     let canonical_target = match body.target_path.filter(|p| !p.as_os_str().is_empty()) {
         Some(path) => {
-            let resolved = path.canonicalize().ok().filter(|p| p.is_dir()).ok_or_else(|| {
-                ApiErr(
-                    StatusCode::BAD_REQUEST,
-                    format!("Folder does not exist: {}", path.display()),
-                )
-            })?;
+            let resolved = path
+                .canonicalize()
+                .ok()
+                .filter(|p| p.is_dir())
+                .ok_or_else(|| {
+                    ApiErr(
+                        StatusCode::BAD_REQUEST,
+                        format!("Folder does not exist: {}", path.display()),
+                    )
+                })?;
             Some(resolved)
         }
         None => None,
@@ -1335,8 +1379,7 @@ pub async fn post_gcloud_login(
         .kill_on_drop(true)
         .output();
 
-    let (ok, message) = match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await
-    {
+    let (ok, message) = match tokio::time::timeout(std::time::Duration::from_secs(120), fut).await {
         Ok(Ok(out)) if out.status.success() => (true, None),
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1346,7 +1389,11 @@ pub async fn post_gcloud_login(
             } else if !stdout.is_empty() {
                 stdout
             } else {
-                format!("`gcloud {}` exited with status {}", args.join(" "), out.status)
+                format!(
+                    "`gcloud {}` exited with status {}",
+                    args.join(" "),
+                    out.status
+                )
             };
             (false, Some(detail))
         }
@@ -1488,7 +1535,10 @@ mod tests {
 
         let global = GlobalConfig::load(&cfg_path).unwrap();
         let key = load_or_create_master_key(&cfg_path).unwrap();
-        let stored = global.sql_mcp.credentials[0].encrypted_password.as_ref().unwrap();
+        let stored = global.sql_mcp.credentials[0]
+            .encrypted_password
+            .as_ref()
+            .unwrap();
         assert_eq!(decrypt_secret(&key, stored).unwrap(), "initial-secret");
 
         // Replace password
@@ -1513,7 +1563,10 @@ mod tests {
         .unwrap();
 
         let global2 = GlobalConfig::load(&cfg_path).unwrap();
-        let stored2 = global2.sql_mcp.credentials[0].encrypted_password.as_ref().unwrap();
+        let stored2 = global2.sql_mcp.credentials[0]
+            .encrypted_password
+            .as_ref()
+            .unwrap();
         assert_eq!(decrypt_secret(&key, stored2).unwrap(), "rotated-secret");
 
         // Delete credential
@@ -1616,9 +1669,19 @@ mod tests {
         .await
         .unwrap();
 
-        let ds = updated.0.agents.iter().find(|a| a.id == "deepseek").unwrap();
+        let ds = updated
+            .0
+            .agents
+            .iter()
+            .find(|a| a.id == "deepseek")
+            .unwrap();
         assert!(!ds.enabled);
-        let oc = updated.0.agents.iter().find(|a| a.id == "opencode").unwrap();
+        let oc = updated
+            .0
+            .agents
+            .iter()
+            .find(|a| a.id == "opencode")
+            .unwrap();
         assert!(oc.enabled);
     }
 }

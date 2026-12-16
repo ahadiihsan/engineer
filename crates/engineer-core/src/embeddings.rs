@@ -588,7 +588,10 @@ impl hf_hub::api::Progress for ByteProgress {
     }
 
     fn update(&mut self, size: usize) {
-        self.file_bytes = self.file_bytes.saturating_add(size as u64).min(self.file_size.max(self.file_bytes));
+        self.file_bytes = self
+            .file_bytes
+            .saturating_add(size as u64)
+            .min(self.file_size.max(self.file_bytes));
         self.emit(false);
     }
 
@@ -634,10 +637,12 @@ where
                 builder = builder.with_endpoint(endpoint);
             }
         }
-        let api = builder.build().map_err(|err| EngineerError::CommandFailed {
-            cmd: "embeddings.download".to_string(),
-            reason: format!("Failed to initialize Hugging Face download: {err}"),
-        })?;
+        let api = builder
+            .build()
+            .map_err(|err| EngineerError::CommandFailed {
+                cmd: "embeddings.download".to_string(),
+                reason: format!("Failed to initialize Hugging Face download: {err}"),
+            })?;
         let repo = api.model(preset.repo.to_string());
         let total = preset.download_size_bytes;
         let callback: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(on_progress);
@@ -645,9 +650,7 @@ where
         callback(0, total);
         for file in required_files(preset) {
             if let Some(path) = cache_repo.get(file) {
-                let size = std::fs::metadata(&path)
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
                 base.fetch_add(size, std::sync::atomic::Ordering::SeqCst);
                 callback(
                     base.load(std::sync::atomic::Ordering::SeqCst).min(total),
@@ -663,11 +666,12 @@ where
                 callback: Arc::clone(&callback),
                 last_reported: 0,
             };
-            repo.download_with_progress(file, progress)
-                .map_err(|err| EngineerError::CommandFailed {
+            repo.download_with_progress(file, progress).map_err(|err| {
+                EngineerError::CommandFailed {
                     cmd: "embeddings.download".to_string(),
                     reason: format!("Failed to download {file} for '{}': {err}", preset.id),
-                })?;
+                }
+            })?;
         }
         if !required_files(preset).all(|file| cache_repo.get(file).is_some()) {
             return Err(EngineerError::CommandFailed {

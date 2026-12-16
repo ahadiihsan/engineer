@@ -232,8 +232,16 @@ fn url_encode_component(input: &str) -> String {
             }
             other => {
                 out.push('%');
-                out.push(char::from_digit((other >> 4) as u32, 16).unwrap_or('0').to_ascii_uppercase());
-                out.push(char::from_digit((other & 0xf) as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                out.push(
+                    char::from_digit((other >> 4) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit((other & 0xf) as u32, 16)
+                        .unwrap_or('0')
+                        .to_ascii_uppercase(),
+                );
             }
         }
     }
@@ -251,10 +259,12 @@ pub fn master_key_path(global_config_path: &Path) -> PathBuf {
 /// Loads or creates the 256-bit AES-GCM master key.
 pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> {
     if let Ok(env_key) = std::env::var("ENGINEER_MASTER_KEY") {
-        let decoded = B64.decode(env_key.trim()).map_err(|e| EngineerError::CommandFailed {
-            cmd: "decode_master_key".to_string(),
-            reason: format!("Invalid ENGINEER_MASTER_KEY base64: {e}"),
-        })?;
+        let decoded = B64
+            .decode(env_key.trim())
+            .map_err(|e| EngineerError::CommandFailed {
+                cmd: "decode_master_key".to_string(),
+                reason: format!("Invalid ENGINEER_MASTER_KEY base64: {e}"),
+            })?;
         if decoded.len() != 32 {
             return Err(EngineerError::CommandFailed {
                 cmd: "decode_master_key".to_string(),
@@ -272,10 +282,12 @@ pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> 
             path: key_path.clone(),
             source,
         })?;
-        let decoded = B64.decode(raw.trim()).map_err(|e| EngineerError::CommandFailed {
-            cmd: "read_master_key".to_string(),
-            reason: format!("Corrupt master key at {}: {e}", key_path.display()),
-        })?;
+        let decoded = B64
+            .decode(raw.trim())
+            .map_err(|e| EngineerError::CommandFailed {
+                cmd: "read_master_key".to_string(),
+                reason: format!("Corrupt master key at {}: {e}", key_path.display()),
+            })?;
         if decoded.len() != 32 {
             return Err(EngineerError::CommandFailed {
                 cmd: "read_master_key".to_string(),
@@ -313,10 +325,11 @@ pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> 
 
     match opts.open(&key_path) {
         Ok(mut f) => {
-            f.write_all(encoded.as_bytes()).map_err(|source| EngineerError::Io {
-                path: key_path.clone(),
-                source,
-            })?;
+            f.write_all(encoded.as_bytes())
+                .map_err(|source| EngineerError::Io {
+                    path: key_path.clone(),
+                    source,
+                })?;
             Ok(key)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -344,12 +357,13 @@ pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> Result<EncryptedSecret
             reason: format!("OS RNG failed: {e}"),
         })?;
     let nonce = Nonce::from(nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_bytes())
-        .map_err(|e| EngineerError::CommandFailed {
-            cmd: "encrypt_secret".to_string(),
-            reason: format!("Encryption failed: {e}"),
-        })?;
+    let ciphertext =
+        cipher
+            .encrypt(&nonce, plaintext.as_bytes())
+            .map_err(|e| EngineerError::CommandFailed {
+                cmd: "encrypt_secret".to_string(),
+                reason: format!("Encryption failed: {e}"),
+            })?;
     Ok(EncryptedSecret {
         nonce: B64.encode(nonce_bytes),
         ciphertext: B64.encode(ciphertext),
@@ -362,25 +376,32 @@ pub fn decrypt_secret(key: &[u8; 32], secret: &EncryptedSecret) -> Result<String
         cmd: "decrypt_secret".to_string(),
         reason: e.to_string(),
     })?;
-    let nonce_bytes = B64.decode(&secret.nonce).map_err(|e| EngineerError::CommandFailed {
-        cmd: "decrypt_secret".to_string(),
-        reason: format!("Invalid nonce: {e}"),
-    })?;
-    let nonce_arr: [u8; 12] = nonce_bytes.try_into().map_err(|_| EngineerError::CommandFailed {
-        cmd: "decrypt_secret".to_string(),
-        reason: "Invalid nonce length".to_string(),
-    })?;
-    let nonce = Nonce::from(nonce_arr);
-    let ciphertext = B64.decode(&secret.ciphertext).map_err(|e| EngineerError::CommandFailed {
-        cmd: "decrypt_secret".to_string(),
-        reason: format!("Invalid ciphertext: {e}"),
-    })?;
-    let plaintext = cipher
-        .decrypt(&nonce, ciphertext.as_ref())
+    let nonce_bytes = B64
+        .decode(&secret.nonce)
         .map_err(|e| EngineerError::CommandFailed {
             cmd: "decrypt_secret".to_string(),
-            reason: format!("Decryption failed: {e}"),
+            reason: format!("Invalid nonce: {e}"),
         })?;
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| EngineerError::CommandFailed {
+            cmd: "decrypt_secret".to_string(),
+            reason: "Invalid nonce length".to_string(),
+        })?;
+    let nonce = Nonce::from(nonce_arr);
+    let ciphertext = B64
+        .decode(&secret.ciphertext)
+        .map_err(|e| EngineerError::CommandFailed {
+            cmd: "decrypt_secret".to_string(),
+            reason: format!("Invalid ciphertext: {e}"),
+        })?;
+    let plaintext =
+        cipher
+            .decrypt(&nonce, ciphertext.as_ref())
+            .map_err(|e| EngineerError::CommandFailed {
+                cmd: "decrypt_secret".to_string(),
+                reason: format!("Decryption failed: {e}"),
+            })?;
     String::from_utf8(plaintext).map_err(|e| EngineerError::CommandFailed {
         cmd: "decrypt_secret".to_string(),
         reason: format!("Invalid UTF-8 in decrypted secret: {e}"),

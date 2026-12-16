@@ -251,6 +251,9 @@ pub struct TicketMeta {
 }
 
 /// Loaded work item with its directory path and parsed `README.md`.
+/// A loaded ticket entry: `(filename, parsed frontmatter document)`.
+pub type TicketEntry = (String, Document<TicketMeta>);
+
 #[derive(Debug, Clone)]
 pub struct WorkItem {
     pub dir: PathBuf,
@@ -379,11 +382,11 @@ impl WorkItem {
     }
 
     /// Lists all `tickets/*.md` files sorted by filename.
-    pub fn load_tickets(&self) -> Result<Vec<(String, Document<TicketMeta>)>> {
+    pub fn load_tickets(&self) -> Result<Vec<TicketEntry>> {
         self.read_tickets()?.into_iter().collect()
     }
 
-    pub fn read_tickets(&self) -> Result<Vec<Result<(String, Document<TicketMeta>)>>> {
+    pub fn read_tickets(&self) -> Result<Vec<Result<TicketEntry>>> {
         let tickets_dir = self.dir.join("tickets");
         if !tickets_dir.exists() {
             return Ok(Vec::new());
@@ -1178,13 +1181,11 @@ pub fn check_stage_parity(item: &WorkItem, edited_file: &str) -> Vec<String> {
                 );
             }
         }
-        "design.md" => {
-            if has_tickets {
-                warnings.push(
-                    "design.md edited — verify tasks under tickets/ match the updated design."
-                        .to_string(),
-                );
-            }
+        "design.md" if has_tickets => {
+            warnings.push(
+                "design.md edited — verify tasks under tickets/ match the updated design."
+                    .to_string(),
+            );
         }
         _ => {}
     }

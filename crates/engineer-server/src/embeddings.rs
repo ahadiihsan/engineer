@@ -557,9 +557,10 @@ pub(crate) async fn post_cloud_endpoint(
         .map(str::trim)
         .filter(|key| !key.is_empty())
     {
-        Some(encrypt_api_key(&state.global_config_path, raw).map_err(|err| {
-            ApiErr(StatusCode::BAD_REQUEST, err.to_string())
-        })?)
+        Some(
+            encrypt_api_key(&state.global_config_path, raw)
+                .map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?,
+        )
     } else {
         existing
             .as_ref()
@@ -1197,29 +1198,32 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        assert!(second
-            .cloud_endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == second_id)
-            .unwrap()
-            .has_api_key);
+        assert!(
+            second
+                .cloud_endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == second_id)
+                .unwrap()
+                .has_api_key
+        );
         assert!(!serde_json::to_string(&second)
             .unwrap()
             .contains("secret-cloud-key"));
 
-        let activated = post_activate_cloud_endpoint(
-            State(Arc::clone(&state)),
-            AxumPath(second_id.clone()),
-        )
-        .await
-        .unwrap()
-        .0;
+        let activated =
+            post_activate_cloud_endpoint(State(Arc::clone(&state)), AxumPath(second_id.clone()))
+                .await
+                .unwrap()
+                .0;
         assert_eq!(activated.config.backend, EmbeddingBackend::OpenAiCompat);
         assert_eq!(
             activated.config.model.as_deref(),
             Some("text-embedding-3-small")
         );
-        assert_eq!(activated.active_cloud_endpoint.as_deref(), Some(second_id.as_str()));
+        assert_eq!(
+            activated.active_cloud_endpoint.as_deref(),
+            Some(second_id.as_str())
+        );
         assert!(activated.ready);
 
         let updated = post_cloud_endpoint(
@@ -1245,22 +1249,24 @@ mod tests {
             updated.config.model.as_deref(),
             Some("text-embedding-3-large")
         );
-        assert!(updated
-            .cloud_endpoints
-            .iter()
-            .find(|endpoint| endpoint.id == second_id)
-            .unwrap()
-            .has_api_key);
+        assert!(
+            updated
+                .cloud_endpoints
+                .iter()
+                .find(|endpoint| endpoint.id == second_id)
+                .unwrap()
+                .has_api_key
+        );
 
-        let after_delete = delete_cloud_endpoint(
-            State(Arc::clone(&state)),
-            AxumPath(second_id),
-        )
-        .await
-        .unwrap()
-        .0;
+        let after_delete = delete_cloud_endpoint(State(Arc::clone(&state)), AxumPath(second_id))
+            .await
+            .unwrap()
+            .0;
         assert_eq!(after_delete.cloud_endpoints.len(), 1);
-        assert_eq!(after_delete.active_cloud_endpoint.as_deref(), Some(first_id.as_str()));
+        assert_eq!(
+            after_delete.active_cloud_endpoint.as_deref(),
+            Some(first_id.as_str())
+        );
         assert_eq!(after_delete.config.backend, EmbeddingBackend::OpenAiCompat);
         assert_eq!(after_delete.config.model.as_deref(), Some("bge-m3"));
 
@@ -1293,10 +1299,7 @@ mod tests {
             recommend_preset_id(Some(24 * gb), Some(8)),
             "embeddinggemma-300m-q8"
         );
-        assert_eq!(
-            recommend_preset_id(None, Some(2)),
-            "embeddinggemma-300m-q4"
-        );
+        assert_eq!(recommend_preset_id(None, Some(2)), "embeddinggemma-300m-q4");
         assert_eq!(recommend_preset_id(None, None), "embeddinggemma-300m-q8");
     }
 
@@ -1322,12 +1325,14 @@ mod tests {
         .unwrap()
         .0;
         assert!(!repo_dir.exists());
-        assert!(!response
-            .presets
-            .iter()
-            .find(|preset| preset.id == "embeddinggemma-300m-q8")
-            .unwrap()
-            .downloaded);
+        assert!(
+            !response
+                .presets
+                .iter()
+                .find(|preset| preset.id == "embeddinggemma-300m-q8")
+                .unwrap()
+                .downloaded
+        );
 
         let unknown = post_remove_embedding_model(
             State(Arc::clone(&state)),

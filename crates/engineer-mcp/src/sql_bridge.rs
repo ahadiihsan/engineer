@@ -265,11 +265,15 @@ fn resolve_connection_args(
     let db_type = args
         .get("db_type")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "Provide either `credential_id` or `db_type` + `connection_string`".to_string())?;
+        .ok_or_else(|| {
+            "Provide either `credential_id` or `db_type` + `connection_string`".to_string()
+        })?;
     let connection_string = args
         .get("connection_string")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "Provide either `credential_id` or `db_type` + `connection_string`".to_string())?;
+        .ok_or_else(|| {
+            "Provide either `credential_id` or `db_type` + `connection_string`".to_string()
+        })?;
 
     Ok(json!({
         "db_type": db_type,
@@ -371,7 +375,9 @@ fn invoke_sql_mcp(
         let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
         writeln!(stdin, "{line}").map_err(|e| format!("Failed writing to sql-mcp: {e}"))?;
     }
-    stdin.flush().map_err(|e| format!("Failed flushing sql-mcp stdin: {e}"))?;
+    stdin
+        .flush()
+        .map_err(|e| format!("Failed flushing sql-mcp stdin: {e}"))?;
     drop(stdin);
 
     let reader = BufReader::new(stdout);
@@ -398,8 +404,8 @@ fn invoke_sql_mcp(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let resp = tool_response
-        .ok_or_else(|| "sql-mcp exited without returning a response".to_string())?;
+    let resp =
+        tool_response.ok_or_else(|| "sql-mcp exited without returning a response".to_string())?;
     if let Some(err) = resp.get("error") {
         return Err(redact_connection_secrets(
             &err.to_string(),
@@ -439,7 +445,11 @@ pub(crate) fn is_read_only_sql(query: &str) -> bool {
     let mut s = query.trim();
     loop {
         if let Some(rest) = s.strip_prefix("--") {
-            s = rest.split_once('\n').map(|(_, after)| after).unwrap_or("").trim();
+            s = rest
+                .split_once('\n')
+                .map(|(_, after)| after)
+                .unwrap_or("")
+                .trim();
         } else if let Some(rest) = s.strip_prefix("/*") {
             let Some((_, after)) = rest.split_once("*/") else {
                 return false;

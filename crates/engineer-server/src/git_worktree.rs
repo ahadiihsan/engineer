@@ -39,7 +39,10 @@ pub enum MergeOutcome {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     if !dir.exists() {
-        return Err(format!("Working directory `{}` does not exist", dir.display()));
+        return Err(format!(
+            "Working directory `{}` does not exist",
+            dir.display()
+        ));
     }
     let out = Command::new("git")
         .current_dir(dir)
@@ -140,8 +143,8 @@ pub fn has_unresolved_conflicts(worktree_path: &Path) -> bool {
     if !worktree_path.exists() {
         return false;
     }
-    let unmerged = run_git(worktree_path, &["diff", "--name-only", "--diff-filter=U"])
-        .unwrap_or_default();
+    let unmerged =
+        run_git(worktree_path, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
     if !unmerged.trim().is_empty() {
         return true;
     }
@@ -390,10 +393,8 @@ pub fn snapshot_targets_diff(targets: &[(String, std::path::PathBuf)]) -> Vec<Tu
             .unwrap_or_default();
         let mut repo_files = parse_unified_diff(&raw_diff);
 
-        if let Ok(untracked) = run_git(
-            target_path,
-            &["ls-files", "--others", "--exclude-standard"],
-        ) {
+        if let Ok(untracked) = run_git(target_path, &["ls-files", "--others", "--exclude-standard"])
+        {
             for rel in untracked.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if repo_files.iter().any(|f| f.path == rel) {
                     continue;
@@ -586,8 +587,8 @@ pub fn merge_task_to_trunk(
         .map_err(|e| format!("failed to run git rebase: {}", e))?;
 
     if !rebase_out.status.success() {
-        let conflicted = run_git(worktree_path, &["diff", "--name-only", "--diff-filter=U"])
-            .unwrap_or_default();
+        let conflicted =
+            run_git(worktree_path, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
         let conflicted_files: Vec<String> = conflicted
             .lines()
             .map(str::trim)
@@ -694,7 +695,9 @@ fn parse_worktree_list(raw: &str) -> Vec<GitWorktreeInfo> {
     let mut cur_path: Option<String> = None;
     let mut cur_branch: Option<String> = None;
 
-    let flush = |result: &mut Vec<GitWorktreeInfo>, path: &mut Option<String>, branch: &mut Option<String>| {
+    let flush = |result: &mut Vec<GitWorktreeInfo>,
+                 path: &mut Option<String>,
+                 branch: &mut Option<String>| {
         if let Some(p) = path.take() {
             let is_main = result.is_empty();
             result.push(GitWorktreeInfo {
@@ -832,7 +835,10 @@ pub fn switch_workspace_git(
     create_new: bool,
 ) -> Result<SwitchOutcome, String> {
     if !repo_path.exists() {
-        return Err(format!("Repository path does not exist: {}", repo_path.display()));
+        return Err(format!(
+            "Repository path does not exist: {}",
+            repo_path.display()
+        ));
     }
     if run_git(repo_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
         return Err(format!("Not a git repository: {}", repo_path.display()));
@@ -855,7 +861,9 @@ pub fn switch_workspace_git(
                 .is_some_and(|p| p == &req_canon)
         });
         let Some(wt) = found else {
-            return Err(format!("Path `{wt_req}` is not a registered git worktree of this repository"));
+            return Err(format!(
+                "Path `{wt_req}` is not a registered git worktree of this repository"
+            ));
         };
         let active_branch = wt
             .branch
@@ -882,9 +890,10 @@ pub fn switch_workspace_git(
         .unwrap_or_else(|_| repo_path.to_path_buf());
 
     // If branch is already checked out in another worktree, switch workspace target path to it.
-    if let Some(existing_wt) = worktrees.iter().find(|wt| {
-        wt.branch.as_deref() == Some(branch_name)
-    }) {
+    if let Some(existing_wt) = worktrees
+        .iter()
+        .find(|wt| wt.branch.as_deref() == Some(branch_name))
+    {
         let wt_canon = Path::new(&existing_wt.path)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(&existing_wt.path));
@@ -903,7 +912,10 @@ pub fn switch_workspace_git(
     // Refuse checkout if the current target working tree has uncommitted changes.
     let status = run_git(repo_path, &["status", "--porcelain"])?;
     if !status.trim().is_empty() {
-        return Err("Working tree has uncommitted changes. Commit or stash them before switching branches.".to_string());
+        return Err(
+            "Working tree has uncommitted changes. Commit or stash them before switching branches."
+                .to_string(),
+        );
     }
 
     if create_new && !branch_exists(repo_path, branch_name) {
@@ -1070,7 +1082,10 @@ mod tests {
         let created = switch_workspace_git(repo.path(), Some("feat/new-base"), None, true).unwrap();
         assert_eq!(created.branch, "feat/new-base");
         let after_create = inspect_workspace_git(repo.path(), "app", "feat/new-base");
-        assert_eq!(after_create.current_branch.as_deref(), Some("feat/new-base"));
+        assert_eq!(
+            after_create.current_branch.as_deref(),
+            Some("feat/new-base")
+        );
         assert_eq!(after_create.branches.len(), 2);
 
         // Dirty tree blocks checkout
@@ -1086,7 +1101,17 @@ mod tests {
         // Linked worktree selection returns worktree path
         let wt_dir = TempDir::new().unwrap();
         let wt_path = wt_dir.path().join("wt-square");
-        git(repo.path(), &["worktree", "add", "-b", "squarev2", wt_path.to_str().unwrap(), "main"]);
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "squarev2",
+                wt_path.to_str().unwrap(),
+                "main",
+            ],
+        );
         let by_branch = switch_workspace_git(repo.path(), Some("squarev2"), None, false).unwrap();
         assert_eq!(by_branch.branch, "squarev2");
         assert_eq!(
