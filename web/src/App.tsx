@@ -1125,6 +1125,14 @@ export function App() {
     connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${selectedId}…`);
   };
 
+  const resumeSession = (session: SessionRecord) => {
+    const scope: AgentScope = session.ticket
+      ? { kind: "ticket", file: session.ticket }
+      : session.stage ? { kind: "stage" } : { kind: "work" };
+    setRunner(session.runner);
+    startPtySession(scope, session.runner, session, session.log_file.endsWith(".chat.jsonl") ? "chat" : session.mode);
+  };
+
   const chooseAgent = (scope: AgentScope) => {
     panelTriggerRef.current = document.activeElement as HTMLElement | null;
     setSessionReopenFilter("stage");
@@ -4260,6 +4268,13 @@ export function App() {
                           s.runner.toLowerCase().includes(sq)
                       )
                     : baseSessions;
+                  const canResumeSession = (session: SessionRecord) =>
+                    session.status === "closed" && !selectedItem.archived &&
+                    (!session.ticket || ticketCards.some((ticket) =>
+                      ticket.parent_id === selectedItem.id &&
+                      (ticket.file === session.ticket || ticket.id === session.ticket) &&
+                      (ticket.status === "in_progress" || ticket.status === "verification")
+                    ));
                   const inspectedSess =
                     selectedSessionId === "live"
                       ? sessions.find((s) => s.id === liveSessionId)
@@ -4328,43 +4343,55 @@ export function App() {
                           ) : (
                             <div className="max-h-56 overflow-y-auto rounded-xl border border-separator-border bg-background-secondary-default divide-y divide-separator-border">
                               {visibleSessions.map((s) => (
-                                <button type="button" aria-label={`${!selectedItem.archived && s.status === "running" ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
-                                  key={s.id}
-                                  onClick={() => {
-                                    if (!selectedItem.archived && s.status === "running") attachPtySession(s);
-                                    else inspectPastSession(s);
-                                  }}
-                                  className={cx("flex w-full items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
-                                >
-                                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                                    <span
-                                      className={cx(
-                                        "size-2 rounded-full shrink-0",
-                                        s.status === "running"
-                                          ? "bg-notification-success-foreground"
-                                          : "bg-text-tertiary"
-                                      )}
-                                    />
-                                    <span className="block font-mono text-caption-1-semibold text-text-primary">
-                                      {s.id}
+                                <div key={s.id} className="flex items-center">
+                                  <button type="button" aria-label={`${!selectedItem.archived && s.status === "running" ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
+                                    onClick={() => {
+                                      if (!selectedItem.archived && s.status === "running") attachPtySession(s);
+                                      else inspectPastSession(s);
+                                    }}
+                                    className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
+                                  >
+                                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                                      <span
+                                        className={cx(
+                                          "size-2 rounded-full shrink-0",
+                                          s.status === "running"
+                                            ? "bg-notification-success-foreground"
+                                            : "bg-text-tertiary"
+                                        )}
+                                      />
+                                      <span className="block font-mono text-caption-1-semibold text-text-primary">
+                                        {s.id}
+                                      </span>
+                                      <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                                        {sessionScopeLabel(s)}
+                                      </span>
+                                      <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
+                                        {s.created_at}
+                                      </span>
                                     </span>
-                                    <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
-                                      {sessionScopeLabel(s)}
+                                    <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
+                                      <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
+                                        <AgentIcon runner={s.runner} size={14} />
+                                        <span>{agentLabel(s.runner)}</span>
+                                      </span>
+                                      <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
+                                        {!selectedItem.archived && s.status === "running" ? "Reattach →" : "View Logs"}
+                                      </span>
                                     </span>
-                                    <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
-                                      {s.created_at}
-                                    </span>
-                                  </span>
-                                  <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
-                                    <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
-                                      <AgentIcon runner={s.runner} size={14} />
-                                      <span>{agentLabel(s.runner)}</span>
-                                    </span>
-                                    <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
-                                      {!selectedItem.archived && s.status === "running" ? "Reattach →" : "View Logs"}
-                                    </span>
-                                  </span>
-                                </button>
+                                  </button>
+                                  {canResumeSession(s) && (
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      className="me-2 shrink-0"
+                                      aria-label={`Resume session ${s.id}`}
+                                      onClick={() => resumeSession(s)}
+                                    >
+                                      Resume
+                                    </Button>
+                                  )}
+                                </div>
                               ))}
                             </div>
                           )}
@@ -4572,25 +4599,16 @@ export function App() {
                         </div>
                       </div>
 
-                      {selectedSessionId !== "live" && !selectedItem.archived && inspectedSess &&
-                        (!inspectedSess.ticket || ticketCards.some((ticket) => ticket.parent_id === selectedItem.id &&
-                          (ticket.file === inspectedSess.ticket || ticket.id === inspectedSess.ticket) &&
-                          (ticket.status === "in_progress" || ticket.status === "verification"))) && (
+                      {inspectedSess && canResumeSession(inspectedSess) &&
+                        (selectedSessionId !== "live" || (!chatConnected && !ptyConnected)) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-medium text-status-yellow-text">
                           <span>
-                            Closed session (<code>{selectedSessionId}</code>). Resume opens the runner’s latest conversation from its working directory.
+                            Closed session (<code>{inspectedSess.id}</code>).
                           </span>
                           <Button
                             variant="secondary"
                             size="small"
-                            onClick={() => {
-                              const s = sessions.find((x) => x.id === selectedSessionId);
-                              if (!s) return;
-                              const scope: AgentScope = s.ticket ? { kind: "ticket", file: s.ticket }
-                                : s.stage ? { kind: "stage" } : { kind: "work" };
-                              setRunner(s.runner);
-                              startPtySession(scope, s.runner, s);
-                            }}
+                            onClick={() => resumeSession(inspectedSess)}
                           >
                             Resume Session
                           </Button>
@@ -4624,7 +4642,7 @@ export function App() {
                                     : "bg-background-tertiary-default text-text-tertiary"
                                 )}
                               >
-                                {selectedSessionId !== "live" ? "closed" : chatConnected ? "connected" : "connecting"}
+                                {chatConnected ? "connected" : inspectedSess?.status === "closed" ? "closed" : "connecting"}
                               </span>
                             </div>
                             <AgentChatView
@@ -4643,7 +4661,7 @@ export function App() {
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
                               connected={chatConnected}
-                              readOnly={selectedSessionId !== "live"}
+                              readOnly={selectedSessionId !== "live" || (!chatConnected && inspectedSess?.status === "closed")}
                               onChangeRunner={(runner) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
                                   chatWsRef.current.send(
