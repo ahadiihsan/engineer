@@ -2481,21 +2481,20 @@ fn prepare_session_launch(
     } else {
         create_session(&item.dir, stage, ticket, &runner)?
     };
-    let effective_model = q
-        .model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .or_else(|| global.agents.default_model(&runner).map(str::to_string));
-    let effective_thinking_level = q
-        .thinking_level
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .or_else(|| {
-            global
-                .agents
-                .default_thinking_level(&runner)
-                .map(str::to_string)
-        });
+    let (effective_model, effective_thinking_level) = if let Some(previous) = &previous {
+        (previous.model.clone(), previous.thinking_level.clone())
+    } else {
+        (
+            q.model
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty())
+                .or_else(|| global.agents.default_model(&runner).map(str::to_owned)),
+            q.thinking_level
+                .map(|level| level.trim().to_owned())
+                .filter(|level| !level.is_empty())
+                .or_else(|| global.agents.default_thinking_level(&runner).map(str::to_owned)),
+        )
+    };
 
     Ok(PreparedSession {
         workspace_name: q.workspace,
@@ -3131,6 +3130,50 @@ mod api_tests {
         create_work_item, TaskAgentConfig, TaskAgentMode, TicketPriority, TicketSeverity, WorkType,
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn resuming_work_chat_uses_saved_runner_model_and_effort() {
+        use engineer_core::sessions::{update_session_model, update_session_thinking_level};
+
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let ws = init_workspace(
+            "demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config,
+        )
+        .unwrap();
+        let mut global = GlobalConfig::load(&config).unwrap();
+        global.agents.set_default_model("agy", Some("neon"));
+        global.agents.set_default_thinking_level("agy", Some("high"));
+        global.save(&config).unwrap();
+        let state = app_state(config);
+        let mut item = create_work_item(&ws, "FEAT-1", "Work chat", WorkType::Feature).unwrap();
+        let session = create_session_with_mode(&item.dir, None, None, "agy", SessionMode::Chat).unwrap();
+        update_session_model(&item.dir, &session.id, Some("gemini-4-hydrogen-low")).unwrap();
+        update_session_thinking_level(&item.dir, &session.id, Some("low")).unwrap();
+
+        let resume = |item: &mut WorkItem| {
+            let query = serde_json::from_value(serde_json::json!({
+                "workspace": "demo",
+                "resume_session": session.id,
+                "runner": "claude",
+                "model": "neon",
+                "thinking_level": "high",
+            }))
+            .unwrap();
+            prepare_session_launch(&state, &ws, item, "FEAT-1".into(), query, SessionMode::Chat, "claude")
+                .unwrap()
+        };
+        let saved = resume(&mut item);
+        assert_eq!(saved.session_id, session.id);
+        assert_eq!(saved.runner, "agy");
+        assert_eq!(saved.effective_model.as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(saved.effective_thinking_level.as_deref(), Some("low"));
+
+        update_session_thinking_level(&item.dir, &session.id, None).unwrap();
+        assert_eq!(resume(&mut item).effective_thinking_level, None);
+    }
 
     #[test]
     fn workspace_chat_uses_settings_defaults_for_every_chat_runner() {

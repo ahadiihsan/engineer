@@ -882,6 +882,10 @@ export function App() {
   const connectChatSocket = (params: URLSearchParams) => {
     detachPtySocket();
     setSessionViewMode("chat");
+    setChatConnected(false);
+    setChatCurrentRunner(params.get("runner") ?? "claude");
+    setChatApprovalLevel("ask");
+    setChatThinkingLevel(null);
     setChatMessages([]);
     setChatPendingApprovals([]);
     setChatCurrentModel(null);
@@ -897,10 +901,6 @@ export function App() {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     let receivedSnapshot = false;
     const sock = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
-    sock.onopen = () => {
-      if (chatWsRef.current !== sock) return;
-      setChatConnected(true);
-    };
     sock.onmessage = (ev) => {
       if (chatWsRef.current !== sock) return;
       let data: any;
@@ -913,15 +913,15 @@ export function App() {
         case "snapshot":
           receivedSnapshot = true;
           setLiveSessionId(data.session_id);
+          setChatConnected(true);
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           setChatApprovalLevel(data.approval_level ?? "ask");
           setChatCurrentModel(data.current_model ?? null);
           setChatThinkingLevel(typeof data.current_thinking_level === "string" ? data.current_thinking_level : null);
           setChatAvailableModels(data.available_models ?? []);
           {
-            const r = params.get("runner");
-            if (r && Array.isArray(data.available_models)) {
-              cacheRunnerModels(r, data.available_models);
+            if (typeof data.runner === "string" && Array.isArray(data.available_models)) {
+              cacheRunnerModels(data.runner, data.available_models);
             }
           }
           setChatMessages(data.messages ?? []);
@@ -1108,12 +1108,13 @@ export function App() {
     if (scope.kind === "work") params.set("work_scope", "true");
     if (previous) params.set("resume_session", previous.id);
     if (effectiveMode === "chat" && supportsChatMode(chosenRunner)) {
-      const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
-      const configuredDefault = agentSetting?.default_model ?? null;
-      const savedModel = configuredDefault || getSavedRunnerModel(chosenRunner);
-      if (savedModel) params.set("model", savedModel);
-      if (agentSetting?.default_thinking_level) {
-        params.set("thinking_level", agentSetting.default_thinking_level);
+      if (!previous) {
+        const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
+        const savedModel = agentSetting?.default_model || getSavedRunnerModel(chosenRunner);
+        if (savedModel) params.set("model", savedModel);
+        if (agentSetting?.default_thinking_level) {
+          params.set("thinking_level", agentSetting.default_thinking_level);
+        }
       }
       connectChatSocket(params);
       return;
@@ -4601,14 +4602,14 @@ export function App() {
                                 <AgentIcon
                                   runner={
                                     selectedSessionId === "live"
-                                      ? runner
+                                      ? chatCurrentRunner
                                       : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
                                   }
                                   size={14}
                                 />
                                 <span className="truncate">
                                   {selectedSessionId === "live"
-                                    ? `${agentLabel(inspectedSess?.runner ?? runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
+                                    ? `${agentLabel(chatCurrentRunner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
                                     : `chat · ${selectedSessionId}`}
                                 </span>
                               </div>
