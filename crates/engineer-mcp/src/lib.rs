@@ -1,6 +1,15 @@
-use std::path::{Component, Path, PathBuf};
+//! Stdio JSON-RPC 2.0 MCP server for IDE and CLI coding agents (`engineer-mcp`).
+//!
+//! Tool dispatch is partitioned by capability (`workflow` tools in this module,
+//! `context_resources` for workspace RAG/files, and `sql_bridge` for SQL MCP)
+//! so external/built-in tool providers can be registered cleanly.
+
+use std::path::{Path, PathBuf};
 
 use engineer_core::config::{resolve_workspace, GlobalConfig, WorkspaceConfig};
+use engineer_core::domain::paths::{
+    is_protected_control_plane_path, sanitize_relative_path as core_sanitize_relative_path,
+};
 use engineer_core::execution::{load_execution_state, save_execution_state, ExecState};
 use engineer_core::manifest::build_context_manifest;
 use engineer_core::rewind::request_rewind;
@@ -777,33 +786,9 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing required string argument `{key}`"))
 }
 
-fn is_protected_control_plane_path(rel: &Path) -> bool {
-    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
-        return true;
-    };
-    let lower = first.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "readme.md" | "execution_state.yaml" | "rewind-request.md" | "sessions" | "attachments"
-    )
-}
-
 fn sanitize_relative_path(raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
-        return Err("Invalid relative artifact path".to_string());
-    }
-    let p = Path::new(raw);
-    let mut count = 0usize;
-    for comp in p.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err("Invalid relative artifact path".to_string());
-        }
-        count += 1;
-    }
-    if count == 0 {
-        return Err("Invalid relative artifact path".to_string());
-    }
-    Ok(p.to_path_buf())
+    core_sanitize_relative_path(raw)
+        .map_err(|_| "Invalid relative path (must not contain `..` or root)".to_string())
 }
 
 #[cfg(test)]

@@ -1,13 +1,14 @@
 //! Shared HTTP workspace resolution, path sanitization, and attachment response helpers.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use engineer_core::config::{GlobalConfig, WorkspaceConfig};
-use engineer_core::error::EngineerError;
+use engineer_core::config::WorkspaceConfig;
+use engineer_core::domain::paths;
 use engineer_core::sessions::detect_attachment_mime;
+use engineer_core::store::WorkspaceContext;
 use serde::Deserialize;
 
 use crate::http::ApiError;
@@ -104,28 +105,9 @@ pub(crate) fn attachment_response(filename: &str, bytes: Vec<u8>) -> Response {
 }
 
 pub(crate) fn load_ws(state: &AppState, name: &str) -> Result<WorkspaceConfig, ApiError> {
-    let global = GlobalConfig::load(&state.global_config_path)?;
-    let dir = global
-        .workspaces
-        .get(name)
-        .ok_or_else(|| EngineerError::WorkspaceNotFound(name.to_string()))?;
-    Ok(WorkspaceConfig::load_from_dir(dir)?)
+    Ok(WorkspaceContext::load_by_name(&state.global_config_path, name)?.workspace)
 }
 
 pub(crate) fn sanitize_relative_path(raw: &str) -> Result<PathBuf, ApiError> {
-    if raw.trim().is_empty() {
-        return Err(ApiError::bad_request("invalid artifact path".to_string()));
-    }
-    let p = Path::new(raw);
-    let mut count = 0usize;
-    for comp in p.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err(ApiError::bad_request("invalid artifact path".to_string()));
-        }
-        count += 1;
-    }
-    if count == 0 {
-        return Err(ApiError::bad_request("invalid artifact path".to_string()));
-    }
-    Ok(p.to_path_buf())
+    Ok(paths::sanitize_relative_path(raw)?)
 }

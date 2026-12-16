@@ -1,4 +1,3 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
@@ -6,128 +5,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::WorkspaceConfig;
+use crate::domain::work_item::evaluate_stage_parity;
 use crate::error::{EngineerError, Result};
 use crate::frontmatter::Document;
 
-/// Kind of work item entering the control plane.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum WorkType {
-    Feature,
-    Issue,
-}
-
-/// The 8 canonical lifecycle stages.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    Triage,
-    Brief,
-    Spec,
-    Design,
-    Tickets,
-    Dev,
-    Verification,
-    Delivery,
-}
-
-impl Stage {
-    /// Returns the next stage in the standard linear flow.
-    pub fn next(self) -> Option<Self> {
-        match self {
-            Self::Triage => Some(Self::Brief),
-            Self::Brief => Some(Self::Spec),
-            Self::Spec => Some(Self::Design),
-            Self::Design => Some(Self::Tickets),
-            Self::Tickets => Some(Self::Dev),
-            Self::Dev => Some(Self::Verification),
-            Self::Verification => Some(Self::Delivery),
-            Self::Delivery => None,
-        }
-    }
-
-    /// Returns the artifact filename required before advancing past this stage, if any.
-    pub fn required_artifact(self) -> Option<&'static str> {
-        match self {
-            Self::Brief => Some("brief.md"),
-            Self::Spec => Some("spec.md"),
-            Self::Design => Some("design.md"),
-            _ => None,
-        }
-    }
-
-    /// Returns the canonical lowercase name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Triage => "triage",
-            Self::Brief => "brief",
-            Self::Spec => "spec",
-            Self::Design => "design",
-            Self::Tickets => "tickets",
-            Self::Dev => "dev",
-            Self::Verification => "verification",
-            Self::Delivery => "delivery",
-        }
-    }
-}
-
-impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Gate status controlling whether a stage can advance.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Gate {
-    Pending,
-    AwaitingApproval,
-    Passed,
-    RewindRequired,
-    Bypassed,
-}
-
-/// YAML frontmatter for `<artifacts_dir>/active-work/<ID>/README.md`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WorkItemMeta {
-    pub id: String,
-    pub title: String,
-    #[serde(rename = "type")]
-    pub work_type: WorkType,
-    pub stage: Stage,
-    pub gate: Gate,
-    pub rewind_target: Option<Stage>,
-    pub active_ticket: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub draft: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_issue: Option<GitHubIssueVersion>,
-}
-
-/// Normalizes freeform work item tags: trim, lowercase, collapse whitespace to `-`,
-/// drop empties, and deduplicate while preserving first-seen order.
-pub fn normalize_tags(raw: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for tag in raw {
-        let cleaned = tag
-            .trim()
-            .trim_start_matches('#')
-            .to_lowercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-");
-        if cleaned.is_empty() {
-            continue;
-        }
-        if !out.contains(&cleaned) {
-            out.push(cleaned);
-        }
-    }
-    out
-}
+pub use crate::domain::work_item::{
+    append_revision_log, normalize_tags, validate_work_item_id, Gate, GitHubIssueVersion,
+    GitHubSync, Stage, TaskAgentConfig, TaskAgentMode, TicketMeta, TicketPriority, TicketSeverity,
+    TicketStatus, WorkItemMeta, WorkType,
+};
 
 /// Updates the tags on an existing work item's `README.md` frontmatter.
 pub fn set_work_item_tags(item: &mut WorkItem, tags: &[String]) -> Result<Vec<String>> {
@@ -135,119 +21,6 @@ pub fn set_work_item_tags(item: &mut WorkItem, tags: &[String]) -> Result<Vec<St
     item.readme.meta.tags = normalized.clone();
     item.save_readme()?;
     Ok(normalized)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GitHubIssueVersion {
-    pub url: String,
-    pub updated_at: Option<DateTime<Utc>>,
-    inquiry_sha256: String,
-}
-
-pub enum GitHubSync {
-    Imported,
-    Updated,
-    Unchanged,
-}
-
-/// Execution status for a single ticket file.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketStatus {
-    #[serde(alias = "pending")]
-    Ready,
-    InProgress,
-    Verification,
-    Done,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketPriority {
-    Urgent,
-    High,
-    #[default]
-    Medium,
-    Low,
-}
-
-impl TicketPriority {
-    pub fn rank(self) -> u8 {
-        match self {
-            Self::Urgent => 3,
-            Self::High => 2,
-            Self::Medium => 1,
-            Self::Low => 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketSeverity {
-    Critical,
-    Major,
-    #[default]
-    Minor,
-    Trivial,
-}
-
-impl TicketSeverity {
-    pub fn rank(self) -> u8 {
-        match self {
-            Self::Critical => 3,
-            Self::Major => 2,
-            Self::Minor => 1,
-            Self::Trivial => 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskAgentMode {
-    #[default]
-    Default,
-    Custom,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TaskAgentConfig {
-    #[serde(default)]
-    pub mode: TaskAgentMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<String>,
-}
-
-fn default_auto_work() -> bool {
-    true
-}
-
-/// YAML frontmatter for `tickets/ticket-XX.md`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TicketMeta {
-    pub id: String,
-    pub parent: String,
-    pub status: TicketStatus,
-    pub target_repo: String,
-    #[serde(default)]
-    pub target_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub priority: TicketPriority,
-    #[serde(default)]
-    pub severity: TicketSeverity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<u32>,
-    #[serde(default = "default_auto_work")]
-    pub auto_work: bool,
-    #[serde(default)]
-    pub agent_config: TaskAgentConfig,
 }
 
 /// Loaded work item with its directory path and parsed `README.md`.
@@ -683,15 +456,6 @@ pub fn move_draft_to_planning(item: &mut WorkItem) -> Result<()> {
         item.readme.meta.draft = false;
         append_revision_log(&mut item.readme.body, "[draft]", "Moved to Planning.");
         item.save_readme()?;
-    }
-    Ok(())
-}
-
-fn validate_work_item_id(id: &str) -> Result<()> {
-    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
-        return Err(EngineerError::InvalidTransition(
-            "Invalid work item ID".to_string(),
-        ));
     }
     Ok(())
 }
@@ -1145,68 +909,13 @@ pub fn sync_brief_additional_notes(item: &WorkItem) -> Result<bool> {
 
 /// Checks whether editing `edited_file` may put downstream stage artifacts out of sync.
 pub fn check_stage_parity(item: &WorkItem, edited_file: &str) -> Vec<String> {
-    let has_brief = item.dir.join("brief.md").exists();
     let has_spec = item.dir.join("spec.md").exists();
     let has_design = item.dir.join("design.md").exists();
-    let has_tickets = item.load_tickets().map(|t| !t.is_empty()).unwrap_or(false);
-
-    let mut warnings = Vec::new();
-    match edited_file {
-        "inquiry.md" => {
-            if has_brief {
-                warnings.push(
-                    "inquiry.md edited — verify brief.md still reflects the inquiry.".to_string(),
-                );
-            }
-        }
-        "brief.md" => {
-            if has_spec {
-                warnings.push(
-                    "brief.md edited — verify spec.md still matches scope & goals.".to_string(),
-                );
-            }
-            if has_design {
-                warnings.push("brief.md edited — verify design.md still aligns.".to_string());
-            }
-        }
-        "spec.md" => {
-            if has_design {
-                warnings.push(
-                    "spec.md edited — verify design.md still satisfies all rules.".to_string(),
-                );
-            }
-            if has_tickets {
-                warnings.push(
-                    "spec.md edited — verify tasks under tickets/ are still accurate.".to_string(),
-                );
-            }
-        }
-        "design.md" if has_tickets => {
-            warnings.push(
-                "design.md edited — verify tasks under tickets/ match the updated design."
-                    .to_string(),
-            );
-        }
-        _ => {}
-    }
-    warnings
-}
-
-/// Appends a timestamped entry to `## Revision Log` in `README.md`.
-pub fn append_revision_log(body: &mut String, tag: &str, message: &str) {
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M");
-    let line = format!("- `{timestamp}` `{tag}`: {message}\n");
-    if let Some((start, revisions)) = body.split_once("\n## Revision Log\n") {
-        if let Some(next_heading) = revisions.find("\n## ") {
-            let offset = start.len() + "\n## Revision Log\n".len() + next_heading;
-            body.insert_str(offset, &format!("\n{line}"));
-            return;
-        }
-    }
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
-    body.push_str(&line);
+    let has_tickets = item.dir.join("tickets").exists()
+        && std::fs::read_dir(item.dir.join("tickets"))
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+    evaluate_stage_parity(edited_file, has_spec, has_design, has_tickets)
 }
 
 fn archive_work_item(ws: &WorkspaceConfig, item: &mut WorkItem) -> Result<()> {

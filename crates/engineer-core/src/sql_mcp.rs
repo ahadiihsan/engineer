@@ -1,16 +1,11 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use chrono::{DateTime, Utc};
-use rand::{RngCore, TryRngCore};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{EngineerError, Result};
+use crate::error::Result;
+use crate::store::crypto;
 
 fn default_true() -> bool {
     true
@@ -250,162 +245,28 @@ fn url_encode_component(input: &str) -> String {
 
 /// Returns the path to the master encryption key alongside `global_config_path`.
 pub fn master_key_path(global_config_path: &Path) -> PathBuf {
-    global_config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("master.key")
+    crypto::key_file_path(global_config_path, "master.key")
 }
 
 /// Loads or creates the 256-bit AES-GCM master key.
 pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> {
-    if let Ok(env_key) = std::env::var("ENGINEER_MASTER_KEY") {
-        let decoded = B64
-            .decode(env_key.trim())
-            .map_err(|e| EngineerError::CommandFailed {
-                cmd: "decode_master_key".to_string(),
-                reason: format!("Invalid ENGINEER_MASTER_KEY base64: {e}"),
-            })?;
-        if decoded.len() != 32 {
-            return Err(EngineerError::CommandFailed {
-                cmd: "decode_master_key".to_string(),
-                reason: "ENGINEER_MASTER_KEY must decode to 32 bytes".to_string(),
-            });
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&decoded);
-        return Ok(key);
-    }
-
-    let key_path = master_key_path(global_config_path);
-    if key_path.exists() {
-        let raw = std::fs::read_to_string(&key_path).map_err(|source| EngineerError::Io {
-            path: key_path.clone(),
-            source,
-        })?;
-        let decoded = B64
-            .decode(raw.trim())
-            .map_err(|e| EngineerError::CommandFailed {
-                cmd: "read_master_key".to_string(),
-                reason: format!("Corrupt master key at {}: {e}", key_path.display()),
-            })?;
-        if decoded.len() != 32 {
-            return Err(EngineerError::CommandFailed {
-                cmd: "read_master_key".to_string(),
-                reason: format!("Master key at {} must be 32 bytes", key_path.display()),
-            });
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&decoded);
-        return Ok(key);
-    }
-
-    if let Some(parent) = key_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| EngineerError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-
-    let mut key = [0u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut key)
-        .map_err(|e| EngineerError::CommandFailed {
-            cmd: "generate_master_key".to_string(),
-            reason: format!("OS RNG failed: {e}"),
-        })?;
-    let encoded = B64.encode(key);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    match opts.open(&key_path) {
-        Ok(mut f) => {
-            f.write_all(encoded.as_bytes())
-                .map_err(|source| EngineerError::Io {
-                    path: key_path.clone(),
-                    source,
-                })?;
-            Ok(key)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Concurrent creation: read the existing key.
-            load_or_create_master_key(global_config_path)
-        }
-        Err(source) => Err(EngineerError::Io {
-            path: key_path,
-            source,
-        }),
-    }
+    crypto::load_or_create_key(
+        global_config_path,
+        "master.key",
+        "ENGINEER_MASTER_KEY",
+        "master_key",
+    )
 }
 
 /// Encrypts a secret string with AES-256-GCM.
 pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> Result<EncryptedSecret> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| EngineerError::CommandFailed {
-        cmd: "encrypt_secret".to_string(),
-        reason: e.to_string(),
-    })?;
-    let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut nonce_bytes)
-        .map_err(|e| EngineerError::CommandFailed {
-            cmd: "encrypt_secret".to_string(),
-            reason: format!("OS RNG failed: {e}"),
-        })?;
-    let nonce = Nonce::from(nonce_bytes);
-    let ciphertext =
-        cipher
-            .encrypt(&nonce, plaintext.as_bytes())
-            .map_err(|e| EngineerError::CommandFailed {
-                cmd: "encrypt_secret".to_string(),
-                reason: format!("Encryption failed: {e}"),
-            })?;
-    Ok(EncryptedSecret {
-        nonce: B64.encode(nonce_bytes),
-        ciphertext: B64.encode(ciphertext),
-    })
+    let (nonce, ciphertext) = crypto::seal(key, plaintext, "encrypt_secret")?;
+    Ok(EncryptedSecret { nonce, ciphertext })
 }
 
 /// Decrypts an `EncryptedSecret` with AES-256-GCM.
 pub fn decrypt_secret(key: &[u8; 32], secret: &EncryptedSecret) -> Result<String> {
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| EngineerError::CommandFailed {
-        cmd: "decrypt_secret".to_string(),
-        reason: e.to_string(),
-    })?;
-    let nonce_bytes = B64
-        .decode(&secret.nonce)
-        .map_err(|e| EngineerError::CommandFailed {
-            cmd: "decrypt_secret".to_string(),
-            reason: format!("Invalid nonce: {e}"),
-        })?;
-    let nonce_arr: [u8; 12] = nonce_bytes
-        .try_into()
-        .map_err(|_| EngineerError::CommandFailed {
-            cmd: "decrypt_secret".to_string(),
-            reason: "Invalid nonce length".to_string(),
-        })?;
-    let nonce = Nonce::from(nonce_arr);
-    let ciphertext = B64
-        .decode(&secret.ciphertext)
-        .map_err(|e| EngineerError::CommandFailed {
-            cmd: "decrypt_secret".to_string(),
-            reason: format!("Invalid ciphertext: {e}"),
-        })?;
-    let plaintext =
-        cipher
-            .decrypt(&nonce, ciphertext.as_ref())
-            .map_err(|e| EngineerError::CommandFailed {
-                cmd: "decrypt_secret".to_string(),
-                reason: format!("Decryption failed: {e}"),
-            })?;
-    String::from_utf8(plaintext).map_err(|e| EngineerError::CommandFailed {
-        cmd: "decrypt_secret".to_string(),
-        reason: format!("Invalid UTF-8 in decrypted secret: {e}"),
-    })
+    crypto::open(key, &secret.nonce, &secret.ciphertext, "decrypt_secret")
 }
 
 /// Generates a unique credential ID.
