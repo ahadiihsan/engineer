@@ -3,11 +3,12 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
-use super::{
+use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
+use crate::chat::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
     ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
     DriverCommand, EffortOption, ModelOption, PendingApproval,
@@ -70,19 +71,7 @@ pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<St
 }
 
 async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
-    let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to codex stdin: {e}"))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("Failed writing newline to codex stdin: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing codex stdin: {e}"))
+    write_json_line(stdin, val, "codex").await
 }
 
 fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value> {
@@ -98,13 +87,7 @@ fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value
             extra_refs.push(format!("[Attachment ({}) : {}]", att.filename, att.path));
         }
     }
-    let full_text = if extra_refs.is_empty() {
-        text.to_string()
-    } else if text.trim().is_empty() {
-        extra_refs.join("\n")
-    } else {
-        format!("{text}\n\n{}", extra_refs.join("\n"))
-    };
+    let full_text = join_prompt_with_attachments(text, &extra_refs);
     if !full_text.is_empty() || input.is_empty() {
         input.push(json!({
             "type": "text",
@@ -669,7 +652,7 @@ pub async fn run_codex_driver(
     let stderr = child.stderr.take();
 
     if let Some(stderr) = stderr {
-        super::forward_stderr_errors(stderr, emitter.clone(), "codex".to_string());
+        crate::chat::forward_stderr_errors(stderr, emitter.clone(), "codex".to_string());
     }
 
     let next_id = AtomicU64::new(1);
@@ -694,7 +677,7 @@ pub async fn run_codex_driver(
     let mut model_list_req_id: Option<u64> = None;
     let mut selected_model: Option<String> = cfg.model.clone();
     let mut selected_effort: Option<String> =
-        super::sanitize_thinking_level(cfg.thinking_level.as_deref());
+        crate::chat::sanitize_thinking_level(cfg.thinking_level.as_deref());
     let mut effort_explicit = selected_effort.is_some();
     let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
     let mut buffered_text = String::new();

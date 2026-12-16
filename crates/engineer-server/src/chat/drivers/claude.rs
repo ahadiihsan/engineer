@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
-use super::{
+use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
+use crate::chat::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
     ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
     EffortOption, ModelOption, PendingApproval,
@@ -69,19 +70,7 @@ pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
 }
 
 async fn write_ndjson(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
-    let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to claude stdin: {e}"))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("Failed writing newline to claude stdin: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing claude stdin: {e}"))
+    write_json_line(stdin, val, "claude").await
 }
 
 fn build_user_message_json(text: &str, attachments: &[ChatAttachmentRef]) -> Value {
@@ -104,13 +93,7 @@ fn build_user_message_json(text: &str, attachments: &[ChatAttachmentRef]) -> Val
         }
         extra_refs.push(format!("[Attachment ({}) : {}]", att.filename, att.path));
     }
-    let full_text = if extra_refs.is_empty() {
-        text.to_string()
-    } else if text.trim().is_empty() {
-        extra_refs.join("\n")
-    } else {
-        format!("{text}\n\n{}", extra_refs.join("\n"))
-    };
+    let full_text = join_prompt_with_attachments(text, &extra_refs);
     if !full_text.is_empty() || blocks.is_empty() {
         blocks.push(json!({
             "type": "text",
@@ -197,7 +180,7 @@ pub async fn run_claude_driver(
     if let Some(model) = &cfg.model {
         cmd.args(["--model", model]);
     }
-    if let Some(level) = super::sanitize_thinking_level(cfg.thinking_level.as_deref()) {
+    if let Some(level) = crate::chat::sanitize_thinking_level(cfg.thinking_level.as_deref()) {
         cmd.args(["--effort", &level]);
     }
     for dir in std::iter::once(&cfg.item_dir).chain(&cfg.extra_source_dirs) {
@@ -237,7 +220,7 @@ pub async fn run_claude_driver(
     let stderr = child.stderr.take();
 
     if let Some(stderr) = stderr {
-        super::forward_stderr_errors(stderr, emitter.clone(), "claude".to_string());
+        crate::chat::forward_stderr_errors(stderr, emitter.clone(), "claude".to_string());
     }
 
     let next_id = AtomicU64::new(1);
