@@ -28,6 +28,8 @@ export interface AgentThinkingProps {
   variant?: AgentThinkingVariant;
   /** Status label, e.g. "Thinking" or "Searching the docs". */
   label?: string;
+  /** Keep the status label available to assistive technology only. */
+  hideLabel?: boolean;
   /** Tone of the indicator + label. Defaults per variant (`stars` is subtle). */
   tone?: AgentThinkingTone;
   /** Animated highlight traveling across the label. */
@@ -248,6 +250,7 @@ function ElapsedTimer() {
 export function AgentThinking({
   variant = "wave",
   label = "Thinking",
+  hideLabel = false,
   tone,
   shimmer = true,
   showTimer = true,
@@ -267,7 +270,7 @@ export function AgentThinking({
       {variant === "infinity" && <InfinityIndicator />}
       <span
         aria-label={label}
-        className={cx("text-body-medium", shimmer && "bui-agent-thinking-label")}
+        className={cx(hideLabel ? "sr-only" : "text-body-medium", !hideLabel && shimmer && "bui-agent-thinking-label")}
       >
         {label}
       </span>

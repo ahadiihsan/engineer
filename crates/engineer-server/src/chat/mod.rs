@@ -377,10 +377,23 @@ pub struct RunningChat {
     turn_tx: broadcast::Sender<(bool, String)>,
     state: Mutex<ChatRuntimeState>,
     alive: AtomicBool,
+    disk_writes: StdMutex<()>,
     chat_path: PathBuf,
 }
 
 impl RunningChat {
+    pub async fn active_turn(&self) -> bool {
+        let state = self.state.lock().await;
+        self.alive.load(Ordering::SeqCst) && state.active_turn
+    }
+
+    fn write_if_alive(&self, write: impl FnOnce()) {
+        let _guard = self.disk_writes.lock().unwrap();
+        if self.alive.load(Ordering::SeqCst) {
+            write();
+        }
+    }
+
     pub fn subscribe_turns(&self) -> broadcast::Receiver<(bool, String)> {
         self.turn_tx.subscribe()
     }
@@ -456,9 +469,7 @@ impl RunningChat {
                     emitter.set_turn_active(false, "closed").await;
                 }
             }
-            running_clone.alive.store(false, Ordering::SeqCst);
-            let _ = mark_session_closed(&item_dir, &session_id);
-            hub_clone.remove(&key);
+            hub_clone.finish(&key, &running_clone, &item_dir, &session_id);
         });
 
         cmd_tx
@@ -612,7 +623,9 @@ impl RunningChat {
                 Some(&overflow_path),
             );
             if bundle.truncated {
-                let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
+                self.write_if_alive(|| {
+                    let _ = std::fs::write(&overflow_path, &bundle.full_transcript);
+                });
             }
             let preamble = format!("{}\n\n## User Message\n", bundle.preamble);
             expand_wire_text(
@@ -783,9 +796,13 @@ impl ChatHub {
         }
     }
 
-    pub fn remove(&self, key: &str) {
-        if let Ok(mut guard) = self.sessions.lock() {
-            guard.remove(key);
+    fn finish(&self, key: &str, chat: &Arc<RunningChat>, item_dir: &Path, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.get(key).is_some_and(|current| Arc::ptr_eq(current, chat)) {
+            let _disk_guard = chat.disk_writes.lock().unwrap();
+            chat.alive.store(false, Ordering::SeqCst);
+            let _ = mark_session_closed(item_dir, session_id);
+            sessions.remove(key);
         }
     }
 
@@ -797,7 +814,10 @@ impl ChatHub {
         };
         let _ = mark_session_closed(item_dir, session_id);
         if let Some(running) = entry {
-            running.alive.store(false, Ordering::SeqCst);
+            {
+                let _guard = running.disk_writes.lock().unwrap();
+                running.alive.store(false, Ordering::SeqCst);
+            }
             let _ = running.turn_tx.send((false, "killed".to_string()));
             running.send_driver_cmd(DriverCommand::Shutdown);
             return true;
@@ -880,16 +900,18 @@ pub(crate) struct ChatEmitter {
 
 impl ChatEmitter {
     fn persist_message(&self, msg: &ChatMessage) {
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.running.chat_path)
-        {
-            if let Ok(line) = serde_json::to_string(msg) {
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
+        self.running.write_if_alive(|| {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.running.chat_path)
+            {
+                if let Ok(line) = serde_json::to_string(msg) {
+                    let _ = writeln!(file, "{line}");
+                    let _ = file.flush();
+                }
             }
-        }
+        });
     }
 
     fn broadcast(&self, event: &ChatServerEvent) {
@@ -1253,7 +1275,9 @@ impl ChatEmitter {
         let session_id = chat_name.trim_end_matches(".chat.jsonl");
         if let Some(item_dir) = self.running.chat_path.parent().and_then(|p| p.parent()) {
             if !session_id.is_empty() {
-                crate::usage::record_session_usage(item_dir, session_id, delta);
+                self.running.write_if_alive(|| {
+                    crate::usage::record_session_usage(item_dir, session_id, delta);
+                });
             }
         }
     }
@@ -1406,6 +1430,7 @@ pub fn launch_headless_chat_with_turns(
             turn_diff_baseline: None,
         }),
         alive: AtomicBool::new(true),
+        disk_writes: StdMutex::new(()),
         chat_path,
     });
 
@@ -1424,9 +1449,14 @@ pub fn launch_headless_chat_with_turns(
 }
 
 /// Starts a new structured Chat Mode session and connects the WebSocket.
-pub async fn handle_chat_socket(socket: WebSocket, mut cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
+pub async fn handle_chat_socket(socket: WebSocket, cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
     let workspace = cfg.workspace.clone();
     let item_id = cfg.item_id.clone();
+    let running = start_chat(cfg, hub);
+    attach_chat_socket(socket, running, workspace, item_id).await;
+}
+
+pub(crate) fn start_chat(mut cfg: ChatLaunchConfig, hub: Arc<ChatHub>) -> Arc<RunningChat> {
     let mut approval_level = ChatApprovalLevel::Ask;
     if cfg.resume {
         if let Some(rec) = get_session_record(&cfg.item_dir, &cfg.session_id) {
@@ -1451,8 +1481,7 @@ pub async fn handle_chat_socket(socket: WebSocket, mut cfg: ChatLaunchConfig, hu
             cfg.thinking_level.as_deref(),
         );
     }
-    let running = launch_headless_chat(cfg, hub, approval_level);
-    attach_chat_socket(socket, running, workspace, item_id).await;
+    launch_headless_chat(cfg, hub, approval_level)
 }
 
 /// Attaches a WebSocket to an existing `RunningChat` session.
@@ -1870,6 +1899,7 @@ mod tests {
                 turn_diff_baseline: None,
             }),
             alive: AtomicBool::new(true),
+            disk_writes: StdMutex::new(()),
             chat_path: session_chat_path(item_dir, session_id),
         });
         hub.insert(key, Arc::clone(&running));

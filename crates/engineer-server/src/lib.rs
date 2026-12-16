@@ -21,11 +21,11 @@ use engineer_core::execution::{
 };
 use engineer_core::frontmatter::Document;
 use engineer_core::manifest::build_context_manifest;
-use engineer_core::playbook::intake_prompt;
+use engineer_core::playbook::{intake_prompt, workspace_prompt};
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::sessions::{
     create_session, create_session_with_metadata, create_session_with_mode, delete_attachment,
-    delete_workspace_file, detect_attachment_mime, list_attachments,
+    delete_session, delete_workspace_file, detect_attachment_mime, get_session_record, list_attachments,
     list_sessions, list_workspace_files, read_session_log, reopen_session, resolve_attachment_path,
     resolve_workspace_file_path, save_attachment, set_session_archived, update_session_title,
     validate_session_id, SessionMode, SessionRecord, SessionStatus,
@@ -513,7 +513,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/workspaces/{workspace}/mention-files", get(get_workspace_mention_files))
         .route("/api/workspaces/{workspace}/mention-issues", get(get_workspace_mention_issues))
         .route("/api/workspaces/{workspace}/sessions", get(get_workspace_sessions).post(post_workspace_session))
+        .route("/api/workspaces/{workspace}/sessions/{sid}", axum::routing::delete(delete_workspace_session))
         .route("/api/workspaces/{workspace}/sessions/{sid}/chat", get(get_workspace_session_chat))
+        .route("/api/workspaces/{workspace}/sessions/{sid}/usage", get(get_workspace_session_usage))
         .route("/api/workspaces/{workspace}/sessions/{sid}/title", put(put_workspace_session_title))
         .route("/api/workspaces/{workspace}/sessions/{sid}/archive", put(put_workspace_session_archive))
         .route("/api/workspaces/{workspace}/sessions/{sid}/kill", post(post_kill_workspace_session))
@@ -604,6 +606,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/work-items/{id}/sessions", get(get_sessions))
         .route("/api/work-items/{id}/sessions/{sid}/log", get(get_session_log))
         .route("/api/work-items/{id}/sessions/{sid}/chat", get(get_session_chat))
+        .route("/api/work-items/{id}/sessions/{sid}/usage", get(get_session_usage))
         .route("/api/work-items/{id}/sessions/{sid}/kill", post(post_kill_session))
         .route(
             "/api/work-items/{id}/attachments",
@@ -1500,23 +1503,34 @@ async fn post_work_items_batch(
     Ok(Json(created))
 }
 
+#[derive(Serialize)]
+struct WorkspaceSessionDto {
+    #[serde(flatten)]
+    record: SessionRecord,
+    active_turn: bool,
+}
+
 async fn get_workspace_sessions(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
-) -> Result<Json<Vec<SessionRecord>>, ApiErr> {
+) -> Result<Json<Vec<WorkspaceSessionDto>>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
-    let mut records = list_sessions(&root)?;
-    for rec in &mut records {
-        let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &rec.id);
-        let live = state.chat_hub.get(&key).is_some();
-        if live {
-            rec.status = SessionStatus::Running;
-        } else if rec.status == SessionStatus::Running {
-            rec.status = SessionStatus::Closed;
-        }
+    let records = list_sessions(&root)?;
+    let mut sessions = Vec::with_capacity(records.len());
+    for mut record in records {
+        let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &record.id);
+        let active_turn = if let Some(chat) = state.chat_hub.get(&key) {
+            record.status = SessionStatus::Running;
+            chat.active_turn().await
+        } else {
+            record.status = SessionStatus::Closed;
+            false
+        };
+        record.empty = session_is_empty(&root, &record);
+        sessions.push(WorkspaceSessionDto { record, active_turn });
     }
-    Ok(Json(records))
+    Ok(Json(sessions))
 }
 
 async fn post_workspace_session(
@@ -1558,6 +1572,27 @@ async fn get_workspace_session_chat(
     Ok(Json(serde_json::json!({ "id": sid, "messages": messages })))
 }
 
+fn get_usage_for_session(
+    item_dir: &std::path::Path,
+    sid: &str,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    let record = list_sessions(item_dir)?
+        .into_iter()
+        .find(|record| record.id == sid)
+        .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{sid}` was not found")))?;
+    Ok(Json(usage::session_usage(item_dir, &record)))
+}
+
+async fn get_workspace_session_usage(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, sid)): AxumPath<(String, String)>,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    validate_session_id(&sid)?;
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    get_usage_for_session(&root, &sid)
+}
+
 async fn put_workspace_session_title(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
@@ -1569,6 +1604,22 @@ async fn put_workspace_session_title(
     Ok(Json(serde_json::json!({ "id": sid, "title": body.title.trim() })))
 }
 
+async fn delete_workspace_session(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, sid)): AxumPath<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    validate_session_id(&sid).map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
+    let ws = load_ws(&state, &workspace)?;
+    let root = workspace_sessions_root(&ws);
+    let _guard = state.mutations.lock().unwrap();
+    let key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
+    if state.chat_hub.is_alive(&key) {
+        return Err(EngineerError::SessionNotDeletable(sid).into());
+    }
+    delete_session(&root, &sid)?;
+    Ok(Json(serde_json::json!({ "id": sid })))
+}
+
 async fn put_workspace_session_archive(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, sid)): AxumPath<(String, String)>,
@@ -1576,6 +1627,7 @@ async fn put_workspace_session_archive(
 ) -> Result<Json<serde_json::Value>, ApiErr> {
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
+    let _guard = state.mutations.lock().unwrap();
     if body.archived {
         let chat_key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
         let _ = state.chat_hub.kill(&chat_key, &root, &sid);
@@ -1591,6 +1643,7 @@ async fn post_kill_workspace_session(
     let ws = load_ws(&state, &workspace)?;
     let root = workspace_sessions_root(&ws);
     let chat_key = chat::ChatHub::key(&workspace, WORKSPACE_SESSION_KEY, &sid);
+    let _guard = state.mutations.lock().unwrap();
     let killed = state.chat_hub.kill(&chat_key, &root, &sid);
     Ok(Json(serde_json::json!({ "killed": killed, "id": sid })))
 }
@@ -2024,8 +2077,43 @@ async fn get_sessions(
         {
             s.status = SessionStatus::Closed;
         }
+        s.empty = session_is_empty(&item.dir, s);
     }
     Ok(Json(sessions))
+}
+
+fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
+    if rec.mode == SessionMode::Chat || rec.log_file.ends_with(".chat.jsonl") {
+        return chat::load_persisted_chat_messages(item_dir, &rec.id).is_empty();
+    }
+    read_session_log(item_dir, &rec.id)
+        .map(|log| log.is_empty())
+        .unwrap_or(true)
+}
+
+fn latest_empty_session_for_launch(
+    item_dir: &Path,
+    item: &WorkItem,
+    q: &PtyQuery,
+    mode: SessionMode,
+) -> Option<SessionRecord> {
+    if q.resume_session.is_some() || q.attach.is_some() {
+        return None;
+    }
+    let (stage, ticket) = if q.work_scope.unwrap_or(false) {
+        (None, None)
+    } else if let Some(ticket) = &q.ticket {
+        (Some(Stage::Dev), Some(ticket.clone()))
+    } else {
+        (Some(item.readme.meta.stage), None)
+    };
+    let latest = list_sessions(item_dir).ok()?.into_iter().find(|s| {
+        !s.archived && s.stage == stage && s.ticket == ticket
+    })?;
+    if latest.mode != mode {
+        return None;
+    }
+    session_is_empty(item_dir, &latest).then_some(latest)
 }
 
 async fn post_kill_session(
@@ -2063,6 +2151,17 @@ async fn get_session_chat(
     let item = load_work_item_for_review(&ws, &id)?;
     let messages = chat::load_persisted_chat_messages(&item.dir, &sid);
     Ok(Json(serde_json::json!({ "id": sid, "messages": messages })))
+}
+
+async fn get_session_usage(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, sid)): AxumPath<(String, String)>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<usage::SessionUsageDto>, ApiErr> {
+    validate_session_id(&sid)?;
+    let ws = load_ws(&state, &q.workspace)?;
+    let item = load_work_item_for_review(&ws, &id)?;
+    get_usage_for_session(&item.dir, &sid)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2399,6 +2498,9 @@ fn prepare_session_launch(
                 .ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("Session `{id}` was not found")))
         })
         .transpose()?;
+    let previous_empty = previous
+        .as_ref()
+        .is_some_and(|p| session_is_empty(&item.dir, p));
     let (stage, ticket) = if let Some(previous) = &previous {
         (previous.stage, previous.ticket.clone())
     } else if q.work_scope.unwrap_or(false) {
@@ -2517,19 +2619,23 @@ fn prepare_session_launch(
         artifacts_dir: ws.artifacts_dir.clone(),
         extra_source_dirs,
         seed_prompt,
-        resume: previous.is_some() || q.resume.unwrap_or(false),
+        resume: (previous.is_some() && !previous_empty) || q.resume.unwrap_or(false),
         effective_model,
         effective_thinking_level,
         sql_mcp_enabled: global.sql_mcp.enabled,
         sql_mcp_internal: global.sql_mcp.mcp_internal,
-        agent_session_id: previous.as_ref().and_then(|p| p.agent_session_id.clone()),
+        agent_session_id: if previous_empty {
+            None
+        } else {
+            previous.as_ref().and_then(|p| p.agent_session_id.clone())
+        },
     })
 }
 
 async fn ws_pty(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(q): Query<PtyQuery>,
+    Query(mut q): Query<PtyQuery>,
 ) -> Result<Response, ApiErr> {
     let ws = load_ws(&state, &q.workspace)?;
     let item_id = q.item.clone().ok_or_else(|| {
@@ -2552,6 +2658,26 @@ async fn ws_pty(
             StatusCode::NOT_FOUND,
             format!("Running session `{attach_sid}` is no longer active"),
         ));
+    }
+    if let Some(resume_sid) = q.resume_session.as_deref() {
+        let key = pty::SessionHub::key(&q.workspace, &item_id, resume_sid);
+        if let Some(running) = state.hub.get(&key) {
+            let session_id = resume_sid.to_string();
+            return Ok(ws_upgrade.on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
+        }
+    }
+    if q.resume_session.is_none() {
+        if let Some(reusable) =
+            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Terminal)
+        {
+            let key = pty::SessionHub::key(&q.workspace, &item_id, &reusable.id);
+            if let Some(running) = state.hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    pty::attach_pty_socket(socket, running, reusable.id)
+                }));
+            }
+            q.resume_session = Some(reusable.id);
+        }
     }
 
     let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q, SessionMode::Terminal, "shell")?;
@@ -2690,7 +2816,7 @@ fn workspace_chat_preferences(
 async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(q): Query<PtyQuery>,
+    Query(mut q): Query<PtyQuery>,
 ) -> Result<Response, ApiErr> {
     let ws = load_ws(&state, &q.workspace)?;
     if q.scope.as_deref() == Some("workspace") {
@@ -2719,7 +2845,13 @@ async fn ws_chat(
                     chat::attach_chat_socket(socket, running, workspace_name, item_id)
                 }));
             }
-            Some(reopen_session(&root, &sid)?)
+            validate_session_id(&sid).map_err(|err| ApiErr(StatusCode::BAD_REQUEST, err.to_string()))?;
+            let record = get_session_record(&root, &sid)
+                .ok_or_else(|| EngineerError::SessionNotFound(sid.clone()))?;
+            if record.archived {
+                return Err(ApiErr(StatusCode::CONFLICT, "Unarchive the session before resuming it.".into()));
+            }
+            Some(record)
         } else {
             None
         };
@@ -2730,8 +2862,8 @@ async fn ws_chat(
             .unwrap_or_else(|| "claude".into());
         let (model, thinking_level) =
             workspace_chat_preferences(&global, &runner, &q, previous.as_ref());
-        let (session_id, agent_session_id) = if let Some(session) = &previous {
-            (session.id.clone(), session.agent_session_id.clone())
+        let session_id = if let Some(session) = &previous {
+            session.id.clone()
         } else {
             let rec = create_session_with_metadata(
                 &root,
@@ -2742,7 +2874,7 @@ async fn ws_chat(
                 q.title.clone(),
                 Some(purpose.clone()),
             )?;
-            (rec.id, None)
+            rec.id
         };
         let cwd = ws
             .targets
@@ -2752,11 +2884,11 @@ async fn ws_chat(
         let mut instruction = if purpose == "intake" {
             intake_prompt().to_string()
         } else {
-            String::new()
+            workspace_prompt().to_string()
         };
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut instruction, &ws);
         let system_instruction = (!instruction.trim().is_empty()).then_some(instruction);
-        let cfg = chat::ChatLaunchConfig {
+        let mut cfg = chat::ChatLaunchConfig {
             workspace: workspace_name,
             cwd,
             runner,
@@ -2779,10 +2911,32 @@ async fn ws_chat(
             thinking_level,
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
-            agent_session_id,
+            agent_session_id: None,
         };
-        let chat_hub = Arc::clone(&state.chat_hub);
-        return Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, chat_hub)));
+        return Ok(ws_upgrade.on_upgrade(move |socket| async move {
+            let workspace = cfg.workspace.clone();
+            let item_id = cfg.item_id.clone();
+            let running = {
+                let _guard = state.mutations.lock().unwrap();
+                let key = chat::ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
+                if let Some(chat) = state.chat_hub.get(&key) {
+                    chat
+                } else {
+                    let Some(record) = get_session_record(&cfg.item_dir, &cfg.session_id) else {
+                        return;
+                    };
+                    if record.archived {
+                        return;
+                    }
+                    if cfg.resume && reopen_session(&cfg.item_dir, &cfg.session_id).is_err() {
+                        return;
+                    }
+                    cfg.agent_session_id = record.agent_session_id;
+                    chat::start_chat(cfg, Arc::clone(&state.chat_hub))
+                }
+            };
+            chat::attach_chat_socket(socket, running, workspace, item_id).await;
+        }));
     }
     let item_id = q.item.clone().ok_or_else(|| {
         ApiErr(
@@ -2818,6 +2972,20 @@ async fn ws_chat(
             return Ok(ws_upgrade.on_upgrade(move |socket| {
                 chat::attach_chat_socket(socket, running, workspace_name, item_id)
             }));
+        }
+    }
+    if q.resume_session.is_none() {
+        if let Some(reusable) =
+            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Chat)
+        {
+            let workspace_name = q.workspace.clone();
+            let key = chat::ChatHub::key(&workspace_name, &item_id, &reusable.id);
+            if let Some(running) = state.chat_hub.get(&key) {
+                return Ok(ws_upgrade.on_upgrade(move |socket| {
+                    chat::attach_chat_socket(socket, running, workspace_name, item_id)
+                }));
+            }
+            q.resume_session = Some(reusable.id);
         }
     }
 
@@ -3129,9 +3297,10 @@ impl IntoResponse for ApiErr {
 impl From<EngineerError> for ApiErr {
     fn from(err: EngineerError) -> Self {
         let code = match &err {
-            EngineerError::WorkspaceNotFound(_) | EngineerError::WorkItemNotFound(_) => {
-                StatusCode::NOT_FOUND
-            }
+            EngineerError::WorkspaceNotFound(_)
+            | EngineerError::WorkItemNotFound(_)
+            | EngineerError::SessionNotFound(_) => StatusCode::NOT_FOUND,
+            EngineerError::SessionNotDeletable(_) => StatusCode::CONFLICT,
             EngineerError::InvalidTransition(_)
             | EngineerError::MissingArtifact { .. }
             | EngineerError::Frontmatter { .. } => StatusCode::BAD_REQUEST,
@@ -3397,6 +3566,49 @@ mod api_tests {
 
         let delivered = load_work_item_for_review(&ws, "FEAT-2").unwrap();
         assert_eq!(delivered.readme.meta.stage, Stage::Delivery);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_archived_workspace_sessions_and_preserves_session_ids() {
+        use engineer_core::sessions::{session_chat_path, session_handoff_path, session_log_path};
+
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let ws = init_workspace("demo", &tmp.path().join("artifacts"), "app", &repo, "main", None, &config)
+            .unwrap();
+        let state = app_state(config);
+        let root = workspace_sessions_root(&ws);
+        let other = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        let session = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        let log = session_log_path(&root, &session.id);
+        let chat = session_chat_path(&root, &session.id);
+        let handoff = session_handoff_path(&root, &session.id);
+        let usage = root.join("sessions").join(format!("{}.usage.json", session.id));
+        for path in [&log, &chat, &handoff, &usage] {
+            std::fs::write(path, "history").unwrap();
+        }
+
+        let delete = || delete_workspace_session(
+            State(Arc::clone(&state)),
+            AxumPath(("demo".into(), session.id.clone())),
+        );
+        assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
+        engineer_core::sessions::mark_session_closed(&root, &session.id).unwrap();
+        assert_eq!(delete().await.unwrap_err().0, StatusCode::CONFLICT);
+        set_session_archived(&root, &session.id, true).unwrap();
+
+        assert_eq!(delete().await.unwrap().0["id"], session.id);
+        assert_eq!(delete().await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(list_sessions(&root).unwrap(), vec![other.clone()]);
+        assert!(session_chat_path(&root, &other.id).exists());
+        for path in [&log, &chat, &handoff, &usage] {
+            assert!(!path.exists());
+        }
+
+        let next = create_session_with_mode(&root, None, None, "claude", SessionMode::Chat).unwrap();
+        assert_eq!(next.id, "sess-003");
     }
 
     #[tokio::test]

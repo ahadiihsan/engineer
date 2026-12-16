@@ -16,6 +16,7 @@ import {
   RiImageLine,
   RiMicLine,
   RiShieldCheckLine,
+  RiSparklingLine,
   RiStopFill,
   RiTableLine,
   RiVideoLine,
@@ -29,6 +30,7 @@ import { cx } from "@/utils/cx";
 import { AgentSelector } from "./AgentSelector";
 import { ChangedFilesCard } from "./ChangedFilesCard";
 import { ModelSelector } from "./ModelSelector";
+import { SessionUsageDialog } from "./SessionUsageDialog";
 import { RichMarkdown, type LocalFileCitation } from "./RichMarkdown";
 import type {
   ChatApprovalLevel,
@@ -56,6 +58,11 @@ export interface ComposerAttachmentItem {
   progress?: number;
   error?: string;
   uploaded?: ChatAttachmentRef;
+}
+
+export interface AgentChatSuggestion {
+  label: string;
+  prompt: string;
 }
 
 interface AgentChatViewProps {
@@ -88,7 +95,9 @@ interface AgentChatViewProps {
   attachmentUploadUrl?: string;
   branchControl?: ReactNode;
   resourcesControl?: ReactNode;
+  sessionUsageUrl?: string;
   footerSlot?: ReactNode;
+  suggestions?: AgentChatSuggestion[];
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
   onReviewChanges?: (focusKey?: string) => void;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
@@ -526,7 +535,9 @@ export function AgentChatView({
   attachmentUploadUrl,
   branchControl,
   resourcesControl,
+  sessionUsageUrl,
   footerSlot,
+  suggestions,
   onOpenLocalFile,
   onReviewChanges,
   renderToolCall,
@@ -708,18 +719,24 @@ export function AgentChatView({
   const canSend =
     Boolean(sessionId) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
-  const submitMessage = () => {
-    if (!canSend) return;
-    onSendMessage(
-      draftText.trim(),
-      readyAttachments.map((a) => a.filename)
-    );
+  const dispatchMessage = (text: string, attachmentFilenames: string[]) => {
+    onSendMessage(text, attachmentFilenames);
     mentionEditorRef.current?.clear();
     setMentionQuery(null);
     for (const a of attachments) {
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
     setAttachments([]);
+  };
+
+  const submitMessage = () => {
+    if (!canSend) return;
+    dispatchMessage(draftText.trim(), readyAttachments.map((a) => a.filename));
+  };
+
+  const sendSuggestion = (prompt: string) => {
+    if (!connected || readOnly || uploadingAny) return;
+    dispatchMessage(prompt, readyAttachments.map((a) => a.filename));
   };
 
   const handleEditorChange = (segments: Segment[]) => {
@@ -763,6 +780,22 @@ export function AgentChatView({
               <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
                 <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
                 <span>Send a message or paste/drop an image to start collaborating.</span>
+                {!readOnly && suggestions && suggestions.length > 0 && (
+                  <div className="mt-2 flex flex-wrap justify-center gap-2">
+                    {suggestions.map((suggestion) => (
+                      <Button
+                        key={suggestion.label}
+                        variant="secondary"
+                        size="small"
+                        leadingIcon={RiSparklingLine}
+                        disabled={!connected || uploadingAny}
+                        onClick={() => sendSuggestion(suggestion.prompt)}
+                      >
+                        {suggestion.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1000,36 +1033,41 @@ export function AgentChatView({
               </span>
               {resourcesControl}
             </div>
-            {typeof contextPercent === "number" && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
-                <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
-                  <circle
-                    cx="8"
-                    cy="8"
-                    r="6"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    className="text-separator-border-strong"
-                  />
-                  <circle
-                    cx="8"
-                    cy="8"
-                    r="6"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeDasharray={2 * Math.PI * 6}
-                    strokeDashoffset={
-                      2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
-                    }
-                    className="text-foreground-icon-secondary"
-                  />
-                </svg>
-                <span>{Math.round(contextPercent)}%</span>
-              </span>
-            )}
+            <div className="flex shrink-0 items-center gap-1">
+              {typeof contextPercent === "number" && (
+                <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
+                  <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
+                    <circle
+                      cx="8"
+                      cy="8"
+                      r="6"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      className="text-separator-border-strong"
+                    />
+                    <circle
+                      cx="8"
+                      cy="8"
+                      r="6"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeDasharray={2 * Math.PI * 6}
+                      strokeDashoffset={
+                        2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
+                      }
+                      className="text-foreground-icon-secondary"
+                    />
+                  </svg>
+                  <span>{Math.round(contextPercent)}%</span>
+                </span>
+              )}
+              {sessionUsageUrl && (
+                <SessionUsageDialog key={sessionUsageUrl} url={sessionUsageUrl} activeTurn={activeTurn} />
+              )}
+            </div>
           </div>
 
           <ComposerLoader
@@ -1175,7 +1213,7 @@ export function AgentChatView({
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <input
                     ref={fileInputRef}
@@ -1226,7 +1264,7 @@ export function AgentChatView({
                   </Select>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
                   {currentRunner && onChangeRunner && (
                     <AgentSelector
                       currentRunner={currentRunner}
@@ -1241,50 +1279,53 @@ export function AgentChatView({
                     thinkingLevel={thinkingLevel}
                     onChangeModel={onChangeModel}
                     onChangeThinkingLevel={onChangeThinkingLevel}
+                    triggerClassName="max-w-[min(100%,var(--spacing)*52)]"
                   />
 
-                  {activeTurn && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {activeTurn && (
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        iconOnly
+                        leadingIcon={RiStopFill}
+                        aria-label="Stop response"
+                        title="Stop response"
+                        className="size-8 rounded-full"
+                        onClick={onInterrupt}
+                      />
+                    )}
                     <Button
                       variant="secondary"
                       size="small"
                       iconOnly
-                      leadingIcon={RiStopFill}
-                      aria-label="Stop response"
-                      title="Stop response"
-                      className="size-8 rounded-full"
-                      onClick={onInterrupt}
+                      leadingIcon={RiMicLine}
+                      aria-label={listening ? "Stop voice input" : "Voice input"}
+                      title={
+                        !speechSupported
+                          ? "Voice input is not supported in this browser"
+                          : listening
+                            ? "Stop voice input"
+                            : "Voice input"
+                      }
+                      disabled={!speechSupported || !connected}
+                      className={cx(
+                        "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
+                        listening && "border-accent-500 bg-accent-50 text-accent-600"
+                      )}
+                      onClick={toggleVoiceInput}
                     />
-                  )}
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    iconOnly
-                    leadingIcon={RiMicLine}
-                    aria-label={listening ? "Stop voice input" : "Voice input"}
-                    title={
-                      !speechSupported
-                        ? "Voice input is not supported in this browser"
-                        : listening
-                          ? "Stop voice input"
-                          : "Voice input"
-                    }
-                    disabled={!speechSupported || !connected}
-                    className={cx(
-                      "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
-                      listening && "border-accent-500 bg-accent-50 text-accent-600"
-                    )}
-                    onClick={toggleVoiceInput}
-                  />
-                  <Button
-                    variant="primary"
-                    size="small"
-                    iconOnly
-                    leadingIcon={RiArrowUpLine}
-                    aria-label="Send message"
-                    className="size-8 rounded-full"
-                    disabled={!canSend}
-                    onClick={submitMessage}
-                  />
+                    <Button
+                      variant="primary"
+                      size="small"
+                      iconOnly
+                      leadingIcon={RiArrowUpLine}
+                      aria-label="Send message"
+                      className="size-8 rounded-full"
+                      disabled={!canSend}
+                      onClick={submitMessage}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
