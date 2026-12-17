@@ -40,12 +40,11 @@ pub fn default_prompt(stage: Stage) -> &'static str {
 pub fn resolve_prompt(ws: &WorkspaceConfig, stage: Stage) -> Result<(String, PromptSource)> {
     let override_path = ws.playbook_dir().join(format!("{}.md", stage.as_str()));
     if override_path.exists() {
-        let content = std::fs::read_to_string(&override_path).map_err(|source| {
-            EngineerError::Io {
+        let content =
+            std::fs::read_to_string(&override_path).map_err(|source| EngineerError::Io {
                 path: override_path.clone(),
                 source,
-            }
-        })?;
+            })?;
         return Ok((content, PromptSource::Ejected(override_path)));
     }
     Ok((default_prompt(stage).to_string(), PromptSource::Embedded))
@@ -107,7 +106,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
 
         let (_, src) = resolve_prompt(&ws, Stage::Spec).unwrap();
         assert_eq!(src, PromptSource::Embedded);

@@ -60,7 +60,10 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
             push_if_exists(&mut mounted_files, item.dir.join("brief.md"));
             push_evidence_files(&mut mounted_files, item);
             push_attachment_files(&mut mounted_files, item);
-            push_if_exists(&mut mounted_files, ws.artifacts_dir.join("architecture/index.md"));
+            push_if_exists(
+                &mut mounted_files,
+                ws.artifacts_dir.join("architecture/index.md"),
+            );
             excluded_contexts.push("target_repo implementation files".to_string());
         }
         Stage::Spec => {
@@ -125,7 +128,10 @@ pub fn build_context_manifest(ws: &WorkspaceConfig, item: &WorkItem) -> Result<C
             push_if_exists(&mut mounted_files, item.dir.join("spec.md"));
             push_if_exists(&mut mounted_files, item.dir.join("design.md"));
             if let Some(ticket_name) = &active_ticket {
-                push_if_exists(&mut mounted_files, item.dir.join("tickets").join(ticket_name));
+                push_if_exists(
+                    &mut mounted_files,
+                    item.dir.join("tickets").join(ticket_name),
+                );
             }
             push_if_exists(&mut mounted_files, item.dir.join("verification-report.md"));
             excluded_contexts.push("brief.md & sibling tickets/*".to_string());
@@ -200,7 +206,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "FEAT-2", "Auth", WorkType::Feature).unwrap();
         std::fs::write(item.dir.join("brief.md"), "# Brief\n").unwrap();
         std::fs::write(item.dir.join("spec.md"), "# Spec\n").unwrap();
@@ -217,9 +224,18 @@ mod tests {
         item.save_readme().unwrap();
 
         let manifest = build_context_manifest(&ws, &item).unwrap();
-        assert!(!manifest.mounted_files.iter().any(|p| p.ends_with("brief.md")));
-        assert!(!manifest.mounted_files.iter().any(|p| p.ends_with("spec.md")));
-        assert!(manifest.mounted_files.iter().any(|p| p.ends_with("ticket-01.md")));
+        assert!(!manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("brief.md")));
+        assert!(!manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("spec.md")));
+        assert!(manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("ticket-01.md")));
         assert_eq!(manifest.targets.len(), 1);
         assert!(!manifest.targets[0].read_only);
     }
@@ -232,14 +248,21 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "BUG-3", "500 on login", WorkType::Issue).unwrap();
         std::fs::create_dir_all(item.dir.join("evidence")).unwrap();
         std::fs::write(item.dir.join("evidence/01-logs.md"), "# Logs\n").unwrap();
         std::fs::write(item.dir.join("brief.md"), "# Brief\n").unwrap();
         std::fs::write(item.dir.join("spec.md"), "# Spec\n").unwrap();
 
-        for stage in [Stage::Triage, Stage::Brief, Stage::Spec, Stage::Design, Stage::Tickets] {
+        for stage in [
+            Stage::Triage,
+            Stage::Brief,
+            Stage::Spec,
+            Stage::Design,
+            Stage::Tickets,
+        ] {
             item.readme.meta.stage = stage;
             let manifest = build_context_manifest(&ws, &item).unwrap();
             assert!(
@@ -260,7 +283,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "api", &repo, "main", None, &global_cfg).unwrap();
         let mut item = create_work_item(&ws, "FEAT-9", "Payments", WorkType::Feature).unwrap();
         std::fs::write(item.dir.join("inquiry.md"), "# Inquiry\n").unwrap();
         std::fs::write(item.dir.join("brief.md"), "# Brief\n").unwrap();
@@ -268,17 +292,41 @@ mod tests {
 
         item.readme.meta.stage = Stage::Spec;
         let spec_manifest = build_context_manifest(&ws, &item).unwrap();
-        assert!(spec_manifest.mounted_files.iter().any(|p| p.ends_with("brief.md")));
-        assert!(!spec_manifest.mounted_files.iter().any(|p| p.ends_with("inquiry.md")));
-        assert!(spec_manifest.reference_files.iter().any(|p| p.ends_with("inquiry.md")));
+        assert!(spec_manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("brief.md")));
+        assert!(!spec_manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("inquiry.md")));
+        assert!(spec_manifest
+            .reference_files
+            .iter()
+            .any(|p| p.ends_with("inquiry.md")));
 
         item.readme.meta.stage = Stage::Design;
         let design_manifest = build_context_manifest(&ws, &item).unwrap();
-        assert!(design_manifest.mounted_files.iter().any(|p| p.ends_with("spec.md")));
-        assert!(!design_manifest.mounted_files.iter().any(|p| p.ends_with("inquiry.md")));
-        assert!(!design_manifest.mounted_files.iter().any(|p| p.ends_with("brief.md")));
-        assert!(design_manifest.reference_files.iter().any(|p| p.ends_with("inquiry.md")));
-        assert!(design_manifest.reference_files.iter().any(|p| p.ends_with("brief.md")));
+        assert!(design_manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("spec.md")));
+        assert!(!design_manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("inquiry.md")));
+        assert!(!design_manifest
+            .mounted_files
+            .iter()
+            .any(|p| p.ends_with("brief.md")));
+        assert!(design_manifest
+            .reference_files
+            .iter()
+            .any(|p| p.ends_with("inquiry.md")));
+        assert!(design_manifest
+            .reference_files
+            .iter()
+            .any(|p| p.ends_with("brief.md")));
 
         item.readme.meta.stage = Stage::Dev;
         let dev_manifest = build_context_manifest(&ws, &item).unwrap();

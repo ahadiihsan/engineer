@@ -4,30 +4,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
-use super::{
+use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
+use crate::chat::{
     apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve,
     ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
     EffortOption, ModelOption, PendingApproval,
 };
 
 async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
-    let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing to ACP stdin: {e}"))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("Failed writing newline to ACP stdin: {e}"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Failed flushing ACP stdin: {e}"))
+    write_json_line(stdin, val, "ACP").await
 }
 
 fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value> {
@@ -50,13 +39,7 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
         }
         extra_refs.push(format!("[Attachment ({}) : {}]", att.filename, att.path));
     }
-    let full_text = if extra_refs.is_empty() {
-        text.to_string()
-    } else if text.trim().is_empty() {
-        extra_refs.join("\n")
-    } else {
-        format!("{text}\n\n{}", extra_refs.join("\n"))
-    };
+    let full_text = join_prompt_with_attachments(text, &extra_refs);
     if !full_text.is_empty() || blocks.is_empty() {
         blocks.push(json!({
             "type": "text",
@@ -66,13 +49,13 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
     blocks
 }
 
-pub(super) struct AcpThinkingOption {
+pub(crate) struct AcpThinkingOption {
     pub config_id: String,
     pub current_value: Option<String>,
     pub options: Vec<EffortOption>,
 }
 
-pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
+pub(crate) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
     let config_opts = container.get("configOptions").and_then(|v| v.as_array())?;
     let opt = config_opts.iter().find(|o| {
         let category = o.get("category").and_then(|v| v.as_str()).unwrap_or("");
@@ -123,18 +106,27 @@ pub(super) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinki
     Some(AcpThinkingOption {
         config_id,
         current_value,
-        options: super::normalize_efforts(options),
+        options: crate::chat::normalize_efforts(options),
     })
 }
 
 fn acp_model_option(container: &Value) -> Option<&Value> {
-    container.get("configOptions")?.as_array()?.iter().find(|opt| {
-        opt.get("category").and_then(Value::as_str) == Some("model")
-            || opt.get("id").and_then(Value::as_str) == Some("model")
-    })
+    container
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|opt| {
+            opt.get("category").and_then(Value::as_str) == Some("model")
+                || opt.get("id").and_then(Value::as_str) == Some("model")
+        })
 }
 
-fn model_selection_request(id: u64, session_id: &str, model: &str, config_id: Option<&str>) -> Value {
+fn model_selection_request(
+    id: u64,
+    session_id: &str,
+    model: &str,
+    config_id: Option<&str>,
+) -> Value {
     if let Some(config_id) = config_id {
         json!({
             "jsonrpc": "2.0",
@@ -152,7 +144,7 @@ fn model_selection_request(id: u64, session_id: &str, model: &str, config_id: Op
     }
 }
 
-pub(super) fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
+pub(crate) fn extract_acp_models(container: &Value) -> Option<(Option<String>, Vec<ModelOption>)> {
     if let Some(models_obj) = container.get("models").filter(|v| !v.is_null()) {
         let cur = models_obj
             .get("currentModelId")
@@ -269,7 +261,7 @@ pub async fn run_acp_driver(
     let stderr = child.stderr.take();
 
     if let Some(stderr) = stderr {
-        super::forward_stderr_errors(stderr, emitter.clone(), cfg.runner.clone());
+        crate::chat::forward_stderr_errors(stderr, emitter.clone(), cfg.runner.clone());
     }
 
     let next_id = AtomicU64::new(1);
@@ -301,7 +293,8 @@ pub async fn run_acp_driver(
     let mut apply_startup_effort = true;
     let mut model_config_id = None;
     let mut active_prompt_req_id: Option<u64> = None;
-    let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> = HashMap::new();
+    let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> =
+        HashMap::new();
     let mut buffered_text = String::new();
     let mut buffered_thinking = String::new();
     let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
@@ -508,14 +501,14 @@ pub async fn run_acp_driver(
                                     if let Some((cur, mut avail)) = extract_acp_models(result) {
                                         current_model_id = cur.clone();
                                         if avail.is_empty() && cfg.runner == "opencode" {
-                                            avail = super::list_opencode_models().await;
+                                            avail = crate::chat::list_opencode_models().await;
                                         }
                                         if selected_model.is_none() {
                                             selected_model = cur;
                                         }
                                         emitter.set_models(selected_model.clone(), avail).await;
                                     } else if cfg.runner == "opencode" {
-                                        let avail = super::list_opencode_models().await;
+                                        let avail = crate::chat::list_opencode_models().await;
                                         if !avail.is_empty() {
                                             emitter.set_models(selected_model.clone(), avail).await;
                                         }

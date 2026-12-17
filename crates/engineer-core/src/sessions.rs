@@ -297,7 +297,10 @@ pub fn update_session_model(item_dir: &Path, session_id: &str, model: Option<&st
         source,
     })?;
     let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
-    let cleaned = model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let cleaned = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     for rec in &mut records {
         if rec.id == session_id {
             rec.model = cleaned.clone();
@@ -396,7 +399,12 @@ pub fn delete_session(item_dir: &Path, session_id: &str) -> Result<()> {
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
             return Err(EngineerError::SessionNotFound(session_id.into()));
         }
-        Err(source) => return Err(EngineerError::Io { path: index_path, source }),
+        Err(source) => {
+            return Err(EngineerError::Io {
+                path: index_path,
+                source,
+            })
+        }
     };
     let mut records: Vec<SessionRecord> =
         serde_json::from_str(&raw).map_err(|err| EngineerError::CommandFailed {
@@ -468,8 +476,7 @@ pub fn mark_session_closed(item_dir: &Path, session_id: &str) -> Result<()> {
         path: index_path.clone(),
         source,
     })?;
-    let mut records: Vec<SessionRecord> =
-        serde_json::from_str(&raw).unwrap_or_default();
+    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     for rec in &mut records {
         if rec.id == session_id {
             rec.status = SessionStatus::Closed;
@@ -555,8 +562,10 @@ pub fn safe_session_chat_path(item_dir: &Path, session_id: &str) -> Result<PathB
 pub fn read_session_log(item_dir: &Path, session_id: &str) -> Result<String> {
     let chat_path = safe_session_chat_path(item_dir, session_id)?;
     if chat_path.exists() {
-        return std::fs::read_to_string(&chat_path)
-            .map_err(|source| EngineerError::Io { path: chat_path, source });
+        return std::fs::read_to_string(&chat_path).map_err(|source| EngineerError::Io {
+            path: chat_path,
+            source,
+        });
     }
     let path = safe_session_log_path(item_dir, session_id)?;
     if !path.exists() {
@@ -636,7 +645,11 @@ fn sanitize_attachment_name(name: &str) -> String {
 }
 
 /// Saves an uploaded media/file attachment under `<item_dir>/attachments/`.
-pub fn save_attachment(item_dir: &Path, original_name: &str, bytes: &[u8]) -> Result<AttachmentMeta> {
+pub fn save_attachment(
+    item_dir: &Path,
+    original_name: &str,
+    bytes: &[u8],
+) -> Result<AttachmentMeta> {
     if bytes.is_empty() {
         return Err(EngineerError::CommandFailed {
             cmd: "save_attachment".to_string(),
@@ -699,10 +712,9 @@ fn resolve_file_in_dir(dir: &Path, filename: &str, cmd: &str, label: &str) -> Re
         path: dir.to_path_buf(),
         source,
     })?;
-    let canon_path = path.canonicalize().map_err(|source| EngineerError::Io {
-        path,
-        source,
-    })?;
+    let canon_path = path
+        .canonicalize()
+        .map_err(|source| EngineerError::Io { path, source })?;
     if !canon_path.starts_with(&canon_dir) {
         return Err(EngineerError::CommandFailed {
             cmd: cmd.to_string(),
@@ -767,7 +779,12 @@ pub fn resolve_workspace_file_path(ws_root: &Path, filename: &str) -> Result<Pat
             reason: "Invalid workspace file filename".to_string(),
         });
     }
-    resolve_file_in_dir(ws_root, filename, "resolve_workspace_file", "Workspace file")
+    resolve_file_in_dir(
+        ws_root,
+        filename,
+        "resolve_workspace_file",
+        "Workspace file",
+    )
 }
 
 /// Lists all attachment files stored under `<item_dir>/attachments/`, sorted by filename.
@@ -850,7 +867,9 @@ mod tests {
     #[test]
     fn saves_and_resolves_attachments_safely() {
         let tmp = TempDir::new().unwrap();
-        let png_bytes = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 1, 2, 3, 4];
+        let png_bytes = [
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 1, 2, 3, 4,
+        ];
         let meta = save_attachment(tmp.path(), "screen shot.png", &png_bytes).unwrap();
         assert!(meta.is_image);
         assert_eq!(meta.mime_type, "image/png");
@@ -877,9 +896,24 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         assert!(safe_session_log_path(tmp.path(), "sess-001").is_ok());
         assert!(safe_session_chat_path(tmp.path(), "sess-001").is_ok());
-        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", ".hidden", "bad id"] {
-            assert!(validate_session_id(bad).is_err(), "expected error for {bad:?}");
-            assert!(read_session_log(tmp.path(), bad).is_err(), "expected read error for {bad:?}");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "bad id",
+        ] {
+            assert!(
+                validate_session_id(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+            assert!(
+                read_session_log(tmp.path(), bad).is_err(),
+                "expected read error for {bad:?}"
+            );
         }
     }
 
@@ -917,14 +951,17 @@ mod tests {
         assert_eq!(r2.runner, "codex");
 
         let handoff = session_handoff_path(tmp.path(), &s1.id);
-        assert_eq!(handoff, tmp.path().join("sessions").join("sess-001.handoff.md"));
+        assert_eq!(
+            handoff,
+            tmp.path().join("sessions").join("sess-001.handoff.md")
+        );
     }
 
     #[test]
     fn persists_model_and_approval_level_across_reloads() {
         let tmp = TempDir::new().unwrap();
-        let s1 = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let s1 =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         update_session_model(tmp.path(), &s1.id, Some("opus")).unwrap();
         update_session_approval_level(tmp.path(), &s1.id, "auto_edits").unwrap();
 

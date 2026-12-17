@@ -210,7 +210,9 @@ pub fn build_handoff_preamble(
 ) -> HandoffBundle {
     let rendered: Vec<String> = messages.iter().filter_map(render_message).collect();
     let full_transcript = rendered.join("\n\n");
-    let from_label = from_runner.map(runner_display_name).unwrap_or("another agent");
+    let from_label = from_runner
+        .map(runner_display_name)
+        .unwrap_or("another agent");
     let to_label = runner_display_name(to_runner);
 
     let header = format!(
@@ -267,15 +269,15 @@ pub fn build_handoff_preamble(
                 The full transcript is saved at `{}` if you need to inspect it.*",
                 path.display()
             ),
-            None => "\n\n*Earlier turns were trimmed to fit the inline context budget.*".to_string(),
+            None => {
+                "\n\n*Earlier turns were trimmed to fit the inline context budget.*".to_string()
+            }
         }
     } else {
         String::new()
     };
 
-    let preamble = format!(
-        "{header}{truncation_note}\n\n### Prior Conversation\n{body}"
-    );
+    let preamble = format!("{header}{truncation_note}\n\n### Prior Conversation\n{body}");
 
     HandoffBundle {
         preamble,
@@ -392,16 +394,13 @@ mod tests {
             text_msg("3", "user", "FINAL IMPORTANT QUESTION"),
         ];
         let overflow = Path::new("/tmp/sessions/sess-001.handoff.md");
-        let bundle = build_handoff_preamble(
-            &messages,
-            Some("claude"),
-            "opencode",
-            260,
-            Some(overflow),
-        );
+        let bundle =
+            build_handoff_preamble(&messages, Some("claude"), "opencode", 260, Some(overflow));
         assert!(bundle.truncated);
         assert!(bundle.preamble.contains("FINAL IMPORTANT QUESTION"));
-        assert!(bundle.preamble.contains("/tmp/sessions/sess-001.handoff.md"));
+        assert!(bundle
+            .preamble
+            .contains("/tmp/sessions/sess-001.handoff.md"));
         assert!(!bundle.preamble.contains(&"a".repeat(200)));
         assert!(bundle.full_transcript.contains(&"a".repeat(200)));
     }
@@ -412,7 +411,10 @@ mod tests {
             text_msg("u1", "user", "hello"),
             text_msg("s1", "system", &switch_divider_text("claude", "codex")),
         ];
-        assert_eq!(should_handoff_on_cold_resume(&switched), Some("claude".to_string()));
+        assert_eq!(
+            should_handoff_on_cold_resume(&switched),
+            Some("claude".to_string())
+        );
 
         let continued = vec![
             text_msg("u1", "user", "hello"),

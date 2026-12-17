@@ -1,6 +1,15 @@
-use std::path::{Component, Path, PathBuf};
+//! Stdio JSON-RPC 2.0 MCP server for IDE and CLI coding agents (`engineer-mcp`).
+//!
+//! Tool dispatch is partitioned by capability (`workflow` tools in this module,
+//! `context_resources` for workspace RAG/files, and `sql_bridge` for SQL MCP)
+//! so external/built-in tool providers can be registered cleanly.
+
+use std::path::{Path, PathBuf};
 
 use engineer_core::config::{resolve_workspace, GlobalConfig, WorkspaceConfig};
+use engineer_core::domain::paths::{
+    is_protected_control_plane_path, sanitize_relative_path as core_sanitize_relative_path,
+};
 use engineer_core::execution::{load_execution_state, save_execution_state, ExecState};
 use engineer_core::manifest::build_context_manifest;
 use engineer_core::rewind::request_rewind;
@@ -65,11 +74,7 @@ pub async fn serve_stdio(global_config_path: PathBuf, cwd: PathBuf) -> std::io::
 }
 
 /// Processes a single JSON-RPC request line, returning `None` for notifications.
-pub fn handle_line(
-    raw: &str,
-    global_config_path: &Path,
-    cwd: &Path,
-) -> Option<JsonRpcResponse> {
+pub fn handle_line(raw: &str, global_config_path: &Path, cwd: &Path) -> Option<JsonRpcResponse> {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -333,7 +338,9 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
     let result = match name {
         "list_work_items" => handle_list(ws_override, global_config_path, cwd),
         "get_stage_context" => handle_get_context(args, ws_override, global_config_path, cwd),
-        "submit_stage_artifact" => handle_submit_artifact(args, ws_override, global_config_path, cwd),
+        "submit_stage_artifact" => {
+            handle_submit_artifact(args, ws_override, global_config_path, cwd)
+        }
         "request_human_approval" => {
             handle_request_human_approval(args, ws_override, global_config_path, cwd)
         }
@@ -348,11 +355,8 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
         "list_context_resources"
         | "add_context_resource"
         | "remove_context_resource"
-        | "search_context_resources" => {
-            resolve_ws(ws_override, global_config_path, cwd).and_then(|ws| {
-                context_resources::handle_tool(name, args, &ws, global_config_path)
-            })
-        }
+        | "search_context_resources" => resolve_ws(ws_override, global_config_path, cwd)
+            .and_then(|ws| context_resources::handle_tool(name, args, &ws, global_config_path)),
         sql_name if sql_name.starts_with("sql_") => {
             sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
         }
@@ -479,8 +483,11 @@ fn handle_submit_artifact(
     }
 
     if await_approval {
-        request_human_approval(&mut item, Some(&format!("Submitted `{file}` for human approval.")))
-            .map_err(|e| e.to_string())?;
+        request_human_approval(
+            &mut item,
+            Some(&format!("Submitted `{file}` for human approval.")),
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     let mut next_stage = None;
@@ -608,7 +615,10 @@ fn handle_propose_branch_switch(args: &Value, workspace_session: bool) -> Result
     if branch.is_none() && worktree_path.is_none() {
         return Err("Provide either `branch` or `worktree_path` to propose a switch.".to_string());
     }
-    let create = args.get("create").and_then(|v| v.as_bool()).unwrap_or(false);
+    let create = args
+        .get("create")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let reason = args
         .get("reason")
         .and_then(|v| v.as_str())
@@ -776,33 +786,8 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Missing required string argument `{key}`"))
 }
 
-fn is_protected_control_plane_path(rel: &Path) -> bool {
-    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
-        return true;
-    };
-    let lower = first.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "readme.md" | "execution_state.yaml" | "rewind-request.md" | "sessions" | "attachments"
-    )
-}
-
 fn sanitize_relative_path(raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
-        return Err("Invalid relative artifact path".to_string());
-    }
-    let p = Path::new(raw);
-    let mut count = 0usize;
-    for comp in p.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err("Invalid relative artifact path".to_string());
-        }
-        count += 1;
-    }
-    if count == 0 {
-        return Err("Invalid relative artifact path".to_string());
-    }
-    Ok(p.to_path_buf())
+    core_sanitize_relative_path(raw).map_err(|_| "Invalid relative artifact path".to_string())
 }
 
 #[cfg(test)]
@@ -820,7 +805,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         create_work_item(&ws, "FEAT-7", "MCP test", WorkType::Feature).unwrap();
 
         let init_resp = handle_line(
@@ -942,7 +928,10 @@ mod tests {
             &repo,
         )
         .unwrap();
-        let tools2 = list_resp2.result.unwrap()["tools"].as_array().unwrap().len();
+        let tools2 = list_resp2.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .len();
         assert_eq!(tools2, 13);
     }
 
@@ -954,7 +943,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let item = create_work_item(&ws, "BUG-10", "DB timeout", WorkType::Issue).unwrap();
 
         let mut global = GlobalConfig::load(&global_cfg).unwrap();
@@ -981,8 +971,16 @@ mod tests {
         // Submit evidence before brief.md, then brief.md, then another evidence file.
         for (id, file, content) in [
             (2, "evidence/01-logs.md", "# Logs\n\nError at 10:00Z"),
-            (3, "evidence/02-timeline.md", "# Timeline\n\n- 10:00Z timeout"),
-            (4, "brief.md", "# Brief\n\n## Hypothesis\nPool exhaustion.\n"),
+            (
+                3,
+                "evidence/02-timeline.md",
+                "# Timeline\n\n- 10:00Z timeout",
+            ),
+            (
+                4,
+                "brief.md",
+                "# Brief\n\n## Hypothesis\nPool exhaustion.\n",
+            ),
             (5, "evidence/03-db-orders.md", "# DB Snapshot\n\n10 rows"),
         ] {
             let req = json!({
@@ -1032,7 +1030,8 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
 
-        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         create_work_item(&ws, "FEAT-8", "Needs human test", WorkType::Feature).unwrap();
 
         // 1. Standalone request_human_approval sets gate = awaiting_approval.
@@ -1040,12 +1039,16 @@ mod tests {
         let resp = handle_line(req, &global_cfg, &repo).unwrap();
         let res = resp.result.unwrap();
         assert_eq!(res["isError"], false);
-        let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        let payload: Value =
+            serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload["gate"], "awaiting_approval");
         assert_eq!(payload["session_boundary"]["start_new_session"], true);
 
         let loaded = load_work_item(&ws, "FEAT-8").unwrap();
-        assert_eq!(loaded.readme.meta.gate, engineer_core::state::Gate::AwaitingApproval);
+        assert_eq!(
+            loaded.readme.meta.gate,
+            engineer_core::state::Gate::AwaitingApproval
+        );
         assert!(loaded.readme.body.contains("Need human to confirm scope"));
 
         // 2. submit_stage_artifact with await_approval=true and advance=true is rejected.
@@ -1059,7 +1062,43 @@ mod tests {
         let ok_res = ok_resp.result.unwrap();
         assert_eq!(ok_res["isError"], false);
         let loaded = load_work_item(&ws, "FEAT-8").unwrap();
-        assert!(loaded.readme.body.contains("`brief.md` — Awaiting approval"));
+        assert!(loaded
+            .readme
+            .body
+            .contains("`brief.md` — Awaiting approval"));
+    }
+
+    #[test]
+    fn submit_artifact_rejects_control_plane_paths_without_writing() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let item = create_work_item(&ws, "FEAT-8", "Protected paths", WorkType::Feature).unwrap();
+        let original = std::fs::read_to_string(item.dir.join("README.md")).unwrap();
+
+        for file in [
+            "README.md",
+            "readme.md",
+            "execution_state.yaml",
+            "rewind-request.md",
+            "sessions/session.chat.jsonl",
+            "attachments/image.png",
+        ] {
+            let args = json!({ "id": "FEAT-8", "file": file, "content": "overwritten" });
+            let err = handle_submit_artifact(&args, None, &global_cfg, &repo).unwrap_err();
+            assert!(err.contains("protected control-plane file"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(item.dir.join("README.md")).unwrap(),
+            original
+        );
+        assert!(!item.dir.join("sessions").exists());
+        assert!(!item.dir.join("attachments").exists());
     }
 
     #[test]
@@ -1072,8 +1111,7 @@ mod tests {
 
         let ws =
             init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
-        let mut item =
-            create_work_item(&ws, "ISSUE-2", "Verify failure", WorkType::Issue).unwrap();
+        let mut item = create_work_item(&ws, "ISSUE-2", "Verify failure", WorkType::Issue).unwrap();
         std::fs::create_dir_all(item.dir.join("tickets")).unwrap();
         std::fs::write(
             item.dir.join("tickets/ISSUE-2-01.md"),

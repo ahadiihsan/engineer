@@ -1,8 +1,14 @@
-mod acp;
+//! Structured chat session hub, WebSocket attachment, and driver orchestration.
+
 pub mod agent_title;
-mod claude;
-mod codex;
+mod drivers;
 pub mod handoff;
+mod models;
+mod protocol;
+mod transport;
+
+pub use models::{list_opencode_models, probe_runner_models};
+pub use protocol::*;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -19,325 +25,7 @@ use engineer_core::sessions::{
     update_session_thinking_level, update_session_title_agent,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EffortOption {
-    pub value: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub order: i32,
-}
-
-fn is_zero_i32(v: &i32) -> bool {
-    *v == 0
-}
-
-pub(crate) fn effort_rank(value: &str) -> i32 {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "none" | "off" => 0,
-        "minimal" => 1,
-        "low" => 2,
-        "medium" => 3,
-        "high" => 4,
-        "xhigh" | "extra-high" | "extra_high" => 5,
-        "max" => 6,
-        _ => 100,
-    }
-}
-
-// Known tiers sort by rank, unknown tiers keep advertised order after them.
-pub(crate) fn normalize_efforts(mut efforts: Vec<EffortOption>) -> Vec<EffortOption> {
-    efforts.retain(|e| !e.value.trim().is_empty());
-    efforts.sort_by_key(|e| effort_rank(&e.value));
-    for (i, e) in efforts.iter_mut().enumerate() {
-        e.order = i as i32 + 1;
-    }
-    efforts
-}
-
-/// Approval policy for Chat Mode tool calls.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ModelOption {
-    pub id: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub efforts: Vec<EffortOption>,
-}
-
-impl ModelOption {
-    pub fn new(id: String, name: String) -> Self {
-        Self {
-            id,
-            name,
-            efforts: Vec::new(),
-        }
-    }
-
-    pub fn with_efforts(id: String, name: String, efforts: Vec<EffortOption>) -> Self {
-        Self {
-            id,
-            name,
-            efforts: normalize_efforts(efforts),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatApprovalLevel {
-    #[default]
-    Ask,
-    AutoEdits,
-    Auto,
-}
-
-impl ChatApprovalLevel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::AutoEdits => "auto_edits",
-            Self::Auto => "auto",
-        }
-    }
-
-    pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim() {
-            "auto_edits" => Self::AutoEdits,
-            "auto" => Self::Auto,
-            _ => Self::Ask,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChatAttachmentRef {
-    pub id: String,
-    pub filename: String,
-    pub mime_type: String,
-    pub is_image: bool,
-    pub url: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChatBlock {
-    Text { text: String },
-    Reasoning { text: String },
-    ToolCall {
-        call_id: String,
-        name: String,
-        input: serde_json::Value,
-    },
-    ToolResult {
-        call_id: String,
-        name: String,
-        output: String,
-        is_error: bool,
-        #[serde(default)]
-        images: Vec<ChatAttachmentRef>,
-    },
-    Image { attachment: ChatAttachmentRef },
-    FileChanges {
-        files_changed: u32,
-        total_additions: u32,
-        total_deletions: u32,
-        files: Vec<crate::git_worktree::TurnFileChange>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    pub id: String,
-    pub role: String,
-    pub blocks: Vec<ChatBlock>,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalQuestionOption {
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalQuestion {
-    pub id: String,
-    pub header: String,
-    pub question: String,
-    #[serde(default)]
-    pub multi_select: bool,
-    #[serde(default)]
-    pub options: Vec<ApprovalQuestionOption>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingApproval {
-    pub request_id: String,
-    pub kind: String,
-    pub tool_name: String,
-    pub summary: String,
-    pub input: serde_json::Value,
-    #[serde(default)]
-    pub questions: Vec<ApprovalQuestion>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ChatServerEvent {
-    Snapshot {
-        session_id: String,
-        runner: String,
-        branch: Option<String>,
-        status: String,
-        approval_level: ChatApprovalLevel,
-        current_model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        current_thinking_level: Option<String>,
-        available_models: Vec<ModelOption>,
-        messages: Vec<ChatMessage>,
-        pending_approvals: Vec<PendingApproval>,
-        active_turn: bool,
-        live_thinking: String,
-        live_text: String,
-    },
-    RunnerSwitched {
-        from_runner: String,
-        runner: String,
-        message: ChatMessage,
-    },
-    ModelsUpdated {
-        current_model: Option<String>,
-        available_models: Vec<ModelOption>,
-    },
-    TitleUpdated {
-        session_id: String,
-        title: String,
-    },
-    UserMessage {
-        message: ChatMessage,
-    },
-    AssistantDelta {
-        kind: String,
-        delta: String,
-    },
-    AssistantMessage {
-        message: ChatMessage,
-    },
-    ToolCall {
-        call_id: String,
-        name: String,
-        input: serde_json::Value,
-    },
-    ToolResult {
-        call_id: String,
-        name: String,
-        output: String,
-        is_error: bool,
-        images: Vec<ChatAttachmentRef>,
-    },
-    ApprovalRequest {
-        approval: PendingApproval,
-    },
-    ApprovalResolved {
-        request_id: String,
-        decision: String,
-    },
-    TurnState {
-        active_turn: bool,
-        status: String,
-    },
-    Error {
-        message: String,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ChatClientMsg {
-    SendMessage {
-        text: String,
-        #[serde(default)]
-        attachments: Vec<String>,
-    },
-    AnswerApproval {
-        request_id: String,
-        decision: String,
-        #[serde(default)]
-        answers: Option<serde_json::Value>,
-    },
-    SetApprovalLevel {
-        level: ChatApprovalLevel,
-    },
-    SetModel {
-        model: String,
-    },
-    SwitchRunner {
-        runner: String,
-        #[serde(default)]
-        model: Option<String>,
-    },
-    SetThinkingLevel {
-        #[serde(default)]
-        level: Option<String>,
-    },
-    Interrupt,
-}
-
-#[derive(Debug, Clone)]
-pub enum DriverCommand {
-    SendPrompt {
-        text: String,
-        wire_text: Option<String>,
-        attachments: Vec<ChatAttachmentRef>,
-    },
-    AnswerApproval {
-        request_id: String,
-        decision: String,
-        answers: Option<serde_json::Value>,
-    },
-    SetModel {
-        model: String,
-    },
-    SetThinkingLevel {
-        level: Option<String>,
-    },
-    Interrupt,
-    Shutdown,
-}
-
-#[derive(Clone)]
-pub struct ChatLaunchConfig {
-    pub workspace: String,
-    pub cwd: PathBuf,
-    pub runner: String,
-    pub session_id: String,
-    pub item_id: String,
-    pub stage: Option<String>,
-    pub item_dir: PathBuf,
-    pub artifacts_dir: PathBuf,
-    pub extra_source_dirs: Vec<PathBuf>,
-    /// (target name, root) pairs used to expand `@file:`/`@dir:` mentions
-    /// to absolute paths in the prompt sent to the runner.
-    pub mention_targets: Vec<(String, PathBuf)>,
-    /// Open issue lookups used to expand `@gh-issue:` mentions.
-    pub mention_issue_cache: Arc<crate::github::IssueCache>,
-    pub seed_prompt: Option<String>,
-    /// Sent once with the user's first message, wrapped in `<system_instruction>`.
-    pub system_instruction: Option<String>,
-    pub resume: bool,
-    pub model: Option<String>,
-    pub thinking_level: Option<String>,
-    pub sql_mcp_enabled: bool,
-    pub sql_mcp_internal: bool,
-    /// Upstream agent session/thread ID persisted from a previous run, used
-    /// to resolve the agent's real title. Captured live by drivers on new runs.
-    pub agent_session_id: Option<String>,
-}
 
 struct ActiveDriver {
     generation: u64,
@@ -388,7 +76,7 @@ impl RunningChat {
     }
 
     fn write_if_alive(&self, write: impl FnOnce()) {
-        let _guard = self.disk_writes.lock().unwrap();
+        let _guard = crate::http::lock_unpoisoned(&self.disk_writes);
         if self.alive.load(Ordering::SeqCst) {
             write();
         }
@@ -425,7 +113,11 @@ impl RunningChat {
         }
     }
 
-    fn spawn_driver(self: &Arc<Self>, cfg: ChatLaunchConfig, generation: u64) -> mpsc::UnboundedSender<DriverCommand> {
+    fn spawn_driver(
+        self: &Arc<Self>,
+        cfg: ChatLaunchConfig,
+        generation: u64,
+    ) -> mpsc::UnboundedSender<DriverCommand> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DriverCommand>();
         if let Ok(mut guard) = self.driver.lock() {
             *guard = Some(ActiveDriver {
@@ -444,11 +136,9 @@ impl RunningChat {
 
         tokio::spawn(async move {
             let runner = cfg.runner.clone();
-            let res = match runner.as_str() {
-                "claude" => claude::run_claude_driver(cfg, emitter.clone(), cmd_rx).await,
-                "codex" => codex::run_codex_driver(cfg, emitter.clone(), cmd_rx).await,
-                "agy" | "opencode" | "commandcode" => acp::run_acp_driver(cfg, emitter.clone(), cmd_rx).await,
-                other => Err(format!("Runner `{other}` does not support Chat Mode")),
+            let res = match drivers::driver_for_runner(&runner) {
+                Some(driver) => driver.run(cfg, emitter.clone(), cmd_rx).await,
+                None => Err(format!("Runner `{runner}` does not support Chat Mode")),
             };
             // If a newer driver generation was started (via switch_runner), exit silently
             // without marking the session closed or removing it from ChatHub.
@@ -463,7 +153,9 @@ impl RunningChat {
             match res {
                 Err(err) => {
                     emitter.push_error(err.clone()).await;
-                    emitter.set_turn_active(false, &format!("error:{err}")).await;
+                    emitter
+                        .set_turn_active(false, &format!("error:{err}"))
+                        .await;
                 }
                 Ok(()) => {
                     emitter.set_turn_active(false, "closed").await;
@@ -706,11 +398,7 @@ impl RunningChat {
             let mut st = self.state.lock().await;
             st.current_thinking_level = cleaned.clone();
         }
-        let _ = update_session_thinking_level(
-            &self.item_dir,
-            &self.session_id,
-            cleaned.as_deref(),
-        );
+        let _ = update_session_thinking_level(&self.item_dir, &self.session_id, cleaned.as_deref());
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
@@ -797,9 +485,12 @@ impl ChatHub {
     }
 
     fn finish(&self, key: &str, chat: &Arc<RunningChat>, item_dir: &Path, session_id: &str) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if sessions.get(key).is_some_and(|current| Arc::ptr_eq(current, chat)) {
-            let _disk_guard = chat.disk_writes.lock().unwrap();
+        let mut sessions = crate::http::lock_unpoisoned(&self.sessions);
+        if sessions
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, chat))
+        {
+            let _disk_guard = crate::http::lock_unpoisoned(&chat.disk_writes);
             chat.alive.store(false, Ordering::SeqCst);
             let _ = mark_session_closed(item_dir, session_id);
             sessions.remove(key);
@@ -815,7 +506,7 @@ impl ChatHub {
         let _ = mark_session_closed(item_dir, session_id);
         if let Some(running) = entry {
             {
-                let _guard = running.disk_writes.lock().unwrap();
+                let _guard = crate::http::lock_unpoisoned(&running.disk_writes);
                 running.alive.store(false, Ordering::SeqCst);
             }
             let _ = running.turn_tx.send((false, "killed".to_string()));
@@ -871,7 +562,10 @@ fn forward_stderr_errors(
 
 /// Returns true if the given runner has a structured Chat Mode driver.
 pub fn supports_chat_mode(runner: &str) -> bool {
-    matches!(runner, "claude" | "codex" | "agy" | "opencode" | "commandcode")
+    matches!(
+        runner,
+        "claude" | "codex" | "agy" | "opencode" | "commandcode"
+    )
 }
 
 /// Reads persisted chat messages from `<item_dir>/sessions/<sid>.chat.jsonl`.
@@ -925,9 +619,11 @@ impl ChatEmitter {
         let baseline = if targets.is_empty() {
             None
         } else {
-            tokio::task::spawn_blocking(move || crate::git_worktree::snapshot_targets_diff(&targets))
-                .await
-                .ok()
+            tokio::task::spawn_blocking(move || {
+                crate::git_worktree::snapshot_targets_diff(&targets)
+            })
+            .await
+            .ok()
         };
         {
             let mut st = self.running.state.lock().await;
@@ -1196,11 +892,7 @@ impl ChatEmitter {
                 true
             }
         };
-        let _ = update_session_agent_id(
-            &self.running.item_dir,
-            &self.running.session_id,
-            agent_id,
-        );
+        let _ = update_session_agent_id(&self.running.item_dir, &self.running.session_id, agent_id);
         if should_start {
             self.spawn_title_sync();
         }
@@ -1226,14 +918,9 @@ impl ChatEmitter {
                 let Some(agent_id) = agent_id else {
                     return;
                 };
-                if let Some(title) =
-                    agent_title::lookup_agent_title(&runner, &agent_id, &cwd)
-                {
-                    let _ = update_session_title_agent(
-                        &running.item_dir,
-                        &running.session_id,
-                        &title,
-                    );
+                if let Some(title) = agent_title::lookup_agent_title(&runner, &agent_id, &cwd) {
+                    let _ =
+                        update_session_title_agent(&running.item_dir, &running.session_id, &title);
                     let evt = ChatServerEvent::TitleUpdated {
                         session_id: running.session_id.clone(),
                         title,
@@ -1550,7 +1237,8 @@ pub async fn attach_chat_socket(
                 ChatClientMsg::SendMessage { text, attachments } => {
                     let mut resolved = Vec::new();
                     for filename in attachments {
-                        if let Ok(path) = resolve_attachment_path(&running_recv.item_dir, &filename) {
+                        if let Ok(path) = resolve_attachment_path(&running_recv.item_dir, &filename)
+                        {
                             let bytes_head = std::fs::read(&path).unwrap_or_default();
                             let (mime, is_image) = detect_attachment_mime(&filename, &bytes_head);
                             let url = format!(
@@ -1630,209 +1318,6 @@ fn urlencoded(input: &str) -> String {
 }
 
 /// Lists configured OpenCode models via `opencode models`.
-pub async fn list_opencode_models() -> Vec<ModelOption> {
-    let Ok(output) = tokio::process::Command::new("opencode")
-        .arg("models")
-        .output()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && line.contains('/'))
-        .map(|line| ModelOption::new(line.to_string(), line.to_string()))
-        .collect()
-}
-
-/// Probes a chat-capable runner (`claude`, `codex`, `agy`, `opencode`, `commandcode`) for its available models.
-pub async fn probe_runner_models(runner: &str) -> Result<Vec<ModelOption>, String> {
-    if !supports_chat_mode(runner) {
-        return Ok(Vec::new());
-    }
-    if runner == "opencode" {
-        let models = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            list_opencode_models(),
-        )
-        .await
-        .unwrap_or_default();
-        if !models.is_empty() {
-            return Ok(models);
-        }
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(8), probe_runner_models_inner(runner))
-        .await
-        .map_err(|_| format!("Timed out probing models for `{runner}`"))?
-}
-
-async fn probe_runner_models_inner(runner: &str) -> Result<Vec<ModelOption>, String> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
-
-    let cwd = std::env::temp_dir();
-    let mut cmd = match runner {
-        "claude" => {
-            let mut c = Command::new("claude");
-            c.args([
-                "--output-format",
-                "stream-json",
-                "--input-format",
-                "stream-json",
-                "--permission-prompt-tool=stdio",
-                "--verbose",
-            ]);
-            c
-        }
-        "codex" => {
-            let mut c = Command::new("codex");
-            c.args(["app-server", "--stdio"]);
-            c
-        }
-        "agy" => {
-            let mut c = Command::new("agy");
-            c.args(["acp", "--stdio"]);
-            c
-        }
-        "opencode" => {
-            let mut c = Command::new("opencode");
-            c.arg("acp");
-            c
-        }
-        "commandcode" => {
-            let mut c = Command::new("command-code");
-            c.arg("acp");
-            c
-        }
-        other => return Err(format!("Unsupported runner `{other}`")),
-    };
-    cmd.current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn `{runner}`: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("Missing stdin")?;
-    let stdout = child.stdout.take().ok_or("Missing stdout")?;
-    let mut lines = BufReader::new(stdout).lines();
-
-    async fn send_probe_line(
-        stdin: &mut tokio::process::ChildStdin,
-        val: serde_json::Value,
-    ) -> Result<(), String> {
-        let s = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-        stdin.write_all(s.as_bytes()).await.map_err(|e| e.to_string())?;
-        stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
-        stdin.flush().await.map_err(|e| e.to_string())
-    }
-
-    match runner {
-        "claude" => {
-            let _ = stdin
-                .write_all(
-                    b"{\"type\":\"control_request\",\"request_id\":\"probe-1\",\"request\":{\"subtype\":\"initialize\"}}\n",
-                )
-                .await;
-            let _ = stdin.flush().await;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                    continue;
-                };
-                if val.get("type").and_then(|v| v.as_str()) == Some("control_response")
-                    && val.pointer("/response/request_id").and_then(|v| v.as_str()) == Some("probe-1")
-                {
-                    let payload = val.pointer("/response/response").unwrap_or(&val);
-                    let models = payload
-                        .get("models")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| claude::parse_claude_models(arr))
-                        .unwrap_or_default();
-                    let _ = child.kill().await;
-                    return Ok(models);
-                }
-            }
-        }
-        "codex" => {
-            let init = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "clientInfo": { "name": "engineer", "version": "0.1.0" } }
-            });
-            let _ = send_probe_line(&mut stdin, init).await;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                    continue;
-                };
-                if val.get("id").and_then(|v| v.as_u64()) == Some(1) {
-                    let inited = serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-                    let _ = stdin.write_all(format!("{inited}\n").as_bytes()).await;
-                    let list = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": { "limit": 50 } });
-                    let _ = stdin.write_all(format!("{list}\n").as_bytes()).await;
-                    let _ = stdin.flush().await;
-                } else if val.get("id").and_then(|v| v.as_u64()) == Some(2) {
-                    let models = val
-                        .pointer("/result/data")
-                        .or_else(|| val.pointer("/result/models"))
-                        .and_then(|v| v.as_array())
-                        .map(|arr| codex::parse_codex_models(arr).0)
-                        .unwrap_or_default();
-                    let _ = child.kill().await;
-                    return Ok(models);
-                }
-            }
-        }
-        "agy" | "opencode" | "commandcode" => {
-            let init = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": { "name": "engineer", "version": "0.1.0" }
-                }
-            });
-            let _ = send_probe_line(&mut stdin, init).await;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                    continue;
-                };
-                if val.get("id").and_then(|v| v.as_u64()) == Some(1) {
-                    let new_sess = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "session/new",
-                        "params": { "cwd": cwd, "mcpServers": [] }
-                    });
-                    let _ = stdin.write_all(format!("{new_sess}\n").as_bytes()).await;
-                    let _ = stdin.flush().await;
-                } else if val.get("id").and_then(|v| v.as_u64()) == Some(2) {
-                    let models = val
-                        .get("result")
-                        .and_then(acp::extract_acp_models)
-                        .map(|(_, models)| models)
-                        .unwrap_or_default();
-                    let _ = child.kill().await;
-                    return Ok(models);
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let _ = child.kill().await;
-    Ok(Vec::new())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,12 +1394,18 @@ mod tests {
     #[tokio::test]
     async fn switch_runner_persists_divider_and_preserves_original_handoff_from_on_double_switch() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "claude");
 
-        running.switch_runner("codex".to_string(), None).await.unwrap();
-        running.switch_runner("opencode".to_string(), None).await.unwrap();
+        running
+            .switch_runner("codex".to_string(), None)
+            .await
+            .unwrap();
+        running
+            .switch_runner("opencode".to_string(), None)
+            .await
+            .unwrap();
 
         let st = running.state.lock().await;
         assert_eq!(st.runner, "opencode");
@@ -1937,10 +1428,13 @@ mod tests {
     #[tokio::test]
     async fn set_model_persists_when_driver_is_deferred() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "claude");
-        running.switch_runner("codex".to_string(), None).await.unwrap();
+        running
+            .switch_runner("codex".to_string(), None)
+            .await
+            .unwrap();
         running.set_model("o3".to_string()).await;
 
         let st = running.state.lock().await;
@@ -1953,10 +1447,12 @@ mod tests {
     #[tokio::test]
     async fn switch_runner_rejects_unsupported_runner() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "claude");
-        let res = running.switch_runner("unknown-agent".to_string(), None).await;
+        let res = running
+            .switch_runner("unknown-agent".to_string(), None)
+            .await;
         assert!(res.is_err());
         let st = running.state.lock().await;
         assert_eq!(st.runner, "claude");
@@ -1974,7 +1470,8 @@ mod tests {
     #[tokio::test]
     async fn prepend_system_instruction_wraps_expanded_wire_text() {
         let issue_cache = crate::github::IssueCache::default();
-        let wire = expand_wire_text("hello", &[], &issue_cache, Some("PREAMBLE\n\n".to_string())).await;
+        let wire =
+            expand_wire_text("hello", &[], &issue_cache, Some("PREAMBLE\n\n".to_string())).await;
         let wrapped = prepend_system_instruction(wire, "hello", Some("RULES".to_string()));
         assert_eq!(
             wrapped.as_deref(),
@@ -1989,8 +1486,8 @@ mod tests {
     #[tokio::test]
     async fn send_user_prompt_prepends_system_instruction_only_on_first_message() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "claude");
         *running.pending_system_instruction.lock().unwrap() =
             Some("Workspace Context Resources:\n- use tools".to_string());
@@ -2000,9 +1497,11 @@ mod tests {
             cmd_tx,
         });
 
-        assert!(running
-            .send_user_prompt("first question".to_string(), Vec::new())
-            .await);
+        assert!(
+            running
+                .send_user_prompt("first question".to_string(), Vec::new())
+                .await
+        );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
                 text, wire_text, ..
@@ -2018,9 +1517,11 @@ mod tests {
             _ => panic!("expected SendPrompt"),
         }
 
-        assert!(running
-            .send_user_prompt("second question".to_string(), Vec::new())
-            .await);
+        assert!(
+            running
+                .send_user_prompt("second question".to_string(), Vec::new())
+                .await
+        );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
                 text, wire_text, ..
@@ -2035,7 +1536,10 @@ mod tests {
     #[test]
     fn strip_ansi_removes_color_codes() {
         let raw = "\u{1b}[2m2026-12-14T06:38:58Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}[2mcodex_app_server\u{1b}[0m\u{1b}[2m:\u{1b}[0m boom";
-        assert_eq!(strip_ansi(raw), "2026-12-14T06:38:58Z ERROR codex_app_server: boom");
+        assert_eq!(
+            strip_ansi(raw),
+            "2026-12-14T06:38:58Z ERROR codex_app_server: boom"
+        );
     }
 
     #[test]
@@ -2046,8 +1550,14 @@ mod tests {
 
     #[test]
     fn sanitize_thinking_level_trims_and_rejects_empty() {
-        assert_eq!(sanitize_thinking_level(Some(" high ")).as_deref(), Some("high"));
-        assert_eq!(sanitize_thinking_level(Some("ultra")).as_deref(), Some("ultra"));
+        assert_eq!(
+            sanitize_thinking_level(Some(" high ")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            sanitize_thinking_level(Some("ultra")).as_deref(),
+            Some("ultra")
+        );
         assert_eq!(sanitize_thinking_level(Some("   ")), None);
         assert_eq!(sanitize_thinking_level(Some("")), None);
         assert_eq!(sanitize_thinking_level(None), None);
@@ -2056,11 +1566,31 @@ mod tests {
     #[test]
     fn normalize_efforts_orders_known_tiers_and_keeps_unknown_last() {
         let efforts = normalize_efforts(vec![
-            EffortOption { value: "max".into(), label: String::new(), order: 0 },
-            EffortOption { value: "low".into(), label: String::new(), order: 0 },
-            EffortOption { value: "ultra".into(), label: String::new(), order: 0 },
-            EffortOption { value: "medium".into(), label: String::new(), order: 0 },
-            EffortOption { value: "  ".into(), label: String::new(), order: 0 },
+            EffortOption {
+                value: "max".into(),
+                label: String::new(),
+                order: 0,
+            },
+            EffortOption {
+                value: "low".into(),
+                label: String::new(),
+                order: 0,
+            },
+            EffortOption {
+                value: "ultra".into(),
+                label: String::new(),
+                order: 0,
+            },
+            EffortOption {
+                value: "medium".into(),
+                label: String::new(),
+                order: 0,
+            },
+            EffortOption {
+                value: "  ".into(),
+                label: String::new(),
+                order: 0,
+            },
         ]);
         let values: Vec<&str> = efforts.iter().map(|e| e.value.as_str()).collect();
         assert_eq!(values, vec!["low", "medium", "max", "ultra"]);
@@ -2090,10 +1620,13 @@ mod tests {
     #[tokio::test]
     async fn set_thinking_level_persists_when_driver_is_deferred() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "claude");
-        running.switch_runner("codex".to_string(), None).await.unwrap();
+        running
+            .switch_runner("codex".to_string(), None)
+            .await
+            .unwrap();
         running
             .set_thinking_level(Some(" ultra ".to_string()))
             .await;
@@ -2112,8 +1645,9 @@ mod tests {
     #[tokio::test]
     async fn flush_assistant_buffers_emits_reasoning_and_text_then_clears() {
         let tmp = TempDir::new().unwrap();
-        let rec = create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
-            .unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
         let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
         let emitter = ChatEmitter {
             running: Arc::clone(&running),
@@ -2121,7 +1655,9 @@ mod tests {
         let mut thinking = "first thought".to_string();
         let mut text = "first answer".to_string();
 
-        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        emitter
+            .flush_assistant_buffers(&mut thinking, &mut text)
+            .await;
         assert!(thinking.is_empty());
         assert!(text.is_empty());
         {
@@ -2136,7 +1672,9 @@ mod tests {
             }
         }
 
-        emitter.flush_assistant_buffers(&mut thinking, &mut text).await;
+        emitter
+            .flush_assistant_buffers(&mut thinking, &mut text)
+            .await;
         {
             let st = running.state.lock().await;
             assert_eq!(st.messages.len(), 1);

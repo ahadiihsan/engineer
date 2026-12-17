@@ -204,7 +204,9 @@ fn handle_remove(args: &Value, ws: &WorkspaceConfig) -> Result<Value, String> {
     let db_path = ContextResourcesRegistry::index_db_path(ws);
     let chunks_removed = if db_path.exists() {
         let store = SqliteVectorStore::open(&db_path).map_err(|e| e.to_string())?;
-        store.delete_resource(&entry.id).map_err(|e| e.to_string())?
+        store
+            .delete_resource(&entry.id)
+            .map_err(|e| e.to_string())?
     } else {
         0
     };

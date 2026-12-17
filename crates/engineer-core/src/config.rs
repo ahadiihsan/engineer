@@ -42,7 +42,7 @@ pub struct CloudEmbeddingEndpoint {
 }
 
 /// Global model-agnostic embedding configuration stored in `~/.engineer/config.yaml`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmbeddingConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -70,26 +70,6 @@ pub struct EmbeddingConfig {
     pub cloud_endpoints: Vec<CloudEmbeddingEndpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_cloud_endpoint: Option<String>,
-}
-
-impl Default for EmbeddingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            backend: EmbeddingBackend::default(),
-            model: None,
-            dimensions: None,
-            max_tokens: None,
-            query_prefix: None,
-            document_prefix: None,
-            cache_dir: None,
-            base_url: None,
-            api_key_env: None,
-            api_key_encrypted: None,
-            cloud_endpoints: Vec::new(),
-            active_cloud_endpoint: None,
-        }
-    }
 }
 
 impl EmbeddingConfig {
@@ -193,7 +173,11 @@ pub const CONTEXT_RESOURCES_EMBEDDING_SETUP_PROMPT_RULE: &str = "\n\nWorkspace C
 - Tell the user to open Settings > Embeddings in Engineer to download a local model preset or configure an OpenAI-compatible endpoint.";
 
 /// Appends the Context Resources prompt hint when enabled and synced resources exist.
-pub fn apply_context_resources_prompt_rule(prompt: &mut String, enabled: bool, synced_count: usize) {
+pub fn apply_context_resources_prompt_rule(
+    prompt: &mut String,
+    enabled: bool,
+    synced_count: usize,
+) {
     apply_context_resources_prompt_rule_with_counts(prompt, enabled, synced_count, 0);
 }
 
@@ -835,7 +819,10 @@ mod tests {
         assert_eq!(prompt, "Base");
 
         std::fs::write(
-            artifacts.join(".workspace").join("resources").join("doc.md"),
+            artifacts
+                .join(".workspace")
+                .join("resources")
+                .join("doc.md"),
             "# Doc\n",
         )
         .unwrap();
@@ -995,8 +982,26 @@ mod tests {
         for d in [&artifacts_a, &repo_a, &artifacts_b, &repo_b] {
             std::fs::create_dir_all(d).unwrap();
         }
-        init_workspace("alpha", &artifacts_a, "api", &repo_a, "main", None, &global_cfg).unwrap();
-        init_workspace("beta", &artifacts_b, "web", &repo_b, "main", None, &global_cfg).unwrap();
+        init_workspace(
+            "alpha",
+            &artifacts_a,
+            "api",
+            &repo_a,
+            "main",
+            None,
+            &global_cfg,
+        )
+        .unwrap();
+        init_workspace(
+            "beta",
+            &artifacts_b,
+            "web",
+            &repo_b,
+            "main",
+            None,
+            &global_cfg,
+        )
+        .unwrap();
 
         // Active workspace is `beta`, but cwd is inside `alpha`'s artifacts dir.
         let nested = artifacts_a.join("active-work/FEAT-1");
