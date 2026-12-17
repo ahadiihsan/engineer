@@ -384,6 +384,7 @@ pub async fn run_acp_driver(
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DriverCommand::SendPrompt {
+                        id: _,
                         text,
                         wire_text,
                         attachments,
@@ -485,6 +486,7 @@ pub async fn run_acp_driver(
                             .await?;
                         }
                     }
+                    DriverCommand::RemoveQueuedPrompt { .. } => {}
                     DriverCommand::Interrupt => {
                         pending_prompts.clear();
                         if let Some(sid) = &acp_session_id {

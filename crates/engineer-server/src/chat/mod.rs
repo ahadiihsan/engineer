@@ -61,6 +61,7 @@ pub struct RunningChat {
     pending_system_instruction: StdMutex<Option<String>>,
     session_instruction: Option<String>,
     generation: AtomicU64,
+    prompt_seq: AtomicU64,
     tx: broadcast::Sender<String>,
     turn_tx: broadcast::Sender<(bool, String)>,
     state: Mutex<ChatRuntimeState>,
@@ -93,6 +94,11 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         tx.map(|t| t.send(cmd).is_ok()).unwrap_or(false)
+    }
+
+    fn next_prompt_id(&self) -> String {
+        let seq = self.prompt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("prompt-{seq}")
     }
 
     fn take_system_instruction(&self) -> Option<String> {
@@ -273,8 +279,10 @@ impl RunningChat {
             )
             .await;
             let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
+            let id = self.next_prompt_id();
             let sent = tx
                 .send(DriverCommand::SendPrompt {
+                    id,
                     text,
                     wire_text,
                     attachments,
@@ -354,8 +362,10 @@ impl RunningChat {
         cfg.model = model;
         cfg.thinking_level = thinking_level;
         let cmd_tx = self.spawn_driver(cfg, new_gen);
+        let id = self.next_prompt_id();
         let sent = cmd_tx
             .send(DriverCommand::SendPrompt {
+                id,
                 text,
                 wire_text,
                 attachments,
@@ -411,7 +421,9 @@ impl RunningChat {
             None,
         )
         .await;
+        let id = self.next_prompt_id();
         self.send_driver_cmd(DriverCommand::SendPrompt {
+            id,
             text,
             wire_text,
             attachments: Vec::new(),
@@ -1096,6 +1108,7 @@ pub fn launch_headless_chat_with_turns(
         pending_system_instruction: StdMutex::new(pending_system_instruction),
         session_instruction: system_instruction,
         generation: AtomicU64::new(1),
+        prompt_seq: AtomicU64::new(0),
         tx,
         turn_tx,
         state: Mutex::new(ChatRuntimeState {
@@ -1199,6 +1212,7 @@ pub async fn attach_chat_socket(
             available_models: st.available_models.clone(),
             messages: st.messages.clone(),
             pending_approvals: st.pending_approvals.clone(),
+            queued_prompts: Vec::new(),
             active_turn: st.active_turn,
             live_thinking: st.live_thinking.clone(),
             live_text: st.live_text.clone(),
@@ -1290,6 +1304,9 @@ pub async fn attach_chat_socket(
                 ChatClientMsg::SetThinkingLevel { level } => {
                     running_recv.set_thinking_level(level).await;
                 }
+                ChatClientMsg::RemoveQueuedPrompt { id } => {
+                    running_recv.send_driver_cmd(DriverCommand::RemoveQueuedPrompt { id });
+                }
                 ChatClientMsg::Interrupt => {
                     running_recv.send_driver_cmd(DriverCommand::Interrupt);
                 }
@@ -1360,6 +1377,7 @@ mod tests {
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),
+            prompt_seq: AtomicU64::new(0),
             tx,
             turn_tx,
             state: Mutex::new(ChatRuntimeState {
@@ -1504,8 +1522,12 @@ mod tests {
         );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
-                text, wire_text, ..
+                id,
+                text,
+                wire_text,
+                ..
             } => {
+                assert_eq!(id, "prompt-1");
                 assert_eq!(text, "first question");
                 assert_eq!(
                     wire_text.as_deref(),
@@ -1524,13 +1546,51 @@ mod tests {
         );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
-                text, wire_text, ..
+                id,
+                text,
+                wire_text,
+                ..
             } => {
+                assert_eq!(id, "prompt-2");
                 assert_eq!(text, "second question");
                 assert_eq!(wire_text, None);
             }
             _ => panic!("expected SendPrompt"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_user_prompt_and_send_prompt_share_monotonic_prompt_ids() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 1,
+            cmd_tx,
+        });
+
+        assert!(
+            running
+                .send_user_prompt("user message".to_string(), Vec::new())
+                .await
+        );
+        assert!(running.send_prompt("driver prompt").await);
+        assert!(
+            running
+                .send_user_prompt("another message".to_string(), Vec::new())
+                .await
+        );
+
+        let mut ids = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                DriverCommand::SendPrompt { id, .. } => ids.push(id),
+                _ => panic!("expected SendPrompt"),
+            }
+        }
+        assert_eq!(ids, vec!["prompt-1", "prompt-2", "prompt-3"]);
     }
 
     #[test]

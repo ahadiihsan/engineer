@@ -3,6 +3,7 @@
 pub(crate) mod acp;
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod queue;
 
 use std::future::Future;
 use std::pin::Pin;

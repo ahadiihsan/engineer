@@ -105,6 +105,14 @@ pub struct ChatAttachmentRef {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<ChatAttachmentRef>,
+    pub order: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatBlock {
@@ -190,9 +198,16 @@ pub enum ChatServerEvent {
         available_models: Vec<ModelOption>,
         messages: Vec<ChatMessage>,
         pending_approvals: Vec<PendingApproval>,
+        #[serde(default)]
+        queued_prompts: Vec<QueuedPrompt>,
         active_turn: bool,
         live_thinking: String,
         live_text: String,
+    },
+    #[allow(dead_code)]
+    QueueUpdated {
+        session_id: String,
+        queued_prompts: Vec<QueuedPrompt>,
     },
     RunnerSwitched {
         from_runner: String,
@@ -274,15 +289,24 @@ pub(crate) enum ChatClientMsg {
         #[serde(default)]
         level: Option<String>,
     },
+    RemoveQueuedPrompt {
+        id: String,
+    },
     Interrupt,
 }
 
 #[derive(Debug, Clone)]
 pub enum DriverCommand {
     SendPrompt {
+        #[allow(dead_code)]
+        id: String,
         text: String,
         wire_text: Option<String>,
         attachments: Vec<ChatAttachmentRef>,
+    },
+    RemoveQueuedPrompt {
+        #[allow(dead_code)]
+        id: String,
     },
     AnswerApproval {
         request_id: String,
@@ -326,4 +350,103 @@ pub struct ChatLaunchConfig {
     /// Upstream agent session/thread ID persisted from a previous run, used
     /// to resolve the agent's real title. Captured live by drivers on new runs.
     pub agent_session_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued(id: &str, text: &str, order: usize) -> QueuedPrompt {
+        QueuedPrompt {
+            id: id.to_string(),
+            text: text.to_string(),
+            attachments: vec![ChatAttachmentRef {
+                id: "att-1".to_string(),
+                filename: "shot.png".to_string(),
+                mime_type: "image/png".to_string(),
+                is_image: true,
+                url: "/api/attachments/shot.png".to_string(),
+                path: "/tmp/shot.png".to_string(),
+            }],
+            order,
+        }
+    }
+
+    #[test]
+    fn queue_updated_event_serializes_snake_case_tag_and_ordered_prompts() {
+        let event = ChatServerEvent::QueueUpdated {
+            session_id: "sess-1".to_string(),
+            queued_prompts: vec![
+                queued("prompt-2", "second", 1),
+                queued("prompt-3", "third", 2),
+            ],
+        };
+        let value: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "queue_updated");
+        assert_eq!(value["session_id"], "sess-1");
+        let prompts = value["queued_prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["id"], "prompt-2");
+        assert_eq!(prompts[0]["text"], "second");
+        assert_eq!(prompts[0]["order"], 1);
+        assert_eq!(prompts[0]["attachments"][0]["id"], "att-1");
+        assert_eq!(prompts[1]["id"], "prompt-3");
+        assert_eq!(prompts[1]["order"], 2);
+    }
+
+    #[test]
+    fn snapshot_event_serializes_queued_prompts() {
+        let event = ChatServerEvent::Snapshot {
+            session_id: "sess-1".to_string(),
+            runner: "commandcode".to_string(),
+            branch: None,
+            status: "running".to_string(),
+            approval_level: ChatApprovalLevel::Ask,
+            current_model: None,
+            current_thinking_level: None,
+            available_models: Vec::new(),
+            messages: Vec::new(),
+            pending_approvals: Vec::new(),
+            queued_prompts: vec![queued("prompt-1", "queued text", 1)],
+            active_turn: true,
+            live_thinking: String::new(),
+            live_text: String::new(),
+        };
+        let value: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "snapshot");
+        let prompts = value["queued_prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["id"], "prompt-1");
+        assert_eq!(prompts[0]["text"], "queued text");
+        assert_eq!(prompts[0]["order"], 1);
+        // Empty queued_prompts still serializes as an array.
+        let empty = ChatServerEvent::Snapshot {
+            session_id: "sess-1".to_string(),
+            runner: "commandcode".to_string(),
+            branch: None,
+            status: "idle".to_string(),
+            approval_level: ChatApprovalLevel::Ask,
+            current_model: None,
+            current_thinking_level: None,
+            available_models: Vec::new(),
+            messages: Vec::new(),
+            pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
+            active_turn: false,
+            live_thinking: String::new(),
+            live_text: String::new(),
+        };
+        let value = serde_json::to_value(&empty).unwrap();
+        assert_eq!(value["queued_prompts"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn remove_queued_prompt_client_msg_deserializes() {
+        let parsed: ChatClientMsg =
+            serde_json::from_str(r#"{"type":"remove_queued_prompt","id":"prompt-2"}"#).unwrap();
+        match parsed {
+            ChatClientMsg::RemoveQueuedPrompt { id } => assert_eq!(id, "prompt-2"),
+            _ => panic!("expected RemoveQueuedPrompt"),
+        }
+    }
 }
