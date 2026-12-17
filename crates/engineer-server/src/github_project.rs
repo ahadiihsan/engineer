@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use engineer_core::config::GitHubProject;
+use engineer_core::state::GitHubAssignee;
 use serde::{de::DeserializeOwned, Deserialize};
 
-use crate::github::{gh_api, IssueContent};
+use crate::github::{gh_api, IssueContent, IssueNameField};
 
 const PROJECT_TITLE: &str = r#"
 query($owner: String!, $number: Int!) {
@@ -22,7 +23,12 @@ query($owner: String!, $number: Int!, $endCursor: String) {
           createdAt
           content {
             __typename
-            ... on Issue { fullDatabaseId title body url updatedAt }
+            ... on Issue {
+              fullDatabaseId title body url updatedAt
+              state
+              issueType { name }
+              assignees(first: 10) { nodes { login avatarUrl } }
+            }
           }
         }
       }
@@ -89,6 +95,18 @@ struct ProjectItem {
 }
 
 #[derive(Deserialize)]
+struct NamedNode {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AssigneeNodes {
+    #[serde(default)]
+    nodes: Vec<Option<GitHubAssignee>>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "__typename")]
 enum ProjectItemContent {
     Issue {
@@ -99,6 +117,12 @@ enum ProjectItemContent {
         url: String,
         #[serde(rename = "updatedAt")]
         updated_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default, rename = "issueType")]
+        issue_type: Option<NamedNode>,
+        #[serde(default)]
+        assignees: Option<AssigneeNodes>,
     },
     #[serde(other)]
     Other,
@@ -185,6 +209,9 @@ pub async fn issues(project: &GitHubProject) -> Result<Vec<IssueContent>, String
                 body,
                 url,
                 updated_at,
+                state,
+                issue_type,
+                assignees,
             }) = item.content
             {
                 issues.push(IssueContent {
@@ -193,6 +220,13 @@ pub async fn issues(project: &GitHubProject) -> Result<Vec<IssueContent>, String
                     body,
                     html_url: url,
                     updated_at,
+                    state,
+                    issue_type: issue_type
+                        .and_then(|issue_type| issue_type.name)
+                        .map(IssueNameField::Name),
+                    assignees: assignees
+                        .map(|nodes| nodes.nodes.into_iter().flatten().collect())
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -203,6 +237,38 @@ pub async fn issues(project: &GitHubProject) -> Result<Vec<IssueContent>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_issue_metadata() {
+        let item: ProjectItem = serde_json::from_value(serde_json::json!({
+            "createdAt": "2026-12-01T00:00:00Z",
+            "content": {
+                "__typename": "Issue",
+                "fullDatabaseId": "123",
+                "title": "Fix login",
+                "body": "Steps",
+                "url": "https://github.com/acme/app/issues/42",
+                "updatedAt": "2026-12-02T00:00:00Z",
+                "state": "OPEN",
+                "issueType": { "name": "Bug" },
+                "assignees": { "nodes": [{ "login": "octocat", "avatarUrl": "https://example.com/a.png" }] }
+            }
+        }))
+        .unwrap();
+        match item.content.unwrap() {
+            ProjectItemContent::Issue { issue_type, assignees, state, .. } => {
+                assert_eq!(state.as_deref(), Some("OPEN"));
+                assert_eq!(issue_type.and_then(|t| t.name).as_deref(), Some("Bug"));
+                let assignees = assignees.unwrap().nodes;
+                assert_eq!(assignees[0].as_ref().unwrap().login, "octocat");
+                assert_eq!(
+                    assignees[0].as_ref().unwrap().avatar_url.as_deref(),
+                    Some("https://example.com/a.png")
+                );
+            }
+            ProjectItemContent::Other => panic!("expected issue"),
+        }
+    }
 
     #[test]
     fn accepts_organization_project_and_view_links() {

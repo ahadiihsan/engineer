@@ -82,6 +82,7 @@ import {
   ContextManifest,
   DashboardSummary,
   GcloudStatus,
+  GitHubAssignee,
   PendingApproval,
   ReadmeView,
   STAGES,
@@ -166,6 +167,66 @@ function WorkTypeBadge({ type }: { type: WorkType }) {
     )}>
       <WorkTypeIcon type={type} className="size-3" />
       {type}
+    </span>
+  );
+}
+
+function GitHubIssueTypeBadge({ type }: { type: string }) {
+  const normalized = type.trim().toLowerCase();
+  const tone =
+    normalized === "bug" || normalized === "error"
+      ? "bg-status-rose-background text-status-rose-text"
+      : normalized === "feature" || normalized === "enhancement"
+        ? "bg-accent-50 text-accent-600"
+        : normalized === "task"
+          ? "bg-status-yellow-background text-status-yellow-text"
+          : "bg-background-tertiary-default text-text-secondary";
+  return (
+    <span className={cx("inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-caption-2-medium", tone)}>
+      {type}
+    </span>
+  );
+}
+
+function GitHubAssigneeStack({
+  assignees,
+  className,
+}: {
+  assignees: GitHubAssignee[];
+  className?: string;
+}) {
+  if (assignees.length === 0) return null;
+  const shown = assignees.slice(0, 2);
+  const extra = assignees.length - shown.length;
+  return (
+    <span
+      title={`Assigned to ${assignees.map((assignee) => assignee.login).join(", ")}`}
+      className={cx("inline-flex shrink-0 items-center", className)}
+    >
+      <span className="flex -space-x-1.5">
+        {shown.map((assignee) => (
+          <span
+            key={assignee.login}
+            className="relative inline-flex size-5 items-center justify-center overflow-hidden rounded-full border border-background-primary-default bg-background-tertiary-default text-caption-2-medium uppercase text-text-secondary"
+          >
+            {assignee.login.slice(0, 1)}
+            {assignee.avatar_url && (
+              <img
+                src={assignee.avatar_url}
+                alt={assignee.login}
+                loading="lazy"
+                className="absolute size-full object-cover"
+                onError={(event) => event.currentTarget.remove()}
+              />
+            )}
+          </span>
+        ))}
+        {extra > 0 && (
+          <span className="inline-flex size-5 items-center justify-center rounded-full border border-background-primary-default bg-background-tertiary-default text-caption-2-medium text-text-tertiary">
+            +{extra}
+          </span>
+        )}
+      </span>
     </span>
   );
 }
@@ -2153,6 +2214,19 @@ export function App() {
     }
   };
 
+  const sortSyncedIssuesDescending = (list: WorkItemSummary[]) => {
+    const ghNumber = (item: WorkItemSummary) => {
+      if (!item.github_linked) return null;
+      const match = /^GH-(\d+)$/.exec(item.id);
+      return match ? Number(match[1]) : null;
+    };
+    const synced = list
+      .filter((item) => item.github_linked)
+      .sort((a, b) => (ghNumber(b) ?? 0) - (ghNumber(a) ?? 0));
+    const rest = list.filter((item) => !item.github_linked);
+    return [...synced, ...rest];
+  };
+
   const boardColumns: {
     id: "draft" | "planning" | "ready_to_dev" | "in_progress" | "verification" | "delivery";
     title: string;
@@ -2851,11 +2925,13 @@ export function App() {
 
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto bg-background-full p-3 @min-[57rem]/shell:flex-row @min-[57rem]/shell:gap-4 @min-[57rem]/shell:p-5">
               {boardColumns.map((col) => {
-                const colItems = filteredItems.filter(
-                  (item) => col.kind === "draft"
-                    ? item.draft && !item.archived
-                    : !item.draft && (col.stages.includes(item.stage) ||
-                      (col.kind === "epic" && item.stage === "tickets" && item.tickets.length === 0))
+                const colItems = sortSyncedIssuesDescending(
+                  filteredItems.filter(
+                    (item) => col.kind === "draft"
+                      ? item.draft && !item.archived
+                      : !item.draft && (col.stages.includes(item.stage) ||
+                        (col.kind === "epic" && item.stage === "tickets" && item.tickets.length === 0))
+                  )
                 );
                 const colTickets = filteredTicketCards.filter((tc) => col.stages.includes(tc.board_stage));
                 const unslicedItems =
@@ -2984,14 +3060,24 @@ export function App() {
                                 ) : null}
                               </span>
                               <span className="block text-body-medium text-text-primary">{item.title}</span>
-                              {item.tags && item.tags.length > 0 && (
-                                <span className="flex flex-wrap gap-1 pt-0.5">
-                                  {item.tags.slice(0, 3).map((tag) => (
-                                    <TagChip key={tag} tag={tag} />
-                                  ))}
-                                  {item.tags.length > 3 && (
-                                    <span className="text-caption-2-regular text-text-tertiary">+{item.tags.length - 3}</span>
-                                  )}
+                              {((item.tags && item.tags.length > 0) ||
+                                item.github_issue_type ||
+                                (item.github_assignees && item.github_assignees.length > 0)) && (
+                                <span className="flex items-end justify-between gap-2 pt-0.5">
+                                  <span className="flex flex-wrap gap-1">
+                                    {item.tags?.slice(0, 3).map((tag) => (
+                                      <TagChip key={tag} tag={tag} />
+                                    ))}
+                                    {(item.tags?.length ?? 0) > 3 && (
+                                      <span className="text-caption-2-regular text-text-tertiary">+{item.tags!.length - 3}</span>
+                                    )}
+                                  </span>
+                                  <span className="ms-auto flex shrink-0 items-center gap-1.5">
+                                    {item.github_issue_type && <GitHubIssueTypeBadge type={item.github_issue_type} />}
+                                    {item.github_assignees && item.github_assignees.length > 0 && (
+                                      <GitHubAssigneeStack assignees={item.github_assignees} />
+                                    )}
+                                  </span>
                                 </span>
                               )}
                               {!item.draft && col.kind === "epic" && (
@@ -3106,14 +3192,24 @@ export function App() {
                                 </span>
                               </span>
                               <span className="block text-body-medium text-text-primary">{item.title}</span>
-                              {item.tags && item.tags.length > 0 && (
-                                <span className="flex flex-wrap gap-1 pt-0.5">
-                                  {item.tags.slice(0, 3).map((tag) => (
-                                    <TagChip key={tag} tag={tag} />
-                                  ))}
-                                  {item.tags.length > 3 && (
-                                    <span className="text-caption-2-regular text-text-tertiary">+{item.tags.length - 3}</span>
-                                  )}
+                              {((item.tags && item.tags.length > 0) ||
+                                item.github_issue_type ||
+                                (item.github_assignees && item.github_assignees.length > 0)) && (
+                                <span className="flex items-end justify-between gap-2 pt-0.5">
+                                  <span className="flex flex-wrap gap-1">
+                                    {item.tags?.slice(0, 3).map((tag) => (
+                                      <TagChip key={tag} tag={tag} />
+                                    ))}
+                                    {(item.tags?.length ?? 0) > 3 && (
+                                      <span className="text-caption-2-regular text-text-tertiary">+{item.tags!.length - 3}</span>
+                                    )}
+                                  </span>
+                                  <span className="ms-auto flex shrink-0 items-center gap-1.5">
+                                    {item.github_issue_type && <GitHubIssueTypeBadge type={item.github_issue_type} />}
+                                    {item.github_assignees && item.github_assignees.length > 0 && (
+                                      <GitHubAssigneeStack assignees={item.github_assignees} />
+                                    )}
+                                  </span>
                                 </span>
                               )}
                             </button>
@@ -3176,6 +3272,7 @@ export function App() {
                 <span className="text-body-medium font-mono text-text-secondary shrink-0">
                   {selectedItem.id}
                 </span>
+                {selectedItem.github_issue_type && <GitHubIssueTypeBadge type={selectedItem.github_issue_type} />}
                 <span className="text-text-tertiary">/</span>
                 <h2 className="text-title-3-semibold text-text-primary truncate">
                   {selectedItem.title}
@@ -3196,6 +3293,9 @@ export function App() {
                     </span>
                   );
                 })()}
+                {selectedItem.github_assignees && selectedItem.github_assignees.length > 0 && (
+                  <GitHubAssigneeStack assignees={selectedItem.github_assignees} />
+                )}
                 {statusMsg && (
                   <span role="status" className="basis-full text-caption-1-medium text-text-secondary">{statusMsg}</span>
                 )}

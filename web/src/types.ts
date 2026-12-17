@@ -49,6 +49,11 @@ export interface WorkspaceSummary {
   dev_execution?: DevExecutionConfig;
 }
 
+export interface GitHubAssignee {
+  login: string;
+  avatar_url?: string | null;
+}
+
 export interface WorkItemAttachment {
   id: string;
   filename: string;
@@ -329,6 +334,8 @@ export interface WorkItemSummary {
   draft: boolean;
   tags?: string[];
   github_linked: boolean;
+  github_issue_type?: string;
+  github_assignees?: GitHubAssignee[];
   sequence_active?: boolean;
   artifacts: string[];
   attachments?: WorkItemAttachment[];
