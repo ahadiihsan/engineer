@@ -253,36 +253,34 @@ pub struct TicketMeta {
 /// Pure parity check warnings when an upstream artifact is edited while downstream artifacts exist.
 pub fn evaluate_stage_parity(
     edited_file: &str,
+    has_brief: bool,
     has_spec: bool,
     has_design: bool,
     has_tickets: bool,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     match edited_file {
+        "inquiry.md" => {
+            if has_brief {
+                warnings.push(
+                    "inquiry.md edited — verify brief.md still reflects the inquiry.".to_string(),
+                );
+            }
+        }
         "brief.md" => {
             if has_spec {
                 warnings.push(
-                    "brief.md edited — verify spec.md is still aligned with the updated brief."
-                        .to_string(),
+                    "brief.md edited — verify spec.md still matches scope & goals.".to_string(),
                 );
             }
             if has_design {
-                warnings.push(
-                    "brief.md edited — verify design.md is still aligned with the updated brief."
-                        .to_string(),
-                );
-            }
-            if has_tickets {
-                warnings.push(
-                    "brief.md edited — verify tasks under tickets/ are still accurate.".to_string(),
-                );
+                warnings.push("brief.md edited — verify design.md still aligns.".to_string());
             }
         }
         "spec.md" => {
             if has_design {
                 warnings.push(
-                    "spec.md edited — verify design.md is still aligned with the updated spec."
-                        .to_string(),
+                    "spec.md edited — verify design.md still satisfies all rules.".to_string(),
                 );
             }
             if has_tickets {
@@ -291,11 +289,13 @@ pub fn evaluate_stage_parity(
                 );
             }
         }
-        "design.md" if has_tickets => {
-            warnings.push(
-                "design.md edited — verify tasks under tickets/ match the updated design."
-                    .to_string(),
-            );
+        "design.md" => {
+            if has_tickets {
+                warnings.push(
+                    "design.md edited — verify tasks under tickets/ match the updated design."
+                        .to_string(),
+                );
+            }
         }
         _ => {}
     }
@@ -364,14 +364,28 @@ mod tests {
 
     #[test]
     fn evaluate_stage_parity_warns_only_for_downstream_artifacts() {
-        assert_eq!(evaluate_stage_parity("brief.md", true, true, true).len(), 3);
-        assert_eq!(evaluate_stage_parity("spec.md", true, false, true).len(), 1);
         assert_eq!(
-            evaluate_stage_parity("design.md", true, true, false).len(),
+            evaluate_stage_parity("inquiry.md", true, true, true, true).len(),
+            1
+        );
+        assert_eq!(
+            evaluate_stage_parity("inquiry.md", false, true, true, true).len(),
             0
         );
         assert_eq!(
-            evaluate_stage_parity("README.md", true, true, true).len(),
+            evaluate_stage_parity("brief.md", true, true, true, true).len(),
+            2
+        );
+        assert_eq!(
+            evaluate_stage_parity("spec.md", true, true, false, true).len(),
+            1
+        );
+        assert_eq!(
+            evaluate_stage_parity("design.md", true, true, true, false).len(),
+            0
+        );
+        assert_eq!(
+            evaluate_stage_parity("README.md", true, true, true, true).len(),
             0
         );
     }

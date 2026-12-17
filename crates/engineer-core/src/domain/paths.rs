@@ -33,11 +33,13 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
 /// Returns `true` for control-plane-owned metadata files that agents must not
 /// overwrite directly through artifact submission tools.
 pub fn is_protected_control_plane_path(rel: &Path) -> bool {
-    let mut comps = rel.components();
+    let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) else {
+        return true;
+    };
+    let lower = first.to_ascii_lowercase();
     matches!(
-        (comps.next(), comps.next()),
-        (Some(Component::Normal(first)), None)
-            if first == "README.md" || first == "execution_state.yaml"
+        lower.as_str(),
+        "readme.md" | "execution_state.yaml" | "rewind-request.md" | "sessions" | "attachments"
     )
 }
 
@@ -77,10 +79,19 @@ mod tests {
 
     #[test]
     fn detects_protected_control_plane_files() {
-        assert!(is_protected_control_plane_path(Path::new("README.md")));
-        assert!(is_protected_control_plane_path(Path::new(
-            "execution_state.yaml"
-        )));
+        for protected in [
+            "README.md",
+            "readme.md",
+            "execution_state.yaml",
+            "rewind-request.md",
+            "sessions/session.chat.jsonl",
+            "attachments/image.png",
+        ] {
+            assert!(
+                is_protected_control_plane_path(Path::new(protected)),
+                "expected protection for {protected}"
+            );
+        }
         assert!(!is_protected_control_plane_path(Path::new("brief.md")));
         assert!(!is_protected_control_plane_path(Path::new(
             "tickets/README.md"

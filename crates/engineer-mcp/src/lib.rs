@@ -787,8 +787,7 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn sanitize_relative_path(raw: &str) -> Result<PathBuf, String> {
-    core_sanitize_relative_path(raw)
-        .map_err(|_| "Invalid relative path (must not contain `..` or root)".to_string())
+    core_sanitize_relative_path(raw).map_err(|_| "Invalid relative artifact path".to_string())
 }
 
 #[cfg(test)]
@@ -1067,6 +1066,39 @@ mod tests {
             .readme
             .body
             .contains("`brief.md` — Awaiting approval"));
+    }
+
+    #[test]
+    fn submit_artifact_rejects_control_plane_paths_without_writing() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+        let item = create_work_item(&ws, "FEAT-8", "Protected paths", WorkType::Feature).unwrap();
+        let original = std::fs::read_to_string(item.dir.join("README.md")).unwrap();
+
+        for file in [
+            "README.md",
+            "readme.md",
+            "execution_state.yaml",
+            "rewind-request.md",
+            "sessions/session.chat.jsonl",
+            "attachments/image.png",
+        ] {
+            let args = json!({ "id": "FEAT-8", "file": file, "content": "overwritten" });
+            let err = handle_submit_artifact(&args, None, &global_cfg, &repo).unwrap_err();
+            assert!(err.contains("protected control-plane file"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(item.dir.join("README.md")).unwrap(),
+            original
+        );
+        assert!(!item.dir.join("sessions").exists());
+        assert!(!item.dir.join("attachments").exists());
     }
 
     #[test]

@@ -909,13 +909,11 @@ pub fn sync_brief_additional_notes(item: &WorkItem) -> Result<bool> {
 
 /// Checks whether editing `edited_file` may put downstream stage artifacts out of sync.
 pub fn check_stage_parity(item: &WorkItem, edited_file: &str) -> Vec<String> {
+    let has_brief = item.dir.join("brief.md").exists();
     let has_spec = item.dir.join("spec.md").exists();
     let has_design = item.dir.join("design.md").exists();
-    let has_tickets = item.dir.join("tickets").exists()
-        && std::fs::read_dir(item.dir.join("tickets"))
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(false);
-    evaluate_stage_parity(edited_file, has_spec, has_design, has_tickets)
+    let has_tickets = item.load_tickets().map(|t| !t.is_empty()).unwrap_or(false);
+    evaluate_stage_parity(edited_file, has_brief, has_spec, has_design, has_tickets)
 }
 
 fn archive_work_item(ws: &WorkspaceConfig, item: &mut WorkItem) -> Result<()> {
@@ -1077,6 +1075,35 @@ mod tests {
         assert_eq!(view.artifact_index[0], "- [x] `inquiry.md` — Captured");
         assert_eq!(view.artifact_index[1], "- [x] `brief.md` — Approved");
         assert_eq!(view.artifact_index[2], "- [ ] `spec.md` — Pending");
+    }
+
+    #[test]
+    fn stage_parity_uses_loaded_tickets_and_preserves_inquiry_warnings() {
+        let tmp = TempDir::new().unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            None,
+            &tmp.path().join("config.yaml"),
+        )
+        .unwrap();
+        let item = create_work_item(&ws, "FEAT-1", "Parity", WorkType::Feature).unwrap();
+        std::fs::write(item.dir.join("brief.md"), "# Brief\n").unwrap();
+        assert_eq!(check_stage_parity(&item, "inquiry.md").len(), 1);
+
+        std::fs::create_dir(item.dir.join("tickets")).unwrap();
+        std::fs::write(item.dir.join("tickets/notes.txt"), "not a ticket").unwrap();
+        assert!(check_stage_parity(&item, "design.md").is_empty());
+
+        std::fs::write(
+            item.dir.join("tickets/FEAT-1-01.md"),
+            "---\nid: FEAT-1-01\nparent: FEAT-1\nstatus: ready\ntarget_repo: app\n---\n\n# Ticket\n",
+        )
+        .unwrap();
+        assert_eq!(check_stage_parity(&item, "design.md").len(), 1);
     }
 
     #[test]
