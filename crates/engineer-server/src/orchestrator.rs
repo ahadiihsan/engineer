@@ -67,7 +67,10 @@ impl Orchestrator {
         Ok((global, ws))
     }
 
-    fn resolve_target<'a>(ws: &'a WorkspaceConfig, repo_name: &str) -> Result<&'a TargetRepo, String> {
+    fn resolve_target<'a>(
+        ws: &'a WorkspaceConfig,
+        repo_name: &str,
+    ) -> Result<&'a TargetRepo, String> {
         if repo_name.trim().is_empty() {
             return ws
                 .targets
@@ -167,7 +170,10 @@ impl Orchestrator {
 
             for (_file, doc) in &tickets {
                 if doc.meta.auto_work
-                    && matches!(doc.meta.status, TicketStatus::Ready | TicketStatus::InProgress)
+                    && matches!(
+                        doc.meta.status,
+                        TicketStatus::Ready | TicketStatus::InProgress
+                    )
                 {
                     let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
                     if doc.meta.status == TicketStatus::Ready
@@ -810,8 +816,11 @@ impl Orchestrator {
             sql_mcp_internal: global.sql_mcp.mcp_internal,
             agent_session_id: None,
         };
-        let (_running, turn_rx) =
-            chat::launch_headless_chat_with_turns(cfg, Arc::clone(&self.chat_hub), ChatApprovalLevel::Auto);
+        let (_running, turn_rx) = chat::launch_headless_chat_with_turns(
+            cfg,
+            Arc::clone(&self.chat_hub),
+            ChatApprovalLevel::Auto,
+        );
         self.spawn_turn_watcher(
             workspace.to_string(),
             item_id.to_string(),
@@ -863,7 +872,10 @@ impl Orchestrator {
             transition_ticket(&mut item, &file, TicketStatus::InProgress)
                 .map_err(|e| e.to_string())?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
-            let prev_sid = st.tickets.get(&doc.meta.id).and_then(|t| t.session_id.clone());
+            let prev_sid = st
+                .tickets
+                .get(&doc.meta.id)
+                .and_then(|t| t.session_id.clone());
 
             if !doc.meta.auto_work {
                 st.tickets.insert(
@@ -956,8 +968,11 @@ impl Orchestrator {
                 sql_mcp_internal: global.sql_mcp.mcp_internal,
                 agent_session_id: existing_agent_id,
             };
-            let (_running, turn_rx) =
-                chat::launch_headless_chat_with_turns(cfg, Arc::clone(&self.chat_hub), ChatApprovalLevel::Auto);
+            let (_running, turn_rx) = chat::launch_headless_chat_with_turns(
+                cfg,
+                Arc::clone(&self.chat_hub),
+                ChatApprovalLevel::Auto,
+            );
             self.spawn_turn_watcher(
                 workspace.to_string(),
                 item_id.to_string(),
@@ -1058,16 +1073,8 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
 
-        let ws = init_workspace(
-            "demo",
-            &artifacts,
-            "app",
-            &repo,
-            "main",
-            None,
-            &global_cfg,
-        )
-        .unwrap();
+        let ws =
+            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
         let item = create_work_item(&ws, "FEAT-1", "Test feature", WorkType::Feature).unwrap();
         std::fs::create_dir_all(item.dir.join("tickets")).unwrap();
         (tmp, global_cfg, ws, item)
@@ -1124,7 +1131,8 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None).await;
+        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+            .await;
 
         let updated = load_execution_state(&item.dir).unwrap();
         assert_eq!(updated.tickets["T1"].exec_state, ExecState::AwaitingReview);
@@ -1156,7 +1164,8 @@ mod tests {
         git(&wt2, &["commit", "-m", "t2"]);
 
         let mut st = WorkItemExecutionState::default();
-        st.work_trunks.insert("app".to_string(), "work/FEAT-1".to_string());
+        st.work_trunks
+            .insert("app".to_string(), "work/FEAT-1".to_string());
         st.tickets.insert(
             "T1".to_string(),
             TicketExecutionState {
@@ -1179,10 +1188,16 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        let (o1, _) = orch.approve_and_merge("demo", "FEAT-1", "T1").await.unwrap();
+        let (o1, _) = orch
+            .approve_and_merge("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
         assert_eq!(o1, MergeOutcome::Merged);
 
-        let (o2, st2) = orch.approve_and_merge("demo", "FEAT-1", "T2").await.unwrap();
+        let (o2, st2) = orch
+            .approve_and_merge("demo", "FEAT-1", "T2")
+            .await
+            .unwrap();
         assert!(matches!(o2, MergeOutcome::Conflict { .. }));
         assert_eq!(st2.tickets["T2"].exec_state, ExecState::Conflict);
     }
@@ -1240,7 +1255,8 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None).await;
+        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+            .await;
 
         let updated = load_execution_state(&item.dir).unwrap();
         assert_eq!(updated.tickets["T1"].exec_state, ExecState::AwaitingReview);
@@ -1256,7 +1272,12 @@ mod tests {
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
         let st = orch
-            .fail_verification("demo", "FEAT-1", "T1.md", "409 conflict missing on stale If-Match")
+            .fail_verification(
+                "demo",
+                "FEAT-1",
+                "T1.md",
+                "409 conflict missing on stale If-Match",
+            )
             .await
             .unwrap();
 
@@ -1298,7 +1319,8 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None).await;
+        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+            .await;
 
         let updated = load_execution_state(&item.dir).unwrap();
         assert_eq!(updated.tickets["T1"].exec_state, ExecState::AwaitingReview);

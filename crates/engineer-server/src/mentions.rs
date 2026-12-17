@@ -161,10 +161,7 @@ fn walk_target_paths(root: &Path) -> Vec<(String, &'static str)> {
 /// Query may start with `<target>/` to scope to one target; a partial target
 /// prefix (no `/` yet) matches target names. Ranking: basename prefix >
 /// path prefix > path substring > target-name match; dirs win ties.
-pub fn search_mentions(
-    targets: &[(String, PathBuf)],
-    query: &str,
-) -> Vec<MentionItem> {
+pub fn search_mentions(targets: &[(String, PathBuf)], query: &str) -> Vec<MentionItem> {
     let directives = parse_query_directives(query);
     let mut scored: Vec<(u8, MentionItem)> = Vec::new();
 
@@ -553,7 +550,11 @@ fn resolve_mention(
     targets: &[(String, PathBuf)],
 ) -> Option<String> {
     let candidate = Path::new(rel);
-    if rel.is_empty() || !candidate.components().all(|c| matches!(c, Component::Normal(_))) {
+    if rel.is_empty()
+        || !candidate
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
         return None;
     }
     let (_, root) = targets.iter().find(|(name, _)| name == target_name)?;

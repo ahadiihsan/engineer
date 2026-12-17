@@ -270,7 +270,7 @@ pub struct EmbedderSpec {
 impl EmbedderSpec {
     pub fn as_active_model_info(&self) -> ActiveModelInfo {
         ActiveModelInfo {
-            backend: self.backend.clone(),
+            backend: self.backend,
             model: self.model.clone(),
             dimensions: self.dimensions,
         }
@@ -455,18 +455,21 @@ impl ContextResourcesRegistry {
             path: parent.to_path_buf(),
             source,
         })?;
-        let json = serde_json::to_string_pretty(self).map_err(|err| EngineerError::CommandFailed {
-            cmd: "context_resources.save".to_string(),
-            reason: err.to_string(),
-        })?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|source| EngineerError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        tmp.write_all(json.as_bytes()).map_err(|source| EngineerError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let json =
+            serde_json::to_string_pretty(self).map_err(|err| EngineerError::CommandFailed {
+                cmd: "context_resources.save".to_string(),
+                reason: err.to_string(),
+            })?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|source| EngineerError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        tmp.write_all(json.as_bytes())
+            .map_err(|source| EngineerError::Io {
+                path: path.clone(),
+                source,
+            })?;
         tmp.persist(&path).map_err(|err| EngineerError::Io {
             path,
             source: err.error,
@@ -538,8 +541,7 @@ impl ContextResourcesRegistry {
         relative_path: PathBuf,
         added_by: ResourceAddedBy,
     ) -> Result<(ResourceEntry, bool)> {
-        if let Some(existing) =
-            self.find_by_ref(source_kind, target_id.as_deref(), &relative_path)
+        if let Some(existing) = self.find_by_ref(source_kind, target_id.as_deref(), &relative_path)
         {
             return Ok((existing.clone(), false));
         }
@@ -757,10 +759,8 @@ pub fn resolve_resource_abs_path(
         });
     }
 
-    let canon_root = fs::canonicalize(&root).map_err(|source| EngineerError::Io {
-        path: root,
-        source,
-    })?;
+    let canon_root =
+        fs::canonicalize(&root).map_err(|source| EngineerError::Io { path: root, source })?;
     let canon_path = fs::canonicalize(&joined).map_err(|source| EngineerError::Io {
         path: joined,
         source,
@@ -886,9 +886,9 @@ pub fn guess_mime_type(filename: &str) -> String {
         "application/yaml".to_string()
     } else if lower.ends_with(".toml") {
         "application/toml".to_string()
-    } else if lower.ends_with(".txt") || lower.ends_with(".log") {
-        "text/plain".to_string()
-    } else if lower.ends_with(".rs")
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".rs")
         || lower.ends_with(".ts")
         || lower.ends_with(".tsx")
         || lower.ends_with(".js")
@@ -913,10 +913,41 @@ pub fn is_supported_text_file(path: &Path) -> bool {
     };
     let lower = name.to_ascii_lowercase();
     const EXTS: &[&str] = &[
-        ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml", ".rs", ".ts", ".tsx",
-        ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java", ".kt", ".swift", ".c", ".cpp",
-        ".h", ".hpp", ".sql", ".sh", ".zsh", ".css", ".scss", ".html", ".xml", ".csv", ".env",
-        ".ini", ".cfg", ".conf",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".py",
+        ".go",
+        ".java",
+        ".kt",
+        ".swift",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".sql",
+        ".sh",
+        ".zsh",
+        ".css",
+        ".scss",
+        ".html",
+        ".xml",
+        ".csv",
+        ".env",
+        ".ini",
+        ".cfg",
+        ".conf",
     ];
     EXTS.iter().any(|ext| lower.ends_with(ext))
         || matches!(
@@ -927,7 +958,7 @@ pub fn is_supported_text_file(path: &Path) -> bool {
 
 /// Rough token count estimate (~4 chars per token).
 pub fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() + 3) / 4
+    text.chars().count().div_ceil(4)
 }
 
 /// Splits UTF-8 text into line-aware chunks (~`max_tokens` with ~`overlap_tokens` overlap).
@@ -986,9 +1017,7 @@ pub fn chunk_text(text: &str, max_tokens: usize, overlap_tokens: usize) -> Vec<T
 
 /// Truncates a vector to `target_dim` (if requested) and L2-normalizes it.
 pub fn truncate_and_normalize(vec: &[f32], target_dim: Option<usize>) -> Vec<f32> {
-    let len = target_dim
-        .map(|d| d.min(vec.len()))
-        .unwrap_or(vec.len());
+    let len = target_dim.map(|d| d.min(vec.len())).unwrap_or(vec.len());
     let mut out = vec[..len].to_vec();
     let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm > 0.0 {
@@ -1114,12 +1143,9 @@ mod tests {
         fs::write(&dropped, "Dropped note").unwrap();
         reg.reconcile(&ws).unwrap();
         assert_eq!(reg.entries.len(), 2);
-        assert!(reg
-            .entries
-            .iter()
-            .any(|e| e.display_name == "notes.md"
-                && e.status == ResourceVectorStatus::Unindexed
-                && e.added_by == ResourceAddedBy::FileManager));
+        assert!(reg.entries.iter().any(|e| e.display_name == "notes.md"
+            && e.status == ResourceVectorStatus::Unindexed
+            && e.added_by == ResourceAddedBy::FileManager));
 
         // Delete the linked file externally -> Missing + chunk_count zeroed.
         fs::remove_file(&doc).unwrap();

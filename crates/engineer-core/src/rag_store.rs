@@ -11,9 +11,9 @@ use crate::config::{EmbeddingBackend, EmbeddingConfig, WorkspaceConfig};
 use crate::error::{EngineerError, Result};
 use crate::rag::{
     chunk_text, compute_file_sha256, is_supported_text_file, resolve_model_preset,
-    resolve_resource_abs_path, truncate_and_normalize, ActiveModelInfo,
-    ContextResourcesRegistry, EmbeddedChunk, Embedder, ResourceVectorStatus, SearchHit,
-    VectorLogAction, VectorLogRun, VectorStore,
+    resolve_resource_abs_path, truncate_and_normalize, ActiveModelInfo, ContextResourcesRegistry,
+    EmbeddedChunk, Embedder, ResourceVectorStatus, SearchHit, VectorLogAction, VectorLogRun,
+    VectorStore,
 };
 
 const SCHEMA_VERSION: &str = "1";
@@ -205,7 +205,7 @@ impl VectorStore for SqliteVectorStore {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let limit = limit.max(1).min(50);
+        let limit = limit.clamp(1, 50);
         let candidate_k = (limit * 4).max(20);
         let conn = self.conn.lock().map_err(lock_err)?;
 
@@ -219,7 +219,9 @@ impl VectorStore for SqliteVectorStore {
                 )
                 .map_err(sqlite_err("prepare_fts"))?;
             let rows = stmt
-                .query_map(params![fts_query, candidate_k as i64], |r| r.get::<_, i64>(0))
+                .query_map(params![fts_query, candidate_k as i64], |r| {
+                    r.get::<_, i64>(0)
+                })
                 .map_err(sqlite_err("query_fts"))?;
             for row in rows.flatten() {
                 fts_ranks.push(row);
@@ -234,9 +236,7 @@ impl VectorStore for SqliteVectorStore {
                     .prepare("SELECT chunk_id, embedding FROM chunks_vec")
                     .map_err(sqlite_err("prepare_vec"))?;
                 let rows = stmt
-                    .query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                    })
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
                     .map_err(sqlite_err("query_vec"))?;
 
                 let mut scored: Vec<(i64, f32)> = Vec::new();
@@ -320,8 +320,11 @@ fn delete_resource_in_tx(tx: &rusqlite::Transaction<'_>, resource_id: &str) -> R
         out
     };
 
-    tx.execute("DELETE FROM chunks WHERE resource_id = ?1", params![resource_id])
-        .map_err(sqlite_err("delete_chunks"))?;
+    tx.execute(
+        "DELETE FROM chunks WHERE resource_id = ?1",
+        params![resource_id],
+    )
+    .map_err(sqlite_err("delete_chunks"))?;
     Ok(ids.len())
 }
 
@@ -338,9 +341,9 @@ fn dot_product_le_blob(query: &[f32], blob: &[u8]) -> f32 {
         return 0.0;
     }
     let mut acc = 0.0f32;
-    for (q, bytes) in query.iter().zip(blob.chunks_exact(4)) {
-        let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        acc += q * f32::from_le_bytes(arr);
+    let (chunks, _) = blob.as_chunks::<4>();
+    for (q, arr) in query.iter().zip(chunks) {
+        acc += q * f32::from_le_bytes(*arr);
     }
     acc
 }
@@ -419,7 +422,7 @@ pub fn sync_workspace_resources(
     let active_info = embedder
         .map(|e| e.spec().as_active_model_info())
         .unwrap_or_else(|| ActiveModelInfo {
-            backend: preset.backend.clone(),
+            backend: preset.backend,
             model: preset.model.clone(),
             dimensions: preset.dimensions,
         });
@@ -474,12 +477,14 @@ pub fn sync_workspace_resources(
         reg.save(ws)?;
 
         let result = (|| -> Result<(String, Vec<EmbeddedChunk>)> {
-            let abs =
-                resolve_resource_abs_path(ws, source_kind, target_id.as_deref(), &rel_path)?;
+            let abs = resolve_resource_abs_path(ws, source_kind, target_id.as_deref(), &rel_path)?;
             if !is_supported_text_file(&abs) {
                 return Err(EngineerError::CommandFailed {
                     cmd: "rag.chunk".to_string(),
-                    reason: format!("unsupported file type for v1 indexing: {}", rel_path.display()),
+                    reason: format!(
+                        "unsupported file type for v1 indexing: {}",
+                        rel_path.display()
+                    ),
                 });
             }
             let sha = compute_file_sha256(&abs)?;

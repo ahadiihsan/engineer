@@ -415,7 +415,11 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 println!(
                     "Layer 1 verify [{}]: {}",
                     report.target_repo,
-                    if report.layer1_passed { "PASSED" } else { "FAILED" }
+                    if report.layer1_passed {
+                        "PASSED"
+                    } else {
+                        "FAILED"
+                    }
                 );
             }
             if !report.layer1_passed {
@@ -425,19 +429,21 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 });
             }
         }
-        Commands::Playbook { action } => match action {
-            PlaybookAction::Eject { stage, force } => {
-                let ws = resolve_workspace(cli.workspace.as_deref(), &cwd, &global_cfg)?;
-                let written = eject_playbooks(&ws, stage.map(Into::into), force)?;
-                if written.is_empty() {
-                    println!("All requested playbook files already exist (use --force to overwrite).");
-                } else {
-                    for p in written {
-                        println!("Ejected: {}", p.display());
+        Commands::Playbook { action } => {
+            match action {
+                PlaybookAction::Eject { stage, force } => {
+                    let ws = resolve_workspace(cli.workspace.as_deref(), &cwd, &global_cfg)?;
+                    let written = eject_playbooks(&ws, stage.map(Into::into), force)?;
+                    if written.is_empty() {
+                        println!("All requested playbook files already exist (use --force to overwrite).");
+                    } else {
+                        for p in written {
+                            println!("Ejected: {}", p.display());
+                        }
                     }
                 }
             }
-        },
+        }
         Commands::Ui { port } => {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let rt = tokio::runtime::Runtime::new().map_err(|e| EngineerError::CommandFailed {

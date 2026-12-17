@@ -330,7 +330,9 @@ mod tests {
     #[test]
     fn engineer_command_detection_matches_engineer_binaries_only() {
         assert!(looks_like_engineer_cmd("/Users/dev/.local/bin/engineer ui"));
-        assert!(looks_like_engineer_cmd("target/debug/engineer ui --port 4321"));
+        assert!(looks_like_engineer_cmd(
+            "target/debug/engineer ui --port 4321"
+        ));
         assert!(!looks_like_engineer_cmd("node server.js"));
         assert!(!looks_like_engineer_cmd("/usr/sbin/httpd"));
     }

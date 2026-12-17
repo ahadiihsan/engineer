@@ -93,7 +93,9 @@ pub struct AiUsageSummaryDto {
 
 /// Persists (accumulates) exact token usage and cost for an Engineer session.
 pub fn record_session_usage(item_dir: &Path, session_id: &str, delta: StoredSessionUsage) {
-    let usage_path = item_dir.join("sessions").join(format!("{session_id}.usage.json"));
+    let usage_path = item_dir
+        .join("sessions")
+        .join(format!("{session_id}.usage.json"));
     let mut current = std::fs::read_to_string(&usage_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<StoredSessionUsage>(&raw).ok())
@@ -104,9 +106,15 @@ pub fn record_session_usage(item_dir: &Path, session_id: &str, delta: StoredSess
     }
     current.input_tokens = current.input_tokens.saturating_add(delta.input_tokens);
     current.output_tokens = current.output_tokens.saturating_add(delta.output_tokens);
-    current.cache_read_tokens = current.cache_read_tokens.saturating_add(delta.cache_read_tokens);
-    current.cache_write_tokens = current.cache_write_tokens.saturating_add(delta.cache_write_tokens);
-    current.reasoning_tokens = current.reasoning_tokens.saturating_add(delta.reasoning_tokens);
+    current.cache_read_tokens = current
+        .cache_read_tokens
+        .saturating_add(delta.cache_read_tokens);
+    current.cache_write_tokens = current
+        .cache_write_tokens
+        .saturating_add(delta.cache_write_tokens);
+    current.reasoning_tokens = current
+        .reasoning_tokens
+        .saturating_add(delta.reasoning_tokens);
     current.cost_usd += delta.cost_usd;
 
     if let Ok(json) = serde_json::to_string_pretty(&current) {
@@ -238,7 +246,12 @@ fn estimate_cost_usd(
         (0.8, 4.0, 0.08, 1.0)
     } else if runner == "claude" || m.contains("sonnet") || m.contains("claude") {
         (3.0, 15.0, 0.3, 3.75)
-    } else if runner == "codex" || m.contains("gpt") || m.contains("codex") || m.contains("o3") || m.contains("o4") {
+    } else if runner == "codex"
+        || m.contains("gpt")
+        || m.contains("codex")
+        || m.contains("o3")
+        || m.contains("o4")
+    {
         (2.0, 8.0, 0.5, 0.0)
     } else if runner == "deepseek" || m.contains("deepseek") {
         (0.27, 1.1, 0.07, 0.0)
@@ -300,7 +313,9 @@ fn session_usage_with_pricing(
     let mut msg_count = 0usize;
     let mut tool_calls = 0usize;
 
-    let chat_path = item_dir.join("sessions").join(format!("{}.chat.jsonl", s.id));
+    let chat_path = item_dir
+        .join("sessions")
+        .join(format!("{}.chat.jsonl", s.id));
     let mut est_input_chars = 0u64;
     let mut est_output_chars = 0u64;
     let mut est_reasoning_chars = 0u64;
@@ -351,7 +366,9 @@ fn session_usage_with_pricing(
         }
     }
 
-    let usage_path = item_dir.join("sessions").join(format!("{}.usage.json", s.id));
+    let usage_path = item_dir
+        .join("sessions")
+        .join(format!("{}.usage.json", s.id));
     let stored = std::fs::read_to_string(&usage_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<StoredSessionUsage>(&raw).ok());
@@ -372,7 +389,8 @@ fn session_usage_with_pricing(
         usage.reasoning_tokens = est_reasoning_chars / 4;
     } else if s.runner == "codex" {
         // Codex reports cached input and reasoning output as subsets.
-        usage.input_tokens = usage.input_tokens
+        usage.input_tokens = usage
+            .input_tokens
             .saturating_sub(usage.cache_read_tokens)
             .saturating_sub(usage.cache_write_tokens);
         usage.output_tokens = usage.output_tokens.saturating_sub(usage.reasoning_tokens);
@@ -409,7 +427,10 @@ fn session_usage_with_pricing(
 }
 
 pub fn aggregate_engineer_usage(sessions: &[SessionUsageInput<'_>]) -> AiUsageSummaryDto {
-    let commandcode_pricing = if sessions.iter().any(|entry| entry.record.runner == "commandcode") {
+    let commandcode_pricing = if sessions
+        .iter()
+        .any(|entry| entry.record.runner == "commandcode")
+    {
         load_commandcode_pricing()
     } else {
         HashMap::new()
@@ -429,15 +450,16 @@ fn aggregate_engineer_usage_with_pricing(
     for entry in sessions {
         let s = entry.record;
         let SessionUsageDto {
-            usage: StoredSessionUsage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens: cache_read,
-                cache_write_tokens: cache_write,
-                reasoning_tokens,
-                cost_usd,
-                model,
-            },
+            usage:
+                StoredSessionUsage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: cache_write,
+                    reasoning_tokens,
+                    cost_usd,
+                    model,
+                },
             total_tokens: session_total,
             is_estimated,
             messages: msg_count,
@@ -459,19 +481,21 @@ fn aggregate_engineer_usage_with_pricing(
             totals.has_estimated_sessions = true;
         }
 
-        let r_entry = by_runner.entry(s.runner.clone()).or_insert_with(|| RunnerUsageDto {
-            runner: s.runner.clone(),
-            sessions: 0,
-            messages: 0,
-            tool_calls: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: 0,
-            cost_usd: 0.0,
-        });
+        let r_entry = by_runner
+            .entry(s.runner.clone())
+            .or_insert_with(|| RunnerUsageDto {
+                runner: s.runner.clone(),
+                sessions: 0,
+                messages: 0,
+                tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+                total_tokens: 0,
+                cost_usd: 0.0,
+            });
         r_entry.sessions += 1;
         r_entry.messages += msg_count;
         r_entry.tool_calls += tool_calls;
@@ -521,9 +545,17 @@ fn aggregate_engineer_usage_with_pricing(
     }
 
     let mut runner_list: Vec<RunnerUsageDto> = by_runner.into_values().collect();
-    runner_list.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens).then_with(|| b.sessions.cmp(&a.sessions)));
+    runner_list.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.sessions.cmp(&a.sessions))
+    });
 
-    session_rows.sort_by(|a, b| b.total_tokens.cmp(&a.total_tokens).then_with(|| b.created_at.cmp(&a.created_at)));
+    session_rows.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
     session_rows.truncate(8);
 
     AiUsageSummaryDto {
@@ -576,7 +608,12 @@ async fn read_claude_oauth_token() -> Result<String, String> {
     let mut raw: Option<String> = None;
     if cfg!(target_os = "macos") {
         if let Ok(output) = tokio::process::Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .args([
+                "find-generic-password",
+                "-s",
+                "Claude Code-credentials",
+                "-w",
+            ])
             .output()
             .await
         {
@@ -603,7 +640,8 @@ async fn read_claude_oauth_token() -> Result<String, String> {
     }
 
     let raw = raw.ok_or_else(|| "Claude OAuth credentials not found".to_string())?;
-    let parsed: Value = serde_json::from_str(&raw).map_err(|_| "Invalid Claude credentials JSON".to_string())?;
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|_| "Invalid Claude credentials JSON".to_string())?;
     let oauth = parsed.get("claudeAiOauth").unwrap_or(&parsed);
     let token = oauth
         .get("accessToken")
@@ -625,13 +663,25 @@ fn format_curl_header_config(headers: &[(&str, &str)]) -> Result<String, String>
     Ok(config)
 }
 
-async fn run_curl_with_headers(url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
+async fn run_curl_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
     let config_body = format_curl_header_config(headers)?;
     let mut child = tokio::process::Command::new("curl")
-        .args(["-sS", "-m", "10", "-w", "\n%{http_code}", "--config", "-", url])
+        .args([
+            "-sS",
+            "-m",
+            "10",
+            "-w",
+            "\n%{http_code}",
+            "--config",
+            "-",
+            url,
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -680,7 +730,8 @@ async fn fetch_claude_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<Strin
     if !(200..300).contains(&code) {
         return Err(format!("Claude quota HTTP {code}"));
     }
-    let data: Value = serde_json::from_str(&json_str).map_err(|_| "Invalid Claude quota JSON".to_string())?;
+    let data: Value =
+        serde_json::from_str(&json_str).map_err(|_| "Invalid Claude quota JSON".to_string())?;
     let mut windows = Vec::new();
     for (field, label) in [
         ("five_hour", "Session (5h)"),
@@ -695,7 +746,10 @@ async fn fetch_claude_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<Strin
                     label: label.to_string(),
                     used_percent: used,
                     remaining_percent: (100.0 - used).clamp(0.0, 100.0),
-                    resets_at: w.get("resets_at").and_then(|v| v.as_str()).map(str::to_string),
+                    resets_at: w
+                        .get("resets_at")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 });
             }
         }
@@ -716,8 +770,13 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
     let raw = tokio::fs::read_to_string(&auth_path)
         .await
         .map_err(|_| "Codex auth.json not found".to_string())?;
-    let auth: Value = serde_json::from_str(&raw).map_err(|_| "Invalid Codex auth.json".to_string())?;
-    if auth.get("OPENAI_API_KEY").and_then(|v| v.as_str()).is_some() {
+    let auth: Value =
+        serde_json::from_str(&raw).map_err(|_| "Invalid Codex auth.json".to_string())?;
+    if auth
+        .get("OPENAI_API_KEY")
+        .and_then(|v| v.as_str())
+        .is_some()
+    {
         return Err("Using API key (usage limits require `codex login`)".to_string());
     }
     let token = auth
@@ -735,12 +794,10 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
         headers.push(("ChatGPT-Account-Id", acc));
     }
 
-    let (code, json_str) = run_curl_with_headers(
-        "https://chatgpt.com/backend-api/wham/usage",
-        &headers,
-    )
-    .await
-    .map_err(|_| "Codex quota request failed".to_string())?;
+    let (code, json_str) =
+        run_curl_with_headers("https://chatgpt.com/backend-api/wham/usage", &headers)
+            .await
+            .map_err(|_| "Codex quota request failed".to_string())?;
 
     if code == 401 || code == 403 {
         return Err("Codex login expired; run `codex login`".to_string());
@@ -748,13 +805,20 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
     if !(200..300).contains(&code) {
         return Err(format!("Codex quota HTTP {code}"));
     }
-    let data: Value = serde_json::from_str(&json_str).map_err(|_| "Invalid Codex quota JSON".to_string())?;
+    let data: Value =
+        serde_json::from_str(&json_str).map_err(|_| "Invalid Codex quota JSON".to_string())?;
     let mut windows = Vec::new();
 
     let push_rate = |rate: &Value, prefix: &str, out: &mut Vec<AgentQuotaWindowDto>| {
-        for w in [rate.get("primary_window"), rate.get("secondary_window")].into_iter().flatten() {
+        for w in [rate.get("primary_window"), rate.get("secondary_window")]
+            .into_iter()
+            .flatten()
+        {
             if let Some(used_raw) = w.get("used_percent").and_then(|v| v.as_f64()) {
-                let dur = w.get("limit_window_seconds").and_then(|v| v.as_i64()).unwrap_or(0);
+                let dur = w
+                    .get("limit_window_seconds")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
                 let name = match dur {
                     18000 => "Session (5h)",
                     604800 => "Weekly (7d)",
@@ -784,7 +848,10 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
     if let Some(rate) = data.get("rate_limit") {
         push_rate(rate, "", &mut windows);
     }
-    if let Some(extras) = data.get("additional_rate_limits").and_then(|v| v.as_array()) {
+    if let Some(extras) = data
+        .get("additional_rate_limits")
+        .and_then(|v| v.as_array())
+    {
         for extra in extras {
             let name = extra
                 .get("limit_name")
@@ -802,7 +869,10 @@ async fn fetch_codex_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<String
         }
     }
 
-    let plan = data.get("plan_type").and_then(|v| v.as_str()).map(str::to_string);
+    let plan = data
+        .get("plan_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     Ok((windows, plan))
 }
 
@@ -836,20 +906,29 @@ fn commandcode_plan_label(plan_id: &str) -> String {
 
 /// Monthly credit pool for an active subscription. The credits API reports only what remains,
 /// so the pool is the plan's monthly allowance (or the remainder if that is somehow larger).
-fn commandcode_monthly_window(credits: &Value, subscription: &Value) -> Option<AgentQuotaWindowDto> {
+fn commandcode_monthly_window(
+    credits: &Value,
+    subscription: &Value,
+) -> Option<AgentQuotaWindowDto> {
     let sub = subscription.get("data")?;
     if sub.get("status").and_then(|v| v.as_str()) != Some("active") {
         return None;
     }
     let (_, allowance) = commandcode_plan(sub.get("planId").and_then(|v| v.as_str())?)?;
-    let remaining = credits.pointer("/credits/monthlyCredits").and_then(|v| v.as_f64())?.max(0.0);
+    let remaining = credits
+        .pointer("/credits/monthlyCredits")
+        .and_then(|v| v.as_f64())?
+        .max(0.0);
     let total = allowance.max(remaining);
     let used_percent = ((total - remaining) / total * 100.0).clamp(0.0, 100.0);
     Some(AgentQuotaWindowDto {
         label: "Monthly".to_string(),
         used_percent,
         remaining_percent: 100.0 - used_percent,
-        resets_at: sub.get("currentPeriodEnd").and_then(|v| v.as_str()).map(str::to_string),
+        resets_at: sub
+            .get("currentPeriodEnd")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -888,7 +967,10 @@ async fn commandcode_get(path: &str, api_key: &str) -> Result<Value, String> {
     let auth_header = format!("Bearer {api_key}");
     let (code, body) = run_curl_with_headers(
         &format!("{COMMANDCODE_API}{path}"),
-        &[("Authorization", &auth_header), ("Accept", "application/json")],
+        &[
+            ("Authorization", &auth_header),
+            ("Accept", "application/json"),
+        ],
     )
     .await
     .map_err(|_| "Command Code quota request failed".to_string())?;
@@ -910,7 +992,8 @@ async fn fetch_commandcode_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<
     let raw = tokio::fs::read_to_string(&auth_path)
         .await
         .map_err(|_| "Command Code auth.json not found; run `command-code login`".to_string())?;
-    let auth: Value = serde_json::from_str(&raw).map_err(|_| "Invalid Command Code auth.json".to_string())?;
+    let auth: Value =
+        serde_json::from_str(&raw).map_err(|_| "Invalid Command Code auth.json".to_string())?;
     let api_key = auth
         .get("apiKey")
         .and_then(|v| v.as_str())
@@ -922,7 +1005,12 @@ async fn fetch_commandcode_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<
     let query = whoami
         .pointer("/org/id")
         .and_then(|v| v.as_str())
-        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
         .map(|id| format!("?orgId={id}"))
         .unwrap_or_default();
 
@@ -940,13 +1028,17 @@ async fn fetch_commandcode_limits() -> Result<(Vec<AgentQuotaWindowDto>, Option<
             .as_ref()
             .and_then(|s| commandcode_monthly_window(&credits, s)),
     );
-    let plan = subscription
-        .as_ref()
-        .and_then(|s| s.pointer("/data/planId").and_then(|v| v.as_str()).map(commandcode_plan_label));
+    let plan = subscription.as_ref().and_then(|s| {
+        s.pointer("/data/planId")
+            .and_then(|v| v.as_str())
+            .map(commandcode_plan_label)
+    });
     Ok((windows, plan))
 }
 
-async fn fetch_agy_limits(binary: &str) -> Result<(Vec<AgentQuotaWindowDto>, Option<String>), String> {
+async fn fetch_agy_limits(
+    binary: &str,
+) -> Result<(Vec<AgentQuotaWindowDto>, Option<String>), String> {
     let bin = if binary.is_empty() { "agy" } else { binary };
     let fut = tokio::process::Command::new(bin)
         .args(["usage", "--json"])
@@ -966,7 +1058,8 @@ async fn fetch_agy_limits(binary: &str) -> Result<(Vec<AgentQuotaWindowDto>, Opt
     }
 
     let raw = String::from_utf8_lossy(&output.stdout);
-    let data: Value = serde_json::from_str(&raw).map_err(|_| "Invalid agy usage JSON".to_string())?;
+    let data: Value =
+        serde_json::from_str(&raw).map_err(|_| "Invalid agy usage JSON".to_string())?;
     if data.get("status").and_then(|v| v.as_str()) != Some("SUCCESS") {
         return Err("agy usage did not succeed".to_string());
     }
@@ -978,7 +1071,10 @@ async fn fetch_agy_limits(binary: &str) -> Result<(Vec<AgentQuotaWindowDto>, Opt
 
     let mut windows = Vec::new();
     for group in groups {
-        let group_name = group.get("name").and_then(|v| v.as_str()).unwrap_or("Models");
+        let group_name = group
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Models");
         let short_group = if group_name.to_ascii_lowercase().contains("gemini") {
             "Gemini"
         } else if group_name.to_ascii_lowercase().contains("claude") {
@@ -1036,7 +1132,9 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
     let has_codex = agents_cfg.iter().any(|a| a.id == "codex" && a.available);
     let agy_cfg = agents_cfg.iter().find(|a| a.id == "agy" && a.available);
     let agy_bin = agy_cfg.map(|a| a.binary.clone());
-    let has_commandcode = agents_cfg.iter().any(|a| a.id == "commandcode" && a.available);
+    let has_commandcode = agents_cfg
+        .iter()
+        .any(|a| a.id == "commandcode" && a.available);
 
     let (claude_res, codex_res, agy_res, commandcode_res) = tokio::join!(
         async {
@@ -1069,8 +1167,8 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
         }
     );
 
-    let mut quota_map: HashMap<&str, Result<(Vec<AgentQuotaWindowDto>, Option<String>), String>> =
-        HashMap::new();
+    type QuotaResult = Result<(Vec<AgentQuotaWindowDto>, Option<String>), String>;
+    let mut quota_map: HashMap<&str, QuotaResult> = HashMap::new();
     if let Some(res) = claude_res {
         quota_map.insert("claude", res);
     }
@@ -1162,9 +1260,9 @@ pub async fn collect_all_agent_limits(global: &GlobalConfig) -> AgentLimitsRespo
 #[cfg(test)]
 mod tests {
     use super::{
-        aggregate_engineer_usage_with_pricing, collect_commandcode_models, commandcode_monthly_window,
-        commandcode_plan_label, commandcode_quota_windows, estimate_cost_usd,
-        format_curl_header_config, SessionUsageInput, UsageCounts,
+        aggregate_engineer_usage_with_pricing, collect_commandcode_models,
+        commandcode_monthly_window, commandcode_plan_label, commandcode_quota_windows,
+        estimate_cost_usd, format_curl_header_config, SessionUsageInput, UsageCounts,
     };
     use engineer_core::sessions::{SessionMode, SessionRecord, SessionStatus};
     use serde_json::json;
@@ -1305,8 +1403,14 @@ mod tests {
         assert_eq!(summary.totals.total_tokens, 2000);
         assert!(summary.totals.has_estimated_sessions);
         assert!((summary.totals.estimated_cost_usd - 0.0006).abs() < 1e-9);
-        assert_eq!(summary.by_runner[0].cost_usd, summary.totals.estimated_cost_usd);
-        assert_eq!(summary.top_sessions[0].model.as_deref(), Some("meta/muse-ember"));
+        assert_eq!(
+            summary.by_runner[0].cost_usd,
+            summary.totals.estimated_cost_usd
+        );
+        assert_eq!(
+            summary.top_sessions[0].model.as_deref(),
+            Some("meta/muse-ember")
+        );
     }
 
     #[test]
@@ -1320,7 +1424,10 @@ mod tests {
             super::SessionMode::Chat,
         )
         .unwrap();
-        let path = dir.path().join("sessions").join(format!("{}.usage.json", record.id));
+        let path = dir
+            .path()
+            .join("sessions")
+            .join(format!("{}.usage.json", record.id));
         std::fs::write(
             path,
             r#"{"input_tokens":1000,"output_tokens":200,"cache_read_tokens":800,"reasoning_tokens":150}"#,
@@ -1391,7 +1498,12 @@ mod tests {
 
         // A remainder above the allowance never yields negative usage.
         let over = json!({ "credits": { "monthlyCredits": 12.0 } });
-        assert_eq!(commandcode_monthly_window(&over, &sub).unwrap().used_percent, 0.0);
+        assert_eq!(
+            commandcode_monthly_window(&over, &sub)
+                .unwrap()
+                .used_percent,
+            0.0
+        );
     }
 
     #[test]

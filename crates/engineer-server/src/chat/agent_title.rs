@@ -2,13 +2,13 @@
 //!
 //! Each runner keeps its own session/title store (mirrors the formats used by
 //! adetxt/ai-usage-analyzer):
-//! - claude:      `~/.claude/projects/<cwd-encoded>/<session-uuid>.jsonl`
-//!                `custom-title` / `ai-title` / `summary` events.
-//! - codex:       `~/.codex/session_index.jsonl` (`id` -> `thread_name`).
+//! - claude: `~/.claude/projects/<cwd-encoded>/<session-uuid>.jsonl`
+//!   `custom-title` / `ai-title` / `summary` events.
+//! - codex: `~/.codex/session_index.jsonl` (`id` -> `thread_name`).
 //! - commandcode: `~/.commandcode/projects/*/<session-id>.meta.json` (`title`).
-//! - opencode:    `~/.local/share/opencode/opencode.db` `session.title`
-//!                (read via the `sqlite3` CLI; best-effort, no driver dep).
-//! - agy:         no stable on-disk title store exposed; returns None.
+//! - opencode: `~/.local/share/opencode/opencode.db` `session.title`
+//!   (read via the `sqlite3` CLI; best-effort, no driver dep).
+//! - agy: no stable on-disk title store exposed; returns None.
 //!
 //! All lookups are best-effort: any failure yields `None` and the caller
 //! falls back to the first-user-message title.
@@ -36,7 +36,7 @@ pub fn lookup_agent_title(runner: &str, agent_session_id: &str, cwd: &Path) -> O
 /// Claude stores transcripts at `~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`
 /// where the encoding replaces `/` and `.` with `-`.
 fn claude_project_dir_name(cwd: &str) -> String {
-    cwd.replace('/', "-").replace('.', "-")
+    cwd.replace(['/', '.'], "-")
 }
 
 fn lookup_claude_title(session_uuid: &str, cwd: &Path) -> Option<String> {

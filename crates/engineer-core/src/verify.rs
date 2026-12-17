@@ -94,7 +94,10 @@ fn run_verify_command(
     let (stdout, stderr) = std::thread::scope(|scope| {
         let stdout = scope.spawn(|| capture_output(stdout, output));
         let stderr = capture_output(stderr, output);
-        (stdout.join().expect("verification output reader panicked"), stderr)
+        (
+            stdout.join().expect("verification output reader panicked"),
+            stderr,
+        )
     });
     let status = child.wait()?;
     let combined = format!("{}\n{}", stdout?, stderr?).trim().to_string();
@@ -133,9 +136,7 @@ fn collect_git_diff_stat(repo_path: &std::path::Path, base_branch: &str) -> Stri
         .output();
 
     match output {
-        Ok(out) if out.status.success() => {
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        }
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => {
             let fallback = Command::new("git")
                 .args(["diff", "--stat"])
