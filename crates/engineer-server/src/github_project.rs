@@ -256,7 +256,12 @@ mod tests {
         }))
         .unwrap();
         match item.content.unwrap() {
-            ProjectItemContent::Issue { issue_type, assignees, state, .. } => {
+            ProjectItemContent::Issue {
+                issue_type,
+                assignees,
+                state,
+                ..
+            } => {
                 assert_eq!(state.as_deref(), Some("OPEN"));
                 assert_eq!(issue_type.and_then(|t| t.name).as_deref(), Some("Bug"));
                 let assignees = assignees.unwrap().nodes;
