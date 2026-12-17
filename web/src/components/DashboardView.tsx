@@ -787,7 +787,11 @@ export function DashboardView({
                       <li key={session.session_id}>
                         <button
                           type="button"
-                          onClick={() => onSelectWorkItem(session.work_item_id, session.workspace)}
+                          onClick={() => {
+                            if (session.work_item_id) {
+                              onSelectWorkItem(session.work_item_id, session.workspace);
+                            }
+                          }}
                           className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-start transition-colors duration-150 hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
                         >
                           <div className="flex min-w-0 items-center gap-3">

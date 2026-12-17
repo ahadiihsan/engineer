@@ -55,6 +55,84 @@ pub(crate) struct AcpThinkingOption {
     pub options: Vec<EffortOption>,
 }
 
+fn usage_u64(usage: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| usage.get(*key).and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+pub(super) fn extract_acp_turn_usage(
+    result: &Value,
+    input_includes_cache: bool,
+) -> Option<crate::usage::StoredSessionUsage> {
+    let usage = result
+        .get("usage")
+        .filter(|v| v.is_object())
+        .or_else(|| result.pointer("/_meta/usage").filter(|v| v.is_object()))?;
+
+    let raw_input = usage_u64(usage, &["inputTokens", "input_tokens"]);
+    let output = usage_u64(usage, &["outputTokens", "output_tokens"]);
+    let cache_read = usage_u64(
+        usage,
+        &[
+            "cachedReadTokens",
+            "cacheReadTokens",
+            "cached_read_tokens",
+            "cache_read_tokens",
+        ],
+    );
+    let cache_write = usage_u64(
+        usage,
+        &[
+            "cachedWriteTokens",
+            "cacheWriteTokens",
+            "cached_write_tokens",
+            "cache_write_tokens",
+        ],
+    );
+    let reasoning = usage_u64(
+        usage,
+        &[
+            "reasoningTokens",
+            "reasoning_tokens",
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoningOutputTokens",
+            "reasoning_output_tokens",
+        ],
+    );
+    if raw_input + output + cache_read + cache_write + reasoning == 0 {
+        return None;
+    }
+    let input = if input_includes_cache {
+        raw_input.saturating_sub(cache_read.saturating_add(cache_write))
+    } else {
+        raw_input
+    };
+    Some(crate::usage::StoredSessionUsage {
+        model: None,
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+        cost_usd: 0.0,
+    })
+}
+
+pub(super) fn extract_acp_cost_usd(update: &Value) -> Option<f64> {
+    let cost = update.get("cost")?;
+    let currency = cost
+        .get("currency")
+        .and_then(Value::as_str)
+        .unwrap_or("USD");
+    if !currency.eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let amount = cost.get("amount").and_then(Value::as_f64)?;
+    (amount.is_finite() && amount >= 0.0).then_some(amount)
+}
+
 pub(crate) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
     let config_opts = container.get("configOptions").and_then(|v| v.as_array())?;
     let opt = config_opts.iter().find(|o| {
@@ -293,6 +371,7 @@ pub async fn run_acp_driver(
     let mut apply_startup_effort = true;
     let mut model_config_id = None;
     let mut active_prompt_req_id: Option<u64> = None;
+    let mut last_reported_cost_usd: f64 = 0.0;
     let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> =
         HashMap::new();
     let mut buffered_text = String::new();
@@ -627,6 +706,12 @@ pub async fn run_acp_driver(
                         } else if id.as_u64() == active_prompt_req_id {
                             if let Some(err) = val.get("error") {
                                 emitter.push_error(format!("Prompt error: {err}")).await;
+                            } else if let Some(result) = val.get("result") {
+                                if let Some(usage) =
+                                    extract_acp_turn_usage(result, cfg.runner == "commandcode")
+                                {
+                                    emitter.record_usage(usage).await;
+                                }
                             }
                             emitter
                                 .flush_assistant_buffers(&mut buffered_thinking, &mut buffered_text)
@@ -748,6 +833,20 @@ pub async fn run_acp_driver(
                                 emitter.push_tool_result(call_id, title, output, status == "failed", Vec::new()).await;
                             }
                         }
+                        "usage_update" => {
+                            if let Some(amount) = extract_acp_cost_usd(update) {
+                                let delta = amount - last_reported_cost_usd;
+                                last_reported_cost_usd = amount;
+                                if delta > 0.0 {
+                                    emitter
+                                        .record_usage(crate::usage::StoredSessionUsage {
+                                            cost_usd: delta,
+                                            ..Default::default()
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
                         "config_option_update" => {
                             if let Some(opt) = extract_acp_thinking_option(update) {
                                 if !thinking_explicit {
@@ -850,6 +949,65 @@ mod tests {
         assert_eq!(avail.len(), 2);
         assert_eq!(avail[0].id, "opencode/big-pickle");
         assert_eq!(avail[0].name, "OpenCode/Big Pickle");
+    }
+
+    #[test]
+    fn extract_acp_turn_usage_reads_commandcode_payload_and_normalizes_cache() {
+        let result = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "totalTokens": 100,
+                "inputTokens": 80,
+                "outputTokens": 20,
+                "cachedReadTokens": 50,
+                "cachedWriteTokens": 10
+            }
+        });
+        let usage = extract_acp_turn_usage(&result, true).expect("usage");
+        assert_eq!(usage.input_tokens, 20);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 50);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn extract_acp_turn_usage_falls_back_to_meta_usage() {
+        let result = json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "usage": {
+                    "inputTokens": 120,
+                    "outputTokens": 30,
+                    "cacheReadTokens": 100,
+                    "cacheWriteTokens": 0
+                }
+            }
+        });
+        let usage = extract_acp_turn_usage(&result, true).expect("usage");
+        assert_eq!(usage.input_tokens, 20);
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.cache_read_tokens, 100);
+        assert!(extract_acp_turn_usage(&json!({ "usage": {} }), true).is_none());
+    }
+
+    #[test]
+    fn extract_acp_cost_usd_reads_cumulative_usd_cost() {
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 1000,
+            "size": 200000,
+            "cost": { "amount": 0.0125, "currency": "USD" }
+        });
+        assert_eq!(extract_acp_cost_usd(&update), Some(0.0125));
+        assert_eq!(
+            extract_acp_cost_usd(&json!({ "cost": { "amount": 1.0, "currency": "credits" } })),
+            None
+        );
+        assert_eq!(
+            extract_acp_cost_usd(&json!({ "used": 10, "size": 20 })),
+            None
+        );
     }
 
     #[test]
