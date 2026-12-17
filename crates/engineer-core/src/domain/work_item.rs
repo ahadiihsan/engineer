@@ -289,13 +289,11 @@ pub fn evaluate_stage_parity(
                 );
             }
         }
-        "design.md" => {
-            if has_tickets {
-                warnings.push(
-                    "design.md edited — verify tasks under tickets/ match the updated design."
-                        .to_string(),
-                );
-            }
+        "design.md" if has_tickets => {
+            warnings.push(
+                "design.md edited — verify tasks under tickets/ match the updated design."
+                    .to_string(),
+            );
         }
         _ => {}
     }
