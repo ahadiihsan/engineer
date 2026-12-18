@@ -204,7 +204,6 @@ pub enum ChatServerEvent {
         live_thinking: String,
         live_text: String,
     },
-    #[allow(dead_code)]
     QueueUpdated {
         session_id: String,
         queued_prompts: Vec<QueuedPrompt>,
