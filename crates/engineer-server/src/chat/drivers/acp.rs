@@ -9,8 +9,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::chat::drivers::queue::{
-    decide_intake, decide_startup_dispatch, decide_turn_boundary, BoundaryDecision, IntakeDecision,
-    PendingPrompt, PromptQueue, StartupDispatch,
+    decide_intake, decide_startup_dispatch, decide_turn_boundary, should_cancel_at_step,
+    BoundaryDecision, IntakeDecision, PendingPrompt, PromptQueue, StartupDispatch,
 };
 use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
@@ -88,6 +88,7 @@ fn prompt_user_message(prompt: &PendingPrompt) -> ChatMessage {
 #[derive(Default)]
 struct AcpTurnState {
     active_prompt_req_id: Option<u64>,
+    step_cancel_sent: bool,
     buffered_text: String,
     buffered_thinking: String,
 }
@@ -101,6 +102,7 @@ async fn write_session_prompt<W: AsyncWrite + Unpin>(
 ) -> Result<(), String> {
     turn.buffered_text.clear();
     turn.buffered_thinking.clear();
+    turn.step_cancel_sent = false;
     let req_id = next_id.fetch_add(1, Ordering::Relaxed);
     turn.active_prompt_req_id = Some(req_id);
     let prompt_text = prompt.wire_text.as_deref().unwrap_or(&prompt.text);
@@ -999,6 +1001,26 @@ where
                                     })
                                     .unwrap_or_default();
                                 emitter.push_tool_result(call_id, title, output, status == "failed", Vec::new()).await;
+                                // ACP allows one active prompt per session, so deliver the next queued
+                                // prompt between steps by cancelling the active turn after a tool result.
+                                if should_cancel_at_step(
+                                    prompt_queue.is_empty(),
+                                    turn.active_prompt_req_id.is_some(),
+                                    turn.step_cancel_sent,
+                                ) {
+                                    if let Some(sid) = acp_session_id.as_deref() {
+                                        write_rpc(
+                                            &mut stdin,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/cancel",
+                                                "params": { "sessionId": sid }
+                                            }),
+                                        )
+                                        .await?;
+                                        turn.step_cancel_sent = true;
+                                    }
+                                }
                             }
                         }
                         "usage_update" => {
@@ -1494,6 +1516,34 @@ mod tests {
                         "content": { "type": "text", "text": text }
                     }
                 }
+            }))
+            .await;
+        }
+
+        async fn send_tool_result(&mut self, tool_call_id: &str, status: &str) {
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sid-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_call_id,
+                        "status": status,
+                        "content": [
+                            { "type": "content", "content": { "type": "text", "text": "tool output" } }
+                        ]
+                    }
+                }
+            }))
+            .await;
+        }
+
+        async fn respond_prompt_cancelled(&mut self, req_id: Value) {
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "stopReason": "cancelled" }
             }))
             .await;
         }
@@ -2142,5 +2192,173 @@ mod tests {
         harness.expect_no_request().await;
         assert!(harness.queued_prompts().await.is_empty());
         assert_eq!(harness.state_messages().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_result_boundary_cancels_active_turn_and_dispatches_queued_prompt() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sid-1");
+
+        harness.respond_prompt_cancelled(req_a_id).await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"
+        }));
+        assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_result_with_empty_queue_does_not_cancel_turn() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        harness.next_request().await;
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        harness.expect_no_request().await;
+    }
+
+    #[tokio::test]
+    async fn step_cancel_fires_once_and_ignores_non_terminal_tool_updates() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness.send_tool_result("tool-1", "in_progress").await;
+        harness.expect_no_request().await;
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+
+        harness.send_tool_result("tool-2", "failed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        assert_eq!(tool_event["is_error"], true);
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_cancelled(req_a_id).await;
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiple_queued_prompts_dispatch_at_successive_step_boundaries() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        harness.send_prompt("prompt-3", "prompt C");
+        let event = harness.next_event().await;
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-2".to_string(), "prompt-3".to_string()]
+        );
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        harness.respond_prompt_cancelled(req_a_id).await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let req_b_id = req_b["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated"
+                    && queued_ids(event) == vec!["prompt-3".to_string()]
+            })
+            .await;
+
+        harness.send_tool_result("tool-2", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        harness.respond_prompt_cancelled(req_b_id).await;
+
+        let req_c = harness.next_request().await;
+        assert_eq!(req_c["method"], "session/prompt");
+        assert_eq!(req_c["params"]["prompt"][0]["text"], "prompt C");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
     }
 }

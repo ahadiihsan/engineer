@@ -73,6 +73,14 @@ pub(crate) fn decide_turn_boundary(
     }
 }
 
+pub(crate) fn should_cancel_at_step(
+    queue_is_empty: bool,
+    turn_active: bool,
+    cancel_sent: bool,
+) -> bool {
+    !queue_is_empty && turn_active && !cancel_sent
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PromptQueue {
     items: VecDeque<PendingPrompt>,
@@ -258,6 +266,14 @@ mod tests {
             StartupDispatch::Queued
         );
         assert_eq!(decide_startup_dispatch(false, true), StartupDispatch::Idle);
+    }
+
+    #[test]
+    fn step_cancel_requires_queue_active_turn_and_no_prior_cancel() {
+        assert!(should_cancel_at_step(false, true, false));
+        assert!(!should_cancel_at_step(true, true, false));
+        assert!(!should_cancel_at_step(false, false, false));
+        assert!(!should_cancel_at_step(false, true, true));
     }
 
     #[test]
