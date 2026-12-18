@@ -12,6 +12,67 @@ pub(crate) struct PendingPrompt {
     pub attachments: Vec<ChatAttachmentRef>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntakeDecision {
+    DispatchImmediately,
+    EnqueueStarting,
+    EnqueueActiveTurn,
+}
+
+pub(crate) fn decide_intake(session_ready: bool, turn_active: bool) -> IntakeDecision {
+    if session_ready && !turn_active {
+        IntakeDecision::DispatchImmediately
+    } else if !session_ready {
+        IntakeDecision::EnqueueStarting
+    } else {
+        IntakeDecision::EnqueueActiveTurn
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupDispatch {
+    Seed,
+    Queued,
+    Idle,
+}
+
+pub(crate) fn decide_startup_dispatch(
+    seed_prompt_present: bool,
+    queue_is_empty: bool,
+) -> StartupDispatch {
+    if seed_prompt_present {
+        StartupDispatch::Seed
+    } else if !queue_is_empty {
+        StartupDispatch::Queued
+    } else {
+        StartupDispatch::Idle
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundaryDecision {
+    NotABoundary,
+    FinishAndIdle,
+    FinishAndDispatchNext,
+}
+
+pub(crate) fn decide_turn_boundary(
+    response_id: Option<u64>,
+    active_prompt_req_id: Option<u64>,
+    queue_is_empty: bool,
+) -> BoundaryDecision {
+    match (response_id, active_prompt_req_id) {
+        (Some(response_id), Some(active_id)) if response_id == active_id => {
+            if queue_is_empty {
+                BoundaryDecision::FinishAndIdle
+            } else {
+                BoundaryDecision::FinishAndDispatchNext
+            }
+        }
+        _ => BoundaryDecision::NotABoundary,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PromptQueue {
     items: VecDeque<PendingPrompt>,
@@ -175,5 +236,51 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         assert!(!json.contains("wire_text"));
         assert!(!json.contains("wire-first"));
+    }
+
+    #[test]
+    fn intake_decision_dispatches_only_when_ready_and_idle() {
+        assert_eq!(
+            decide_intake(true, false),
+            IntakeDecision::DispatchImmediately
+        );
+        assert_eq!(decide_intake(true, true), IntakeDecision::EnqueueActiveTurn);
+        assert_eq!(decide_intake(false, false), IntakeDecision::EnqueueStarting);
+        assert_eq!(decide_intake(false, true), IntakeDecision::EnqueueStarting);
+    }
+
+    #[test]
+    fn startup_dispatch_prefers_seed_then_one_queued_then_idle() {
+        assert_eq!(decide_startup_dispatch(true, true), StartupDispatch::Seed);
+        assert_eq!(decide_startup_dispatch(true, false), StartupDispatch::Seed);
+        assert_eq!(
+            decide_startup_dispatch(false, false),
+            StartupDispatch::Queued
+        );
+        assert_eq!(decide_startup_dispatch(false, true), StartupDispatch::Idle);
+    }
+
+    #[test]
+    fn boundary_decision_matches_active_req_id_and_queue_state() {
+        assert_eq!(
+            decide_turn_boundary(Some(7), Some(7), true),
+            BoundaryDecision::FinishAndIdle
+        );
+        assert_eq!(
+            decide_turn_boundary(Some(7), Some(7), false),
+            BoundaryDecision::FinishAndDispatchNext
+        );
+        assert_eq!(
+            decide_turn_boundary(Some(6), Some(7), false),
+            BoundaryDecision::NotABoundary
+        );
+        assert_eq!(
+            decide_turn_boundary(Some(7), None, false),
+            BoundaryDecision::NotABoundary
+        );
+        assert_eq!(
+            decide_turn_boundary(None, Some(7), false),
+            BoundaryDecision::NotABoundary
+        );
     }
 }
