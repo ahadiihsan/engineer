@@ -417,6 +417,13 @@ export interface ChatAttachmentRef {
   path?: string;
 }
 
+export interface ChatQueuedPrompt {
+  id: string;
+  text: string;
+  attachments: ChatAttachmentRef[];
+  order: number;
+}
+
 export type ChatBlock =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }

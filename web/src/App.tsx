@@ -79,6 +79,7 @@ import {
   ChatApprovalLevel,
   ChatMessage,
   ChatModelOption,
+  ChatQueuedPrompt,
   ContextManifest,
   DashboardSummary,
   GcloudStatus,
@@ -319,6 +320,7 @@ export function App() {
   const [chatThinkingLevel, setChatThinkingLevel] = useState<string | null>(null);
   const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
   const [chatActiveTurn, setChatActiveTurn] = useState(false);
+  const [chatQueuedPrompts, setChatQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
   const [chatLiveThinking, setChatLiveThinking] = useState("");
   const [chatLiveText, setChatLiveText] = useState("");
 
@@ -785,6 +787,7 @@ export function App() {
     chatWsRef.current = null;
     setChatConnected(false);
     setChatActiveTurn(false);
+    setChatQueuedPrompts([]);
   };
 
   const stopPtySession = async () => {
@@ -902,6 +905,7 @@ export function App() {
     setChatLiveThinking("");
     setChatLiveText("");
     setChatActiveTurn(false);
+    setChatQueuedPrompts([]);
     setLiveSessionId(params.get("attach"));
     setVerificationVisible(false);
     setSelectedSessionId("live");
@@ -936,6 +940,7 @@ export function App() {
           }
           setChatMessages(data.messages ?? []);
           setChatPendingApprovals(data.pending_approvals ?? []);
+          setChatQueuedPrompts(Array.isArray(data.queued_prompts) ? (data.queued_prompts as ChatQueuedPrompt[]) : []);
           setChatActiveTurn(Boolean(data.active_turn));
           setChatLiveThinking(data.live_thinking ?? "");
           setChatLiveText(data.live_text ?? "");
@@ -1018,6 +1023,9 @@ export function App() {
             if (r) cacheRunnerModels(r, data.available_models);
           }
           break;
+        case "queue_updated":
+          setChatQueuedPrompts(Array.isArray(data.queued_prompts) ? (data.queued_prompts as ChatQueuedPrompt[]) : []);
+          break;
         case "runner_switched":
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           if (data.message) setChatMessages((prev) => [...prev, data.message]);
@@ -1056,6 +1064,7 @@ export function App() {
       chatWsRef.current = null;
       setChatConnected(false);
       setChatActiveTurn(false);
+      setChatQueuedPrompts([]);
       const item = params.get("item");
       const workspace = params.get("workspace");
       if (item && workspace === activeWsRef.current && item === selectedIdRef.current) {
@@ -1077,6 +1086,7 @@ export function App() {
             if (chatWsRef.current !== sock) return;
             setSelectedSessionId(attachSid);
             setChatMessages(data.messages ?? []);
+            setChatQueuedPrompts([]);
             void fetchSessions(workspace, item);
           })
           .catch(() => {
@@ -1203,6 +1213,7 @@ export function App() {
     setSessionLog("");
     setChatMessages([]);
     setChatPendingApprovals([]);
+    setChatQueuedPrompts([]);
     setSelectedSessionId(sess.id);
     setDetailPane("sessions");
     const isChat = sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl");
@@ -4802,6 +4813,14 @@ export function App() {
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
                               connected={chatConnected}
+                              queuedPrompts={chatQueuedPrompts}
+                              onRemoveQueuedPrompt={(id) => {
+                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
+                                  chatWsRef.current.send(
+                                    JSON.stringify({ type: "remove_queued_prompt", id })
+                                  );
+                                }
+                              }}
                               readOnly={selectedSessionId !== "live" || (!chatConnected && inspectedSess?.status === "closed")}
                               suggestions={chatSuggestions}
                               onChangeRunner={(runner) => {

@@ -38,6 +38,7 @@ import type {
   ChatBlock,
   ChatMessage,
   ChatModelOption,
+  ChatQueuedPrompt,
   PendingApproval,
 } from "../types";
 import { MentionEditor } from "./MentionEditor";
@@ -85,6 +86,8 @@ interface AgentChatViewProps {
   liveText: string;
   connected: boolean;
   readOnly?: boolean;
+  queuedPrompts: ChatQueuedPrompt[];
+  onRemoveQueuedPrompt?: (id: string) => void;
   onSendMessage: (text: string, attachmentFilenames: string[]) => void;
   onAnswerApproval: (requestId: string, decision: string, answers?: Record<string, string>) => void;
   onChangeApprovalLevel: (level: ChatApprovalLevel) => void;
@@ -525,6 +528,8 @@ export function AgentChatView({
   liveText,
   connected,
   readOnly = false,
+  queuedPrompts,
+  onRemoveQueuedPrompt,
   onSendMessage,
   onAnswerApproval,
   onChangeApprovalLevel,
@@ -716,6 +721,10 @@ export function AgentChatView({
 
   const uploadingAny = attachments.some((a) => a.uploading);
   const readyAttachments = attachments.filter((a) => a.uploaded).map((a) => a.uploaded!);
+  const orderedQueuedPrompts = useMemo(
+    () => [...queuedPrompts].sort((a, b) => a.order - b.order),
+    [queuedPrompts],
+  );
   const canSend =
     Boolean(sessionId) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
@@ -1013,6 +1022,66 @@ export function AgentChatView({
         </div>
         <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
       </div>
+
+      {/* Queued prompts */}
+      {orderedQueuedPrompts.length > 0 && (
+        <div className="shrink-0 px-5 pt-2">
+          <div className="mx-auto w-full max-w-3xl">
+            <section
+              aria-label="Queued prompts"
+              className="flex flex-col gap-1.5 rounded-2xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5"
+            >
+              <div className="flex items-center gap-1.5 text-caption-2-semibold text-text-secondary">
+                <span>Queued prompts</span>
+                <span className="rounded-full bg-background-tertiary-default px-1.5 tabular-nums text-text-tertiary">
+                  {orderedQueuedPrompts.length}
+                </span>
+              </div>
+              <ol className="flex flex-col gap-1.5">
+                {orderedQueuedPrompts.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-start gap-2 rounded-xl border border-separator-border bg-background-primary-default px-2.5 py-1.5"
+                  >
+                    <span
+                      aria-hidden
+                      className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-background-tertiary-default text-caption-2-semibold tabular-nums text-text-secondary"
+                    >
+                      {item.order}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="line-clamp-2 text-caption-1-medium text-text-primary">
+                        {item.text}
+                      </p>
+                      {item.attachments.length > 0 && (
+                        <span className="mt-0.5 inline-flex max-w-full items-center gap-1 text-caption-2-regular text-text-tertiary">
+                          <RiFileLine aria-hidden className="size-3 shrink-0" />
+                          <span className="truncate">
+                            {item.attachments.length === 1
+                              ? item.attachments[0].filename
+                              : `${item.attachments.length} attachments`}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                    {!readOnly && onRemoveQueuedPrompt && (
+                      <button
+                        type="button"
+                        aria-label="Remove queued prompt"
+                        title="Remove queued prompt"
+                        onClick={() => onRemoveQueuedPrompt(item.id)}
+                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                      >
+                        <RiCloseLine aria-hidden className="size-3.5" />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            </section>
+          </div>
+        </div>
+      )}
 
       {/* Composer */}
       {!readOnly && (
