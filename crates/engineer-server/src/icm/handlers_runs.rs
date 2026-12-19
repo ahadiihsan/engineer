@@ -892,8 +892,14 @@ async fn start_node_handler(
         })?
         .clone();
 
-    // Enforce expected_attempt before writing any snapshot or captured inputs.
-    let _ = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
+    // Enforce expected_attempt and startable status before writing any snapshot or captured inputs.
+    let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
+    let current_status = run.executions[idx].status;
+    if !matches!(current_status, NodeExecStatus::Ready | NodeExecStatus::Blocked) {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot start node '{node_id}' from status {current_status:?}"
+        ))));
+    }
 
     let policies = load_pinned_policies_for_node(&store, &run, &node).map_err(icm_err_to_api)?;
     let work_item_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
@@ -916,10 +922,6 @@ async fn start_node_handler(
     })
     .map_err(icm_err_to_api)?;
 
-    store
-        .save_context_snapshot(&work_item_id, &run_id, &node_id, body.expected_attempt, &snapshot)
-        .map_err(icm_err_to_api)?;
-
     let start_res = start_node(
         &mut run,
         &wf,
@@ -930,6 +932,15 @@ async fn start_node_handler(
     );
     match start_res {
         Ok(()) => {
+            store
+                .save_context_snapshot(
+                    &work_item_id,
+                    &run_id,
+                    &node_id,
+                    body.expected_attempt,
+                    &snapshot,
+                )
+                .map_err(icm_err_to_api)?;
             store.save_run(&run).map_err(icm_err_to_api)?;
             Ok(Json(build_node_context_response(
                 &store,
@@ -941,7 +952,16 @@ async fn start_node_handler(
             )?))
         }
         Err(err @ IcmError::InputBlocked(_)) => {
-            // Persist Blocked status and structured blocked_reason before returning 409.
+            // Persist snapshot diagnostics, Blocked status, and blocked_reason before returning 409.
+            store
+                .save_context_snapshot(
+                    &work_item_id,
+                    &run_id,
+                    &node_id,
+                    body.expected_attempt,
+                    &snapshot,
+                )
+                .map_err(icm_err_to_api)?;
             store.save_run(&run).map_err(icm_err_to_api)?;
             Err(icm_err_to_api(err))
         }
@@ -2500,5 +2520,118 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "completed_run={completed_run}");
         assert_eq!(completed_run["status"], "completed");
         assert_eq!(completed_run["reconciliation_items"][0]["resolved"], true);
+    }
+
+    #[tokio::test]
+    async fn start_on_non_startable_node_returns_409_without_overwriting_snapshot() {
+        let env = setup_env();
+        let store = env
+            .state
+            .icm
+            .store_for(&env.state.global_config_path, &env.ws);
+
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workflows/from-template",
+            Some(json!({ "workspace": "demo", "template_id": "product_prd" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/work-items",
+            Some(json!({ "id": "wi-guard", "title": "Start Guard Test" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/work-items/wi-guard/runs",
+            Some(json!({
+                "id": "run-guard",
+                "workflow_id": "product_prd",
+                "workflow_scope": "global"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Starting a Pending downstream node must fail with 409 and write no snapshot file.
+        let pending_snap = store
+            .attempt_dir("wi-guard", "run-guard", "prd_draft", 1)
+            .expect("attempt dir")
+            .join("context_snapshot.yaml");
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/prd_draft/start",
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(!pending_snap.exists());
+
+        // Start discovery normally and capture exact snapshot bytes.
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/discovery/start",
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let snap_path = store
+            .attempt_dir("wi-guard", "run-guard", "discovery", 1)
+            .expect("attempt dir")
+            .join("context_snapshot.yaml");
+        let original_bytes = fs::read(&snap_path).expect("read original snapshot");
+
+        // Starting an already-Running node must return 409 and leave context_snapshot.yaml untouched.
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/discovery/start",
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            fs::read(&snap_path).expect("read snapshot after running start"),
+            original_bytes
+        );
+
+        // Complete discovery, then verify starting a Completed node returns 409 and leaves snapshot untouched.
+        let (st, _) = put_raw(
+            &env.router,
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/discovery/artifacts/product/discovery-notes.md",
+            "# Notes\nDone.\n",
+            Some(1),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/discovery/complete",
+            Some(json!({ "expected_attempt": 1, "outcome": "done" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-guard/nodes/discovery/start",
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            fs::read(&snap_path).expect("read snapshot after completed start"),
+            original_bytes
+        );
     }
 }
