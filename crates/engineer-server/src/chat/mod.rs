@@ -38,6 +38,7 @@ struct ChatRuntimeState {
     handoff_from: Option<String>,
     messages: Vec<ChatMessage>,
     pending_approvals: Vec<PendingApproval>,
+    queued_prompts: Vec<QueuedPrompt>,
     approval_level: ChatApprovalLevel,
     current_model: Option<String>,
     current_thinking_level: Option<String>,
@@ -58,9 +59,11 @@ pub struct RunningChat {
     hub: Arc<ChatHub>,
     key: String,
     driver: StdMutex<Option<ActiveDriver>>,
+    driver_lifecycle: Mutex<()>,
     pending_system_instruction: StdMutex<Option<String>>,
     session_instruction: Option<String>,
     generation: AtomicU64,
+    prompt_seq: AtomicU64,
     tx: broadcast::Sender<String>,
     turn_tx: broadcast::Sender<(bool, String)>,
     state: Mutex<ChatRuntimeState>,
@@ -86,6 +89,26 @@ impl RunningChat {
         self.turn_tx.subscribe()
     }
 
+    pub(crate) async fn build_snapshot(&self, branch: Option<String>) -> ChatServerEvent {
+        let st = self.state.lock().await;
+        ChatServerEvent::Snapshot {
+            session_id: self.session_id.clone(),
+            runner: st.runner.clone(),
+            branch,
+            status: st.status.clone(),
+            approval_level: st.approval_level,
+            current_model: st.current_model.clone(),
+            current_thinking_level: st.current_thinking_level.clone(),
+            available_models: st.available_models.clone(),
+            messages: st.messages.clone(),
+            pending_approvals: st.pending_approvals.clone(),
+            queued_prompts: st.queued_prompts.clone(),
+            active_turn: st.active_turn,
+            live_thinking: st.live_thinking.clone(),
+            live_text: st.live_text.clone(),
+        }
+    }
+
     fn send_driver_cmd(&self, cmd: DriverCommand) -> bool {
         let tx = self
             .driver
@@ -93,6 +116,11 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         tx.map(|t| t.send(cmd).is_ok()).unwrap_or(false)
+    }
+
+    fn next_prompt_id(&self) -> String {
+        let seq = self.prompt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("prompt-{seq}")
     }
 
     fn take_system_instruction(&self) -> Option<String> {
@@ -111,6 +139,22 @@ impl RunningChat {
                 *pending = Some(instruction);
             }
         }
+    }
+
+    async fn clear_queue_on_driver_exit(self: &Arc<Self>, generation: u64) -> bool {
+        let mut state = self.state.lock().await;
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        state.queued_prompts.clear();
+        let emitter = ChatEmitter {
+            running: Arc::clone(self),
+        };
+        emitter.broadcast(&ChatServerEvent::QueueUpdated {
+            session_id: self.session_id.clone(),
+            queued_prompts: Vec::new(),
+        });
+        true
     }
 
     fn spawn_driver(
@@ -140,9 +184,11 @@ impl RunningChat {
                 Some(driver) => driver.run(cfg, emitter.clone(), cmd_rx).await,
                 None => Err(format!("Runner `{runner}` does not support Chat Mode")),
             };
+            let _lifecycle = running_clone.driver_lifecycle.lock().await;
             // If a newer driver generation was started (via switch_runner), exit silently
-            // without marking the session closed or removing it from ChatHub.
-            if running_clone.generation.load(Ordering::SeqCst) != generation {
+            // without clearing the newer queue, marking the session closed, or removing it
+            // from ChatHub.
+            if !running_clone.clear_queue_on_driver_exit(generation).await {
                 return;
             }
             if let Ok(mut guard) = running_clone.driver.lock() {
@@ -198,6 +244,11 @@ impl RunningChat {
             return Err(msg);
         }
 
+        let _lifecycle = self.driver_lifecycle.lock().await;
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err("Chat session is closed".to_string());
+        }
+
         let (from_runner, divider_msg, new_gen, current_model) = {
             let mut st = self.state.lock().await;
             if st.runner == new_runner {
@@ -217,6 +268,7 @@ impl RunningChat {
             st.current_model = model;
             st.available_models.clear();
             st.pending_approvals.clear();
+            st.queued_prompts.clear();
             st.active_turn = false;
             st.live_thinking.clear();
             st.live_text.clear();
@@ -238,6 +290,10 @@ impl RunningChat {
         let emitter = ChatEmitter {
             running: Arc::clone(self),
         };
+        emitter.broadcast(&ChatServerEvent::QueueUpdated {
+            session_id: self.session_id.clone(),
+            queued_prompts: Vec::new(),
+        });
         emitter.persist_message(&divider_msg);
         emitter.broadcast(&ChatServerEvent::RunnerSwitched {
             from_runner,
@@ -273,8 +329,10 @@ impl RunningChat {
             )
             .await;
             let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
+            let id = self.next_prompt_id();
             let sent = tx
                 .send(DriverCommand::SendPrompt {
+                    id,
                     text,
                     wire_text,
                     attachments,
@@ -287,7 +345,15 @@ impl RunningChat {
         }
 
         // Lazy spawn after an in-place runner switch (or cold resume onto a switched session).
-        let (runner, model, thinking_level, pending_handoff, handoff_from, messages_snapshot) = {
+        let (
+            runner,
+            model,
+            thinking_level,
+            pending_handoff,
+            handoff_from,
+            messages_snapshot,
+            generation,
+        ) = {
             let mut st = self.state.lock().await;
             let pending = st.pending_handoff;
             let from = st.handoff_from.take();
@@ -301,6 +367,7 @@ impl RunningChat {
                 pending,
                 from,
                 st.messages.clone(),
+                self.generation.load(Ordering::SeqCst),
             )
         };
 
@@ -345,6 +412,13 @@ impl RunningChat {
         });
         let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
 
+        let _lifecycle = self.driver_lifecycle.lock().await;
+        if !self.alive.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            self.restore_system_instruction(instruction);
+            return false;
+        }
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut cfg = self.base_cfg.clone();
         cfg.runner = runner;
@@ -354,8 +428,10 @@ impl RunningChat {
         cfg.model = model;
         cfg.thinking_level = thinking_level;
         let cmd_tx = self.spawn_driver(cfg, new_gen);
+        let id = self.next_prompt_id();
         let sent = cmd_tx
             .send(DriverCommand::SendPrompt {
+                id,
                 text,
                 wire_text,
                 attachments,
@@ -411,7 +487,9 @@ impl RunningChat {
             None,
         )
         .await;
+        let id = self.next_prompt_id();
         self.send_driver_cmd(DriverCommand::SendPrompt {
+            id,
             text,
             wire_text,
             attachments: Vec::new(),
@@ -510,6 +588,13 @@ impl ChatHub {
                 running.alive.store(false, Ordering::SeqCst);
             }
             let _ = running.turn_tx.send((false, "killed".to_string()));
+            let running_for_clear = Arc::clone(&running);
+            tokio::spawn(async move {
+                let emitter = ChatEmitter {
+                    running: running_for_clear,
+                };
+                emitter.set_queued_prompts(Vec::new()).await;
+            });
             running.send_driver_cmd(DriverCommand::Shutdown);
             return true;
         }
@@ -853,6 +938,17 @@ impl ChatEmitter {
         self.running.state.lock().await.approval_level
     }
 
+    pub async fn set_queued_prompts(&self, queued_prompts: Vec<QueuedPrompt>) {
+        {
+            let mut st = self.running.state.lock().await;
+            st.queued_prompts = queued_prompts.clone();
+        }
+        self.broadcast(&ChatServerEvent::QueueUpdated {
+            session_id: self.running.session_id.clone(),
+            queued_prompts,
+        });
+    }
+
     pub async fn set_models(
         &self,
         current_model: Option<String>,
@@ -1093,9 +1189,11 @@ pub fn launch_headless_chat_with_turns(
         hub: Arc::clone(&hub),
         key: key.clone(),
         driver: StdMutex::new(None),
+        driver_lifecycle: Mutex::new(()),
         pending_system_instruction: StdMutex::new(pending_system_instruction),
         session_instruction: system_instruction,
         generation: AtomicU64::new(1),
+        prompt_seq: AtomicU64::new(0),
         tx,
         turn_tx,
         state: Mutex::new(ChatRuntimeState {
@@ -1104,6 +1202,7 @@ pub fn launch_headless_chat_with_turns(
             handoff_from: cold_handoff_from,
             messages: initial_messages,
             pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
             approval_level,
             current_model: cfg.model.clone(),
             current_thinking_level: sanitize_thinking_level(cfg.thinking_level.as_deref()),
@@ -1186,24 +1285,7 @@ pub async fn attach_chat_socket(
         .await
         .ok()
         .flatten();
-    let snapshot = {
-        let st = running.state.lock().await;
-        ChatServerEvent::Snapshot {
-            session_id: running.session_id.clone(),
-            runner: st.runner.clone(),
-            branch,
-            status: st.status.clone(),
-            approval_level: st.approval_level,
-            current_model: st.current_model.clone(),
-            current_thinking_level: st.current_thinking_level.clone(),
-            available_models: st.available_models.clone(),
-            messages: st.messages.clone(),
-            pending_approvals: st.pending_approvals.clone(),
-            active_turn: st.active_turn,
-            live_thinking: st.live_thinking.clone(),
-            live_text: st.live_text.clone(),
-        }
-    };
+    let snapshot = running.build_snapshot(branch).await;
     if let Ok(json) = serde_json::to_string(&snapshot) {
         if ws_tx.send(Message::Text(json.into())).await.is_err() {
             return;
@@ -1290,6 +1372,9 @@ pub async fn attach_chat_socket(
                 ChatClientMsg::SetThinkingLevel { level } => {
                     running_recv.set_thinking_level(level).await;
                 }
+                ChatClientMsg::RemoveQueuedPrompt { id } => {
+                    running_recv.send_driver_cmd(DriverCommand::RemoveQueuedPrompt { id });
+                }
                 ChatClientMsg::Interrupt => {
                     running_recv.send_driver_cmd(DriverCommand::Interrupt);
                 }
@@ -1322,7 +1407,21 @@ fn urlencoded(input: &str) -> String {
 mod tests {
     use super::*;
     use engineer_core::sessions::{create_session_with_mode, list_sessions, SessionMode};
+    use std::time::Duration;
     use tempfile::TempDir;
+
+    fn queued(id: &str, text: &str, order: usize) -> QueuedPrompt {
+        QueuedPrompt {
+            id: id.to_string(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            order,
+        }
+    }
+
+    fn parse_event(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).expect("expected valid event json")
+    }
 
     fn test_running_chat(item_dir: &Path, session_id: &str, runner: &str) -> Arc<RunningChat> {
         let hub = Arc::new(ChatHub::default());
@@ -1357,9 +1456,11 @@ mod tests {
             hub: Arc::clone(&hub),
             key: key.clone(),
             driver: StdMutex::new(None),
+            driver_lifecycle: Mutex::new(()),
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),
+            prompt_seq: AtomicU64::new(0),
             tx,
             turn_tx,
             state: Mutex::new(ChatRuntimeState {
@@ -1368,6 +1469,7 @@ mod tests {
                 handoff_from: None,
                 messages: Vec::new(),
                 pending_approvals: Vec::new(),
+                queued_prompts: Vec::new(),
                 approval_level: ChatApprovalLevel::Ask,
                 current_model: Some("old-model".to_string()),
                 current_thinking_level: None,
@@ -1389,6 +1491,190 @@ mod tests {
         });
         hub.insert(key, Arc::clone(&running));
         running
+    }
+
+    #[tokio::test]
+    async fn set_queued_prompts_updates_state_broadcasts_event_and_snapshots_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let mut rx = running.tx.subscribe();
+
+        let items = vec![
+            queued("prompt-2", "second", 1),
+            queued("prompt-3", "third", 2),
+        ];
+        emitter.set_queued_prompts(items.clone()).await;
+
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.queued_prompts, items);
+        }
+
+        let json = rx.try_recv().expect("expected QueueUpdated broadcast");
+        let event = parse_event(&json);
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(event["session_id"].as_str(), Some(rec.id.as_str()));
+        let prompts = event["queued_prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["id"], "prompt-2");
+        assert_eq!(prompts[0]["text"], "second");
+        assert_eq!(prompts[0]["order"], 1);
+        assert_eq!(prompts[1]["id"], "prompt-3");
+        assert_eq!(prompts[1]["text"], "third");
+        assert_eq!(prompts[1]["order"], 2);
+
+        match running.build_snapshot(None).await {
+            ChatServerEvent::Snapshot {
+                session_id,
+                queued_prompts,
+                ..
+            } => {
+                assert_eq!(session_id, rec.id);
+                assert_eq!(queued_prompts, items);
+            }
+            _ => panic!("expected Snapshot"),
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_runner_clears_queued_prompts_and_emits_empty_queue() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        emitter
+            .set_queued_prompts(vec![queued("prompt-1", "first", 1)])
+            .await;
+        let mut rx = running.tx.subscribe();
+
+        running
+            .switch_runner("codex".to_string(), None)
+            .await
+            .unwrap();
+
+        assert!(running.state.lock().await.queued_prompts.is_empty());
+        let mut saw_empty_queue = false;
+        while let Ok(json) = rx.try_recv() {
+            let event = parse_event(&json);
+            if event["type"] == "queue_updated" {
+                assert_eq!(event["session_id"].as_str(), Some(rec.id.as_str()));
+                assert_eq!(event["queued_prompts"], serde_json::json!([]));
+                saw_empty_queue = true;
+            }
+        }
+        assert!(
+            saw_empty_queue,
+            "expected empty QueueUpdated after switch_runner"
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_clears_queued_prompts_and_emits_empty_queue() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        emitter
+            .set_queued_prompts(vec![queued("prompt-1", "first", 1)])
+            .await;
+        let mut rx = running.tx.subscribe();
+        let hub = Arc::clone(&running.hub);
+
+        assert!(hub.kill(&running.key, &running.item_dir, &running.session_id));
+
+        let json = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for QueueUpdated")
+            .expect("broadcast channel closed");
+        let event = parse_event(&json);
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(event["session_id"].as_str(), Some(rec.id.as_str()));
+        assert_eq!(event["queued_prompts"], serde_json::json!([]));
+        assert!(running.state.lock().await.queued_prompts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn current_generation_driver_exit_clears_queue_and_emits_empty() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        emitter
+            .set_queued_prompts(vec![queued("prompt-1", "first", 1)])
+            .await;
+        let mut rx = running.tx.subscribe();
+
+        assert!(running.clear_queue_on_driver_exit(1).await);
+
+        assert!(running.state.lock().await.queued_prompts.is_empty());
+        let json = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for QueueUpdated")
+            .expect("broadcast channel closed");
+        let event = parse_event(&json);
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(event["session_id"].as_str(), Some(rec.id.as_str()));
+        assert_eq!(event["queued_prompts"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn exiting_driver_must_recheck_generation_after_waiting_for_state() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let mut state = running.state.lock().await;
+        let mut cleanup = std::pin::pin!(running.clear_queue_on_driver_exit(1));
+
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        running.generation.fetch_add(1, Ordering::SeqCst);
+        let prompts = vec![queued("prompt-2", "new runner", 1)];
+        state.queued_prompts = prompts.clone();
+        drop(state);
+
+        let accepted = cleanup.await;
+        assert_eq!(running.state.lock().await.queued_prompts, prompts);
+        assert!(!accepted);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_driver_exit_does_not_clear_or_emit() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let items = vec![queued("prompt-1", "first", 1)];
+        emitter.set_queued_prompts(items.clone()).await;
+        let mut rx = running.tx.subscribe();
+        running.generation.fetch_add(1, Ordering::SeqCst);
+
+        assert!(!running.clear_queue_on_driver_exit(1).await);
+
+        assert_eq!(running.state.lock().await.queued_prompts, items);
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1504,8 +1790,12 @@ mod tests {
         );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
-                text, wire_text, ..
+                id,
+                text,
+                wire_text,
+                ..
             } => {
+                assert_eq!(id, "prompt-1");
                 assert_eq!(text, "first question");
                 assert_eq!(
                     wire_text.as_deref(),
@@ -1524,13 +1814,51 @@ mod tests {
         );
         match cmd_rx.recv().await.unwrap() {
             DriverCommand::SendPrompt {
-                text, wire_text, ..
+                id,
+                text,
+                wire_text,
+                ..
             } => {
+                assert_eq!(id, "prompt-2");
                 assert_eq!(text, "second question");
                 assert_eq!(wire_text, None);
             }
             _ => panic!("expected SendPrompt"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_user_prompt_and_send_prompt_share_monotonic_prompt_ids() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 1,
+            cmd_tx,
+        });
+
+        assert!(
+            running
+                .send_user_prompt("user message".to_string(), Vec::new())
+                .await
+        );
+        assert!(running.send_prompt("driver prompt").await);
+        assert!(
+            running
+                .send_user_prompt("another message".to_string(), Vec::new())
+                .await
+        );
+
+        let mut ids = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                DriverCommand::SendPrompt { id, .. } => ids.push(id),
+                _ => panic!("expected SendPrompt"),
+            }
+        }
+        assert_eq!(ids, vec!["prompt-1", "prompt-2", "prompt-3"]);
     }
 
     #[test]

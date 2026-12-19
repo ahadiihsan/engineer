@@ -39,6 +39,7 @@ import type {
   ChatApprovalLevel,
   ChatMessage,
   ChatModelOption,
+  ChatQueuedPrompt,
   PendingApproval,
   SessionRecord,
   WorkItemSummary,
@@ -127,6 +128,7 @@ export function WorkspaceChatView({
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [queuedPrompts, setQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
 
   const openDiffReviewTab = useCallback(
     (focusFileKey?: string) => {
@@ -440,6 +442,7 @@ export function WorkspaceChatView({
     }
     setConnected(false);
     setActiveTurn(false);
+    setQueuedPrompts([]);
   }, []);
 
   useEffect(() => closeSocket, [closeSocket]);
@@ -449,6 +452,7 @@ export function WorkspaceChatView({
     closeSocket();
     setActiveSessionId(null);
     setMessages([]);
+    setQueuedPrompts([]);
     setSelectedWs(wsId);
   };
 
@@ -502,6 +506,7 @@ export function WorkspaceChatView({
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
               setMessages(Array.isArray(msg.messages) ? (msg.messages as ChatMessage[]) : []);
               setPendingApprovals(Array.isArray(msg.pending_approvals) ? (msg.pending_approvals as PendingApproval[]) : []);
+              setQueuedPrompts(Array.isArray(msg.queued_prompts) ? (msg.queued_prompts as ChatQueuedPrompt[]) : []);
               setActiveTurn(Boolean(msg.active_turn));
               setLiveThinking(typeof msg.live_thinking === "string" ? msg.live_thinking : "");
               setLiveText(typeof msg.live_text === "string" ? msg.live_text : "");
@@ -525,6 +530,9 @@ export function WorkspaceChatView({
             case "models_updated":
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
               setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
+              break;
+            case "queue_updated":
+              setQueuedPrompts(Array.isArray(msg.queued_prompts) ? (msg.queued_prompts as ChatQueuedPrompt[]) : []);
               break;
             case "title_updated": {
               const title =
@@ -661,6 +669,7 @@ export function WorkspaceChatView({
         if (socketRef.current !== ws) return;
         setConnected(false);
         setActiveTurn(false);
+        setQueuedPrompts([]);
         void fetchSessions(opts.wsId);
       };
 
@@ -679,6 +688,7 @@ export function WorkspaceChatView({
       const selection = chatSelection.current;
       setMessages([]);
       setPendingApprovals([]);
+      setQueuedPrompts([]);
       setLiveThinking("");
       setLiveText("");
       setPanelMode({ kind: "chat" });
@@ -732,6 +742,7 @@ export function WorkspaceChatView({
 
     setMessages([]);
     setPendingApprovals([]);
+    setQueuedPrompts([]);
     setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId: pendingLaunch.workspace,
@@ -810,6 +821,7 @@ export function WorkspaceChatView({
     setAgentPickTarget(null);
     setMessages([]);
     setPendingApprovals([]);
+    setQueuedPrompts([]);
     setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId,
@@ -1497,6 +1509,13 @@ export function WorkspaceChatView({
                 liveText={liveText}
                 readOnly={Boolean(activeSession?.archived)}
                 connected={connected}
+                queuedPrompts={queuedPrompts}
+                onRemoveQueuedPrompt={(id) => {
+                  const ws = socketRef.current;
+                  if (ws?.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: "remove_queued_prompt", id }));
+                  }
+                }}
                 attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
                 onSendMessage={sendMessage}
                 onChangeRunner={(runner) => {

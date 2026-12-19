@@ -262,6 +262,7 @@ pub async fn run_claude_driver(
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DriverCommand::SendPrompt {
+                        id: _,
                         text,
                         wire_text,
                         attachments,
@@ -343,6 +344,7 @@ pub async fn run_claude_driver(
                         // --effort is spawn-only; applied on next launch.
                         let _ = level;
                     }
+                    DriverCommand::RemoveQueuedPrompt { .. } => {}
                     DriverCommand::Interrupt => {
                         let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
                         let _ = write_ndjson(

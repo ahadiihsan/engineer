@@ -691,6 +691,7 @@ pub async fn run_codex_driver(
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DriverCommand::SendPrompt {
+                        id: _,
                         text,
                         wire_text,
                         attachments,
@@ -772,6 +773,7 @@ pub async fn run_codex_driver(
                         effort_explicit = level.is_some();
                         selected_effort = level;
                     }
+                    DriverCommand::RemoveQueuedPrompt { .. } => {}
                     DriverCommand::Interrupt => {
                         if let (Some(tid), Some(turn_id)) = (&thread_id, &active_turn_id) {
                             let req_id = next_id.fetch_add(1, Ordering::Relaxed);

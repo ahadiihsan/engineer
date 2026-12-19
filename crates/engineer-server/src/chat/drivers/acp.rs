@@ -4,19 +4,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
+use crate::chat::drivers::queue::{
+    decide_intake, decide_startup_dispatch, decide_turn_boundary, should_cancel_at_step,
+    BoundaryDecision, IntakeDecision, PendingPrompt, PromptQueue, StartupDispatch,
+};
+use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
     apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve,
     ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
     EffortOption, ModelOption, PendingApproval,
 };
 
-async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
-    write_json_line(stdin, val, "ACP").await
+async fn write_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing to ACP stdin: {e}"))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|e| format!("Failed writing newline to ACP stdin: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing ACP stdin: {e}"))
 }
 
 fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value> {
@@ -47,6 +63,76 @@ fn build_acp_prompt_blocks(text: &str, attachments: &[ChatAttachmentRef]) -> Vec
         }));
     }
     blocks
+}
+
+fn prompt_user_message(prompt: &PendingPrompt) -> ChatMessage {
+    let mut blocks = Vec::new();
+    for attachment in &prompt.attachments {
+        blocks.push(ChatBlock::Image {
+            attachment: attachment.clone(),
+        });
+    }
+    if !prompt.text.trim().is_empty() {
+        blocks.push(ChatBlock::Text {
+            text: prompt.text.clone(),
+        });
+    }
+    ChatMessage {
+        id: format!("user-{}", chrono::Local::now().timestamp_millis()),
+        role: "user".to_string(),
+        blocks,
+        created_at: now_timestamp(),
+    }
+}
+
+#[derive(Default)]
+struct AcpTurnState {
+    active_prompt_req_id: Option<u64>,
+    step_cancel_sent: bool,
+    buffered_text: String,
+    buffered_thinking: String,
+}
+
+async fn write_session_prompt<W: AsyncWrite + Unpin>(
+    stdin: &mut W,
+    next_id: &AtomicU64,
+    session_id: &str,
+    turn: &mut AcpTurnState,
+    prompt: &PendingPrompt,
+) -> Result<(), String> {
+    turn.buffered_text.clear();
+    turn.buffered_thinking.clear();
+    turn.step_cancel_sent = false;
+    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+    turn.active_prompt_req_id = Some(req_id);
+    let prompt_text = prompt.wire_text.as_deref().unwrap_or(&prompt.text);
+    write_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": build_acp_prompt_blocks(prompt_text, &prompt.attachments),
+            }
+        }),
+    )
+    .await
+}
+
+async fn dispatch_acp_prompt<W: AsyncWrite + Unpin>(
+    stdin: &mut W,
+    next_id: &AtomicU64,
+    emitter: &ChatEmitter,
+    session_id: &str,
+    turn: &mut AcpTurnState,
+    prompt: PendingPrompt,
+) -> Result<(), String> {
+    emitter
+        .push_user_message(prompt_user_message(&prompt))
+        .await;
+    write_session_prompt(stdin, next_id, session_id, turn, &prompt).await
 }
 
 pub(crate) struct AcpThinkingOption {
@@ -295,10 +381,16 @@ pub(crate) fn extract_acp_models(container: &Value) -> Option<(Option<String>, V
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpLoopExit {
+    Completed,
+    Shutdown,
+}
+
 pub async fn run_acp_driver(
     cfg: ChatLaunchConfig,
     emitter: ChatEmitter,
-    mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+    cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
 ) -> Result<(), String> {
     let mut cmd = if cfg.runner == "opencode" {
         let mut c = Command::new("opencode");
@@ -328,7 +420,7 @@ pub async fn run_acp_driver(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn `{} acp`: {e}", cfg.runner))?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| "Failed to capture ACP stdin".to_string())?;
@@ -342,6 +434,31 @@ pub async fn run_acp_driver(
         crate::chat::forward_stderr_errors(stderr, emitter.clone(), cfg.runner.clone());
     }
 
+    match run_acp_driver_loop(cfg, emitter, cmd_rx, stdin, stdout).await {
+        Ok(AcpLoopExit::Shutdown) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(())
+        }
+        Ok(AcpLoopExit::Completed) => {
+            let _ = child.wait().await;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_acp_driver_loop<W, R>(
+    cfg: ChatLaunchConfig,
+    emitter: ChatEmitter,
+    mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+    mut stdin: W,
+    stdout: R,
+) -> Result<AcpLoopExit, String>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+{
     let next_id = AtomicU64::new(1);
     let init_id = next_id.fetch_add(1, Ordering::Relaxed);
     write_rpc(
@@ -370,13 +487,11 @@ pub async fn run_acp_driver(
     let mut startup_config_request = None;
     let mut apply_startup_effort = true;
     let mut model_config_id = None;
-    let mut active_prompt_req_id: Option<u64> = None;
+    let mut turn = AcpTurnState::default();
     let mut last_reported_cost_usd: f64 = 0.0;
     let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> =
         HashMap::new();
-    let mut buffered_text = String::new();
-    let mut buffered_thinking = String::new();
-    let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
+    let mut prompt_queue = PromptQueue::default();
 
     loop {
         tokio::select! {
@@ -384,45 +499,43 @@ pub async fn run_acp_driver(
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
                     DriverCommand::SendPrompt {
+                        id,
                         text,
                         wire_text,
                         attachments,
                     } => {
-                        let mut blocks = Vec::new();
-                        for att in &attachments {
-                            blocks.push(ChatBlock::Image { attachment: att.clone() });
-                        }
-                        if !text.trim().is_empty() {
-                            blocks.push(ChatBlock::Text { text: text.clone() });
-                        }
-                        emitter.push_user_message(ChatMessage {
-                            id: format!("user-{}", chrono::Local::now().timestamp_millis()),
-                            role: "user".to_string(),
-                            blocks,
-                            created_at: now_timestamp(),
-                        }).await;
-                        let prompt_text = wire_text.unwrap_or(text);
-                        let Some(sid) = acp_session_id.as_ref().filter(|_| startup_config_request.is_none()) else {
-                            pending_prompts.push((prompt_text, attachments));
-                            emitter.set_turn_active(true, "starting").await;
-                            continue;
+                        let prompt = PendingPrompt {
+                            id,
+                            text,
+                            wire_text,
+                            attachments,
                         };
-                        buffered_text.clear();
-                        buffered_thinking.clear();
-                        let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                        active_prompt_req_id = Some(req_id);
-                        write_rpc(
-                            &mut stdin,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "method": "session/prompt",
-                                "params": {
-                                    "sessionId": sid,
-                                    "prompt": build_acp_prompt_blocks(&prompt_text, &attachments),
+                        let session_ready =
+                            acp_session_id.is_some() && startup_config_request.is_none();
+                        match decide_intake(session_ready, turn.active_prompt_req_id.is_some()) {
+                            IntakeDecision::DispatchImmediately => {
+                                if let Some(sid) = acp_session_id.as_deref() {
+                                    dispatch_acp_prompt(
+                                        &mut stdin,
+                                        &next_id,
+                                        &emitter,
+                                        sid,
+                                        &mut turn,
+                                        prompt,
+                                    )
+                                    .await?;
                                 }
-                            }),
-                        ).await?;
+                            }
+                            IntakeDecision::EnqueueStarting => {
+                                prompt_queue.push(prompt);
+                                emitter.set_queued_prompts(prompt_queue.snapshot()).await;
+                                emitter.set_turn_active(true, "starting").await;
+                            }
+                            IntakeDecision::EnqueueActiveTurn => {
+                                prompt_queue.push(prompt);
+                                emitter.set_queued_prompts(prompt_queue.snapshot()).await;
+                            }
+                        }
                     }
                     DriverCommand::AnswerApproval { request_id, decision, .. } => {
                         if let Some((rpc_id, allow_opt, deny_opt)) = pending_perms.remove(&request_id) {
@@ -485,8 +598,14 @@ pub async fn run_acp_driver(
                             .await?;
                         }
                     }
+                    DriverCommand::RemoveQueuedPrompt { id } => {
+                        if prompt_queue.remove(&id).is_some() {
+                            emitter.set_queued_prompts(prompt_queue.snapshot()).await;
+                        }
+                    }
                     DriverCommand::Interrupt => {
-                        pending_prompts.clear();
+                        prompt_queue.clear();
+                        emitter.set_queued_prompts(Vec::new()).await;
                         if let Some(sid) = &acp_session_id {
                             let _ = write_rpc(
                                 &mut stdin,
@@ -496,7 +615,7 @@ pub async fn run_acp_driver(
                                     "params": { "sessionId": sid }
                                 }),
                             ).await;
-                            if active_prompt_req_id.is_none() {
+                            if turn.active_prompt_req_id.is_none() {
                                 emitter.set_turn_active(false, "interrupted").await;
                             }
                         } else {
@@ -504,8 +623,8 @@ pub async fn run_acp_driver(
                         }
                     }
                     DriverCommand::Shutdown => {
-                        let _ = child.kill().await;
-                        break;
+                        prompt_queue.clear();
+                        return Ok(AcpLoopExit::Shutdown);
                     }
                 }
             }
@@ -661,63 +780,111 @@ pub async fn run_acp_driver(
                                     }
                                 }
                             }
-                            if let (Some(sid), Some(seed)) = (&acp_session_id, &cfg.seed_prompt) {
-                                emitter.push_user_message(ChatMessage {
-                                    id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
-                                    role: "user".to_string(),
-                                    blocks: vec![ChatBlock::Text { text: seed.clone() }],
-                                    created_at: now_timestamp(),
-                                }).await;
-                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                active_prompt_req_id = Some(req_id);
-                                write_rpc(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": build_acp_prompt_blocks(seed, &[]),
+                            match decide_startup_dispatch(
+                                cfg.seed_prompt.is_some(),
+                                prompt_queue.is_empty(),
+                            ) {
+                                StartupDispatch::Seed => {
+                                    if let (Some(sid), Some(seed)) = (
+                                        acp_session_id.as_deref(),
+                                        cfg.seed_prompt.as_deref(),
+                                    ) {
+                                        emitter
+                                            .push_user_message(ChatMessage {
+                                                id: format!(
+                                                    "user-seed-{}",
+                                                    chrono::Local::now().timestamp_millis()
+                                                ),
+                                                role: "user".to_string(),
+                                                blocks: vec![ChatBlock::Text {
+                                                    text: seed.to_string(),
+                                                }],
+                                                created_at: now_timestamp(),
+                                            })
+                                            .await;
+                                        let seed_prompt = PendingPrompt {
+                                            id: String::new(),
+                                            text: seed.to_string(),
+                                            wire_text: None,
+                                            attachments: Vec::new(),
+                                        };
+                                        write_session_prompt(
+                                            &mut stdin,
+                                            &next_id,
+                                            sid,
+                                            &mut turn,
+                                            &seed_prompt,
+                                        )
+                                        .await?;
+                                    } else {
+                                        emitter.set_turn_active(false, "idle").await;
+                                    }
+                                }
+                                StartupDispatch::Queued => {
+                                    if let Some(sid) = acp_session_id.as_deref() {
+                                        if let Some(next) = prompt_queue.pop_front() {
+                                            dispatch_acp_prompt(
+                                                &mut stdin,
+                                                &next_id,
+                                                &emitter,
+                                                sid,
+                                                &mut turn,
+                                                next,
+                                            )
+                                            .await?;
+                                            emitter
+                                                .set_queued_prompts(prompt_queue.snapshot())
+                                                .await;
                                         }
-                                    }),
-                                ).await?;
-                            } else if let (Some(sid), false) = (acp_session_id.as_deref(), pending_prompts.is_empty()) {
-                                let (queued_text, queued_atts) = pending_prompts.remove(0);
-                                buffered_text.clear();
-                                buffered_thinking.clear();
-                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-                                active_prompt_req_id = Some(req_id);
-                                write_rpc(
-                                    &mut stdin,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": req_id,
-                                        "method": "session/prompt",
-                                        "params": {
-                                            "sessionId": sid,
-                                            "prompt": build_acp_prompt_blocks(&queued_text, &queued_atts),
-                                        }
-                                    }),
-                                ).await?;
-                            } else {
-                                emitter.set_turn_active(false, "idle").await;
-                            }
-                        } else if id.as_u64() == active_prompt_req_id {
-                            if let Some(err) = val.get("error") {
-                                emitter.push_error(format!("Prompt error: {err}")).await;
-                            } else if let Some(result) = val.get("result") {
-                                if let Some(usage) =
-                                    extract_acp_turn_usage(result, cfg.runner == "commandcode")
-                                {
-                                    emitter.record_usage(usage).await;
+                                    }
+                                }
+                                StartupDispatch::Idle => {
+                                    emitter.set_turn_active(false, "idle").await;
                                 }
                             }
-                            emitter
-                                .flush_assistant_buffers(&mut buffered_thinking, &mut buffered_text)
-                                .await;
-                            active_prompt_req_id = None;
-                            emitter.set_turn_active(false, "idle").await;
+                        } else {
+                            let boundary = decide_turn_boundary(
+                                id.as_u64(),
+                                turn.active_prompt_req_id,
+                                prompt_queue.is_empty(),
+                            );
+                            if boundary != BoundaryDecision::NotABoundary {
+                                if let Some(err) = val.get("error") {
+                                    emitter.push_error(format!("Prompt error: {err}")).await;
+                                } else if let Some(result) = val.get("result") {
+                                    if let Some(usage) =
+                                        extract_acp_turn_usage(result, cfg.runner == "commandcode")
+                                    {
+                                        emitter.record_usage(usage).await;
+                                    }
+                                }
+                                emitter
+                                    .flush_assistant_buffers(
+                                        &mut turn.buffered_thinking,
+                                        &mut turn.buffered_text,
+                                    )
+                                    .await;
+                                turn.active_prompt_req_id = None;
+                                emitter.set_turn_active(false, "idle").await;
+                                if boundary == BoundaryDecision::FinishAndDispatchNext {
+                                    if let Some(sid) = acp_session_id.as_deref() {
+                                        if let Some(next) = prompt_queue.pop_front() {
+                                            dispatch_acp_prompt(
+                                                &mut stdin,
+                                                &next_id,
+                                                &emitter,
+                                                sid,
+                                                &mut turn,
+                                                next,
+                                            )
+                                            .await?;
+                                            emitter
+                                                .set_queued_prompts(prompt_queue.snapshot())
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -785,13 +952,13 @@ pub async fn run_acp_driver(
                     match kind {
                         "agent_message_chunk" => {
                             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                                buffered_text.push_str(t);
+                                turn.buffered_text.push_str(t);
                                 emitter.push_delta("text", t).await;
                             }
                         }
                         "agent_thought_chunk" => {
                             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
-                                buffered_thinking.push_str(t);
+                                turn.buffered_thinking.push_str(t);
                                 emitter.push_delta("reasoning", t).await;
                             }
                         }
@@ -799,7 +966,10 @@ pub async fn run_acp_driver(
                             // ACP has no message-boundary event; flush before a tool call so
                             // separate assistant steps aren't concatenated into one message.
                             emitter
-                                .flush_assistant_buffers(&mut buffered_thinking, &mut buffered_text)
+                                .flush_assistant_buffers(
+                                    &mut turn.buffered_thinking,
+                                    &mut turn.buffered_text,
+                                )
                                 .await;
                             let call_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let title = update
@@ -831,6 +1001,26 @@ pub async fn run_acp_driver(
                                     })
                                     .unwrap_or_default();
                                 emitter.push_tool_result(call_id, title, output, status == "failed", Vec::new()).await;
+                                // ACP allows one active prompt per session, so deliver the next queued
+                                // prompt between steps by cancelling the active turn after a tool result.
+                                if should_cancel_at_step(
+                                    prompt_queue.is_empty(),
+                                    turn.active_prompt_req_id.is_some(),
+                                    turn.step_cancel_sent,
+                                ) {
+                                    if let Some(sid) = acp_session_id.as_deref() {
+                                        write_rpc(
+                                            &mut stdin,
+                                            &json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/cancel",
+                                                "params": { "sessionId": sid }
+                                            }),
+                                        )
+                                        .await?;
+                                        turn.step_cancel_sent = true;
+                                    }
+                                }
                             }
                         }
                         "usage_update" => {
@@ -875,13 +1065,24 @@ pub async fn run_acp_driver(
         }
     }
 
-    let _ = child.wait().await;
-    Ok(())
+    Ok(AcpLoopExit::Completed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    use engineer_core::sessions::{create_session_with_mode, session_chat_path, SessionMode};
+    use tempfile::TempDir;
+    use tokio::io::{DuplexStream, Lines};
+    use tokio::sync::{broadcast, Mutex};
+    use tokio::task::JoinHandle;
+
+    use crate::chat::{ChatApprovalLevel, ChatHub, ChatRuntimeState, RunningChat};
 
     #[test]
     fn startup_model_selection_uses_the_agent_model_option_when_advertised() {
@@ -1037,5 +1238,1128 @@ mod tests {
         assert_eq!(avail.len(), 1);
         assert_eq!(avail[0].efforts.len(), 3);
         assert_eq!(avail[0].efforts[2].value, "ultra");
+    }
+
+    fn test_launch_config(item_dir: &Path, session_id: &str, runner: &str) -> ChatLaunchConfig {
+        ChatLaunchConfig {
+            workspace: "ws".to_string(),
+            cwd: item_dir.to_path_buf(),
+            runner: runner.to_string(),
+            session_id: session_id.to_string(),
+            item_id: "item".to_string(),
+            stage: None,
+            item_dir: item_dir.to_path_buf(),
+            artifacts_dir: item_dir.to_path_buf(),
+            extra_source_dirs: Vec::new(),
+            mention_targets: Vec::new(),
+            mention_issue_cache: Arc::new(crate::github::IssueCache::default()),
+            seed_prompt: None,
+            system_instruction: None,
+            resume: false,
+            model: None,
+            thinking_level: None,
+            sql_mcp_enabled: false,
+            sql_mcp_internal: false,
+            agent_session_id: None,
+        }
+    }
+
+    fn test_running_chat(
+        item_dir: &Path,
+        session_id: &str,
+        cfg: &ChatLaunchConfig,
+    ) -> (Arc<RunningChat>, ChatEmitter) {
+        let hub = Arc::new(ChatHub::default());
+        let key = ChatHub::key(&cfg.workspace, &cfg.item_id, session_id);
+        let (tx, _rx) = broadcast::channel::<String>(64);
+        let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(16);
+        let mut base_cfg = cfg.clone();
+        base_cfg.seed_prompt = None;
+        base_cfg.system_instruction = None;
+        let running = Arc::new(RunningChat {
+            session_id: session_id.to_string(),
+            item_dir: item_dir.to_path_buf(),
+            base_cfg,
+            hub: Arc::clone(&hub),
+            key: key.clone(),
+            driver: StdMutex::new(None),
+            driver_lifecycle: Mutex::new(()),
+            pending_system_instruction: StdMutex::new(None),
+            session_instruction: None,
+            generation: AtomicU64::new(1),
+            prompt_seq: AtomicU64::new(0),
+            tx,
+            turn_tx,
+            state: Mutex::new(ChatRuntimeState {
+                runner: cfg.runner.clone(),
+                pending_handoff: false,
+                handoff_from: None,
+                messages: Vec::new(),
+                pending_approvals: Vec::new(),
+                queued_prompts: Vec::new(),
+                approval_level: ChatApprovalLevel::Ask,
+                current_model: cfg.model.clone(),
+                current_thinking_level: cfg.thinking_level.clone(),
+                available_models: Vec::new(),
+                active_turn: false,
+                live_thinking: String::new(),
+                live_text: String::new(),
+                status: "idle".to_string(),
+                agent_session_id: None,
+                title_sync_started: false,
+                turn_diff_baseline: None,
+            }),
+            alive: AtomicBool::new(true),
+            disk_writes: StdMutex::new(()),
+            chat_path: session_chat_path(item_dir, session_id),
+        });
+        hub.insert(key, Arc::clone(&running));
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        (running, emitter)
+    }
+
+    type RequestLines = Lines<BufReader<DuplexStream>>;
+
+    struct AcpHarness {
+        _tmp: TempDir,
+        running: Arc<RunningChat>,
+        cmd_tx: mpsc::UnboundedSender<DriverCommand>,
+        stdout_writer: DuplexStream,
+        requests: RequestLines,
+        events: broadcast::Receiver<String>,
+        driver: JoinHandle<Result<AcpLoopExit, String>>,
+    }
+
+    impl Drop for AcpHarness {
+        fn drop(&mut self) {
+            self.driver.abort();
+        }
+    }
+
+    impl AcpHarness {
+        fn new(seed_prompt: Option<&str>, model: Option<&str>, thinking: Option<&str>) -> Self {
+            let tmp = TempDir::new().unwrap();
+            let record =
+                create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                    .unwrap();
+            let mut cfg = test_launch_config(tmp.path(), &record.id, "commandcode");
+            cfg.seed_prompt = seed_prompt.map(str::to_string);
+            cfg.model = model.map(str::to_string);
+            cfg.thinking_level = thinking.map(str::to_string);
+            let (running, emitter) = test_running_chat(tmp.path(), &record.id, &cfg);
+            let events = running.tx.subscribe();
+
+            let (driver_stdin, runner_stdin_reader) = tokio::io::duplex(1024 * 1024);
+            let (driver_stdout, stdout_writer) = tokio::io::duplex(1024 * 1024);
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let driver = tokio::spawn(async move {
+                run_acp_driver_loop(cfg, emitter, cmd_rx, driver_stdin, driver_stdout).await
+            });
+
+            Self {
+                _tmp: tmp,
+                running,
+                cmd_tx,
+                stdout_writer,
+                requests: BufReader::new(runner_stdin_reader).lines(),
+                events,
+                driver,
+            }
+        }
+
+        async fn next_request(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(2), self.requests.next_line())
+                .await
+                .expect("timed out waiting for ACP runner request")
+                .expect("failed reading ACP runner request")
+                .expect("ACP driver closed stdin");
+            serde_json::from_str(&line).expect("ACP runner request should be JSON")
+        }
+
+        async fn expect_no_request(&mut self) {
+            let result =
+                tokio::time::timeout(Duration::from_millis(50), self.requests.next_line()).await;
+            assert!(
+                result.is_err(),
+                "expected no additional ACP runner request, got {result:?}"
+            );
+        }
+
+        async fn send_runner(&mut self, value: Value) {
+            let line = serde_json::to_string(&value).unwrap();
+            self.stdout_writer.write_all(line.as_bytes()).await.unwrap();
+            self.stdout_writer.write_all(b"\n").await.unwrap();
+            self.stdout_writer.flush().await.unwrap();
+        }
+
+        async fn next_event(&mut self) -> Value {
+            let json = tokio::time::timeout(Duration::from_secs(2), self.events.recv())
+                .await
+                .expect("timed out waiting for chat event")
+                .expect("chat event channel closed");
+            serde_json::from_str(&json).expect("chat event should be JSON")
+        }
+
+        async fn expect_no_event(&mut self) {
+            let result = tokio::time::timeout(Duration::from_millis(50), self.events.recv()).await;
+            assert!(result.is_err(), "expected no chat event, got {result:?}");
+        }
+
+        async fn collect_events_until(
+            &mut self,
+            mut done: impl FnMut(&Value) -> bool,
+        ) -> Vec<Value> {
+            let mut events = Vec::new();
+            loop {
+                let event = self.next_event().await;
+                let finished = done(&event);
+                events.push(event);
+                if finished {
+                    return events;
+                }
+            }
+        }
+
+        async fn respond_to_initialize(&mut self) {
+            let init = self.next_request().await;
+            assert_eq!(init["method"], "initialize");
+            let id = init["id"].clone();
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }))
+            .await;
+        }
+
+        async fn read_session_new(&mut self) -> Value {
+            let request = self.next_request().await;
+            assert_eq!(request["method"], "session/new");
+            request
+        }
+
+        async fn become_ready(&mut self) {
+            self.respond_to_initialize().await;
+            let new_session = self.read_session_new().await;
+            let id = new_session["id"].clone();
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "sessionId": "sid-1" }
+            }))
+            .await;
+            let events = self
+                .collect_events_until(|event| {
+                    event["type"] == "turn_state"
+                        && event["active_turn"] == false
+                        && event["status"] == "idle"
+                })
+                .await;
+            assert!(events.iter().all(|event| event["type"] != "error"));
+        }
+
+        fn send_prompt(&self, id: &str, text: &str) {
+            self.send_prompt_with(id, text, None, Vec::new());
+        }
+
+        fn send_prompt_with(
+            &self,
+            id: &str,
+            text: &str,
+            wire_text: Option<&str>,
+            attachments: Vec<ChatAttachmentRef>,
+        ) {
+            self.cmd_tx
+                .send(DriverCommand::SendPrompt {
+                    id: id.to_string(),
+                    text: text.to_string(),
+                    wire_text: wire_text.map(str::to_string),
+                    attachments,
+                })
+                .expect("driver command channel closed");
+        }
+
+        fn remove_queued(&self, id: &str) {
+            self.cmd_tx
+                .send(DriverCommand::RemoveQueuedPrompt { id: id.to_string() })
+                .expect("driver command channel closed");
+        }
+
+        fn interrupt(&self) {
+            self.cmd_tx
+                .send(DriverCommand::Interrupt)
+                .expect("driver command channel closed");
+        }
+
+        async fn respond_prompt_result(&mut self, req_id: Value, usage: Option<Value>) {
+            let result = match usage {
+                Some(usage) => json!({ "stopReason": "end_turn", "usage": usage }),
+                None => json!({ "stopReason": "end_turn" }),
+            };
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": result
+            }))
+            .await;
+        }
+
+        async fn send_update_chunk(&mut self, text: &str) {
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sid-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": text }
+                    }
+                }
+            }))
+            .await;
+        }
+
+        async fn send_tool_result(&mut self, tool_call_id: &str, status: &str) {
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sid-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tool_call_id,
+                        "status": status,
+                        "content": [
+                            { "type": "content", "content": { "type": "text", "text": "tool output" } }
+                        ]
+                    }
+                }
+            }))
+            .await;
+        }
+
+        async fn respond_prompt_cancelled(&mut self, req_id: Value) {
+            self.send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "stopReason": "cancelled" }
+            }))
+            .await;
+        }
+
+        async fn state_messages(&self) -> Vec<ChatMessage> {
+            self.running.state.lock().await.messages.clone()
+        }
+
+        async fn queued_prompts(&self) -> Vec<crate::chat::QueuedPrompt> {
+            self.running.state.lock().await.queued_prompts.clone()
+        }
+
+        fn read_usage(&self) -> crate::usage::StoredSessionUsage {
+            let path = self
+                .running
+                .item_dir
+                .join("sessions")
+                .join(format!("{}.usage.json", self.running.session_id));
+            let raw = std::fs::read_to_string(path).expect("usage file should exist");
+            serde_json::from_str(&raw).expect("usage file should parse")
+        }
+    }
+
+    fn message_text(message: &ChatMessage) -> String {
+        let mut parts = Vec::new();
+        for block in &message.blocks {
+            match block {
+                ChatBlock::Text { text } => parts.push(text.clone()),
+                ChatBlock::Reasoning { text } => parts.push(text.clone()),
+                ChatBlock::ToolCall { name, .. } => parts.push(format!("tool:{name}")),
+                ChatBlock::ToolResult { output, .. } => parts.push(output.clone()),
+                ChatBlock::Image { .. } => parts.push("[image]".to_string()),
+                ChatBlock::FileChanges { .. } => {}
+            }
+        }
+        parts.join("\n")
+    }
+
+    fn queued_ids(event: &Value) -> Vec<String> {
+        event["queued_prompts"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn mid_turn_prompt_queues_without_runner_write_or_error() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        assert_eq!(req_a["method"], "session/prompt");
+        assert_eq!(req_a["params"]["sessionId"], "sid-1");
+        assert_eq!(req_a["params"]["prompt"][0]["text"], "turn A");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        let prompts = event["queued_prompts"].as_array().unwrap();
+        assert_eq!(prompts[0]["text"], "prompt B");
+        assert_eq!(prompts[0]["order"], 1);
+        assert!(prompts[0].get("wire_text").is_none());
+
+        harness.expect_no_event().await;
+        harness.expect_no_request().await;
+
+        let queued = harness.queued_prompts().await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "prompt-2");
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "user");
+        assert!(message_text(&messages[0]).contains("turn A"));
+        assert!(!message_text(&messages[0]).contains("prompt B"));
+        let state = harness.running.state.lock().await;
+        assert!(state.active_turn);
+    }
+
+    #[tokio::test]
+    async fn boundary_result_records_usage_flushes_buffers_and_dispatches_next() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        assert!(!message_text(&harness.state_messages().await[0]).contains("prompt B"));
+
+        harness.send_update_chunk("answer A").await;
+        let delta = harness.next_event().await;
+        assert_eq!(delta["type"], "assistant_delta");
+        assert_eq!(delta["delta"], "answer A");
+
+        harness
+            .respond_prompt_result(
+                req_a_id,
+                Some(json!({
+                    "inputTokens": 80,
+                    "outputTokens": 20,
+                    "cachedReadTokens": 50,
+                    "cachedWriteTokens": 10
+                })),
+            )
+            .await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["sessionId"], "sid-1");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        assert_ne!(req_b["id"], req_a["id"]);
+
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert!(events.iter().any(|event| {
+            event["type"] == "assistant_message"
+                && event["message"]["blocks"][0]["text"] == "answer A"
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "turn_state"
+                && event["active_turn"] == false
+                && event["status"] == "idle"
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "turn_state"
+                && event["active_turn"] == true
+                && event["status"] == "running"
+        }));
+
+        assert!(harness.queued_prompts().await.is_empty());
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 3);
+        assert!(message_text(&messages[0]).contains("turn A"));
+        assert_eq!(messages[1].role, "assistant");
+        assert!(message_text(&messages[1]).contains("answer A"));
+        assert_eq!(messages[2].role, "user");
+        assert!(message_text(&messages[2]).contains("prompt B"));
+
+        let usage = harness.read_usage();
+        assert_eq!(usage.input_tokens, 20);
+        assert_eq!(usage.output_tokens, 20);
+        assert_eq!(usage.cache_read_tokens, 50);
+        assert_eq!(usage.cache_write_tokens, 10);
+    }
+
+    #[tokio::test]
+    async fn multiple_queued_prompts_dispatch_one_per_boundary() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness.send_prompt("prompt-3", "prompt C");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-2".to_string(), "prompt-3".to_string()]
+        );
+        assert_eq!(event["queued_prompts"][0]["order"], 1);
+        assert_eq!(event["queued_prompts"][1]["order"], 2);
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_result(req_a_id, None).await;
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let req_b_id = req_b["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated"
+                    && queued_ids(event) == vec!["prompt-3".to_string()]
+            })
+            .await;
+        let queued = harness.queued_prompts().await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "prompt-3");
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 2);
+        assert!(message_text(&messages[1]).contains("prompt B"));
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_result(req_b_id, None).await;
+        let req_c = harness.next_request().await;
+        assert_eq!(req_c["method"], "session/prompt");
+        assert_eq!(req_c["params"]["prompt"][0]["text"], "prompt C");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert!(harness.queued_prompts().await.is_empty());
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 3);
+        assert!(message_text(&messages[2]).contains("prompt C"));
+    }
+
+    #[tokio::test]
+    async fn idle_ready_prompt_dispatches_immediately_and_never_queues() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        let attachment = ChatAttachmentRef {
+            id: "att-1".to_string(),
+            filename: "note.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            is_image: false,
+            url: "/attachments/note.txt".to_string(),
+            path: "/tmp/note.txt".to_string(),
+        };
+        harness.send_prompt_with(
+            "prompt-1",
+            "raw text",
+            Some("expanded text"),
+            vec![attachment],
+        );
+
+        let req = harness.next_request().await;
+        assert_eq!(req["method"], "session/prompt");
+        assert_eq!(req["params"]["sessionId"], "sid-1");
+        let prompt_text = req["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(prompt_text.contains("expanded text"));
+        assert!(prompt_text.contains("[Attachment (note.txt) : /tmp/note.txt]"));
+        assert!(!prompt_text.contains("raw text"));
+
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+        assert!(events.iter().any(|event| event["type"] == "user_message"));
+        assert!(events.iter().all(|event| event["type"] != "queue_updated"));
+        assert!(harness.queued_prompts().await.is_empty());
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 1);
+        assert!(message_text(&messages[0]).contains("raw text"));
+        harness.expect_no_request().await;
+    }
+
+    #[tokio::test]
+    async fn error_boundary_surfaces_error_and_dispatches_queued_prompt() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": req_a_id,
+                "error": { "code": -32000, "message": "runner boom" }
+            }))
+            .await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().any(|event| {
+            event["type"] == "error"
+                && event["message"].as_str().is_some_and(|message| {
+                    message.contains("Prompt error") && message.contains("runner boom")
+                })
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "turn_state"
+                && event["active_turn"] == false
+                && event["status"] == "idle"
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"
+        }));
+        assert!(harness.queued_prompts().await.is_empty());
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "system");
+        assert!(message_text(&messages[1]).contains("runner boom"));
+        assert_eq!(messages[2].role, "user");
+        assert!(message_text(&messages[2]).contains("prompt B"));
+    }
+
+    #[tokio::test]
+    async fn startup_queued_prompts_flush_one_per_turn_fifo() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.respond_to_initialize().await;
+        let session_new = harness.read_session_new().await;
+        let session_new_id = session_new["id"].clone();
+
+        harness.send_prompt("prompt-1", "startup B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-1".to_string()]);
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "turn_state");
+        assert_eq!(event["active_turn"], true);
+        assert_eq!(event["status"], "starting");
+
+        harness.send_prompt("prompt-2", "startup C");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-1".to_string(), "prompt-2".to_string()]
+        );
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "turn_state");
+        assert_eq!(event["active_turn"], true);
+        assert_eq!(event["status"], "starting");
+        harness.expect_no_request().await;
+        assert!(harness.state_messages().await.is_empty());
+        assert_eq!(harness.queued_prompts().await.len(), 2);
+
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": session_new_id,
+                "result": { "sessionId": "sid-1" }
+            }))
+            .await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "startup B");
+        let req_b_id = req_b["id"].clone();
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated"
+                    && queued_ids(event) == vec!["prompt-2".to_string()]
+            })
+            .await;
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "startup B"
+        }));
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert_eq!(harness.state_messages().await.len(), 1);
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_result(req_b_id, None).await;
+        let req_c = harness.next_request().await;
+        assert_eq!(req_c["method"], "session/prompt");
+        assert_eq!(req_c["params"]["prompt"][0]["text"], "startup C");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "startup C"
+        }));
+        assert!(harness.queued_prompts().await.is_empty());
+        assert_eq!(harness.state_messages().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn startup_seed_prompt_blocks_queued_prompt_until_boundary() {
+        let mut harness = AcpHarness::new(Some("seed prompt"), None, None);
+        harness.respond_to_initialize().await;
+        let session_new = harness.read_session_new().await;
+        let session_new_id = session_new["id"].clone();
+
+        harness.send_prompt("prompt-1", "queued after seed");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-1".to_string()]);
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "turn_state");
+        assert_eq!(event["status"], "starting");
+        assert!(harness.state_messages().await.is_empty());
+
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": session_new_id,
+                "result": { "sessionId": "sid-1" }
+            }))
+            .await;
+
+        let seed_req = harness.next_request().await;
+        assert_eq!(seed_req["method"], "session/prompt");
+        assert_eq!(seed_req["params"]["prompt"][0]["text"], "seed prompt");
+        let seed_req_id = seed_req["id"].clone();
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state"
+                    && event["active_turn"] == true
+                    && event["status"] == "running"
+            })
+            .await;
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message"
+                && event["message"]["blocks"][0]["text"] == "seed prompt"
+                && event["message"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("user-seed-"))
+        }));
+        assert!(events.iter().all(|event| event["type"] != "queue_updated"));
+        assert_eq!(harness.queued_prompts().await.len(), 1);
+        assert_eq!(harness.state_messages().await.len(), 1);
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_result(seed_req_id, None).await;
+        let next_req = harness.next_request().await;
+        assert_eq!(next_req["method"], "session/prompt");
+        assert_eq!(next_req["params"]["prompt"][0]["text"], "queued after seed");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message"
+                && event["message"]["blocks"][0]["text"] == "queued after seed"
+        }));
+        assert!(harness.queued_prompts().await.is_empty());
+        let messages = harness.state_messages().await;
+        assert_eq!(messages.len(), 2);
+        assert!(message_text(&messages[0]).contains("seed prompt"));
+        assert!(message_text(&messages[1]).contains("queued after seed"));
+    }
+
+    #[tokio::test]
+    async fn startup_config_pending_queues_prompts_until_config_completes() {
+        let mut harness = AcpHarness::new(None, Some("preferred-model"), None);
+        harness.respond_to_initialize().await;
+        let session_new = harness.read_session_new().await;
+        let session_new_id = session_new["id"].clone();
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": session_new_id,
+                "result": {
+                    "sessionId": "sid-1",
+                    "configOptions": [{
+                        "id": "provider-model",
+                        "category": "model",
+                        "currentValue": "other-model",
+                        "options": [
+                            { "value": "preferred-model", "name": "Preferred" },
+                            { "value": "other-model", "name": "Other" }
+                        ]
+                    }]
+                }
+            }))
+            .await;
+
+        let config_req = harness.next_request().await;
+        assert_eq!(config_req["method"], "session/set_config_option");
+        assert_eq!(config_req["params"]["configId"], "provider-model");
+        assert_eq!(config_req["params"]["value"], "preferred-model");
+        let config_req_id = config_req["id"].clone();
+        for _ in 0..2 {
+            let event = harness.next_event().await;
+            assert_eq!(event["type"], "models_updated");
+            assert_eq!(event["current_model"], "preferred-model");
+        }
+
+        harness.send_prompt("prompt-1", "waiting on config");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-1".to_string()]);
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "turn_state");
+        assert_eq!(event["active_turn"], true);
+        assert_eq!(event["status"], "starting");
+        harness.expect_no_request().await;
+        assert!(harness.state_messages().await.is_empty());
+
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": config_req_id,
+                "result": {}
+            }))
+            .await;
+
+        let prompt_req = harness.next_request().await;
+        assert_eq!(prompt_req["method"], "session/prompt");
+        assert_eq!(
+            prompt_req["params"]["prompt"][0]["text"],
+            "waiting on config"
+        );
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
+        assert_eq!(harness.state_messages().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_queued_prompt_by_id_emits_and_leaves_active_turn_untouched() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        harness.send_prompt("prompt-3", "prompt C");
+        let event = harness.next_event().await;
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-2".to_string(), "prompt-3".to_string()]
+        );
+
+        harness.remove_queued("prompt-2");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-3".to_string()]);
+        assert_eq!(event["queued_prompts"][0]["order"], 1);
+        assert_eq!(event["queued_prompts"][0]["text"], "prompt C");
+        let queued = harness.queued_prompts().await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, "prompt-3");
+        assert!(harness.running.state.lock().await.active_turn);
+        harness.expect_no_request().await;
+        harness.expect_no_event().await;
+
+        harness.remove_queued("prompt-1");
+        harness.remove_queued("missing");
+        harness.expect_no_event().await;
+        harness.expect_no_request().await;
+        assert_eq!(harness.queued_prompts().await.len(), 1);
+        assert!(harness.running.state.lock().await.active_turn);
+
+        harness.respond_prompt_result(req_a_id, None).await;
+        let req = harness.next_request().await;
+        assert_eq!(req["method"], "session/prompt");
+        assert_eq!(req["params"]["prompt"][0]["text"], "prompt C");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn interrupt_clears_queue_emits_empty_and_cancels_active_turn() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        harness.send_prompt("prompt-3", "prompt C");
+        let event = harness.next_event().await;
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-2".to_string(), "prompt-3".to_string()]
+        );
+
+        harness.interrupt();
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sid-1");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(event["queued_prompts"], json!([]));
+        assert!(harness.queued_prompts().await.is_empty());
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_result(req_a_id, None).await;
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state"
+                    && event["active_turn"] == false
+                    && event["status"] == "idle"
+            })
+            .await;
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert!(events.iter().all(|event| event["type"] != "queue_updated"));
+        harness.expect_no_request().await;
+        assert!(harness.queued_prompts().await.is_empty());
+        assert_eq!(harness.state_messages().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_result_boundary_cancels_active_turn_and_dispatches_queued_prompt() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(event["type"], "queue_updated");
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        assert_eq!(cancel["params"]["sessionId"], "sid-1");
+
+        harness.respond_prompt_cancelled(req_a_id).await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let events = harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(events.iter().all(|event| event["type"] != "error"));
+        assert!(events.iter().any(|event| {
+            event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"
+        }));
+        assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_result_with_empty_queue_does_not_cancel_turn() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        harness.next_request().await;
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        harness.expect_no_request().await;
+    }
+
+    #[tokio::test]
+    async fn step_cancel_fires_once_and_ignores_non_terminal_tool_updates() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+
+        harness.send_tool_result("tool-1", "in_progress").await;
+        harness.expect_no_request().await;
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+
+        harness.send_tool_result("tool-2", "failed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        assert_eq!(tool_event["is_error"], true);
+        harness.expect_no_request().await;
+
+        harness.respond_prompt_cancelled(req_a_id).await;
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multiple_queued_prompts_dispatch_at_successive_step_boundaries() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+
+        harness.send_prompt("prompt-1", "turn A");
+        let req_a = harness.next_request().await;
+        let req_a_id = req_a["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt("prompt-2", "prompt B");
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["prompt-2".to_string()]);
+        harness.send_prompt("prompt-3", "prompt C");
+        let event = harness.next_event().await;
+        assert_eq!(
+            queued_ids(&event),
+            vec!["prompt-2".to_string(), "prompt-3".to_string()]
+        );
+
+        harness.send_tool_result("tool-1", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        harness.respond_prompt_cancelled(req_a_id).await;
+
+        let req_b = harness.next_request().await;
+        assert_eq!(req_b["method"], "session/prompt");
+        assert_eq!(req_b["params"]["prompt"][0]["text"], "prompt B");
+        let req_b_id = req_b["id"].clone();
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated"
+                    && queued_ids(event) == vec!["prompt-3".to_string()]
+            })
+            .await;
+
+        harness.send_tool_result("tool-2", "completed").await;
+        let tool_event = harness.next_event().await;
+        assert_eq!(tool_event["type"], "tool_result");
+        let cancel = harness.next_request().await;
+        assert_eq!(cancel["method"], "session/cancel");
+        harness.respond_prompt_cancelled(req_b_id).await;
+
+        let req_c = harness.next_request().await;
+        assert_eq!(req_c["method"], "session/prompt");
+        assert_eq!(req_c["params"]["prompt"][0]["text"], "prompt C");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "queue_updated" && event["queued_prompts"] == json!([])
+            })
+            .await;
+        assert!(harness.queued_prompts().await.is_empty());
     }
 }
