@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Focusable } from "react-aria-components";
 import { Terminal } from "@xterm/xterm";
@@ -106,11 +106,14 @@ type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file:
 
 const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
 
+const IcmWorkspaceView = lazy(() => import("./icm/IcmWorkspaceView"));
+
 const MAIN_NAVIGATION = [
   { id: "dashboard", label: "Dashboard", path: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z" },
   { id: "workspaces", label: "Workspaces", path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
   { id: "board", label: "Board", path: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M8 8v8 M12 8v5 M16 8v7" },
   { id: "settings", label: "Settings", path: "M10 3h4l.6 2.4 1.9 1.1 2.4-.7 2 3.4-1.8 1.7v2.2l1.8 1.7-2 3.4-2.4-.7-1.9 1.1L14 21h-4l-.6-2.4-1.9-1.1-2.4.7-2-3.4 1.8-1.7v-2.2L3.1 9.2l2-3.4 2.4.7 1.9-1.1z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" },
+  { id: "icm", label: "ICM", path: "M3 3h6v6H3z M15 3h6v6h-6z M9 15h6v6H9z M9 6h6 M6 9v5a4 4 0 0 0 3 4 M18 9v5a4 4 0 0 1-3 4" },
 ] as const;
 
 function SidebarOutlineIcon({ path, className }: { path: string; className: string }) {
@@ -2344,14 +2347,11 @@ export function App() {
   const searchShortcut = usesMacShortcuts ? "⌘K" : "Ctrl K";
   const filledControl = "bg-text-primary text-background-primary-default hover:bg-text-primary active:bg-text-primary";
 
+  const activeWorkspaceId = activeWs;
   const sectionTitle =
-    activeSection === "dashboard"
-      ? "Dashboard"
-      : activeSection === "workspaces"
-        ? "Workspaces"
-        : activeSection === "settings"
-          ? "Settings"
-          : activeView === "review" ? "Review Board" : "Board";
+    activeSection === "board" && activeView === "review"
+      ? "Review Board"
+      : MAIN_NAVIGATION.find(({ id }) => id === activeSection)?.label;
 
   const usesSidebar = navigationLayout === "sidebar";
   const expandSidebarOnDesktop = usesSidebar && !sidebarCollapsed;
@@ -2657,6 +2657,12 @@ export function App() {
                     <h1 id="engineer-page-title" tabIndex={-1} className="text-title-2-semibold text-text-primary focus-visible:outline-border-focus-ring">
                       {sectionTitle}
                     </h1>
+                    {activeSection === "icm" && activeWorkspaceId && (
+                      <Chip variant="caption" color="soft">{activeWorkspaceId}</Chip>
+                    )}
+                    {activeSection === "icm" && workspacesLoaded && !activeWorkspaceId && (
+                      <Button size="small" variant="secondary" onClick={() => setAddWorkspaceOpen(true)}>Add Workspace</Button>
+                    )}
                     {activeSection === "dashboard" && workspaces.length > 0 && (
                       <Chip variant="caption" color="soft">
                         All {dashboard?.workspaces.length ?? workspaces.length} workspaces
@@ -2862,7 +2868,11 @@ export function App() {
             />
           </div>
         )}
-        {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
+        {activeSection === "icm" ? (
+          <Suspense fallback={<p role="status" className="p-4 text-body-regular text-text-secondary">Loading ICM…</p>}>
+            <IcmWorkspaceView workspaceId={activeWorkspaceId} />
+          </Suspense>
+        ) : activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
             section={activeSection}
             theme={theme}
