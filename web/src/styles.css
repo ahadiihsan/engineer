@@ -36,7 +36,7 @@
   --color-border-button-hover:          #A4A8B0;
   --color-border-table:                 #E2E4E9;
   --color-border-button-group:          #D4D7DD;
-  --color-border-focus-ring:            #EA5B1C;
+  --color-border-focus-ring:            var(--color-text-tertiary);
   --color-button-ghost-background:      #fff4ed;
   --color-button-ghost-hover:           #ffe6d5;
   --color-button-ghost-active:          #fec8a9;
@@ -91,7 +91,7 @@
   --color-border-button-hover:          #4B4F58;
   --color-border-table:                 #26292E;
   --color-border-button-group:          #2E3238;
-  --color-border-focus-ring:            #F26A2E;
+  --color-border-focus-ring:            var(--color-text-tertiary);
   --color-button-ghost-background:      color-mix(in srgb, #F26A2E 16%, #1C1E22);
   --color-button-ghost-hover:           color-mix(in srgb, #F26A2E 24%, #1C1E22);
   --color-button-ghost-active:          color-mix(in srgb, #F26A2E 32%, #1C1E22);
@@ -490,4 +490,78 @@
 }
 .dark .diff-line-del {
   background-color: rgba(239, 68, 68, 0.16);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --navigation-layout-phase-ms: 240;
+    --navigation-layout-phase: calc(var(--navigation-layout-phase-ms) * 1ms);
+    --navigation-layout-easing: ease-in-out;
+  }
+
+  :root:active-view-transition-type(navigation-layout) .app-sidebar {
+    view-transition-name: navigation-sidebar;
+  }
+
+  :root:active-view-transition-type(navigation-layout) .app-topbar {
+    view-transition-name: navigation-topbar;
+  }
+
+  :root:active-view-transition-type(navigation-layout)::view-transition-old(root) {
+    display: none;
+  }
+
+  ::view-transition-group(navigation-sidebar),
+  ::view-transition-group(navigation-topbar) {
+    z-index: 1;
+  }
+
+  ::view-transition-old(navigation-sidebar),
+  ::view-transition-old(navigation-topbar) {
+    animation: navigation-exit var(--navigation-layout-phase) var(--navigation-layout-easing) both;
+  }
+
+  ::view-transition-new(navigation-sidebar),
+  ::view-transition-new(navigation-topbar) {
+    /* Begin after the panel finishes reclaiming the outgoing navigation's space. */
+    animation: navigation-enter var(--navigation-layout-phase) var(--navigation-layout-easing) var(--navigation-layout-phase) both;
+  }
+
+  ::view-transition-old(navigation-sidebar),
+  ::view-transition-new(navigation-sidebar) {
+    --navigation-x: -8px;
+    --navigation-clip: inset(0 100% 0 0);
+  }
+
+  :root:dir(rtl)::view-transition-old(navigation-sidebar),
+  :root:dir(rtl)::view-transition-new(navigation-sidebar) {
+    --navigation-x: 8px;
+    --navigation-clip: inset(0 0 0 100%);
+  }
+
+  ::view-transition-old(navigation-topbar),
+  ::view-transition-new(navigation-topbar) {
+    --navigation-y: -8px;
+    --navigation-clip: inset(0 0 100% 0);
+  }
+}
+
+@keyframes navigation-enter {
+  to { clip-path: inset(0); }
+
+  from {
+    opacity: 0;
+    translate: var(--navigation-x, 0px) var(--navigation-y, 0px);
+    clip-path: var(--navigation-clip);
+  }
+}
+
+@keyframes navigation-exit {
+  from { clip-path: inset(0); }
+
+  to {
+    opacity: 0;
+    translate: var(--navigation-x, 0px) var(--navigation-y, 0px);
+    clip-path: var(--navigation-clip);
+  }
 }

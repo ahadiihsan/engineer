@@ -10,7 +10,6 @@ import {
   RiFolder3Line,
   RiGitBranchLine,
   RiGitPullRequestLine,
-  RiRefreshLine,
   RiRobot2Line,
   RiShieldCheckLine,
   RiSparklingLine,
@@ -21,7 +20,6 @@ import {
 import { StatCards, type Stat } from "@/components/application/dashboard/stat-cards";
 import { Chip, type ChipColor } from "@/components/base/badges/chip";
 import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
 import { Meter } from "@/components/base/meter/meter";
 import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from "@/components/base/table/table";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
@@ -77,8 +75,6 @@ export function DashboardView({
   workspaces,
   agentSettings,
   dashboard,
-  loading,
-  onRefresh,
   onSelectWorkItem,
   onToggleWorkspace,
 }: {
@@ -86,8 +82,6 @@ export function DashboardView({
   workspaces: WorkspaceSummary[];
   agentSettings: AgentSetting[] | null;
   dashboard: DashboardSummary | null;
-  loading: boolean;
-  onRefresh: () => void;
   onSelectWorkItem: (itemId: string, workspaceId?: string) => void;
   onToggleWorkspace: (workspaceId: string) => void;
 }) {
@@ -295,40 +289,9 @@ export function DashboardView({
 
   return (
     <section className="relative flex min-h-0 flex-1 flex-col">
-      {/* Header bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-separator-border bg-background-primary-default px-4 py-3 sm:px-6">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <div className="flex items-center gap-2">
-            <h1
-              id="engineer-page-title"
-              tabIndex={-1}
-              className="text-title-2-semibold text-text-primary focus-visible:outline-border-focus-ring"
-            >
-              Dashboard
-            </h1>
-            <Chip variant="caption" color="soft">
-              All {dashboard?.workspaces.length ?? workspaces.length} workspaces
-            </Chip>
-          </div>
-          <p className="text-body-regular text-text-secondary">
-            Playbook throughput, ticket execution health, and Engineer session AI usage.
-          </p>
-        </div>
-
-        <Button
-          size="small"
-          variant="secondary"
-          leadingIcon={RiRefreshLine}
-          isDisabled={loading}
-          onClick={onRefresh}
-        >
-          Refresh
-        </Button>
-      </div>
-
       {/* Scrollable dashboard content */}
       <div className="relative min-h-0 flex-1">
-        <div onScroll={fade.onScroll} className="h-full overflow-y-auto p-4 sm:p-6">
+        <div onScroll={fade.onScroll} className="h-full overflow-y-auto p-3 @lg/shell:px-4">
           <div className="mx-auto flex max-w-7xl flex-col gap-6">
             {/* Row 1: KPI Stat Cards */}
             <StatCards variant="footer" stats={kpiStats} columns={4} />
@@ -827,7 +790,7 @@ export function DashboardView({
             </div>
           </div>
         </div>
-        <ScrollFade progress={fade.progress} />
+        <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default dark:from-background-full" />
       </div>
     </section>
   );

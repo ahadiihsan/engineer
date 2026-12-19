@@ -11,7 +11,6 @@ import {
   Pressable,
 } from "react-aria-components";
 import type { DialogRenderProps, PopoverProps as AriaPopoverProps } from "react-aria-components";
-import { TOOLTIP_CARETS } from "@/components/base/tooltip/tooltip";
 import { useDirection } from "@/components/foundations/direction/direction";
 import { cx } from "@/utils/cx";
 import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
@@ -41,6 +40,14 @@ import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-
  * family's: 150ms fade, scale 0.95 and 2px blur in and out, grown from the
  * point nearest the trigger. Reduced motion keeps only the fade.
  */
+
+// Keep the arrow's layout dimensions in its final orientation for React Aria.
+const popoverArrows = {
+  top: { width: 12, height: 7, transform: undefined },
+  bottom: { width: 12, height: 7, transform: "translate(12 7) rotate(180)" },
+  left: { width: 7, height: 12, transform: "translate(0 12) rotate(-90)" },
+  right: { width: 7, height: 12, transform: "translate(7 0) rotate(90)" },
+};
 
 interface PopoverContextValue {
   popoverRef: RefObject<HTMLElement | null>;
@@ -135,18 +142,20 @@ export function Popover({
       )}
     >
       {showArrow ? (
-        <AriaOverlayArrow>
+        <AriaOverlayArrow aria-hidden className="pointer-events-none">
           {({ placement: side }) => {
-            const caret = TOOLTIP_CARETS[side as keyof typeof TOOLTIP_CARETS] ?? TOOLTIP_CARETS.top;
+            const { width, height, transform } = !side || side === "center" ? popoverArrows.top : popoverArrows[side];
             return (
-              <svg
-                width={caret.width}
-                height={caret.height}
-                viewBox={`0 0 ${caret.width} ${caret.height}`}
-                className="block overflow-visible fill-background-primary-default stroke-border-button-default"
-                style={{ filter: `drop-shadow(${caret.shadow} rgb(0 0 0 / 0.05))` }}
-              >
-                <path d={caret.path} />
+              <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block overflow-visible">
+                <g transform={transform}>
+                  {/* Bleed the fill into the surface and join the stroke at the center of its 1px border. */}
+                  <path d="M0 -1 V0.5 L6 6 L12 0.5 V-1 Z" className="fill-background-primary-default" />
+                  <path
+                    d="M-1 0.5 H0 L6 6 L12 0.5 H13"
+                    className="fill-none stroke-border-button-default"
+                    strokeLinejoin="round"
+                  />
+                </g>
               </svg>
             );
           }}
