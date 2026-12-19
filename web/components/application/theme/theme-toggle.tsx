@@ -273,10 +273,11 @@ export function ThemeToggle({
             : sidebarSurface
               ? "bg-theme-toggle-sidebar-background"
               : "bg-background-secondary-default",
+          sidebarSurface && "w-full rounded-xl border border-separator-border",
           className,
         )}
       >
-        <span
+        {!sidebarSurface && <span
           aria-hidden
           className={cx(
             "pointer-events-none absolute top-1 start-1 size-8 rounded-full",
@@ -285,13 +286,11 @@ export function ThemeToggle({
             small && "top-0.5 start-0.5 size-6",
             glass
               ? "bg-white dark:bg-[#2e2e33]"
-              : sidebarSurface
-                ? "bg-theme-toggle-sidebar-selected-background"
-                : "bg-background-primary-default",
+              : "bg-background-primary-default",
             // Segment width + the 4px gap: 28+4 on mobile, 32+4 above it.
             dark && (small ? "translate-x-6.5 rtl:-translate-x-6.5" : glass ? "translate-x-8 rtl:-translate-x-8 sm:translate-x-9 sm:rtl:-translate-x-9" : "translate-x-9 rtl:-translate-x-9"),
           )}
-        />
+        />}
         {options.map(({ mode, label, Icon }) => {
           const selected = theme === mode;
           return (
@@ -317,6 +316,8 @@ export function ThemeToggle({
                 "relative z-10 grid size-8 cursor-pointer place-items-center rounded-full outline-none",
                 glass && "size-7 sm:size-8",
                 small && "size-6",
+                sidebarSurface && "flex h-8 flex-1 items-center justify-center gap-2 rounded-lg text-body-2-medium",
+                sidebarSurface && selected && "bg-theme-toggle-sidebar-selected-background shadow-xs",
                 "transition-colors duration-150 ease",
                 "focus-visible:ring-2 focus-visible:ring-border-focus-ring",
                 glass
@@ -331,6 +332,7 @@ export function ThemeToggle({
               )}
             >
               <Icon className={small ? "size-3.5" : "size-4"} aria-hidden />
+              {sidebarSurface && (mode === "light" ? "Light" : "Dark")}
             </button>
           );
         })}
