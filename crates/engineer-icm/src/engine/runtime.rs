@@ -414,6 +414,35 @@ pub fn complete_node(
     artifact_digests: &BTreeMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
+    complete_node_with_trunks(
+        run,
+        wf,
+        work_item,
+        tasks,
+        None,
+        node_id,
+        expected_attempt,
+        input,
+        artifact_digests,
+        now,
+    )
+}
+
+/// Variant of [`complete_node`] that also supplies live per-repository trunk
+/// states so outgoing `trunks.all_integrated` conditions evaluate accurately.
+#[allow(clippy::too_many_arguments)]
+pub fn complete_node_with_trunks(
+    run: &mut WorkflowRun,
+    wf: &WorkflowDef,
+    work_item: &IcmWorkItem,
+    tasks: &[ManagedTask],
+    trunks: Option<&BTreeMap<String, TrunkState>>,
+    node_id: &str,
+    expected_attempt: u32,
+    input: CompleteNodeInput,
+    artifact_digests: &BTreeMap<String, String>,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
     let node = find_node(wf, node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let exec = execution_at(run, idx)?;
@@ -464,7 +493,7 @@ pub fn complete_node(
         wf,
         work_item,
         tasks,
-        None,
+        trunks,
         node_id,
         Some(result),
         GovernanceState::NotRequired,

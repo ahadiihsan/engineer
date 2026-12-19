@@ -600,6 +600,31 @@ impl ChatHub {
         }
         false
     }
+
+    /// Shuts down all active chat drivers whose session key starts with `prefix`.
+    /// Returns the number of matching active drivers signalled.
+    pub fn kill_prefix(&self, prefix: &str) -> usize {
+        let entries: Vec<Arc<RunningChat>> = if let Ok(mut guard) = self.sessions.lock() {
+            let keys: Vec<String> = guard
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        } else {
+            Vec::new()
+        };
+        let count = entries.len();
+        for running in entries {
+            {
+                let _guard = crate::http::lock_unpoisoned(&running.disk_writes);
+                running.alive.store(false, Ordering::SeqCst);
+            }
+            let _ = running.turn_tx.send((false, "killed".to_string()));
+            running.send_driver_cmd(DriverCommand::Shutdown);
+        }
+        count
+    }
 }
 
 /// Removes ANSI escape sequences (colors, cursor movement) from CLI output so they
