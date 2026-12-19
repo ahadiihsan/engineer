@@ -5,6 +5,7 @@
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
 pub(crate) mod dto;
+pub mod git;
 pub(crate) mod handlers_definitions;
 pub(crate) mod handlers_runs;
 
