@@ -17,6 +17,8 @@ export type Gate =
 
 export type WorkType = "FEATURE" | "ISSUE";
 
+export type NavigationLayout = "topbar" | "sidebar";
+
 export interface TargetStatus {
   name: string;
   path: string;
@@ -334,6 +336,7 @@ export interface WorkItemSummary {
   draft: boolean;
   tags?: string[];
   github_linked: boolean;
+  github_issue_state?: string;
   github_issue_type?: string;
   github_assignees?: GitHubAssignee[];
   sequence_active?: boolean;

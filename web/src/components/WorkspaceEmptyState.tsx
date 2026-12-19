@@ -231,11 +231,11 @@ export function WorkspaceEmptyState({
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
       <div className="flex w-full max-w-xl flex-col items-center text-center">
         <img
-          src={theme === "light" ? "/logo-icon.png" : "/logo-icon-dark.png"}
-          alt="Engineer"
+          src={theme === "light" ? "/ecplane-icon-light.svg" : "/ecplane-icon-dark.svg"}
+          alt=""
           className="size-12 rounded-2xl object-contain"
         />
-        <h2 className="mt-4 text-title-1-semibold text-text-primary">Welcome to Engineer</h2>
+        <h2 className="mt-4 text-title-1-semibold text-text-primary">Welcome to ecplane</h2>
         <p className="mt-1.5 max-w-md text-body-regular text-text-secondary">
           {sectionHint} Register a repository workspace to get started.
         </p>

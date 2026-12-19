@@ -148,6 +148,8 @@ pub(crate) struct WorkItemSummaryDto {
     github_linked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     github_issue_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_issue_state: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     github_assignees: Vec<GitHubAssignee>,
     sequence_active: bool,
@@ -237,26 +239,14 @@ struct RewindResolveBody {
     apply: bool,
 }
 
-fn is_closed_github_issue(item: &WorkItem) -> bool {
-    item.readme
-        .meta
-        .github_issue
-        .as_ref()
-        .and_then(|issue| issue.state.as_deref())
-        .is_some_and(|state| state.eq_ignore_ascii_case("closed"))
-}
-
 pub(crate) fn list_board_items(ws: &WorkspaceConfig) -> Result<Vec<(WorkItem, bool)>, ApiError> {
-    let active = list_work_items(ws)?
-        .into_iter()
-        .filter(|item| !is_closed_github_issue(item))
-        .collect::<Vec<_>>();
+    let active = list_work_items(ws)?;
     let archived = list_archived_work_items(ws)?;
     let active_ids: std::collections::HashSet<_> =
         active.iter().map(|item| &item.readme.meta.id).collect();
     let archived = archived
         .into_iter()
-        .filter(|item| !active_ids.contains(&item.readme.meta.id) && !is_closed_github_issue(item))
+        .filter(|item| !active_ids.contains(&item.readme.meta.id))
         .map(|item| (item, true))
         .collect::<Vec<_>>();
     Ok(active
@@ -1110,6 +1100,7 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
         tags: m.tags.clone(),
         github_linked: github::linked_issue(item)?.is_some(),
         github_issue_type: github_issue.and_then(|issue| issue.issue_type.clone()),
+        github_issue_state: github_issue.and_then(|issue| issue.state.clone()),
         github_assignees: github_issue
             .map(|issue| issue.assignees.clone())
             .unwrap_or_default(),

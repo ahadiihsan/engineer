@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFileTextLine, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
+import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFileTextLine, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiLayoutLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
 import { cx } from "@/utils/cx";
 import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
@@ -7,8 +7,9 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Select, SelectItem } from "@/components/base/select/select";
 import { Switch } from "@/components/base/switch/switch";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import type { AgentSetting, DevExecutionConfig, GcloudSettings as GcloudSettingsData, GcloudStatus, MergeStrategy, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
+import type { AgentSetting, DevExecutionConfig, GcloudSettings as GcloudSettingsData, GcloudStatus, MergeStrategy, NavigationLayout, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
 import { AgentSettings, useAgentModels } from "./AgentSettings";
+import { AppearanceSettings } from "./AppearanceSettings";
 import { EmbeddingSettings } from "./EmbeddingSettings";
 import { GcloudSettings } from "./GcloudSettings";
 import { ModelSelector } from "./ModelSelector";
@@ -634,7 +635,7 @@ type ListenerSettings = {
   agents?: AgentSetting[];
 };
 
-type SettingsTab = "agents" | "github" | "sql" | "gcloud" | "embeddings";
+export type SettingsTab = "agents" | "appearance" | "github" | "sql" | "gcloud" | "embeddings";
 
 export function EngineerSettings({
   workspaces,
@@ -644,6 +645,8 @@ export function EngineerSettings({
   onCheckGcloud,
   onOpenGcloudModal,
   onAgentsChanged,
+  navigationLayout,
+  onNavigationLayoutChange,
   initialTab,
 }: {
   workspaces: WorkspaceSummary[];
@@ -653,6 +656,8 @@ export function EngineerSettings({
   onCheckGcloud: (openModalIfUnauthenticated: boolean) => Promise<void>;
   onOpenGcloudModal: () => void;
   onAgentsChanged?: (agents: AgentSetting[]) => void;
+  navigationLayout: NavigationLayout;
+  onNavigationLayoutChange: (layout: NavigationLayout) => void;
   initialTab?: SettingsTab;
 }) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? "agents");
@@ -723,6 +728,7 @@ export function EngineerSettings({
 
   const navCategories: { id: SettingsTab; label: string; description: string; icon: typeof RiSparklingLine }[] = [
     { id: "agents", label: "AI Agents", description: "Runners & default models", icon: RiSparklingLine },
+    { id: "appearance", label: "Appearance", description: "Navigation layout", icon: RiLayoutLine },
     { id: "github", label: "GitHub", description: "Issue listener & sync", icon: RiGithubLine },
     { id: "sql", label: "SQL Databases", description: "MCP database access", icon: RiDatabase2Line },
     { id: "gcloud", label: "Google Cloud", description: "CLI auth & read-only mode", icon: RiCloudLine },
@@ -730,12 +736,12 @@ export function EngineerSettings({
   ];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full md:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[44rem]/shell:flex-row">
       <nav
         aria-label="Settings categories"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border bg-background-secondary-default p-2 md:w-60 md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-e md:border-b-0 md:p-3"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
       >
-        <span className="hidden px-2.5 pb-1.5 text-caption-1-semibold text-text-tertiary md:block">
+        <span className="hidden px-2.5 pb-1.5 text-caption-1-semibold text-text-tertiary @min-[44rem]/shell:block">
           Engineer settings
         </span>
         {navCategories.map((cat) => {
@@ -748,19 +754,19 @@ export function EngineerSettings({
               onClick={() => setActiveTab(cat.id)}
               aria-current={active ? "page" : undefined}
               className={cx(
-                "flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring md:w-full",
+                "flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[44rem]/shell:w-full",
                 active
-                  ? "bg-background-primary-default text-text-primary shadow-2xs"
+                  ? "bg-background-secondary-default text-text-primary"
                   : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
               )}
             >
               <Icon
                 aria-hidden
-                className={cx("size-4 shrink-0", active ? "text-accent-600" : "text-foreground-icon-secondary")}
+                className={cx("size-4 shrink-0", active ? "text-foreground-icon-primary" : "text-foreground-icon-secondary")}
               />
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-body-2-medium">{cat.label}</span>
-                <span className="hidden truncate text-caption-2-regular text-text-tertiary md:block">
+                <span className="hidden truncate text-caption-2-regular text-text-tertiary @min-[44rem]/shell:block">
                   {cat.description}
                 </span>
               </span>
@@ -769,8 +775,8 @@ export function EngineerSettings({
         })}
       </nav>
 
-      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-background-primary-default p-5 sm:p-8">
-        <div className="mx-auto flex max-w-3xl flex-col gap-6">
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 sm:p-8">
+        <div className={cx("flex max-w-3xl flex-col gap-6", activeTab !== "appearance" && "mx-auto")}>
           {activeTab === "agents" && (
             <AgentSettings
               agents={settings?.agents}
@@ -781,6 +787,13 @@ export function EngineerSettings({
               onChangeDefaultModel={(id, model) => updateSettings({ agents_default_models: { [id]: model } })}
               onChangeDefaultThinkingLevel={(id, level) => updateSettings({ agents_default_thinking_levels: { [id]: level } })}
               onRefresh={refreshAgentsNow}
+            />
+          )}
+
+          {activeTab === "appearance" && (
+            <AppearanceSettings
+              navigationLayout={navigationLayout}
+              onNavigationLayoutChange={onNavigationLayoutChange}
             />
           )}
 
