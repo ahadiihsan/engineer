@@ -1,0 +1,1723 @@
+//! HTTP endpoints for ICM managed tasks, post-rewind task reconciliation,
+//! governed scope revision, standalone runner control, task diff/merge gates,
+//! and explicit human-triggered trunk delivery integration.
+//!
+//! This module is intentionally decoupled from the legacy board orchestrator and
+//! work-item state machine: it MUST NOT import `crate::orchestrator` or
+//! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use engineer_icm::context::validate_task_target_subset;
+use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
+use engineer_icm::error::IcmError;
+use engineer_icm::model::{
+    ContextSnapshot, ManagedTask, ManagedTaskCompletionRule, ManagedTaskMeta, ManagedTaskStatus,
+    NodeExecStatus, ScopeExceptionRecord, TaskExecRecord, TaskExecStatus, TrunkState,
+};
+use engineer_icm::validate_slug;
+
+use crate::http::ApiError;
+use crate::icm::dto::{
+    CreateManagedTaskRequest, ExecuteTaskRequest, ExecutionControlResponse, IntegrateMode,
+    IntegrateTrunkRequest, IntegrateTrunkResponse, MergeTaskRequest, MergeTaskResponse,
+    ReconcileTaskAction, ReconcileTaskRequest, ReviseScopeRequest, ReviseScopeResponse,
+    RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
+    UpdateManagedTaskRequest,
+};
+use crate::icm::git::{
+    compute_task_diff, integrate_trunk_to_base, merge_task_branch, remove_task_worktree,
+    run_trunk_branch, task_branch_name, task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
+};
+use crate::icm::handlers_runs::{
+    build_run_detail, compute_artifact_digests, generate_slug, resolve_work_item_id, run_lock_key,
+    verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
+};
+use crate::icm::icm_err_to_api;
+use crate::icm::runner::{
+    find_owning_node, launch_task_execution, resolve_node_snapshot, resolve_task_allowed_paths,
+    resolve_task_repo_name, resolve_ws_target, start_execution_loop, stop_execution_loop,
+    task_in_node_scope,
+};
+use crate::{load_ws, AppState};
+
+/// Sub-router registering all managed task, runner control, scope revision,
+/// diff/merge, and trunk integration endpoints.
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks",
+            get(list_tasks_handler).post(create_task_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}",
+            patch(update_task_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}/reconcile",
+            post(reconcile_task_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}/revise-scope",
+            post(revise_scope_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/execution/start",
+            post(start_execution_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/execution/stop",
+            post(stop_execution_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}/execute",
+            post(execute_task_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}/diff",
+            get(get_task_diff_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}/merge",
+            post(merge_task_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/trunks/{repo}/integrate",
+            post(integrate_trunk_handler),
+        )
+}
+
+fn effective_excluded_patterns(snapshot: &ContextSnapshot, repo: &str) -> Vec<String> {
+    let mut set: BTreeSet<String> = snapshot.hard_excluded_paths.iter().cloned().collect();
+    if let Some(target) = snapshot
+        .targets
+        .iter()
+        .find(|t| t.repo == repo)
+        .or_else(|| snapshot.targets.iter().find(|t| t.repo == "*"))
+    {
+        set.extend(target.excluded_paths.iter().cloned());
+    }
+    set.into_iter().collect()
+}
+
+fn compute_diff_for_task(
+    repo_path: &Path,
+    run_id: &str,
+    task: &ManagedTask,
+    rec: Option<&TaskExecRecord>,
+    trunk_branch: &str,
+    snapshot: &ContextSnapshot,
+    repo_name: &str,
+) -> Result<IcmDiffSummary, ApiError> {
+    let task_branch = rec
+        .and_then(|r| r.branch.clone())
+        .unwrap_or_else(|| task_branch_name(run_id, &task.meta.id));
+    let wt_dir = rec
+        .and_then(|r| r.worktree_path.as_deref().map(PathBuf::from))
+        .unwrap_or_else(|| task_worktree_dir(repo_path, run_id, &task.meta.id));
+    let git_dir = if wt_dir.exists() && wt_dir.join(".git").exists() {
+        wt_dir.as_path()
+    } else {
+        repo_path
+    };
+
+    let allowed_paths = if !task.meta.target_paths.is_empty() {
+        task.meta.target_paths.clone()
+    } else {
+        snapshot
+            .targets
+            .iter()
+            .find(|t| t.repo == repo_name)
+            .or_else(|| snapshot.targets.iter().find(|t| t.repo == "*"))
+            .map(|t| t.allowed_paths.clone())
+            .unwrap_or_default()
+    };
+    let excluded = effective_excluded_patterns(snapshot, repo_name);
+
+    compute_task_diff(git_dir, trunk_branch, &task_branch, &allowed_paths, &excluded)
+        .map_err(ApiError::conflict)
+}
+
+fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, ApiError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(format!("{field} must not be empty")));
+    }
+    Ok(trimmed)
+}
+
+fn path_matches_hard_exclude(pattern: &str, candidate: &str) -> bool {
+    let norm_pat = pattern
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_owned();
+    let norm_cand = candidate
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_owned();
+    if norm_pat.is_empty() || norm_cand.is_empty() {
+        return false;
+    }
+    if norm_pat == "*" || norm_pat == "**" {
+        return true;
+    }
+    if let Some(prefix) = norm_pat.strip_suffix("/**") {
+        return norm_cand == prefix || norm_cand.starts_with(&format!("{prefix}/"));
+    }
+    if !norm_pat.contains('/') {
+        return norm_cand.split('/').any(|seg| seg == norm_pat);
+    }
+    norm_cand == norm_pat || norm_cand.starts_with(&format!("{norm_pat}/"))
+}
+
+// ============================================================================
+// Route handlers
+// ============================================================================
+
+async fn list_tasks_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunLookupQuery>,
+) -> Result<Json<Vec<ManagedTask>>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    Ok(Json(tasks))
+}
+
+async fn create_task_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<CreateManagedTaskRequest>,
+) -> Result<(StatusCode, Json<ManagedTask>), ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let title = validate_non_empty(&body.title, "title")?.to_owned();
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let origin_node = wf.node(&body.origin_node_id).ok_or_else(|| {
+        ApiError::not_found(format!(
+            "Origin node '{}' not found in workflow '{}'",
+            body.origin_node_id, wf.id
+        ))
+    })?;
+
+    let origin_attempt = match body.expected_attempt {
+        Some(expected) => {
+            let idx = verify_latest_attempt(&run, &origin_node.id, expected)?;
+            run.executions[idx].attempt
+        }
+        None => run
+            .latest_execution(&origin_node.id)
+            .map(|e| e.attempt)
+            .unwrap_or(1),
+    };
+
+    if let Some(ref exec_id) = body.executor_node_id {
+        if wf.node(exec_id).is_none() {
+            return Err(ApiError::not_found(format!(
+                "Executor node '{exec_id}' not found in workflow '{}'",
+                wf.id
+            )));
+        }
+    }
+
+    let task_id = match body.id {
+        Some(raw) => {
+            validate_slug(&raw).map_err(icm_err_to_api)?;
+            if store.load_managed_task(&work_item_id, &run_id, &raw).is_ok() {
+                return Err(ApiError::conflict(format!(
+                    "Managed task '{raw}' already exists in run '{run_id}'"
+                )));
+            }
+            raw
+        }
+        None => generate_slug("task"),
+    };
+
+    let now = Utc::now();
+    let task = ManagedTask {
+        meta: ManagedTaskMeta {
+            id: task_id,
+            title,
+            status: ManagedTaskStatus::Open,
+            priority: body.priority,
+            origin_node_id: origin_node.id.clone(),
+            origin_attempt,
+            origin_epoch: run.epoch,
+            executor_node_id: body.executor_node_id,
+            task_group: body.task_group,
+            target_repo: body.target_repo,
+            target_paths: body.target_paths,
+            depends_on: body.depends_on,
+            retained_in_epoch: None,
+            scope_exceptions: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        },
+        body: body.body,
+    };
+
+    // Validate task target scope against owning execution node whenever targets are declared.
+    if task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty() {
+        let owner = find_owning_node(&wf, &task)?;
+        let owner_attempt = run
+            .latest_execution(&owner.id)
+            .map(|e| e.attempt)
+            .unwrap_or(1);
+        let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
+        let _ = resolve_task_allowed_paths(&task, &snapshot).map_err(icm_err_to_api)?;
+    }
+
+    store
+        .save_managed_task(&work_item_id, &run_id, &task)
+        .map_err(icm_err_to_api)?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn update_task_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<UpdateManagedTaskRequest>,
+) -> Result<Json<ManagedTask>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let mut task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+
+    if let Some(title) = body.title {
+        task.meta.title = validate_non_empty(&title, "title")?.to_owned();
+    }
+    if let Some(text) = body.body {
+        task.body = text;
+    }
+    if let Some(status) = body.status {
+        task.meta.status = status;
+    }
+    if let Some(priority) = body.priority {
+        task.meta.priority = priority;
+    }
+    if let Some(executor_node_id) = body.executor_node_id {
+        task.meta.executor_node_id = if executor_node_id.trim().is_empty() {
+            None
+        } else {
+            Some(executor_node_id)
+        };
+    }
+    if let Some(task_group) = body.task_group {
+        task.meta.task_group = if task_group.trim().is_empty() {
+            None
+        } else {
+            Some(task_group)
+        };
+    }
+    if let Some(depends_on) = body.depends_on {
+        task.meta.depends_on = depends_on;
+    }
+    task.meta.updated_at = Utc::now();
+
+    store
+        .save_managed_task(&work_item_id, &run_id, &task)
+        .map_err(icm_err_to_api)?;
+    Ok(Json(task))
+}
+
+async fn reconcile_task_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<ReconcileTaskRequest>,
+) -> Result<Json<ManagedTask>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let mut task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+
+    if task.meta.status != ManagedTaskStatus::ReconciliationRequired {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot reconcile task '{task_id}' from status {:?}; expected ReconciliationRequired",
+            task.meta.status
+        ))));
+    }
+
+    let now = Utc::now();
+    match body.action {
+        ReconcileTaskAction::Retain => {
+            task.meta.status = if task.meta.executor_node_id.is_some() {
+                ManagedTaskStatus::Assigned
+            } else {
+                ManagedTaskStatus::Open
+            };
+            task.meta.retained_in_epoch = Some(run.epoch);
+        }
+        ReconcileTaskAction::Rework => {
+            task.meta.status = ManagedTaskStatus::Open;
+            task.meta.retained_in_epoch = Some(run.epoch);
+            let mut exec_state = store
+                .load_execution_state(&work_item_id, &run_id)
+                .map_err(icm_err_to_api)?;
+            if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
+                if rec.status != TaskExecStatus::Running {
+                    rec.status = TaskExecStatus::Idle;
+                    rec.scope_violations.clear();
+                    rec.last_error = None;
+                    rec.updated_at = Some(now);
+                    store
+                        .save_execution_state(&work_item_id, &run_id, &exec_state)
+                        .map_err(icm_err_to_api)?;
+                }
+            }
+        }
+        ReconcileTaskAction::Cancel => {
+            task.meta.status = ManagedTaskStatus::Cancelled;
+            task.meta.retained_in_epoch = None;
+        }
+    }
+    task.meta.updated_at = now;
+
+    store
+        .save_managed_task(&work_item_id, &run_id, &task)
+        .map_err(icm_err_to_api)?;
+    Ok(Json(task))
+}
+
+async fn revise_scope_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<ReviseScopeRequest>,
+) -> Result<Json<ReviseScopeResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
+    let actor_role = validate_non_empty(&body.actor_role, "actor_role")?.to_owned();
+    let reason = validate_non_empty(&body.reason, "reason")?.to_owned();
+    if body.added_paths.is_empty() {
+        return Err(ApiError::bad_request("added_paths must not be empty"));
+    }
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let mut task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+    let mut exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+
+    let owner = find_owning_node(&wf, &task)?;
+    let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+    let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, body.expected_attempt)?;
+    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+
+    // Reject any path matching hard_excluded_patterns unconditionally.
+    for path in &body.added_paths {
+        for pat in &snapshot.hard_excluded_paths {
+            if path_matches_hard_exclude(pat, path) {
+                return Err(icm_err_to_api(IcmError::ScopeViolation(format!(
+                    "cannot revise scope to add '{path}': blocked by hard_exclude pattern '{pat}'"
+                ))));
+            }
+        }
+    }
+
+    // Validate added_paths strictly against the executing node's ResolvedTarget.allowed_paths.
+    validate_task_target_subset(&snapshot.targets, &repo_name, &body.added_paths)
+        .map_err(icm_err_to_api)?;
+
+    let now = Utc::now();
+    let exception = ScopeExceptionRecord {
+        actor_id,
+        actor_role,
+        reason,
+        added_paths: body.added_paths.clone(),
+        approved_at: now,
+    };
+
+    let mut existing: BTreeSet<String> = task.meta.target_paths.iter().cloned().collect();
+    for path in &body.added_paths {
+        if existing.insert(path.clone()) {
+            task.meta.target_paths.push(path.clone());
+        }
+    }
+    task.meta.scope_exceptions.push(exception.clone());
+    task.meta.updated_at = now;
+
+    store
+        .save_managed_task(&work_item_id, &run_id, &task)
+        .map_err(icm_err_to_api)?;
+
+    // Re-compute diff against the updated target scope when repo & branch are available.
+    let diff = match resolve_ws_target(&ws, &repo_name) {
+        Ok((repo_path, _base)) => {
+            let trunk_branch = exec_state
+                .trunks
+                .get(&repo_name)
+                .map(|t| t.trunk_branch.clone())
+                .unwrap_or_else(|| run_trunk_branch(&run.id));
+            let rec_ref = exec_state.tasks.get(&task_id);
+            match compute_diff_for_task(
+                &repo_path,
+                &run_id,
+                &task,
+                rec_ref,
+                &trunk_branch,
+                &snapshot,
+                &repo_name,
+            ) {
+                Ok(d) => {
+                    if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
+                        rec.scope_violations = d.scope_violations.clone();
+                        rec.updated_at = Some(now);
+                        let _ = store.save_execution_state(&work_item_id, &run_id, &exec_state);
+                    }
+                    Some(d)
+                }
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    };
+
+    Ok(Json(ReviseScopeResponse {
+        task,
+        exception,
+        diff,
+    }))
+}
+
+async fn start_execution_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    body: Option<Json<StartExecutionRequest>>,
+) -> Result<Json<ExecutionControlResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+
+    let resp = start_execution_loop(
+        state,
+        workspace,
+        work_item_id,
+        run_id,
+        req.node_id,
+        req.runner,
+        req.model,
+        req.thinking_level,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+async fn stop_execution_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    body: Option<Json<StopExecutionRequest>>,
+) -> Result<Json<ExecutionControlResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+
+    let resp = stop_execution_loop(state, workspace, work_item_id, run_id, req.node_id).await?;
+    Ok(Json(resp))
+}
+
+async fn execute_task_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<ExecuteTaskRequest>,
+) -> Result<Json<TaskExecRecord>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let mut task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+    let mut exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+
+    let owner = find_owning_node(&wf, &task)?;
+    let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+
+    let record = launch_task_execution(
+        Arc::clone(&state),
+        &workspace,
+        &ws,
+        &store,
+        &run,
+        owner,
+        body.expected_attempt,
+        &mut task,
+        &mut exec_state,
+        body.runner,
+        body.model,
+        body.thinking_level,
+    )?;
+
+    Ok(Json(record))
+}
+
+async fn get_task_diff_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+) -> Result<Json<TaskDiffResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+    let exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+
+    let owner = find_owning_node(&wf, &task)?;
+    let owner_attempt = run
+        .latest_execution(&owner.id)
+        .map(|e| e.attempt)
+        .unwrap_or(1);
+    let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
+    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+    let (repo_path, _base) = resolve_ws_target(&ws, &repo_name)?;
+
+    let trunk_branch = exec_state
+        .trunks
+        .get(&repo_name)
+        .map(|t| t.trunk_branch.clone())
+        .unwrap_or_else(|| run_trunk_branch(&run.id));
+    let rec = exec_state.tasks.get(&task_id);
+    let diff = compute_diff_for_task(
+        &repo_path,
+        &run_id,
+        &task,
+        rec,
+        &trunk_branch,
+        &snapshot,
+        &repo_name,
+    )?;
+
+    Ok(Json(TaskDiffResponse {
+        task_id: task.meta.id,
+        task_exec_attempt: rec.map(|r| r.task_exec_attempt).unwrap_or(0),
+        executor_attempt: rec.map(|r| r.executor_attempt).unwrap_or(owner_attempt),
+        diff,
+        scope_exceptions: task.meta.scope_exceptions,
+    }))
+}
+
+async fn merge_task_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<MergeTaskRequest>,
+) -> Result<Json<MergeTaskResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
+    let actor_role = validate_non_empty(&body.actor_role, "actor_role")?.to_owned();
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let mut run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let mut task = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .map_err(icm_err_to_api)?;
+    let mut exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+
+    if task.meta.status == ManagedTaskStatus::ReconciliationRequired {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot merge task '{task_id}' while status is ReconciliationRequired"
+        ))));
+    }
+
+    let owner = find_owning_node(&wf, &task)?.clone();
+    let owner_exec_idx = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+
+    // Verify expected_task_exec_attempt to reject stale merges from earlier retries.
+    let current_exec_attempt = exec_state
+        .tasks
+        .get(&task_id)
+        .map(|r| r.task_exec_attempt)
+        .ok_or_else(|| {
+            icm_err_to_api(IcmError::NotFound(format!(
+                "execution record not found for task '{task_id}'"
+            )))
+        })?;
+    if current_exec_attempt != body.expected_task_exec_attempt {
+        return Err(icm_err_to_api(IcmError::StaleAttempt {
+            node_id: format!("task:{task_id}"),
+            expected: body.expected_task_exec_attempt,
+            current: current_exec_attempt,
+        }));
+    }
+
+    let snapshot = resolve_node_snapshot(&store, &ws, &run, &owner, body.expected_attempt)?;
+    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+    let (repo_path, base_branch) = resolve_ws_target(&ws, &repo_name)?;
+
+    let trunk_branch = exec_state
+        .trunks
+        .get(&repo_name)
+        .map(|t| t.trunk_branch.clone())
+        .unwrap_or_else(|| run_trunk_branch(&run.id));
+    let task_branch = exec_state
+        .tasks
+        .get(&task_id)
+        .and_then(|r| r.branch.clone())
+        .unwrap_or_else(|| task_branch_name(&run.id, &task_id));
+    let wt_dir = exec_state
+        .tasks
+        .get(&task_id)
+        .and_then(|r| r.worktree_path.as_deref().map(PathBuf::from))
+        .unwrap_or_else(|| task_worktree_dir(&repo_path, &run.id, &task_id));
+
+    let diff = compute_diff_for_task(
+        &repo_path,
+        &run_id,
+        &task,
+        exec_state.tasks.get(&task_id),
+        &trunk_branch,
+        &snapshot,
+        &repo_name,
+    )?;
+
+    // Unconditionally reject merge on any out-of-scope or hard-excluded file change.
+    let now = Utc::now();
+    if !diff.scope_violations.is_empty() {
+        if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
+            rec.scope_violations = diff.scope_violations.clone();
+            rec.last_error = Some(format!(
+                "ScopeViolation: out-of-scope edits in {:?}",
+                diff.scope_violations
+            ));
+            rec.updated_at = Some(now);
+            let _ = store.save_execution_state(&work_item_id, &run_id, &exec_state);
+        }
+        return Err(ApiError::conflict(format!(
+            "ScopeViolation: task '{task_id}' has out-of-scope changes: {}; use /revise-scope for governed scope expansion",
+            diff.scope_violations.join(", ")
+        )));
+    }
+
+    let strategy = body.strategy.unwrap_or(ws.dev_execution.merge_strategy);
+    let outcome = merge_task_branch(&repo_path, &trunk_branch, &task_branch, strategy)
+        .map_err(ApiError::conflict)?;
+
+    if let IcmMergeOutcome::Conflict { files } = outcome {
+        if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
+            rec.status = TaskExecStatus::Conflict;
+            rec.last_error = Some(format!("merge conflict in: {}", files.join(", ")));
+            rec.updated_at = Some(now);
+            store
+                .save_execution_state(&work_item_id, &run_id, &exec_state)
+                .map_err(icm_err_to_api)?;
+        }
+        return Err(ApiError::conflict(format!(
+            "merge conflict merging '{task_branch}' into '{trunk_branch}': {}",
+            files.join(", ")
+        )));
+    }
+
+    // Best-effort removal of task worktree after clean merge into trunk.
+    let _ = remove_task_worktree(&repo_path, &wt_dir);
+
+    let trunk = exec_state
+        .trunks
+        .entry(repo_name.clone())
+        .or_insert_with(|| TrunkState {
+            repo: repo_name,
+            base_branch,
+            trunk_branch,
+            merged_tasks: Vec::new(),
+            integrated: false,
+            handoff_pr_url: None,
+        });
+    if !trunk.merged_tasks.contains(&task_id) {
+        trunk.merged_tasks.push(task_id.clone());
+    }
+    let trunk_snapshot = trunk.clone();
+
+    let updated_rec = {
+        let rec = exec_state.tasks.get_mut(&task_id).ok_or_else(|| {
+            ApiError::internal(format!("missing execution record for task '{task_id}'"))
+        })?;
+        rec.status = TaskExecStatus::Merged;
+        rec.worktree_path = None;
+        rec.dirty_worktree = false;
+        rec.scope_violations.clear();
+        rec.last_error = None;
+        rec.updated_at = Some(now);
+        rec.clone()
+    };
+    exec_state.active = exec_state
+        .tasks
+        .values()
+        .any(|r| r.status == TaskExecStatus::Running);
+
+    task.meta.status = ManagedTaskStatus::Done;
+    task.meta.updated_at = now;
+
+    store
+        .save_managed_task(&work_item_id, &run_id, &task)
+        .map_err(icm_err_to_api)?;
+    store
+        .save_execution_state(&work_item_id, &run_id, &exec_state)
+        .map_err(icm_err_to_api)?;
+
+    // Check governance-preserving auto-completion when owning node has AllDone.
+    let mut node_auto_completed = false;
+    if run.executions[owner_exec_idx].status == NodeExecStatus::Running {
+        if let Some(policy) = owner.task_policy.managed_tasks.as_ref() {
+            if let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule {
+                let all_tasks = store
+                    .list_managed_tasks(&work_item_id, &run_id)
+                    .map_err(icm_err_to_api)?;
+                let mut done_count = 0usize;
+                let mut all_done = true;
+                for t in &all_tasks {
+                    if !task_in_node_scope(t, &owner.id, policy.task_group.as_deref())
+                        || t.meta.status == ManagedTaskStatus::Cancelled
+                    {
+                        continue;
+                    }
+                    if t.meta.status == ManagedTaskStatus::Done {
+                        done_count += 1;
+                    } else {
+                        all_done = false;
+                        break;
+                    }
+                }
+                if all_done && (done_count > 0 || allow_zero_done) {
+                    let artifact_digests = compute_artifact_digests(
+                        &store,
+                        &work_item_id,
+                        &run_id,
+                        &owner.id,
+                        body.expected_attempt,
+                    )
+                    .map_err(icm_err_to_api)?;
+                    let complete_res = complete_node_with_trunks(
+                        &mut run,
+                        &wf,
+                        &work_item,
+                        &all_tasks,
+                        Some(&exec_state.trunks),
+                        &owner.id,
+                        body.expected_attempt,
+                        CompleteNodeInput {
+                            outcome: "tasks_merged".to_owned(),
+                            data: Default::default(),
+                            actor_id: Some(actor_id),
+                            actor_role: Some(actor_role),
+                            summary: format!(
+                                "All scoped managed tasks merged into run trunk ({done_count} done)"
+                            ),
+                        },
+                        &artifact_digests,
+                        now,
+                    );
+                    if complete_res.is_ok() {
+                        if let Some(result) = run
+                            .executions
+                            .iter()
+                            .find(|e| e.node_id == owner.id && e.attempt == body.expected_attempt)
+                            .and_then(|e| e.result.as_ref())
+                        {
+                            store
+                                .save_node_result(
+                                    &work_item_id,
+                                    &run_id,
+                                    &owner.id,
+                                    body.expected_attempt,
+                                    result,
+                                )
+                                .map_err(icm_err_to_api)?;
+                        }
+                        store.save_run(&run).map_err(icm_err_to_api)?;
+                        node_auto_completed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let run_detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    Ok(Json(MergeTaskResponse {
+        task,
+        exec_record: updated_rec,
+        trunk: trunk_snapshot,
+        node_auto_completed,
+        run: run_detail,
+    }))
+}
+
+async fn integrate_trunk_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, repo)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<IntegrateTrunkRequest>,
+) -> Result<Json<IntegrateTrunkResponse>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+    let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let (repo_path, base_branch) = resolve_ws_target(&ws, &repo)?;
+    let mut exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+
+    let trunk = exec_state
+        .trunks
+        .entry(repo.clone())
+        .or_insert_with(|| TrunkState {
+            repo: repo.clone(),
+            base_branch: base_branch.clone(),
+            trunk_branch: run_trunk_branch(&run_id),
+            merged_tasks: Vec::new(),
+            integrated: false,
+            handoff_pr_url: None,
+        });
+
+    match body.mode {
+        IntegrateMode::Merge => {
+            let strategy = body.strategy.unwrap_or(ws.dev_execution.merge_strategy);
+            let outcome = integrate_trunk_to_base(
+                &repo_path,
+                &trunk.base_branch,
+                &trunk.trunk_branch,
+                strategy,
+            )
+            .map_err(ApiError::conflict)?;
+            if let IcmMergeOutcome::Conflict { files } = outcome {
+                return Err(ApiError::conflict(format!(
+                    "conflict integrating '{}' into '{}': {}",
+                    trunk.trunk_branch,
+                    trunk.base_branch,
+                    files.join(", ")
+                )));
+            }
+            trunk.integrated = true;
+            if let Some(url) = body.handoff_pr_url.filter(|u| !u.trim().is_empty()) {
+                trunk.handoff_pr_url = Some(url.trim().to_owned());
+            }
+        }
+        IntegrateMode::PrExport => {
+            let pr_url = body
+                .handoff_pr_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "handoff_pr_url is required when mode is 'pr_export'",
+                    )
+                })?;
+            trunk.handoff_pr_url = Some(pr_url.to_owned());
+            trunk.integrated = true;
+        }
+    }
+
+    let trunk_snapshot = trunk.clone();
+    store
+        .save_execution_state(&work_item_id, &run_id, &exec_state)
+        .map_err(icm_err_to_api)?;
+
+    Ok(Json(IntegrateTrunkResponse {
+        trunk: trunk_snapshot,
+        mode: body.mode,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use engineer_core::config::init_workspace;
+    use crate::icm::git::ensure_run_trunk;
+    use engineer_icm::model::{
+        ContextPolicyDef, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec, ManagedTaskPolicy,
+        NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
+        TargetAccessMode, TargetAccessRule, WorkflowDef,
+    };
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use tempfile::TempDir;
+    use tower::ServiceExt as _;
+
+    struct TaskTestEnv {
+        _tmp: TempDir,
+        repo: PathBuf,
+        router: Router,
+        state: Arc<AppState>,
+        ws_id: String,
+    }
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn setup_task_env() -> TaskTestEnv {
+        let tmp = TempDir::new().expect("tempdir");
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src/backend")).expect("mkdir backend");
+        fs::create_dir_all(repo.join("src/frontend")).expect("mkdir frontend");
+        fs::write(repo.join("src/backend/mod.rs"), "pub fn api() {}\n").expect("write be");
+        fs::write(repo.join("src/frontend/app.tsx"), "export const App = () => null;\n")
+            .expect("write fe");
+        fs::write(repo.join(".env"), "SECRET=1\n").expect("write env");
+
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "ICM Test"]);
+        git(&repo, &["config", "user.email", "icm@example.com"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "initial"]);
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg)
+            .expect("init ws");
+        let state = crate::app_state(global_cfg);
+        let router = crate::http::router::build(Arc::clone(&state));
+        TaskTestEnv {
+            _tmp: tmp,
+            repo,
+            router,
+            state,
+            ws_id: ws.id,
+        }
+    }
+
+    async fn send_json(
+        router: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let req_body = match body {
+            Some(val) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(serde_json::to_vec(&val).expect("serialize"))
+            }
+            None => Body::empty(),
+        };
+        let req = builder.body(req_body).expect("request");
+        let resp = router.clone().oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+        let val = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("json response")
+        };
+        (status, val)
+    }
+
+    async fn seed_exec_workflow_and_run(
+        env: &TaskTestEnv,
+        approval_required: bool,
+    ) -> (String, String) {
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+
+        let policy = ContextPolicyDef {
+            id: "dev-policy".to_owned(),
+            scope: PolicyScope::Workspace,
+            name: "Dev Policy".to_owned(),
+            description: String::new(),
+            version: 0,
+            mount: Vec::new(),
+            reference: Vec::new(),
+            exclude: Vec::new(),
+            hard_exclude: vec![".env".to_owned(), "secrets/**".to_owned()],
+            targets: vec![TargetAccessRule {
+                repo: "app".to_owned(),
+                mode: TargetAccessMode::ReadWrite,
+                allowed_paths: vec!["src/**".to_owned()],
+                excluded_paths: Vec::new(),
+            }],
+            instruction_constraints: vec!["Stay inside allowed paths".to_owned()],
+            updated_at: None,
+        };
+        store.save_policy_draft(&policy).expect("save policy");
+        store
+            .publish_policy(PolicyScope::Workspace, "dev-policy")
+            .expect("publish policy");
+
+        let wf = WorkflowDef {
+            id: "exec-wf".to_owned(),
+            scope: PolicyScope::Workspace,
+            name: "Exec WF".to_owned(),
+            description: String::new(),
+            version: 0,
+            nodes: vec![
+                NodeDef {
+                    id: "start".to_owned(),
+                    name: "Start".to_owned(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::Start,
+                    context: NodeContextSpec::default(),
+                    participant: ParticipantSpec::System,
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: Default::default(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec::default(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                },
+                NodeDef {
+                    id: "build".to_owned(),
+                    name: "Build".to_owned(),
+                    description: String::new(),
+                    instructions: "Execute tasks".to_owned(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::Task,
+                    context: NodeContextSpec {
+                        policy_refs: vec![PolicyRef {
+                            scope: PolicyScope::Workspace,
+                            id: "dev-policy".to_owned(),
+                            version: Some(1),
+                        }],
+                        ..Default::default()
+                    },
+                    participant: ParticipantSpec::Agent {
+                        runner: "claude".to_owned(),
+                        model: None,
+                    },
+                    profile: ExecutionProfile::Execution,
+                    requires_repo: true,
+                    targets: vec![TargetAccessRule {
+                        repo: "app".to_owned(),
+                        mode: TargetAccessMode::ReadWrite,
+                        allowed_paths: vec!["src/**".to_owned()],
+                        excluded_paths: Vec::new(),
+                    }],
+                    automation: None,
+                    task_policy: engineer_icm::model::TaskPolicy {
+                        internal_tasks: Vec::new(),
+                        managed_tasks: Some(ManagedTaskPolicy {
+                            task_group: Some("backend".to_owned()),
+                            generates_tasks: false,
+                            executes_tasks: true,
+                            min_tasks_required: 0,
+                            max_parallel_tasks: 2,
+                            completion_rule: ManagedTaskCompletionRule::AllDone {
+                                allow_zero_done: false,
+                            },
+                        }),
+                    },
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec {
+                        approval_required,
+                        approver_roles: if approval_required {
+                            vec!["lead".to_owned()]
+                        } else {
+                            Vec::new()
+                        },
+                        allow_unlisted_ancestor_revision: false,
+                    },
+                    position_x: 200.0,
+                    position_y: 0.0,
+                },
+                NodeDef {
+                    id: "end".to_owned(),
+                    name: "End".to_owned(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::End,
+                    context: NodeContextSpec::default(),
+                    participant: ParticipantSpec::System,
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: Default::default(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec::default(),
+                    position_x: 400.0,
+                    position_y: 0.0,
+                },
+            ],
+            edges: vec![
+                EdgeDef {
+                    id: "e1".to_owned(),
+                    from: "start".to_owned(),
+                    to: "build".to_owned(),
+                    kind: EdgeKind::Forward,
+                    label: None,
+                    condition: None,
+                    is_default: false,
+                    priority: 0,
+                },
+                EdgeDef {
+                    id: "e2".to_owned(),
+                    from: "build".to_owned(),
+                    to: "end".to_owned(),
+                    kind: EdgeKind::Forward,
+                    label: None,
+                    condition: None,
+                    is_default: false,
+                    priority: 0,
+                },
+            ],
+            updated_at: None,
+        };
+        store.save_workflow_draft(&wf).expect("save wf");
+        store
+            .publish_workflow(PolicyScope::Workspace, "exec-wf")
+            .expect("publish wf");
+
+        let (st, wi) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/work-items", env.ws_id),
+            Some(json!({ "id": "wi-1", "title": "Feature" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create wi: {wi}");
+
+        let (st, run) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/work-items/wi-1/runs", env.ws_id),
+            Some(json!({
+                "id": "run-1",
+                "workflow_id": "exec-wf",
+                "workflow_scope": "workspace",
+                "workflow_version": 1
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create run: {run}");
+
+        let (st, ctx) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/run-1/nodes/build/start", env.ws_id),
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "start build: {ctx}");
+
+        ("wi-1".to_owned(), "run-1".to_owned())
+    }
+
+    fn seed_task_branch_with_files(
+        env: &TaskTestEnv,
+        wi_id: &str,
+        run_id: &str,
+        task_id: &str,
+        files: &[(&str, &str)],
+        task_exec_attempt: u32,
+    ) {
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let trunk = run_trunk_branch(run_id);
+        let branch = task_branch_name(run_id, task_id);
+        let wt = task_worktree_dir(&env.repo, run_id, task_id);
+        ensure_run_trunk(&env.repo, "main", &trunk).expect("trunk");
+        crate::icm::git::create_task_worktree(&env.repo, &trunk, &branch, &wt).expect("wt");
+
+        for (rel, content) in files {
+            let full = wt.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("parent");
+            }
+            fs::write(&full, content).expect("write file");
+        }
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", &format!("implement {task_id}")]);
+
+        let mut exec_state = store.load_execution_state(wi_id, run_id).expect("load exec");
+        exec_state
+            .trunks
+            .entry("app".to_owned())
+            .or_insert_with(|| TrunkState {
+                repo: "app".to_owned(),
+                base_branch: "main".to_owned(),
+                trunk_branch: trunk,
+                merged_tasks: Vec::new(),
+                integrated: false,
+                handoff_pr_url: None,
+            });
+        exec_state.tasks.insert(
+            task_id.to_owned(),
+            TaskExecRecord {
+                task_id: task_id.to_owned(),
+                status: TaskExecStatus::AwaitingReview,
+                task_exec_attempt,
+                executor_attempt: 1,
+                executor_node_id: Some("build".to_owned()),
+                repo: Some("app".to_owned()),
+                branch: Some(branch),
+                worktree_path: Some(wt.to_string_lossy().into_owned()),
+                dirty_worktree: false,
+                existing_commits: Vec::new(),
+                scope_violations: Vec::new(),
+                last_error: None,
+                updated_at: Some(Utc::now()),
+            },
+        );
+        store
+            .save_execution_state(wi_id, run_id, &exec_state)
+            .expect("save exec");
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_merge_blocked_until_governed_revise_scope_and_hard_exclude_rejected() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+
+        let (st, created) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-be",
+                "title": "Backend change",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {created}");
+
+        // Modify both an in-scope backend file AND an out-of-scope frontend file.
+        seed_task_branch_with_files(
+            &env,
+            &wi_id,
+            &run_id,
+            "t-be",
+            &[
+                ("src/backend/mod.rs", "pub fn api() -> u8 { 1 }\n"),
+                ("src/frontend/app.tsx", "export const App = () => 1;\n"),
+            ],
+            2,
+        );
+
+        // Diff reports the scope violation.
+        let (st, diff) = send_json(
+            &env.router,
+            "GET",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/diff", env.ws_id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "diff: {diff}");
+        assert_eq!(diff["scope_violations"], json!(["src/frontend/app.tsx"]));
+
+        // Stale task_exec_attempt is rejected with 409 Conflict.
+        let (st, stale) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 1,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "stale attempt: {stale}");
+
+        // Even with fresh task_exec_attempt, out-of-scope edit is unconditionally blocked with 409.
+        let (st, blocked) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 2,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "scope block: {blocked}");
+        assert!(
+            blocked.to_string().contains("ScopeViolation"),
+            "expected ScopeViolation message, got {blocked}"
+        );
+
+        // revise-scope STILL rejects hard_exclude paths (.env) with 403 Forbidden.
+        let (st, hard_err) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/revise-scope",
+                env.ws_id
+            ),
+            Some(json!({
+                "expected_attempt": 1,
+                "added_paths": [".env"],
+                "actor_id": "alice",
+                "actor_role": "lead",
+                "reason": "Need env"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "hard_exclude rejected: {hard_err}");
+
+        // revise-scope allows governed expansion inside node allowed_paths (src/**).
+        let (st, revised) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/revise-scope",
+                env.ws_id
+            ),
+            Some(json!({
+                "expected_attempt": 1,
+                "added_paths": ["src/frontend/app.tsx"],
+                "actor_id": "alice",
+                "actor_role": "lead",
+                "reason": "Update matching client type"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "revise scope: {revised}");
+        assert_eq!(revised["diff"]["scope_violations"], json!([]));
+        assert_eq!(revised["task"]["meta"]["scope_exceptions"].as_array().unwrap().len(), 1);
+
+        // Merge now succeeds and records trunk integrated=false until explicit /integrate.
+        let (st, merged) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 2,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge ok: {merged}");
+        assert_eq!(merged["task"]["meta"]["status"], "done");
+        assert_eq!(merged["exec_record"]["status"], "merged");
+        assert_eq!(merged["trunk"]["integrated"], false);
+        assert_eq!(merged["node_auto_completed"], true);
+
+        // Explicit human-triggered /trunks/app/integrate marks integrated=true.
+        let (st, integrated) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/trunks/app/integrate", env.ws_id),
+            Some(json!({
+                "mode": "merge",
+                "actor_id": "alice"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "integrate: {integrated}");
+        assert_eq!(integrated["trunk"]["integrated"], true);
+    }
+
+    #[tokio::test]
+    async fn final_task_merge_preserves_governance_approval_required() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, true).await;
+
+        let (st, created) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-gov",
+                "title": "Governed backend change",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {created}");
+
+        seed_task_branch_with_files(
+            &env,
+            &wi_id,
+            &run_id,
+            "t-gov",
+            &[("src/backend/mod.rs", "pub fn api() -> u8 { 42 }\n")],
+            1,
+        );
+
+        let (st, merged) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-gov/merge", env.ws_id),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 1,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge ok: {merged}");
+        assert_eq!(merged["node_auto_completed"], true);
+
+        let build_exec = merged["run"]["executions"]
+            .as_array()
+            .expect("executions")
+            .iter()
+            .find(|e| e["node_id"] == "build")
+            .expect("build exec");
+        assert_eq!(
+            build_exec["status"], "awaiting_approval",
+            "approval_required=true must enter awaiting_approval, NOT completed"
+        );
+        assert_eq!(build_exec["governance_state"], "pending");
+        assert_eq!(merged["run"]["status"], "waiting_human");
+    }
+
+    #[tokio::test]
+    async fn reconcile_task_handles_retain_rework_and_cancel() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+
+        let (st, _) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-rec",
+                "title": "Reconciled task",
+                "origin_node_id": "build",
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        task.meta.status = ManagedTaskStatus::ReconciliationRequired;
+        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+
+        let (st, retained) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-rec/reconcile",
+                env.ws_id
+            ),
+            Some(json!({ "action": "retain", "actor_id": "alice" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "retain: {retained}");
+        assert_eq!(retained["meta"]["status"], "assigned");
+        assert_eq!(retained["meta"]["retained_in_epoch"], 1);
+
+        // Rework resets a non-running exec record to Idle and keeps task retained.
+        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        task.meta.status = ManagedTaskStatus::ReconciliationRequired;
+        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        let mut exec_state = store.load_execution_state(&wi_id, &run_id).expect("exec");
+        exec_state.tasks.insert(
+            "t-rec".to_owned(),
+            TaskExecRecord {
+                task_id: "t-rec".to_owned(),
+                status: TaskExecStatus::Failed,
+                task_exec_attempt: 1,
+                executor_attempt: 1,
+                executor_node_id: Some("build".to_owned()),
+                repo: Some("app".to_owned()),
+                branch: None,
+                worktree_path: None,
+                dirty_worktree: false,
+                existing_commits: Vec::new(),
+                scope_violations: vec!["bad.rs".to_owned()],
+                last_error: Some("boom".to_owned()),
+                updated_at: Some(Utc::now()),
+            },
+        );
+        store
+            .save_execution_state(&wi_id, &run_id, &exec_state)
+            .expect("save exec");
+
+        let (st, reworked) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-rec/reconcile",
+                env.ws_id
+            ),
+            Some(json!({ "action": "rework", "actor_id": "alice" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "rework: {reworked}");
+        assert_eq!(reworked["meta"]["status"], "open");
+        let exec_after = store.load_execution_state(&wi_id, &run_id).expect("exec");
+        assert_eq!(exec_after.tasks["t-rec"].status, TaskExecStatus::Idle);
+        assert!(exec_after.tasks["t-rec"].scope_violations.is_empty());
+
+        // Cancel clears retained_in_epoch and marks task Cancelled.
+        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        task.meta.status = ManagedTaskStatus::ReconciliationRequired;
+        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        let (st, cancelled) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-rec/reconcile",
+                env.ws_id
+            ),
+            Some(json!({ "action": "cancel", "actor_id": "alice" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cancel: {cancelled}");
+        assert_eq!(cancelled["meta"]["status"], "cancelled");
+        assert!(cancelled["meta"].get("retained_in_epoch").is_none());
+    }
+}

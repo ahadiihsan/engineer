@@ -8,6 +8,8 @@ pub(crate) mod dto;
 pub mod git;
 pub(crate) mod handlers_definitions;
 pub(crate) mod handlers_runs;
+pub(crate) mod handlers_tasks;
+pub mod runner;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -51,10 +53,6 @@ impl IcmService {
     /// Registers a cancellation channel for an active standalone runner keyed by `run_key`.
     ///
     /// If a previous sender existed for `run_key`, it is signalled before being replaced.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by standalone execution runner handlers in Tasks 4-5")
-    )]
     pub async fn register_runner_cancel(&self, run_key: impl Into<String>) -> watch::Receiver<bool> {
         let key = run_key.into();
         let (tx, rx) = watch::channel(false);
@@ -77,10 +75,6 @@ impl IcmService {
     }
 
     /// Removes a runner cancellation handle after the runner exits normally.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by standalone execution runner cleanup in Task 5")
-    )]
     pub async fn clear_runner_cancel(&self, run_key: &str) {
         let mut cancels = self.runner_cancels.lock().await;
         cancels.remove(run_key);
@@ -186,6 +180,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(handlers_definitions::routes())
         .merge(handlers_runs::routes())
+        .merge(handlers_tasks::routes())
 }
 
 #[cfg(test)]
