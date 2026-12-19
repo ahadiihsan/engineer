@@ -612,7 +612,7 @@ async fn cleanup_superseded_execution(
     for nid in &affected {
         let nkey = node_lock_key(workspace, work_item_id, run_id, nid);
         state.icm.cancel_runner(&nkey).await;
-        state.chat_hub.kill_prefix(&nkey);
+        state.chat_hub.kill_prefix(&format!("{nkey}:"));
     }
 
     // 2. Quarantine any existing task worktrees owned by superseded nodes.

@@ -830,7 +830,7 @@ pub(crate) async fn stop_execution_loop(
         Some(nid) => {
             let nkey = node_lock_key(&workspace, &work_item_id, &run_id, nid);
             state.icm.cancel_runner(&nkey).await;
-            state.chat_hub.kill_prefix(&nkey);
+            state.chat_hub.kill_prefix(&format!("{nkey}:"));
             for rec in exec_state.tasks.values_mut() {
                 if rec.status == TaskExecStatus::Running
                     && rec.executor_node_id.as_deref() == Some(nid)
@@ -846,7 +846,7 @@ pub(crate) async fn stop_execution_loop(
             for node in &wf.nodes {
                 let nkey = node_lock_key(&workspace, &work_item_id, &run_id, &node.id);
                 state.icm.cancel_runner(&nkey).await;
-                state.chat_hub.kill_prefix(&nkey);
+                state.chat_hub.kill_prefix(&format!("{nkey}:"));
             }
             for rec in exec_state.tasks.values_mut() {
                 if rec.status == TaskExecStatus::Running {
@@ -920,7 +920,7 @@ fn spawn_node_runner_loop(
                 () = tokio::time::sleep(Duration::from_millis(RUNNER_POLL_INTERVAL_MS)) => {}
             }
         }
-        state.icm.clear_runner_cancel(&cancel_key).await;
+        state.icm.clear_runner_cancel(&cancel_key, &cancel_rx).await;
     });
 }
 
