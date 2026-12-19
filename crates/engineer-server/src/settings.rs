@@ -1366,6 +1366,7 @@ mod tests {
             terminal_hub: Arc::new(crate::pty::TerminalHub::default()),
             chat_hub,
             orchestrator,
+            icm: Arc::new(crate::icm::IcmService::new()),
             model_cache: tokio::sync::Mutex::default(),
             verification_runs: Arc::new(Mutex::new(HashSet::new())),
             mutations: Mutex::new(()),
