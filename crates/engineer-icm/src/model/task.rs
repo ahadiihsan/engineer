@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::default_true;
@@ -52,7 +53,7 @@ pub struct ScopeExceptionRecord {
     pub reason: String,
     #[serde(default)]
     pub added_paths: Vec<String>,
-    pub approved_at: String,
+    pub approved_at: DateTime<Utc>,
 }
 
 /// YAML frontmatter metadata for a managed task Markdown file (`tasks/<TASK_ID>.md`).
@@ -81,10 +82,8 @@ pub struct ManagedTaskMeta {
     pub retained_in_epoch: Option<u32>,
     #[serde(default)]
     pub scope_exceptions: Vec<ScopeExceptionRecord>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Full managed task combining frontmatter metadata and Markdown body.
@@ -122,7 +121,7 @@ pub struct InternalTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waived_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Execution runner status for a single managed task.
@@ -167,7 +166,7 @@ pub struct TaskExecRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Per-repository run trunk state persisted in `execution_state.yaml`.

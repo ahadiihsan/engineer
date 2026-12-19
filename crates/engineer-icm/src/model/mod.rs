@@ -44,7 +44,12 @@ pub(crate) fn default_one() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        s.parse().expect("valid RFC-3339 timestamp")
+    }
 
     fn round_trip_yaml<T>(value: &T) -> T
     where
@@ -181,7 +186,7 @@ mod tests {
                 excluded_paths: vec!["src/secrets/**".into()],
             }],
             instruction_constraints: vec!["No unrequested refactors".into()],
-            updated_at: Some("2026-12-19T00:00:00Z".into()),
+            updated_at: Some(ts("2026-12-19T00:00:00Z")),
         };
         round_trip_yaml(&policy);
         assert_eq!(
@@ -232,7 +237,7 @@ mod tests {
                 sha256: None,
                 message: Some("Producer governance rejected".into()),
             }],
-            resolved_at: "2026-12-19T00:00:00Z".into(),
+            resolved_at: ts("2026-12-19T00:00:00Z"),
         };
         round_trip_yaml(&snapshot);
     }
@@ -428,7 +433,7 @@ mod tests {
                     condition: None,
                 },
             ],
-            updated_at: Some("2026-12-19T00:00:00Z".into()),
+            updated_at: Some(ts("2026-12-19T00:00:00Z")),
         };
 
         let yaml = serde_yaml::to_string(&wf).expect("serialize workflow");
@@ -492,10 +497,10 @@ mod tests {
                     actor_role: "tech_lead".into(),
                     reason: "Need shared DTO".into(),
                     added_paths: vec!["src/dto.rs".into()],
-                    approved_at: "2026-12-19T01:00:00Z".into(),
+                    approved_at: ts("2026-12-19T01:00:00Z"),
                 }],
-                created_at: "2026-12-19T00:00:00Z".into(),
-                updated_at: "2026-12-19T01:00:00Z".into(),
+                created_at: ts("2026-12-19T00:00:00Z"),
+                updated_at: ts("2026-12-19T01:00:00Z"),
             },
             body: "Task details".into(),
         };
@@ -529,7 +534,7 @@ mod tests {
                 existing_commits: vec!["deadbeef".into()],
                 scope_violations: vec!["README.md".into()],
                 last_error: Some("server restarted".into()),
-                updated_at: Some("2026-12-19T02:00:00Z".into()),
+                updated_at: Some(ts("2026-12-19T02:00:00Z")),
             },
         );
         let exec_state = RunExecutionState {
@@ -552,8 +557,8 @@ mod tests {
             tags: vec!["icm".into()],
             metadata,
             active_run_id: Some("run-1".into()),
-            created_at: "2026-12-19T00:00:00Z".into(),
-            updated_at: "2026-12-19T00:00:00Z".into(),
+            created_at: ts("2026-12-19T00:00:00Z"),
+            updated_at: ts("2026-12-19T00:00:00Z"),
         };
         round_trip_yaml(&item);
 
@@ -616,11 +621,11 @@ mod tests {
                             reason: "Clarify scope".into(),
                         },
                         comment: "Please tighten".into(),
-                        decided_at: "2026-12-19T01:00:00Z".into(),
+                        decided_at: ts("2026-12-19T01:00:00Z"),
                     }],
                     revision_reason: None,
-                    started_at: Some("2026-12-19T00:00:00Z".into()),
-                    completed_at: Some("2026-12-19T01:00:00Z".into()),
+                    started_at: Some(ts("2026-12-19T00:00:00Z")),
+                    completed_at: Some(ts("2026-12-19T01:00:00Z")),
                 },
                 NodeExecution {
                     node_id: "spec".into(),
@@ -638,7 +643,7 @@ mod tests {
                         status: InternalTaskStatus::Skipped,
                         waiver_reason: Some("Offline".into()),
                         waived_by: Some("alice".into()),
-                        updated_at: Some("2026-12-19T02:00:00Z".into()),
+                        updated_at: Some(ts("2026-12-19T02:00:00Z")),
                     }],
                     result: Some(NodeResult {
                         outcome: "ready".into(),
@@ -648,7 +653,7 @@ mod tests {
                         actor_id: Some("agent".into()),
                         actor_role: None,
                         summary: "Draft ready".into(),
-                        completed_at: "2026-12-19T02:00:00Z".into(),
+                        completed_at: ts("2026-12-19T02:00:00Z"),
                     }),
                     approvals: vec![ApprovalRecord {
                         attempt: 2,
@@ -658,10 +663,10 @@ mod tests {
                         actor_role: "approver".into(),
                         decision: ApprovalDecision::Approved,
                         comment: "LGTM".into(),
-                        decided_at: "2026-12-19T02:05:00Z".into(),
+                        decided_at: ts("2026-12-19T02:05:00Z"),
                     }],
                     revision_reason: Some("Clarify scope".into()),
-                    started_at: Some("2026-12-19T01:30:00Z".into()),
+                    started_at: Some(ts("2026-12-19T01:30:00Z")),
                     completed_at: None,
                 },
             ],
@@ -674,7 +679,7 @@ mod tests {
                 new_attempt: 2,
                 reason: "Clarify scope".into(),
                 actor_id: "alice".into(),
-                requested_at: "2026-12-19T01:00:00Z".into(),
+                requested_at: ts("2026-12-19T01:00:00Z"),
             }],
             reconciliation_items: vec![ReconciliationItem {
                 id: "rec-1".into(),
@@ -685,8 +690,8 @@ mod tests {
                 resolution_note: None,
                 resolved_by: None,
             }],
-            created_at: "2026-12-19T00:00:00Z".into(),
-            updated_at: "2026-12-19T02:05:00Z".into(),
+            created_at: ts("2026-12-19T00:00:00Z"),
+            updated_at: ts("2026-12-19T02:05:00Z"),
         };
 
         let yaml = serde_yaml::to_string(&run).expect("serialize run");

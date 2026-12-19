@@ -1,5 +1,6 @@
 //! Workflow definition, edges, and pinned policy reference keys.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::condition::ConditionExpr;
@@ -64,7 +65,7 @@ pub struct WorkflowDef {
     #[serde(default)]
     pub edges: Vec<EdgeDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl WorkflowDef {

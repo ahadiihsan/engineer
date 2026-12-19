@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,10 +25,8 @@ pub struct IcmWorkItem {
     pub metadata: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Overall lifecycle status of a [`WorkflowRun`].
@@ -119,7 +118,7 @@ pub struct NodeResult {
     pub actor_role: Option<String>,
     #[serde(default)]
     pub summary: String,
-    pub completed_at: String,
+    pub completed_at: DateTime<Utc>,
 }
 
 /// Decision recorded in an [`ApprovalRecord`].
@@ -146,7 +145,7 @@ pub struct ApprovalRecord {
     pub decision: ApprovalDecision,
     #[serde(default)]
     pub comment: String,
-    pub decided_at: String,
+    pub decided_at: DateTime<Utc>,
 }
 
 /// Audit entry recorded whenever an upstream revision increments `run.epoch`.
@@ -159,7 +158,7 @@ pub struct RevisionRecord {
     pub new_attempt: u32,
     pub reason: String,
     pub actor_id: String,
-    pub requested_at: String,
+    pub requested_at: DateTime<Utc>,
 }
 
 /// Post-rewind side effect requiring explicit human resolution before run completion.
@@ -200,9 +199,9 @@ pub struct NodeExecution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<String>,
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// Persistent state of a single ICM workflow run (`run.yaml`).
@@ -226,10 +225,8 @@ pub struct WorkflowRun {
     pub revisions: Vec<RevisionRecord>,
     #[serde(default)]
     pub reconciliation_items: Vec<ReconciliationItem>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl WorkflowRun {
