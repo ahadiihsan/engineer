@@ -10,6 +10,7 @@ pub mod error;
 pub mod model;
 pub mod paths;
 pub mod store;
+pub mod templates;
 pub mod validate;
 
 pub use error::{IcmError, Result};
