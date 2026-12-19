@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 use crate::chat;
 use crate::features::sessions::{workspace_sessions_root, WORKSPACE_SESSION_KEY};
 use crate::features::work_items::list_board_items;
-use crate::http::workspace::{load_ws, WorkspaceQuery};
+use crate::http::workspace::load_ws;
 use crate::http::ApiError;
 use crate::{usage, AppState};
 
@@ -464,21 +464,54 @@ async fn get_agent_limits(
     Ok(Json(fresh))
 }
 
+#[derive(Deserialize)]
+struct EventsQuery {
+    workspace: String,
+    #[serde(default)]
+    icm: bool,
+}
+
 async fn sse_events(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<WorkspaceQuery>,
+    Query(q): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
-    let watch_dirs = [ws.active_work_dir(), ws.archive_dir()];
+    let icm_work_items = q.icm.then(|| {
+        state
+            .icm
+            .store_for(&state.global_config_path, &ws)
+            .workspace_root()
+            .join("work-items")
+    });
+    let watch_dirs = match &icm_work_items {
+        // Watch the parent so a stream opened before the first ICM item can
+        // observe creation as well as updates.
+        Some(_) => vec![ws.artifacts_dir.clone()],
+        None => vec![ws.active_work_dir(), ws.archive_dir()],
+    };
     let (tx, mut rx) = broadcast::channel::<String>(32);
-    let tx_exec = tx.clone();
+    let tx_exec = (!q.icm).then(|| tx.clone());
 
     std::thread::spawn(move || {
         let tx_clone = tx.clone();
         let mut watcher =
             match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res {
-                    if !matches!(ev.kind, EventKind::Access(_)) {
+                    let relevant = icm_work_items.as_ref().is_none_or(|root| {
+                        ev.paths.iter().any(|path| {
+                            path.strip_prefix(root).is_ok_and(|relative| {
+                                // Ignore transient files and resolved context
+                                // written while serving a context read.
+                                matches!(
+                                    path.file_name().and_then(|name| name.to_str()),
+                                    Some("work_item.yaml" | "run.yaml" | "execution_state.yaml" | "decisions.md" | "context_snapshot.yaml")
+                                ) || relative.components().any(|part| {
+                                    matches!(part.as_os_str().to_str(), Some("tasks" | "artifacts"))
+                                })
+                            })
+                        })
+                    });
+                    if relevant && !matches!(ev.kind, EventKind::Access(_)) {
                         let _ = tx_clone.send("change".to_string());
                     }
                 }
@@ -497,30 +530,32 @@ async fn sse_events(
         }
     });
 
-    let mut exec_rx = state.orchestrator.subscribe();
-    let ws_name = q.workspace.clone();
-    tokio::spawn(async move {
-        loop {
-            match exec_rx.recv().await {
-                Ok(ev) => {
-                    if tx_exec.receiver_count() == 0 {
-                        break;
+    if let Some(tx_exec) = tx_exec {
+        let mut exec_rx = state.orchestrator.subscribe();
+        let ws_name = q.workspace;
+        tokio::spawn(async move {
+            loop {
+                match exec_rx.recv().await {
+                    Ok(ev) => {
+                        if tx_exec.receiver_count() == 0 {
+                            break;
+                        }
+                        if ev.workspace == ws_name
+                            && tx_exec.send("execution_updated".to_string()).is_err()
+                        {
+                            break;
+                        }
                     }
-                    if ev.workspace == ws_name
-                        && tx_exec.send("execution_updated".to_string()).is_err()
-                    {
-                        break;
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if tx_exec.receiver_count() == 0 {
+                            break;
+                        }
                     }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if tx_exec.receiver_count() == 0 {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
-        }
-    });
+        });
+    }
 
     let stream = async_stream::stream! {
         while let Ok(msg) = rx.recv().await {
