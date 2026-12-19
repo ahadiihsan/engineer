@@ -1,0 +1,11 @@
+//! Pure ICM (Interpretable Context Methodology) domain models, engine, context
+//! policy resolver, and filesystem persistence.
+//!
+//! This crate intentionally has no dependency on `engineer-core`,
+//! `engineer-server`, or `engineer-mcp`.
+
+pub mod error;
+pub mod paths;
+
+pub use error::{IcmError, Result};
+pub use paths::{sanitize_relative_path, validate_slug, verify_canonical_containment};
