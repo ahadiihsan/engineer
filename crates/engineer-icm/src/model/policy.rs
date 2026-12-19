@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Scope namespace for workflow and context-policy definitions.
@@ -156,7 +157,7 @@ pub struct ContextPolicyDef {
     #[serde(default)]
     pub instruction_constraints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 /// Honestly reports whether a boundary is technically enforced or advisory in v1.
@@ -263,6 +264,5 @@ pub struct ContextSnapshot {
     pub instruction_constraints: Vec<String>,
     #[serde(default)]
     pub inputs: Vec<ResolvedInput>,
-    #[serde(default)]
-    pub resolved_at: String,
+    pub resolved_at: DateTime<Utc>,
 }
