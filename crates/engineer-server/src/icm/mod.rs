@@ -6,6 +6,7 @@
 
 pub(crate) mod dto;
 pub(crate) mod handlers_definitions;
+pub(crate) mod handlers_runs;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,10 +27,6 @@ use crate::AppState;
 /// store resolution, and startup crash recovery.
 #[derive(Debug, Default)]
 pub struct IcmService {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Held by ICM run and task mutation handlers in Tasks 3-5")
-    )]
     run_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     runner_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
@@ -41,10 +38,6 @@ impl IcmService {
     }
 
     /// Returns (or initializes) the async mutex guarding mutations for `run_key`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by ICM run and task mutation handlers in Tasks 3-5")
-    )]
     pub async fn run_lock(&self, run_key: &str) -> Arc<Mutex<()>> {
         let mut locks = self.run_locks.lock().await;
         Arc::clone(
@@ -72,10 +65,6 @@ impl IcmService {
     }
 
     /// Signals cancellation to the active runner for `run_key`, if any, and removes its handle.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by execution stop and rewind handlers in Tasks 4-5")
-    )]
     pub async fn cancel_runner(&self, run_key: &str) -> bool {
         let mut cancels = self.runner_cancels.lock().await;
         if let Some(tx) = cancels.remove(run_key) {
@@ -193,7 +182,9 @@ pub(crate) fn repo_roots_for(ws: &WorkspaceConfig) -> BTreeMap<String, PathBuf> 
 
 /// Builds the combined Axum router for all `/api/icm/*` endpoints.
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new().merge(handlers_definitions::routes())
+    Router::new()
+        .merge(handlers_definitions::routes())
+        .merge(handlers_runs::routes())
 }
 
 #[cfg(test)]

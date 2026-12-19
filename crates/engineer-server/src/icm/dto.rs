@@ -1,11 +1,17 @@
-//! Request and response DTOs for ICM workflow, policy, preview, and actor HTTP endpoints.
+//! Request and response DTOs for ICM workflow, policy, preview, actor, work item,
+//! run, node, artifact, collaboration, approval, revision, and reconciliation endpoints.
+
+use std::collections::BTreeMap;
 
 use engineer_icm::model::{
-    ContextPolicyDef, ContextSnapshot, EnforcementLevel, NodeDef, PolicyRef, PolicyScope,
-    WorkflowDef,
+    ApprovalDecision, ApprovalRecord, CancelReason, ContextPolicyDef, ContextSnapshot, DriftPolicy,
+    EnforcementLevel, GovernanceState, IcmWorkItem, InternalTask, InternalTaskStatus, ManagedTask,
+    NodeDef, NodeExecStatus, NodeResult, PolicyRef, PolicyScope, ResolvedInput, RunExecutionState,
+    WorkflowDef, WorkflowRun,
 };
 use engineer_icm::ValidationIssue;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Request body for `POST /api/icm/workflows`.
 #[derive(Debug, Clone, Deserialize)]
@@ -82,4 +88,187 @@ pub(crate) struct PolicyPreviewResponse {
     pub(crate) preview_note: String,
     pub(crate) snapshot: ContextSnapshot,
     pub(crate) enforcement: Vec<EnforcementBoundarySummary>,
+}
+
+fn default_work_type() -> String {
+    "generic".to_owned()
+}
+
+/// Optional query parameters locating a run (and optionally a specific attempt).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct RunLookupQuery {
+    #[serde(default)]
+    pub(crate) work_item_id: Option<String>,
+    #[serde(default)]
+    pub(crate) attempt: Option<u32>,
+}
+
+/// Query parameters for `PUT .../nodes/{node_id}/artifacts/{*path}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ArtifactWriteQuery {
+    #[serde(default)]
+    pub(crate) work_item_id: Option<String>,
+    #[serde(default)]
+    pub(crate) expected_attempt: Option<u32>,
+}
+
+/// Request body for `POST /api/icm/workspaces/{workspace}/work-items`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateWorkItemRequest {
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) objective: String,
+    #[serde(default = "default_work_type")]
+    pub(crate) work_type: String,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) metadata: BTreeMap<String, Value>,
+}
+
+/// Request body for `POST /api/icm/workspaces/{workspace}/work-items/{work_item_id}/runs`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateRunRequest {
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    pub(crate) workflow_id: String,
+    #[serde(default)]
+    pub(crate) workflow_scope: Option<PolicyScope>,
+    #[serde(default)]
+    pub(crate) workflow_version: Option<u32>,
+}
+
+/// Detailed run payload returned by `GET /api/icm/workspaces/{workspace}/runs/{run_id}`
+/// and mutating run lifecycle endpoints.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RunDetailDto {
+    #[serde(flatten)]
+    pub(crate) run: WorkflowRun,
+    pub(crate) work_item: IcmWorkItem,
+    pub(crate) workflow: WorkflowDef,
+    pub(crate) context_drift: BTreeMap<String, Vec<String>>,
+    pub(crate) execution_state: RunExecutionState,
+}
+
+/// Response body for `GET .../runs/{run_id}/nodes/{node_id}/context` and `/start`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct NodeContextResponse {
+    pub(crate) node_id: String,
+    pub(crate) attempt: u32,
+    pub(crate) epoch: u32,
+    pub(crate) status: NodeExecStatus,
+    pub(crate) governance_state: GovernanceState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cancel_reason: Option<CancelReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked_reason: Option<String>,
+    pub(crate) instructions: String,
+    pub(crate) instruction_constraints: Vec<String>,
+    pub(crate) context_snapshot: ContextSnapshot,
+    pub(crate) input_statuses: Vec<ResolvedInput>,
+    pub(crate) context_drift: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) candidate_digest: Option<String>,
+    pub(crate) decisions: String,
+    pub(crate) internal_tasks: Vec<InternalTask>,
+    pub(crate) managed_tasks: Vec<ManagedTask>,
+    pub(crate) artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) result: Option<NodeResult>,
+    pub(crate) approvals: Vec<ApprovalRecord>,
+    pub(crate) enforcement: Vec<EnforcementBoundarySummary>,
+    pub(crate) session_boundary: &'static str,
+}
+
+/// Response body for `GET .../runs/{run_id}/nodes/{node_id}/references/{*path}`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ReferenceFileResponse {
+    pub(crate) node_id: String,
+    pub(crate) attempt: u32,
+    pub(crate) path: String,
+    pub(crate) resolved_path: String,
+    pub(crate) drifted: bool,
+    pub(crate) drift_policy: DriftPolicy,
+    pub(crate) content: String,
+}
+
+/// Response body for `PUT .../runs/{run_id}/nodes/{node_id}/artifacts/{*path}`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ArtifactWriteResponse {
+    pub(crate) path: String,
+    pub(crate) attempt: u32,
+    pub(crate) sha256: String,
+    pub(crate) size_bytes: u64,
+}
+
+/// Request body carrying only `expected_attempt` (`/start`, `/retry`).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct AttemptRequest {
+    pub(crate) expected_attempt: u32,
+}
+
+/// Request body for `POST .../runs/{run_id}/nodes/{node_id}/human-input`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HumanInputRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) actor_id: String,
+    pub(crate) content: String,
+}
+
+/// Request body for `POST .../runs/{run_id}/nodes/{node_id}/complete`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CompleteNodeRequest {
+    pub(crate) expected_attempt: u32,
+    #[serde(default)]
+    pub(crate) outcome: String,
+    #[serde(default)]
+    pub(crate) data: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub(crate) actor_id: Option<String>,
+    #[serde(default)]
+    pub(crate) actor_role: Option<String>,
+    #[serde(default)]
+    pub(crate) summary: String,
+}
+
+/// Request body for `POST .../runs/{run_id}/nodes/{node_id}/approve`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ApproveNodeRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) expected_candidate_digest: String,
+    pub(crate) actor_id: String,
+    pub(crate) actor_role: String,
+    pub(crate) decision: ApprovalDecision,
+    #[serde(default)]
+    pub(crate) comment: String,
+}
+
+/// Request body for `POST .../runs/{run_id}/nodes/{node_id}/revision`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RevisionRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) target_node_id: String,
+    pub(crate) reason: String,
+    pub(crate) actor_id: String,
+}
+
+/// Request body for `PATCH .../runs/{run_id}/nodes/{node_id}/internal-tasks/{task_id}`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UpdateInternalTaskRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) status: InternalTaskStatus,
+    #[serde(default)]
+    pub(crate) waiver_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) waived_by: Option<String>,
+}
+
+/// Request body for `POST .../runs/{run_id}/reconciliations/{item_id}/resolve`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ResolveReconciliationRequest {
+    pub(crate) actor_id: String,
+    #[serde(default)]
+    pub(crate) note: String,
 }

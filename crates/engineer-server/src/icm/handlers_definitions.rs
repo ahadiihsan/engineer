@@ -383,7 +383,7 @@ fn has_node_artifact_source(
             .any(|src| matches!(src, ContextSource::NodeArtifact { .. }))
 }
 
-fn enforcement_summary(session_isolation: EnforcementLevel) -> Vec<EnforcementBoundarySummary> {
+pub(crate) fn enforcement_summary(session_isolation: EnforcementLevel) -> Vec<EnforcementBoundarySummary> {
     let (session_level, session_label) = match session_isolation {
         EnforcementLevel::Enforced => ("enforced", "Enforced"),
         EnforcementLevel::Advisory => ("advisory", "Advisory"),
