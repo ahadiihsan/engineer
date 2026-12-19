@@ -21,6 +21,7 @@ pub(crate) fn build(state: Arc<AppState>) -> Router {
         .merge(embeddings_routes())
         .merge(context_resources_routes())
         .merge(github_routes())
+        .merge(crate::icm::routes())
         .layer(axum::middleware::from_fn(http::middleware::origin_guard))
         .fallback(http::assets::serve_static)
         .with_state(state)

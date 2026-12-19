@@ -20,6 +20,7 @@ mod git_worktree;
 mod github;
 mod github_project;
 mod http;
+mod icm;
 mod instance;
 mod mentions;
 mod orchestrator;
@@ -36,6 +37,7 @@ pub(crate) struct AppState {
     pub terminal_hub: Arc<pty::TerminalHub>,
     pub chat_hub: Arc<chat::ChatHub>,
     pub orchestrator: Arc<orchestrator::Orchestrator>,
+    pub icm: Arc<icm::IcmService>,
     pub model_cache: tokio::sync::Mutex<std::collections::HashMap<String, Vec<chat::ModelOption>>>,
     pub(crate) verification_runs: Arc<Mutex<HashSet<PathBuf>>>,
     pub(crate) mutations: Mutex<()>,
@@ -66,6 +68,7 @@ pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
         terminal_hub: Arc::new(pty::TerminalHub::default()),
         chat_hub,
         orchestrator,
+        icm: Arc::new(icm::IcmService::new()),
         model_cache: tokio::sync::Mutex::default(),
         verification_runs: Arc::new(Mutex::new(HashSet::new())),
         mutations: Mutex::new(()),
@@ -87,6 +90,16 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
     println!("Control Plane UI running at http://{addr}");
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
+    if let Ok(global) = engineer_core::config::GlobalConfig::load(&state.global_config_path) {
+        let workspaces: Vec<engineer_core::config::WorkspaceConfig> = global
+            .workspaces
+            .values()
+            .filter_map(|dir| engineer_core::config::WorkspaceConfig::load_from_dir(dir).ok())
+            .collect();
+        state
+            .icm
+            .recover_interrupted_tasks(&state.global_config_path, &workspaces);
+    }
     let github_listener = tokio::spawn(github::listen(state.clone()));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
