@@ -1,0 +1,2038 @@
+//! Attempt-aware generic MCP tools (`icm_*`) for custom ICM workflows.
+//!
+//! Exposes 9 workflow-agnostic tools over stdio JSON-RPC 2.0:
+//! 1. `icm_list_runs`
+//! 2. `icm_get_node_context`
+//! 3. `icm_read_reference`
+//! 4. `icm_submit_artifact`
+//! 5. `icm_update_internal_task`
+//! 6. `icm_create_managed_tasks`
+//! 7. `icm_request_human_input`
+//! 8. `icm_complete_node`
+//! 9. `icm_request_revision`
+//!
+//! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
+//! and enforces `expected_attempt`. External MCP client session and filesystem
+//! isolation is honestly labeled `Advisory`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Utc;
+use engineer_core::config::WorkspaceConfig;
+use engineer_icm::context::{
+    detect_context_drift, resolve_context_snapshot, resolve_inputs, resolve_reference_file,
+    sha256_digest, validate_task_target_subset, ResolveContextInput,
+};
+use engineer_icm::engine::runtime::{
+    complete_node_with_trunks, request_human_input, request_revision, start_node,
+    update_internal_task, CompleteNodeInput,
+};
+use engineer_icm::error::IcmError;
+use engineer_icm::model::{
+    ContextPolicyDef, ContextSnapshot, EnforcementLevel, ExecutionProfile, InternalTaskStatus,
+    ManagedTask, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus, NodeDef, NodeExecStatus,
+    PinnedPolicyRef, WorkflowDef, WorkflowRun,
+};
+use engineer_icm::{validate_slug, IcmStore};
+use serde_json::{json, Value};
+
+const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
+const EXTERNAL_CLIENT_NOTE: &str = "External MCP client session isolation is Advisory; v1 cannot enforce fresh-session or OS-level filesystem isolation for external MCP clients.";
+
+static TASK_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns JSON schemas for all 9 generic `icm_*` MCP tools.
+pub(crate) fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "icm_list_runs",
+            "description": "List ICM workflow runs, actionable nodes, and their current attempt numbers in the resolved workspace.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Optional workspace name override." }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_get_node_context",
+            "description": "Return a node's attempt context (snapshot, input statuses, drift, enforcement labels, instructions, internal/managed tasks, and advisory session_boundary). Auto-starts a Ready node under the run lock after validating its inputs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id"],
+                "properties": {
+                    "work_item_id": { "type": "string", "description": "ICM work item ID." },
+                    "run_id": { "type": "string", "description": "ICM workflow run ID." },
+                    "node_id": { "type": "string", "description": "Workflow node ID." },
+                    "workspace": { "type": "string", "description": "Optional workspace name override." }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_read_reference",
+            "description": "Read a single allowlisted reference file on demand for the specified node attempt, enforcing hard_exclude policies and reporting SHA-256 drift.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "path"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "path": { "type": "string", "description": "Logical source or resolved path listed in context_snapshot.reference_files." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_submit_artifact",
+            "description": "Write an output artifact into attempts/<node_id>/attempt-<expected_attempt>/artifacts/<path> with canonical containment and attempt verification.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "path", "content"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "path": { "type": "string", "description": "Relative artifact path inside the attempt's artifacts directory." },
+                    "content": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_update_internal_task",
+            "description": "Update a node-scoped internal checklist task for the specified attempt (supports waiver_reason and waived_by when status is skipped).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "task_id", "status"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "task_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "done", "skipped"] },
+                    "waiver_reason": { "type": "string" },
+                    "waived_by": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_create_managed_tasks",
+            "description": "Create one or more run-scoped managed tasks stamped with origin_node_id, origin_attempt, origin_epoch, and task_group.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "tasks"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "tasks": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["title"],
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "body": { "type": "string" },
+                                "priority": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+                                "executor_node_id": { "type": "string" },
+                                "task_group": { "type": "string" },
+                                "target_repo": { "type": "string" },
+                                "target_paths": { "type": "array", "items": { "type": "string" } },
+                                "depends_on": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }
+                    },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_request_human_input",
+            "description": "Record a question in decisions.md and transition a Running node attempt to WaitingHuman without fabricating decisions.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "question"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "question": { "type": "string", "description": "Question or decision needed from the human." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_complete_node",
+            "description": "Validate output artifacts, internal tasks, and managed tasks for the attempt, persist result.yaml, and either enter AwaitingApproval or complete and propagate forward edges.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "outcome"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "outcome": { "type": "string" },
+                    "data": { "type": "object" },
+                    "summary": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_request_revision",
+            "description": "Trigger an authorized upstream revision edge, increment run.epoch, supersede target and forward descendants, and mark affected managed tasks ReconciliationRequired.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "from_node_id", "expected_attempt", "target_node_id", "reason"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "from_node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "target_node_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+    ]
+}
+
+/// Dispatches `name` if it is one of the 9 `icm_*` tools, returning `None` otherwise.
+pub(crate) fn try_call_tool(
+    name: &str,
+    args: &Value,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Option<Value> {
+    let ws_override = args.get("workspace").and_then(|v| v.as_str());
+    let result = match name {
+        "icm_list_runs" => handle_list_runs(ws_override, global_config_path, cwd),
+        "icm_get_node_context" => {
+            handle_get_node_context(args, ws_override, global_config_path, cwd)
+        }
+        "icm_read_reference" => handle_read_reference(args, ws_override, global_config_path, cwd),
+        "icm_submit_artifact" => handle_submit_artifact(args, ws_override, global_config_path, cwd),
+        "icm_update_internal_task" => {
+            handle_update_internal_task(args, ws_override, global_config_path, cwd)
+        }
+        "icm_create_managed_tasks" => {
+            handle_create_managed_tasks(args, ws_override, global_config_path, cwd)
+        }
+        "icm_request_human_input" => {
+            handle_request_human_input(args, ws_override, global_config_path, cwd)
+        }
+        "icm_complete_node" => handle_complete_node(args, ws_override, global_config_path, cwd),
+        "icm_request_revision" => {
+            handle_request_revision(args, ws_override, global_config_path, cwd)
+        }
+        _ => return None,
+    };
+
+    Some(match result {
+        Ok(payload) => json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
+            "isError": false
+        }),
+        Err(err) => json!({
+            "content": [{ "type": "text", "text": err }],
+            "isError": true
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Store & resolution helpers
+// ---------------------------------------------------------------------------
+
+fn global_icm_root(global_config_path: &Path) -> PathBuf {
+    global_config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("icm")
+}
+
+fn store_for(global_config_path: &Path, ws: &WorkspaceConfig) -> IcmStore {
+    IcmStore::new(global_icm_root(global_config_path), &ws.artifacts_dir)
+}
+
+fn repo_roots_for(ws: &WorkspaceConfig) -> BTreeMap<String, PathBuf> {
+    ws.targets
+        .iter()
+        .map(|t| (t.name.clone(), t.path.clone()))
+        .collect()
+}
+
+fn generate_task_id() -> String {
+    let ts = Utc::now().timestamp_millis().max(0);
+    let seq = TASK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("task-{ts}-{seq}")
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("Missing required string argument `{key}`"))
+}
+
+fn opt_non_empty_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn req_u32(args: &Value, key: &str) -> Result<u32, String> {
+    let val = args
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("Missing required positive integer argument `{key}`"))?;
+    let parsed = u32::try_from(val)
+        .map_err(|_| format!("Argument `{key}` value {val} exceeds u32 range"))?;
+    if parsed == 0 {
+        return Err(format!("Argument `{key}` must be >= 1"));
+    }
+    Ok(parsed)
+}
+
+fn verify_latest_attempt(
+    run: &WorkflowRun,
+    node_id: &str,
+    expected_attempt: u32,
+) -> Result<usize, IcmError> {
+    let (idx, current) = run
+        .executions
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.node_id == node_id)
+        .max_by_key(|(_, e)| e.attempt)
+        .map(|(i, e)| (i, e.attempt))
+        .ok_or_else(|| IcmError::NotFound(format!("execution not found for node '{node_id}'")))?;
+    if current != expected_attempt {
+        return Err(IcmError::StaleAttempt {
+            node_id: node_id.to_owned(),
+            expected: expected_attempt,
+            current,
+        });
+    }
+    Ok(idx)
+}
+
+fn load_pinned_policies_for_node(
+    store: &IcmStore,
+    run: &WorkflowRun,
+    node: &NodeDef,
+) -> Result<Vec<ContextPolicyDef>, IcmError> {
+    let mut policies = Vec::with_capacity(node.context.policy_refs.len());
+    for pref in &node.context.policy_refs {
+        let pinned = if let Some(explicit_ver) = pref.version {
+            let key = PinnedPolicyRef {
+                scope: pref.scope,
+                id: pref.id.clone(),
+                version: explicit_ver,
+            }
+            .key();
+            run.pinned_policies.get(&key).cloned().ok_or_else(|| {
+                IcmError::NotFound(format!(
+                    "pinned policy '{key}' missing from run '{}'",
+                    run.id
+                ))
+            })?
+        } else {
+            run.pinned_policies
+                .values()
+                .filter(|p| p.scope == pref.scope && p.id == pref.id)
+                .max_by_key(|p| p.version)
+                .cloned()
+                .ok_or_else(|| {
+                    IcmError::NotFound(format!(
+                        "no pinned policy found for '{}:{}' in run '{}'",
+                        pref.scope, pref.id, run.id
+                    ))
+                })?
+        };
+        policies.push(store.load_policy_version(pinned.scope, &pinned.id, pinned.version)?);
+    }
+    Ok(policies)
+}
+
+fn compute_artifact_digests(
+    store: &IcmStore,
+    work_item_id: &str,
+    run_id: &str,
+    node_id: &str,
+    attempt: u32,
+) -> Result<BTreeMap<String, String>, IcmError> {
+    let paths = store.list_artifacts(work_item_id, run_id, node_id, attempt)?;
+    let mut digests = BTreeMap::new();
+    for rel_path in paths {
+        let bytes = store.read_artifact(work_item_id, run_id, node_id, attempt, &rel_path)?;
+        digests.insert(rel_path, sha256_digest(&bytes));
+    }
+    Ok(digests)
+}
+
+fn resolve_snapshot(
+    store: &IcmStore,
+    ws: &WorkspaceConfig,
+    run: &WorkflowRun,
+    node: &NodeDef,
+    attempt: u32,
+    now: chrono::DateTime<Utc>,
+) -> Result<ContextSnapshot, IcmError> {
+    let policies = load_pinned_policies_for_node(store, run, node)?;
+    let work_item_dir = store.work_item_dir(&run.work_item_id)?;
+    let run_dir = store.run_dir(&run.work_item_id, &run.id)?;
+    let repo_roots = repo_roots_for(ws);
+    resolve_context_snapshot(ResolveContextInput {
+        node,
+        attempt,
+        epoch: run.epoch,
+        run,
+        policies: &policies,
+        artifacts_dir: &ws.artifacts_dir,
+        work_item_dir: &work_item_dir,
+        run_dir: &run_dir,
+        repo_roots: &repo_roots,
+        session_isolation: EnforcementLevel::Advisory,
+        now,
+    })
+}
+
+fn enforcement_summary() -> Value {
+    json!([
+        {
+            "boundary": "artifact_write_containment",
+            "level": "enforced",
+            "label": "Enforced",
+            "description": "Server and MCP enforce canonical path containment inside attempts/<n>/artifacts/."
+        },
+        {
+            "boundary": "reference_allowlist_and_hard_exclude",
+            "level": "enforced",
+            "label": "Enforced",
+            "description": "On-demand reference reads require snapshot allowlist membership and respect hard_exclude."
+        },
+        {
+            "boundary": "task_write_scope_merge_gate",
+            "level": "enforced",
+            "label": "Enforced",
+            "description": "Out-of-scope edits are flagged by task diff and unconditionally block /merge."
+        },
+        {
+            "boundary": "fresh_agent_session",
+            "level": "advisory",
+            "label": "Advisory",
+            "description": EXTERNAL_CLIENT_NOTE
+        },
+        {
+            "boundary": "preventive_fs_isolation",
+            "level": "advisory",
+            "label": "Advisory",
+            "description": "Declared in context_snapshot.yaml and prompts; v1 has no OS-level filesystem sandbox."
+        },
+        {
+            "boundary": "local_actor_role_governance",
+            "level": "advisory_local",
+            "label": "AdvisoryLocal",
+            "description": "Local actor/role identity is recorded for provenance; v1 has no multi-user auth server."
+        }
+    ])
+}
+
+fn find_owning_node<'a>(wf: &'a WorkflowDef, task: &ManagedTask) -> Result<&'a NodeDef, String> {
+    if let Some(ref exec_id) = task.meta.executor_node_id {
+        if let Some(node) = wf.node(exec_id) {
+            return Ok(node);
+        }
+        return Err(format!(
+            "Executor node '{exec_id}' referenced by task '{}' not found in workflow '{}'",
+            task.meta.id, wf.id
+        ));
+    }
+
+    if let Some(ref group) = task.meta.task_group {
+        let mut matches = wf.nodes.iter().filter(|n| {
+            n.profile == ExecutionProfile::Execution
+                && n.task_policy
+                    .managed_tasks
+                    .as_ref()
+                    .and_then(|p| p.task_group.as_deref())
+                    == Some(group.as_str())
+        });
+        if let Some(first) = matches.next() {
+            if matches.next().is_none() {
+                return Ok(first);
+            }
+            return Err(format!(
+                "Task '{}' task_group '{group}' matches multiple Execution nodes; set executor_node_id explicitly",
+                task.meta.id
+            ));
+        }
+    }
+
+    wf.node(&task.meta.origin_node_id).ok_or_else(|| {
+        format!(
+            "Origin node '{}' for task '{}' not found in workflow '{}'",
+            task.meta.origin_node_id, task.meta.id, wf.id
+        )
+    })
+}
+
+fn validate_task_scope(
+    store: &IcmStore,
+    ws: &WorkspaceConfig,
+    run: &WorkflowRun,
+    wf: &WorkflowDef,
+    task: &ManagedTask,
+) -> Result<(), String> {
+    let owner = find_owning_node(wf, task)?;
+    let owner_attempt = run
+        .latest_execution(&owner.id)
+        .map(|e| e.attempt)
+        .unwrap_or(1);
+    let snapshot = match store.load_context_snapshot(
+        &run.work_item_id,
+        &run.id,
+        &owner.id,
+        owner_attempt,
+    ) {
+        Ok(snap) => snap,
+        Err(IcmError::NotFound(_)) => {
+            resolve_snapshot(store, ws, run, owner, owner_attempt, Utc::now())
+                .map_err(|e| e.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+
+    let repo = if let Some(ref explicit) = task.meta.target_repo {
+        explicit.clone()
+    } else if snapshot.targets.len() == 1 {
+        snapshot.targets[0].repo.clone()
+    } else {
+        return Err(format!(
+            "Scope violation: task '{}' must specify target_repo because node '{}' has {} target rules",
+            task.meta.id,
+            owner.id,
+            snapshot.targets.len()
+        ));
+    };
+    validate_task_target_subset(&snapshot.targets, &repo, &task.meta.target_paths)
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tool handlers
+// ---------------------------------------------------------------------------
+
+fn handle_list_runs(
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let work_items = store.list_work_items().map_err(|e| e.to_string())?;
+
+    let mut runs_out = Vec::new();
+    for item in work_items {
+        let runs = store.list_runs(&item.id).map_err(|e| e.to_string())?;
+        for run in runs {
+            let node_ids: BTreeSet<&str> =
+                run.executions.iter().map(|e| e.node_id.as_str()).collect();
+            let actionable_nodes: Vec<Value> = node_ids
+                .into_iter()
+                .filter_map(|nid| run.latest_execution(nid))
+                .filter(|exec| {
+                    matches!(
+                        exec.status,
+                        NodeExecStatus::Ready
+                            | NodeExecStatus::Blocked
+                            | NodeExecStatus::Running
+                            | NodeExecStatus::WaitingHuman
+                            | NodeExecStatus::AwaitingApproval
+                    )
+                })
+                .map(|exec| {
+                    json!({
+                        "node_id": exec.node_id,
+                        "attempt": exec.attempt,
+                        "epoch": exec.epoch,
+                        "status": exec.status,
+                        "governance_state": exec.governance_state,
+                        "blocked_reason": exec.blocked_reason,
+                    })
+                })
+                .collect();
+
+            runs_out.push(json!({
+                "work_item_id": item.id,
+                "work_item_title": item.title,
+                "run_id": run.id,
+                "workflow_id": run.workflow_id,
+                "workflow_scope": run.workflow_scope,
+                "workflow_version": run.workflow_version,
+                "epoch": run.epoch,
+                "status": run.status,
+                "active_run": item.active_run_id.as_deref() == Some(run.id.as_str()),
+                "actionable_nodes": actionable_nodes,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "workspace": ws.id,
+        "runs": runs_out,
+    }))
+}
+
+fn handle_get_node_context(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let mut run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let node = wf
+        .node(node_id)
+        .ok_or_else(|| format!("Node '{node_id}' not found in workflow '{}'", wf.id))?
+        .clone();
+
+    let latest = run
+        .latest_execution(node_id)
+        .ok_or_else(|| format!("Execution not found for node '{node_id}'"))?
+        .clone();
+
+    let (snapshot, input_statuses) = if latest.status == NodeExecStatus::Ready {
+        let now = Utc::now();
+        let snap = resolve_snapshot(&store, &ws, &run, &node, latest.attempt, now)
+            .map_err(|e| e.to_string())?;
+        let start_res = start_node(
+            &mut run,
+            &wf,
+            node_id,
+            latest.attempt,
+            &snap.inputs,
+            now,
+        );
+        match start_res {
+            Ok(()) => {
+                store
+                    .save_context_snapshot(work_item_id, run_id, node_id, latest.attempt, &snap)
+                    .map_err(|e| e.to_string())?;
+                store.save_run(&run).map_err(|e| e.to_string())?;
+                let inputs = snap.inputs.clone();
+                (snap, inputs)
+            }
+            Err(err @ IcmError::InputBlocked(_)) => {
+                // Persist snapshot diagnostics, Blocked status, and blocked_reason before returning isError=true.
+                store
+                    .save_context_snapshot(work_item_id, run_id, node_id, latest.attempt, &snap)
+                    .map_err(|e| e.to_string())?;
+                store.save_run(&run).map_err(|e| e.to_string())?;
+                return Err(err.to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    } else {
+        match store.load_context_snapshot(work_item_id, run_id, node_id, latest.attempt) {
+            Ok(snap) => {
+                let inputs = snap.inputs.clone();
+                (snap, inputs)
+            }
+            Err(IcmError::NotFound(_)) => {
+                let run_dir = store
+                    .run_dir(work_item_id, run_id)
+                    .map_err(|e| e.to_string())?;
+                let snap = resolve_snapshot(&store, &ws, &run, &node, latest.attempt, Utc::now())
+                    .map_err(|e| e.to_string())?;
+                let live_inputs = resolve_inputs(
+                    &node,
+                    &run,
+                    &run_dir,
+                    &snap.excluded_paths,
+                    &snap.hard_excluded_paths,
+                )
+                .unwrap_or_else(|_| snap.inputs.clone());
+                (snap, live_inputs)
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    };
+
+    let exec = run
+        .latest_execution(node_id)
+        .ok_or_else(|| format!("Execution not found for node '{node_id}'"))?;
+    let context_drift = detect_context_drift(&snapshot);
+    let decisions = store
+        .read_decisions(work_item_id, run_id, node_id, exec.attempt)
+        .map_err(|e| e.to_string())?;
+    let artifacts = store
+        .list_artifacts(work_item_id, run_id, node_id, exec.attempt)
+        .map_err(|e| e.to_string())?;
+    let all_tasks = store
+        .list_managed_tasks(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let task_group = node
+        .task_policy
+        .managed_tasks
+        .as_ref()
+        .and_then(|p| p.task_group.as_deref());
+    let managed_tasks: Vec<ManagedTask> = all_tasks
+        .into_iter()
+        .filter(|t| {
+            t.meta.origin_node_id == node_id
+                || t.meta.executor_node_id.as_deref() == Some(node_id)
+                || (task_group.is_some() && t.meta.task_group.as_deref() == task_group)
+        })
+        .collect();
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node.id,
+        "attempt": exec.attempt,
+        "epoch": exec.epoch,
+        "status": exec.status,
+        "governance_state": exec.governance_state,
+        "blocked_reason": exec.blocked_reason,
+        "context_snapshot": snapshot,
+        "input_statuses": input_statuses,
+        "context_drift": context_drift,
+        "enforcement": enforcement_summary(),
+        "instructions": node.instructions,
+        "instruction_constraints": snapshot.instruction_constraints,
+        "internal_tasks": exec.internal_tasks,
+        "managed_tasks": managed_tasks,
+        "artifacts": artifacts,
+        "decisions": decisions,
+        "session_boundary": {
+            "enforcement": "Advisory",
+            "snapshot_session_isolation": snapshot.session_isolation,
+            "external_client_note": EXTERNAL_CLIENT_NOTE,
+            "rule": "Operate strictly within mounted_files, reference_files (read on demand via icm_read_reference), and targets. Do not pull excluded_paths or hard_excluded_paths into this session."
+        }
+    }))
+}
+
+fn handle_read_reference(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let req_path = req_str(args, "path")?;
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+
+    let snapshot = store
+        .load_context_snapshot(work_item_id, run_id, node_id, expected_attempt)
+        .map_err(|e| e.to_string())?;
+
+    let work_item_dir = store
+        .work_item_dir(work_item_id)
+        .map_err(|e| e.to_string())?;
+    let run_dir = store
+        .run_dir(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let mut authorized_roots = vec![ws.artifacts_dir.clone(), work_item_dir, run_dir];
+    authorized_roots.extend(repo_roots_for(&ws).into_values());
+
+    let (canonical, drifted) =
+        resolve_reference_file(&snapshot, req_path, &authorized_roots).map_err(|e| e.to_string())?;
+    let bytes = fs::read(&canonical).map_err(|source| IcmError::io(&canonical, source).to_string())?;
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "path": req_path,
+        "resolved_path": canonical.to_string_lossy(),
+        "drifted": drifted,
+        "drift_policy": snapshot.drift_policy,
+        "content": content,
+    }))
+}
+
+fn handle_submit_artifact(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let rel_path = req_str(args, "path")?;
+    let content = req_str(args, "content")?;
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let idx = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+    let status = run.executions[idx].status;
+    if status.is_terminal() {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot write artifact '{rel_path}' on terminal node '{node_id}' ({status:?})"
+        ))
+        .to_string());
+    }
+
+    let bytes = content.as_bytes();
+    store
+        .write_artifact(
+            work_item_id,
+            run_id,
+            node_id,
+            expected_attempt,
+            rel_path,
+            bytes,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "path": rel_path,
+        "sha256": sha256_digest(bytes),
+        "size_bytes": bytes.len(),
+    }))
+}
+
+fn handle_update_internal_task(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let task_id = req_str(args, "task_id")?;
+    let status_raw = req_str(args, "status")?;
+    let waiver_reason = opt_non_empty_str(args, "waiver_reason");
+    let waived_by = opt_non_empty_str(args, "waived_by");
+
+    let status = match status_raw {
+        "pending" => InternalTaskStatus::Pending,
+        "in_progress" => InternalTaskStatus::InProgress,
+        "done" => InternalTaskStatus::Done,
+        "skipped" => InternalTaskStatus::Skipped,
+        other => {
+            return Err(format!(
+                "Invalid internal task status '{other}'; expected pending, in_progress, done, or skipped"
+            ));
+        }
+    };
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let mut run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let now = Utc::now();
+    update_internal_task(&mut run, node_id, expected_attempt, task_id, status, now)
+        .map_err(|e| e.to_string())?;
+
+    if status == InternalTaskStatus::Skipped {
+        if let Some(exec) = run
+            .executions
+            .iter_mut()
+            .find(|e| e.node_id == node_id && e.attempt == expected_attempt)
+        {
+            if let Some(task) = exec.internal_tasks.iter_mut().find(|t| t.id == task_id) {
+                task.waiver_reason = waiver_reason;
+                task.waived_by = waived_by;
+            }
+        }
+    }
+
+    store.save_run(&run).map_err(|e| e.to_string())?;
+
+    let internal_tasks = run
+        .latest_execution(node_id)
+        .map(|e| e.internal_tasks.clone())
+        .unwrap_or_default();
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "task_id": task_id,
+        "status": status,
+        "internal_tasks": internal_tasks,
+    }))
+}
+
+fn handle_create_managed_tasks(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let raw_tasks = args
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing required `tasks` array".to_string())?;
+    if raw_tasks.is_empty() {
+        return Err("`tasks` must contain at least one managed task".to_string());
+    }
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let idx = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+    let exec_status = run.executions[idx].status;
+    if exec_status.is_terminal() {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot create managed tasks on terminal node '{node_id}' ({exec_status:?})"
+        ))
+        .to_string());
+    }
+    let node = wf
+        .node(node_id)
+        .ok_or_else(|| format!("Node '{node_id}' not found in workflow '{}'", wf.id))?;
+    let default_task_group = node
+        .task_policy
+        .managed_tasks
+        .as_ref()
+        .and_then(|p| p.task_group.clone());
+
+    let now = Utc::now();
+    let mut seen_ids = BTreeSet::new();
+    let mut to_save = Vec::with_capacity(raw_tasks.len());
+
+    for (pos, raw) in raw_tasks.iter().enumerate() {
+        let title = raw
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("tasks[{pos}].title is required"))?
+            .to_owned();
+
+        let task_id = match raw
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => {
+                validate_slug(explicit).map_err(|e| e.to_string())?;
+                if store
+                    .load_managed_task(work_item_id, run_id, explicit)
+                    .is_ok()
+                {
+                    return Err(format!(
+                        "Managed task '{explicit}' already exists in run '{run_id}'"
+                    ));
+                }
+                explicit.to_owned()
+            }
+            None => generate_task_id(),
+        };
+        if !seen_ids.insert(task_id.clone()) {
+            return Err(format!("Duplicate managed task id '{task_id}' in batch"));
+        }
+
+        let priority = match raw.get("priority").and_then(|v| v.as_str()) {
+            None | Some("medium") => ManagedTaskPriority::Medium,
+            Some("critical") => ManagedTaskPriority::Critical,
+            Some("high") => ManagedTaskPriority::High,
+            Some("low") => ManagedTaskPriority::Low,
+            Some(other) => {
+                return Err(format!(
+                    "Invalid tasks[{pos}].priority '{other}'; expected critical, high, medium, or low"
+                ));
+            }
+        };
+
+        let executor_node_id = opt_non_empty_str(raw, "executor_node_id");
+        if let Some(ref exec_id) = executor_node_id {
+            if wf.node(exec_id).is_none() {
+                return Err(format!(
+                    "Executor node '{exec_id}' not found in workflow '{}'",
+                    wf.id
+                ));
+            }
+        }
+
+        let task_group = opt_non_empty_str(raw, "task_group").or_else(|| default_task_group.clone());
+        let target_repo = opt_non_empty_str(raw, "target_repo");
+        let target_paths = string_array_arg(raw, "target_paths");
+        let depends_on = string_array_arg(raw, "depends_on");
+        let body = raw
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+
+        let task = ManagedTask {
+            meta: ManagedTaskMeta {
+                id: task_id,
+                title,
+                status: ManagedTaskStatus::Open,
+                priority,
+                origin_node_id: node_id.to_owned(),
+                origin_attempt: expected_attempt,
+                origin_epoch: run.epoch,
+                executor_node_id,
+                task_group,
+                target_repo,
+                target_paths,
+                depends_on,
+                retained_in_epoch: None,
+                scope_exceptions: Vec::new(),
+                created_at: now,
+                updated_at: now,
+            },
+            body,
+        };
+
+        if task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty() {
+            validate_task_scope(&store, &ws, &run, &wf, &task)?;
+        }
+
+        to_save.push(task);
+    }
+
+    for task in &to_save {
+        store
+            .save_managed_task(work_item_id, run_id, task)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "epoch": run.epoch,
+        "created": to_save,
+    }))
+}
+
+fn string_array_arg(obj: &Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn handle_request_human_input(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let question = req_str(args, "question")?.trim();
+    if question.is_empty() {
+        return Err("`question` must not be empty".to_string());
+    }
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let mut run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let now = Utc::now();
+    request_human_input(&mut run, node_id, expected_attempt, now).map_err(|e| e.to_string())?;
+
+    let entry = format!(
+        "## Human Input Requested ({})\n\n{}",
+        now.to_rfc3339(),
+        question
+    );
+    store
+        .append_decision(work_item_id, run_id, node_id, expected_attempt, &entry)
+        .map_err(|e| e.to_string())?;
+    store.save_run(&run).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "status": NodeExecStatus::WaitingHuman,
+        "run_status": run.status,
+        "question": question,
+        "session_boundary": {
+            "start_new_session": true,
+            "enforcement": "Advisory",
+            "instruction": "Execution paused in WaitingHuman. Do not fabricate a human decision; wait for the human to respond."
+        }
+    }))
+}
+
+fn handle_complete_node(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let outcome = req_str(args, "outcome")?.to_owned();
+    let summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let data = match args.get("data") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<BTreeMap<_, _>>(),
+        Some(_) => return Err("Argument `data` must be a JSON object when provided".to_string()),
+    };
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let mut run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let work_item = store
+        .load_work_item(work_item_id)
+        .map_err(|e| e.to_string())?;
+    let tasks = store
+        .list_managed_tasks(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+
+    let _ = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+    let artifact_digests =
+        compute_artifact_digests(&store, work_item_id, run_id, node_id, expected_attempt)
+            .map_err(|e| e.to_string())?;
+
+    let now = Utc::now();
+    let newly_ready = complete_node_with_trunks(
+        &mut run,
+        &wf,
+        &work_item,
+        &tasks,
+        Some(&exec_state.trunks),
+        node_id,
+        expected_attempt,
+        CompleteNodeInput {
+            outcome,
+            data,
+            actor_id: Some("mcp".to_owned()),
+            actor_role: None,
+            summary,
+        },
+        &artifact_digests,
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let exec = run
+        .executions
+        .iter()
+        .find(|e| e.node_id == node_id && e.attempt == expected_attempt)
+        .ok_or_else(|| format!("Execution missing after completing node '{node_id}'"))?;
+    let candidate_digest = if let Some(ref result) = exec.result {
+        store
+            .save_node_result(work_item_id, run_id, node_id, expected_attempt, result)
+            .map_err(|e| e.to_string())?;
+        Some(result.candidate_digest.clone())
+    } else {
+        None
+    };
+    let status = exec.status;
+    let governance_state = exec.governance_state;
+    let epoch = exec.epoch;
+
+    store.save_run(&run).map_err(|e| e.to_string())?;
+
+    let instruction = if status == NodeExecStatus::AwaitingApproval {
+        "Candidate result saved and node entered AwaitingApproval. Start a fresh session or pause until a human records the approval decision.".to_owned()
+    } else if !newly_ready.is_empty() {
+        format!(
+            "Node completed. Start a FRESH session before calling icm_get_node_context for newly ready node(s): {}.",
+            newly_ready.join(", ")
+        )
+    } else {
+        format!("Node completed. Run status is now {:?}.", run.status)
+    };
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "epoch": epoch,
+        "status": status,
+        "governance_state": governance_state,
+        "run_status": run.status,
+        "candidate_digest": candidate_digest,
+        "newly_ready_nodes": newly_ready,
+        "session_boundary": {
+            "start_new_session": true,
+            "enforcement": "Advisory",
+            "newly_ready_nodes": newly_ready,
+            "instruction": instruction,
+        }
+    }))
+}
+
+fn handle_request_revision(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let from_node_id = req_str(args, "from_node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let target_node_id = req_str(args, "target_node_id")?;
+    let reason = req_str(args, "reason")?.trim();
+    if reason.is_empty() {
+        return Err("`reason` must not be empty".to_string());
+    }
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let mut run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let mut tasks = store
+        .list_managed_tasks(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let original_tasks = tasks.clone();
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+
+    let now = Utc::now();
+    let new_attempt = request_revision(
+        &mut run,
+        &wf,
+        &mut tasks,
+        &exec_state,
+        from_node_id,
+        expected_attempt,
+        target_node_id,
+        reason.to_owned(),
+        "mcp".to_owned(),
+        now,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut reconciled_task_ids = Vec::new();
+    for (task, orig) in tasks.iter().zip(original_tasks.iter()) {
+        if task != orig {
+            store
+                .save_managed_task(work_item_id, run_id, task)
+                .map_err(|e| e.to_string())?;
+            reconciled_task_ids.push(task.meta.id.clone());
+        }
+    }
+
+    store.save_run(&run).map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "from_node_id": from_node_id,
+        "from_attempt": expected_attempt,
+        "target_node_id": target_node_id,
+        "new_attempt": new_attempt,
+        "epoch": run.epoch,
+        "run_status": run.status,
+        "reconciled_task_ids": reconciled_task_ids,
+        "reconciliation_items_count": run.reconciliation_items.len(),
+        "session_boundary": {
+            "start_new_session": true,
+            "enforcement": "Advisory",
+            "instruction": format!(
+                "Revision triggered to '{target_node_id}' (attempt {new_attempt}, epoch {}). Start a FRESH session and call icm_get_node_context.",
+                run.epoch
+            )
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engineer_core::config::init_workspace;
+    use engineer_icm::engine::runtime::start_run;
+    use engineer_icm::model::{
+        ArtifactContract, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind, GovernanceSpec,
+        IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, NodeContextSpec, NodeKind,
+        ParticipantSpec, PolicyRef, PolicyScope, ResourceResolutionMode, TargetAccessMode,
+        TargetAccessRule, TaskPolicy,
+    };
+    use tempfile::TempDir;
+
+    const EXPECTED_ICM_TOOLS: &[&str] = &[
+        "icm_list_runs",
+        "icm_get_node_context",
+        "icm_read_reference",
+        "icm_submit_artifact",
+        "icm_update_internal_task",
+        "icm_create_managed_tasks",
+        "icm_request_human_input",
+        "icm_complete_node",
+        "icm_request_revision",
+    ];
+
+    fn call_rpc(
+        global_cfg: &Path,
+        cwd: &Path,
+        id: u64,
+        tool: &str,
+        args: Value,
+    ) -> (bool, Value, String) {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": args
+            }
+        })
+        .to_string();
+        let resp = crate::handle_line(&req, global_cfg, cwd).expect("JSON-RPC response");
+        assert!(resp.error.is_none(), "unexpected RPC error: {:?}", resp.error);
+        let result = resp.result.expect("result payload");
+        let is_err = result["isError"].as_bool().expect("isError bool");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("text content")
+            .to_owned();
+        let parsed = if is_err {
+            Value::Null
+        } else {
+            serde_json::from_str(&text).expect("valid JSON payload")
+        };
+        (is_err, parsed, text)
+    }
+
+    fn setup_icm_env() -> (TempDir, PathBuf, PathBuf, WorkspaceConfig, IcmStore) {
+        let tmp = TempDir::new().expect("tempdir");
+        let global_cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        fs::write(repo.join("README.md"), "# Demo Repo Guide\n").expect("write README");
+        fs::write(repo.join(".env"), "SECRET_KEY=topsecret\n").expect("write .env");
+
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg)
+            .expect("init workspace");
+        let store = store_for(&global_cfg, &ws);
+
+        let policy = ContextPolicyDef {
+            id: "base".into(),
+            scope: PolicyScope::Workspace,
+            name: "Base Policy".into(),
+            description: "Allows README reference and hard-excludes .env".into(),
+            version: 0,
+            mount: Vec::new(),
+            reference: vec![
+                ContextSource::RepoFile {
+                    repo: "app".into(),
+                    path: "README.md".into(),
+                    resolution_mode: ResourceResolutionMode::LiveWithHashCheck,
+                },
+                ContextSource::RepoFile {
+                    repo: "app".into(),
+                    path: ".env".into(),
+                    resolution_mode: ResourceResolutionMode::LiveWithHashCheck,
+                },
+            ],
+            exclude: Vec::new(),
+            hard_exclude: vec!["**/.env".into()],
+            targets: vec![TargetAccessRule {
+                repo: "app".into(),
+                mode: TargetAccessMode::ReadWrite,
+                allowed_paths: vec!["README.md".into(), "src/**".into()],
+                excluded_paths: Vec::new(),
+            }],
+            instruction_constraints: vec!["Do not read secrets.".into()],
+            updated_at: Some(Utc::now()),
+        };
+        store.save_policy_draft(&policy).expect("save policy");
+        store
+            .publish_policy(PolicyScope::Workspace, "base")
+            .expect("publish policy");
+
+        let wf = WorkflowDef {
+            id: "demo-flow".into(),
+            scope: PolicyScope::Workspace,
+            name: "Demo Flow".into(),
+            description: "Start -> Draft -> Review -> End with revision edge".into(),
+            version: 0,
+            nodes: vec![
+                NodeDef {
+                    id: "start".into(),
+                    name: "Start".into(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::Start,
+                    context: NodeContextSpec::default(),
+                    participant: ParticipantSpec::System,
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: TaskPolicy::default(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec::default(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                },
+                NodeDef {
+                    id: "draft".into(),
+                    name: "Draft".into(),
+                    description: String::new(),
+                    instructions: "Draft the design doc.".into(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::Task,
+                    context: NodeContextSpec {
+                        policy_refs: vec![PolicyRef {
+                            scope: PolicyScope::Workspace,
+                            id: "base".into(),
+                            version: Some(1),
+                        }],
+                        mount: Vec::new(),
+                        reference: Vec::new(),
+                        exclude: Vec::new(),
+                        fresh_session: true,
+                        drift_policy: engineer_icm::model::DriftPolicy::WarnAndContinue,
+                    },
+                    participant: ParticipantSpec::HumanAgent {
+                        runner: "codex".into(),
+                        model: None,
+                        human_role: Some("lead".into()),
+                    },
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: TaskPolicy {
+                        internal_tasks: vec![InternalTaskTemplate {
+                            id: "check".into(),
+                            title: "Check README".into(),
+                            required: true,
+                            allow_waiver: false,
+                        }],
+                        managed_tasks: Some(ManagedTaskPolicy {
+                            task_group: Some("backend".into()),
+                            generates_tasks: true,
+                            executes_tasks: false,
+                            min_tasks_required: 0,
+                            max_parallel_tasks: 1,
+                            completion_rule: engineer_icm::model::ManagedTaskCompletionRule::ExplicitComplete,
+                        }),
+                    },
+                    inputs: Vec::new(),
+                    outputs: vec![ArtifactContract {
+                        path: "draft.md".into(),
+                        required: true,
+                        non_empty: true,
+                        description: "Draft document".into(),
+                    }],
+                    governance: GovernanceSpec::default(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                },
+                NodeDef {
+                    id: "review".into(),
+                    name: "Review".into(),
+                    description: String::new(),
+                    instructions: "Review draft.".into(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::Task,
+                    context: NodeContextSpec::default(),
+                    participant: ParticipantSpec::Human {
+                        role: Some("reviewer".into()),
+                    },
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: TaskPolicy::default(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec::default(),
+                    position_x: 200.0,
+                    position_y: 0.0,
+                },
+                NodeDef {
+                    id: "end".into(),
+                    name: "End".into(),
+                    description: String::new(),
+                    instructions: String::new(),
+                    instruction_constraints: Vec::new(),
+                    kind: NodeKind::End,
+                    context: NodeContextSpec::default(),
+                    participant: ParticipantSpec::System,
+                    profile: ExecutionProfile::Cognitive,
+                    requires_repo: false,
+                    targets: Vec::new(),
+                    automation: None,
+                    task_policy: TaskPolicy::default(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    governance: GovernanceSpec::default(),
+                    position_x: 300.0,
+                    position_y: 0.0,
+                },
+            ],
+            edges: vec![
+                EdgeDef {
+                    id: "e1".into(),
+                    from: "start".into(),
+                    to: "draft".into(),
+                    kind: EdgeKind::Forward,
+                    label: None,
+                    priority: 0,
+                    is_default: false,
+                    condition: None,
+                },
+                EdgeDef {
+                    id: "e2".into(),
+                    from: "draft".into(),
+                    to: "review".into(),
+                    kind: EdgeKind::Forward,
+                    label: None,
+                    priority: 0,
+                    is_default: false,
+                    condition: None,
+                },
+                EdgeDef {
+                    id: "e3".into(),
+                    from: "review".into(),
+                    to: "end".into(),
+                    kind: EdgeKind::Forward,
+                    label: None,
+                    priority: 0,
+                    is_default: false,
+                    condition: None,
+                },
+                EdgeDef {
+                    id: "rev1".into(),
+                    from: "review".into(),
+                    to: "draft".into(),
+                    kind: EdgeKind::Revision,
+                    label: Some("rework".into()),
+                    priority: 0,
+                    is_default: false,
+                    condition: None,
+                },
+            ],
+            updated_at: Some(Utc::now()),
+        };
+        store.save_workflow_draft(&wf).expect("save workflow");
+        let published = store
+            .publish_workflow(PolicyScope::Workspace, "demo-flow")
+            .expect("publish workflow");
+        let pinned = store
+            .resolve_pinned_policies(&published)
+            .expect("pin policies");
+
+        let now = Utc::now();
+        let wi = IcmWorkItem {
+            id: "wi-1".into(),
+            title: "ICM MCP Test".into(),
+            objective: "Verify all 9 icm_* MCP tools".into(),
+            work_type: "feature".into(),
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            active_run_id: Some("run-1".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        store.save_work_item(&wi).expect("save work item");
+
+        let run = start_run("run-1".into(), &wi, &published, pinned, now).expect("start run");
+        let _lock = store
+            .acquire_run_lock("wi-1", "run-1", 5_000)
+            .expect("acquire lock");
+        store.save_run(&run).expect("save run");
+        drop(_lock);
+
+        (tmp, global_cfg, repo, ws, store)
+    }
+
+    #[test]
+    fn tools_list_registers_all_nine_icm_tools_alongside_legacy() {
+        let (_tmp, global_cfg, repo, _ws, _store) = setup_icm_env();
+        let resp = crate::handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            &global_cfg,
+            &repo,
+        )
+        .expect("tools/list response");
+        let tools = resp.result.expect("result")["tools"]
+            .as_array()
+            .expect("tools array")
+            .clone();
+        let names: BTreeSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+
+        for expected in EXPECTED_ICM_TOOLS {
+            assert!(
+                names.contains(expected),
+                "missing ICM tool '{expected}' in {names:?}"
+            );
+        }
+        assert!(names.contains("list_work_items"));
+        assert!(names.contains("get_stage_context"));
+        assert_eq!(tools.len(), 22);
+    }
+
+    #[test]
+    fn full_round_trip_and_stale_attempt_and_hard_exclude_enforcement() {
+        let (_tmp, global_cfg, repo, _ws, store) = setup_icm_env();
+
+        // 1. icm_list_runs
+        let (is_err, list_payload, text) =
+            call_rpc(&global_cfg, &repo, 1, "icm_list_runs", json!({}));
+        assert!(!is_err, "{text}");
+        assert_eq!(list_payload["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(list_payload["runs"][0]["run_id"], "run-1");
+        assert_eq!(
+            list_payload["runs"][0]["actionable_nodes"][0]["node_id"],
+            "draft"
+        );
+        assert_eq!(
+            list_payload["runs"][0]["actionable_nodes"][0]["attempt"],
+            1
+        );
+
+        // 2. icm_get_node_context auto-starts Ready node and reports Advisory external isolation
+        let (is_err, ctx_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            2,
+            "icm_get_node_context",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(ctx_payload["attempt"], 1);
+        assert_eq!(ctx_payload["status"], "running");
+        assert_eq!(ctx_payload["instructions"], "Draft the design doc.");
+        assert_eq!(ctx_payload["session_boundary"]["enforcement"], "Advisory");
+        assert_eq!(
+            ctx_payload["context_snapshot"]["reference_files"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. icm_read_reference allowed file succeeds and detects no drift, then detects drift
+        let ref_source = ctx_payload["context_snapshot"]["reference_files"][0]["logical_source"]
+            .as_str()
+            .expect("logical_source")
+            .to_owned();
+        let (is_err, ref_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            3,
+            "icm_read_reference",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "path": ref_source
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(ref_payload["drifted"], false);
+        assert!(ref_payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("# Demo Repo Guide"));
+
+        // 4. icm_read_reference rejects hard_excluded .env and unlisted files
+        let (is_err, _payload, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            4,
+            "icm_read_reference",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "path": "repo:app:.env"
+            }),
+        );
+        assert!(is_err);
+        assert!(err_text.contains("hard_exclude"), "{err_text}");
+
+        let (is_err, _payload, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            40,
+            "icm_read_reference",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "path": "repo:app:UNLISTED.md"
+            }),
+        );
+        assert!(is_err);
+        assert!(err_text.contains("allowlist"), "{err_text}");
+
+        // 5. icm_request_human_input records decisions.md and transitions to WaitingHuman
+        let (is_err, hi_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            5,
+            "icm_request_human_input",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "question": "Should v1 support export?"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(hi_payload["status"], "waiting_human");
+        assert_eq!(hi_payload["run_status"], "waiting_human");
+        let decisions = store
+            .read_decisions("wi-1", "run-1", "draft", 1)
+            .expect("read decisions");
+        assert!(decisions.contains("Should v1 support export?"));
+
+        // Resume node back to Running (simulating human reply) so completion succeeds.
+        let mut run = store.load_run("wi-1", "run-1").expect("load run");
+        engineer_icm::engine::runtime::submit_human_input(&mut run, "draft", 1, Utc::now())
+            .expect("resume running");
+        store.save_run(&run).expect("save run");
+
+        // 6. icm_create_managed_tasks stamps origin metadata + default task_group
+        let (is_err, tasks_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            6,
+            "icm_create_managed_tasks",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "tasks": [
+                    { "id": "t-1", "title": "Implement API" }
+                ]
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(tasks_payload["created"][0]["meta"]["origin_node_id"], "draft");
+        assert_eq!(tasks_payload["created"][0]["meta"]["origin_attempt"], 1);
+        assert_eq!(tasks_payload["created"][0]["meta"]["origin_epoch"], 1);
+        assert_eq!(tasks_payload["created"][0]["meta"]["task_group"], "backend");
+
+        // 7. icm_update_internal_task marks required checklist task done
+        let (is_err, it_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            7,
+            "icm_update_internal_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "task_id": "check",
+                "status": "done"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(it_payload["status"], "done");
+
+        // 8. icm_submit_artifact writes artifact inside attempt dir
+        let (is_err, art_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            8,
+            "icm_submit_artifact",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "path": "draft.md",
+                "content": "# Draft v1\n"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(art_payload["path"], "draft.md");
+        assert!(art_payload["sha256"].as_str().unwrap().starts_with("sha256:"));
+
+        // 9. icm_complete_node saves result.yaml, advances to review
+        let (is_err, comp_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            9,
+            "icm_complete_node",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "outcome": "ok",
+                "data": { "ready": true },
+                "summary": "Draft ready for review"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(comp_payload["status"], "completed");
+        assert_eq!(comp_payload["newly_ready_nodes"], json!(["review"]));
+        assert_eq!(
+            comp_payload["session_boundary"]["start_new_session"],
+            true
+        );
+        let saved_result = store
+            .load_node_result("wi-1", "run-1", "draft", 1)
+            .expect("saved result.yaml");
+        assert_eq!(saved_result.outcome, "ok");
+
+        // 10. icm_request_revision bumps epoch, creates draft attempt 2, reconciles task t-1
+        let (is_err, rev_payload, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            10,
+            "icm_request_revision",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "from_node_id": "review",
+                "expected_attempt": 1,
+                "target_node_id": "draft",
+                "reason": "Clarify error handling"
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(rev_payload["epoch"], 2);
+        assert_eq!(rev_payload["new_attempt"], 2);
+        assert_eq!(rev_payload["reconciled_task_ids"], json!(["t-1"]));
+        let task = store
+            .load_managed_task("wi-1", "run-1", "t-1")
+            .expect("load task");
+        assert_eq!(task.meta.status, ManagedTaskStatus::ReconciliationRequired);
+
+        // 11. Stale expected_attempt (1 vs current 2) returns isError=true
+        for (id, tool, args) in [
+            (
+                11,
+                "icm_submit_artifact",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "path": "draft.md",
+                    "content": "stale write"
+                }),
+            ),
+            (
+                12,
+                "icm_update_internal_task",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "task_id": "check",
+                    "status": "done"
+                }),
+            ),
+            (
+                13,
+                "icm_create_managed_tasks",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "tasks": [{ "title": "Stale task" }]
+                }),
+            ),
+            (
+                14,
+                "icm_request_human_input",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "question": "Stale question?"
+                }),
+            ),
+            (
+                15,
+                "icm_complete_node",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "outcome": "ok"
+                }),
+            ),
+            (
+                16,
+                "icm_request_revision",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "from_node_id": "review",
+                    "expected_attempt": 99,
+                    "target_node_id": "draft",
+                    "reason": "stale"
+                }),
+            ),
+            (
+                17,
+                "icm_read_reference",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "path": ref_source
+                }),
+            ),
+        ] {
+            let (is_err, _payload, err_text) = call_rpc(&global_cfg, &repo, id, tool, args);
+            assert!(is_err, "expected stale attempt error for {tool}");
+            assert!(
+                err_text.to_lowercase().contains("stale attempt"),
+                "unexpected error for {tool}: {err_text}"
+            );
+        }
+    }
+}

@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod context_resources;
+mod icm;
 mod sql_bridge;
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +361,7 @@ fn tool_definitions(global_config_path: &Path) -> Value {
                 }
             }
         }));
+        arr.extend(icm::tool_definitions());
     }
 
     if let Ok(global) = GlobalConfig::load(global_config_path) {
@@ -380,6 +382,9 @@ fn call_tool(
     cwd: &Path,
     scope: Option<WorkItemScope<'_>>,
 ) -> Value {
+    if let Some(res) = icm::try_call_tool(name, args, global_config_path, cwd) {
+        return res;
+    }
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
     let scope_check = scope.map_or(Ok(()), |scope| scope.validate(name, args, ws_override));
     let result = scope_check.and_then(|()| match name {
@@ -959,7 +964,7 @@ mod tests {
         .unwrap();
         let result = list_resp.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 23);
         assert!(tools.iter().any(|tool| tool["name"] == "cite_code"));
 
         let ctx_resp = handle_line(
@@ -1038,7 +1043,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 20);
+        assert_eq!(tools, 29);
 
         // sql_list_databases filters to "demo" workspace and hides password
         let db_resp = handle_line(
@@ -1068,7 +1073,7 @@ mod tests {
             .as_array()
             .unwrap()
             .len();
-        assert_eq!(tools2, 14);
+        assert_eq!(tools2, 23);
     }
 
     #[test]
