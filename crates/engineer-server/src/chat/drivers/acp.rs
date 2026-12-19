@@ -1283,6 +1283,7 @@ mod tests {
             hub: Arc::clone(&hub),
             key: key.clone(),
             driver: StdMutex::new(None),
+            driver_lifecycle: Mutex::new(()),
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),

@@ -59,6 +59,7 @@ pub struct RunningChat {
     hub: Arc<ChatHub>,
     key: String,
     driver: StdMutex<Option<ActiveDriver>>,
+    driver_lifecycle: Mutex<()>,
     pending_system_instruction: StdMutex<Option<String>>,
     session_instruction: Option<String>,
     generation: AtomicU64,
@@ -141,13 +142,18 @@ impl RunningChat {
     }
 
     async fn clear_queue_on_driver_exit(self: &Arc<Self>, generation: u64) -> bool {
+        let mut state = self.state.lock().await;
         if self.generation.load(Ordering::SeqCst) != generation {
             return false;
         }
+        state.queued_prompts.clear();
         let emitter = ChatEmitter {
             running: Arc::clone(self),
         };
-        emitter.set_queued_prompts(Vec::new()).await;
+        emitter.broadcast(&ChatServerEvent::QueueUpdated {
+            session_id: self.session_id.clone(),
+            queued_prompts: Vec::new(),
+        });
         true
     }
 
@@ -178,6 +184,7 @@ impl RunningChat {
                 Some(driver) => driver.run(cfg, emitter.clone(), cmd_rx).await,
                 None => Err(format!("Runner `{runner}` does not support Chat Mode")),
             };
+            let _lifecycle = running_clone.driver_lifecycle.lock().await;
             // If a newer driver generation was started (via switch_runner), exit silently
             // without clearing the newer queue, marking the session closed, or removing it
             // from ChatHub.
@@ -235,6 +242,11 @@ impl RunningChat {
             };
             emitter.push_error(msg.clone()).await;
             return Err(msg);
+        }
+
+        let _lifecycle = self.driver_lifecycle.lock().await;
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err("Chat session is closed".to_string());
         }
 
         let (from_runner, divider_msg, new_gen, current_model) = {
@@ -333,7 +345,15 @@ impl RunningChat {
         }
 
         // Lazy spawn after an in-place runner switch (or cold resume onto a switched session).
-        let (runner, model, thinking_level, pending_handoff, handoff_from, messages_snapshot) = {
+        let (
+            runner,
+            model,
+            thinking_level,
+            pending_handoff,
+            handoff_from,
+            messages_snapshot,
+            generation,
+        ) = {
             let mut st = self.state.lock().await;
             let pending = st.pending_handoff;
             let from = st.handoff_from.take();
@@ -347,6 +367,7 @@ impl RunningChat {
                 pending,
                 from,
                 st.messages.clone(),
+                self.generation.load(Ordering::SeqCst),
             )
         };
 
@@ -391,6 +412,13 @@ impl RunningChat {
         });
         let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
 
+        let _lifecycle = self.driver_lifecycle.lock().await;
+        if !self.alive.load(Ordering::SeqCst)
+            || self.generation.load(Ordering::SeqCst) != generation
+        {
+            self.restore_system_instruction(instruction);
+            return false;
+        }
         let new_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let mut cfg = self.base_cfg.clone();
         cfg.runner = runner;
@@ -1161,6 +1189,7 @@ pub fn launch_headless_chat_with_turns(
         hub: Arc::clone(&hub),
         key: key.clone(),
         driver: StdMutex::new(None),
+        driver_lifecycle: Mutex::new(()),
         pending_system_instruction: StdMutex::new(pending_system_instruction),
         session_instruction: system_instruction,
         generation: AtomicU64::new(1),
@@ -1427,6 +1456,7 @@ mod tests {
             hub: Arc::clone(&hub),
             key: key.clone(),
             driver: StdMutex::new(None),
+            driver_lifecycle: Mutex::new(()),
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),
@@ -1603,6 +1633,27 @@ mod tests {
         assert_eq!(event["type"], "queue_updated");
         assert_eq!(event["session_id"].as_str(), Some(rec.id.as_str()));
         assert_eq!(event["queued_prompts"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn exiting_driver_must_recheck_generation_after_waiting_for_state() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let mut state = running.state.lock().await;
+        let mut cleanup = std::pin::pin!(running.clear_queue_on_driver_exit(1));
+
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        running.generation.fetch_add(1, Ordering::SeqCst);
+        let prompts = vec![queued("prompt-2", "new runner", 1)];
+        state.queued_prompts = prompts.clone();
+        drop(state);
+
+        let accepted = cleanup.await;
+        assert_eq!(running.state.lock().await.queued_prompts, prompts);
+        assert!(!accepted);
     }
 
     #[tokio::test]
