@@ -17,6 +17,8 @@ export type Gate =
 
 export type WorkType = "FEATURE" | "ISSUE";
 
+export type NavigationLayout = "topbar" | "sidebar";
+
 export interface TargetStatus {
   name: string;
   path: string;

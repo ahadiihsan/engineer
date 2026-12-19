@@ -1,19 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { Focusable } from "react-aria-components";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import {
   RiAddLine,
+  RiArrowDownSLine,
   RiArrowLeftLine,
   RiArrowRightLine,
-  RiArrowUpLine,
   RiBugLine,
   RiChat3Line,
   RiCheckLine,
   RiCloseLine,
   RiCodeSSlashLine,
   RiCollapseDiagonalLine,
-  RiDashboardLine,
   RiEditLine,
   RiExpandDiagonalLine,
   RiEyeLine,
@@ -22,19 +23,16 @@ import {
   RiFolder3Line,
   RiGitRepositoryLine,
   RiHistoryLine,
-  RiKanbanView,
   RiTerminalBoxLine,
   RiListCheck2,
   RiLockLine,
   RiRefreshLine,
   RiSearchLine,
-  RiSettings3Line,
   RiShieldCheckLine,
-  RiSidebarFoldLine,
-  RiSidebarUnfoldLine,
   RiSparklingLine,
   RiStopCircleLine,
 } from "@remixicon/react";
+import { Chip } from "@/components/base/badges/chip";
 import { Button } from "@/components/base/buttons/button";
 import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
 import { CloseButton } from "@/components/base/buttons/close-button";
@@ -51,6 +49,7 @@ import { Select, SelectItem } from "@/components/base/select/select";
 import { Tab, TabList, TabPanel, Tabs } from "@/components/base/tabs/tabs";
 import { Switch } from "@/components/base/switch/switch";
 import { Textarea } from "@/components/base/textarea/textarea";
+import { Tooltip, TooltipTrigger } from "@/components/base/tooltip/tooltip";
 import { ThemeToggle, useThemeMode } from "@/components/application/theme/theme-toggle";
 import { cx } from "@/utils/cx";
 import { AgentIcon, agentLabel } from "./components/AgentIcon";
@@ -58,17 +57,16 @@ import { AgentChatView, type AgentChatSuggestion } from "./components/AgentChatV
 import { AgentPickerModal } from "./components/AgentPickerModal";
 import { NewWorkItemModal, type PendingWorkItemFile } from "./components/NewWorkItemModal";
 import { ReviewBoardView } from "./components/ReviewBoardView";
-import { EngineerSettings, WorkspaceSettings } from "./components/WorkspaceSettings";
-import { useAgentModels } from "./components/AgentSettings";
-import { ModelSelector } from "./components/ModelSelector";
+import { EngineerSettings, WorkspaceSettings, type SettingsTab } from "./components/WorkspaceSettings";
 import { TagChip, TagInput, normalizeTags } from "./components/TagInput";
 import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
-import { formatBytes, uploadWorkItemAttachment, uploadWorkspaceAttachment } from "./utils/attachments";
+import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
 import { GcloudAuthModal } from "./components/GcloudSettings";
-import { AgentLimitsSidebar } from "./components/AgentLimitsSidebar";
+import { AgentLimitsMenu } from "./components/AgentLimitsMenu";
 import { BriefView } from "./components/BriefView";
 import { DashboardView } from "./components/DashboardView";
+import { TaskList } from "./components/TaskList";
 import { TaskDiffReview } from "./components/TaskDiffReview";
 import { RichMarkdown, extractMarkdownHeadings } from "./components/RichMarkdown";
 import { streamVerification, VerificationConsole, type VerificationState } from "./components/VerificationConsole";
@@ -83,6 +81,7 @@ import {
   ContextManifest,
   DashboardSummary,
   GcloudStatus,
+  NavigationLayout,
   PendingApproval,
   ReadmeView,
   STAGES,
@@ -105,6 +104,44 @@ type WorkTab = "overview" | "inquiry" | "brief" | "spec" | "design" | "tasks" | 
 type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file: string };
 
 const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
+
+const MAIN_NAVIGATION = [
+  { id: "dashboard", label: "Dashboard", path: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z" },
+  { id: "workspaces", label: "Workspaces", path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
+  { id: "board", label: "Board", path: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M8 8v8 M12 8v5 M16 8v7" },
+  { id: "settings", label: "Settings", path: "M10 3h4l.6 2.4 1.9 1.1 2.4-.7 2 3.4-1.8 1.7v2.2l1.8 1.7-2 3.4-2.4-.7-1.9 1.1L14 21h-4l-.6-2.4-1.9-1.1-2.4.7-2-3.4 1.8-1.7v-2.2L3.1 9.2l2-3.4 2.4.7 1.9-1.1z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" },
+] as const;
+
+function SidebarOutlineIcon({ path, className }: { path: string; className: string }) {
+  return (
+    <svg aria-hidden viewBox="0 0 24 24" className={className} fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">
+      <path d={path} />
+    </svg>
+  );
+}
+
+const sidebarTogglePath = "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 4v16";
+
+type MainSection = (typeof MAIN_NAVIGATION)[number]["id"];
+
+const NAVIGATION_LAYOUT_KEY = "engineer.navigationLayout";
+const SIDEBAR_COLLAPSED_KEY = "engineer.sidebarCollapsed";
+
+function readNavigationLayout(): NavigationLayout {
+  try {
+    return window.localStorage.getItem(NAVIGATION_LAYOUT_KEY) === "sidebar" ? "sidebar" : "topbar";
+  } catch {
+    return "topbar";
+  }
+}
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
 
 const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "deepseek", "commandcode"] as const;
 const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode", "commandcode"]);
@@ -189,48 +226,37 @@ export function App() {
   const [selectedTicketFile, setSelectedTicketFile] = useState<string | null>(null);
   const [manifest, setManifest] = useState<ContextManifest | null>(null);
 
-  const [activeSection, setActiveSection] = useState<"dashboard" | "board" | "workspaces" | "settings">("board");
+  const [activeSection, setActiveSection] = useState<MainSection>("board");
+  const pagePanelRef = useRef<HTMLDivElement>(null);
+  const [navigationLayout, setNavigationLayout] = useState(readNavigationLayout);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const sidebarExpandIconRef = useRef<HTMLDivElement>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [activeView, setActiveView] = useState<"board" | "review">("board");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
   const [boardFilter, setBoardFilter] = useState<"all" | "FEATURE" | "ISSUE" | "gate">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [agentCommandActive, setAgentCommandActive] = useState<boolean>(false);
   const [agentSettings, setAgentSettings] = useState<AgentSetting[] | null>(null);
   const [agentLimits, setAgentLimits] = useState<AgentLimit[]>([]);
   const [agentLimitsLoading, setAgentLimitsLoading] = useState(false);
-  const [commandRunner, setCommandRunner] = useState<string>("codex");
-  const visibleCommandRunners = useMemo(
+  const visibleAgentRunners = useMemo(
     () => (agentSettings ? agentSettings.filter((a) => a.available && a.enabled).map((a) => a.id) : [...COMMAND_RUNNERS]),
     [agentSettings],
   );
-  const visibleRunners = useMemo(() => [...visibleCommandRunners, "shell"], [visibleCommandRunners]);
-  useEffect(() => {
-    if (visibleCommandRunners.length > 0 && !visibleCommandRunners.includes(commandRunner)) {
-      setCommandRunner(visibleCommandRunners[0]);
-    }
-  }, [visibleCommandRunners, commandRunner]);
-  const topbarInputRef = useRef<HTMLInputElement>(null);
+  const defaultWorkspaceRunner = visibleAgentRunners[0] ?? "codex";
+  const visibleRunners = useMemo(() => [...visibleAgentRunners, "shell"], [visibleAgentRunners]);
+  const mainNavigationRef = useRef<HTMLElement>(null);
+  const boardSearchInputRef = useRef<HTMLInputElement>(null);
+  const reviewBoardTriggerRef = useRef<HTMLButtonElement>(null);
   const selectedWorkspacesRef = useRef<string[]>(selectedWorkspaces);
   selectedWorkspacesRef.current = selectedWorkspaces;
   const activeWsRef = useRef(activeWs);
   activeWsRef.current = activeWs;
 
-  const [agentPrompt, setAgentPrompt] = useState<string>("");
-  const [commandError, setCommandError] = useState(false);
-  const [topbarAttachments, setTopbarAttachments] = useState<File[]>([]);
-  const [topbarModel, setTopbarModel] = useState<string | null>(null);
-  const [topbarThinkingLevel, setTopbarThinkingLevel] = useState<string | null>(null);
-  const [topbarSubmitting, setTopbarSubmitting] = useState(false);
-  const topbarFileInputRef = useRef<HTMLInputElement>(null);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [newMenuStep, setNewMenuStep] = useState<"root" | "workspace">("root");
   const [newMenuWsQuery, setNewMenuWsQuery] = useState("");
   const [pendingChatLaunch, setPendingChatLaunch] = useState<WorkspaceChatLaunch | null>(null);
-  const { models: topbarModels, loadingModels: topbarModelsLoading } = useAgentModels(
-    agentCommandActive ? commandRunner : "",
-  );
   const [githubIssueRefreshing, setGithubIssueRefreshing] = useState(false);
   const [draftRefresh, setDraftRefresh] = useState<{
     workspace: string;
@@ -291,14 +317,13 @@ export function App() {
   const [gcloudModalOpen, setGcloudModalOpen] = useState(false);
   const [disablingGcloud, setDisablingGcloud] = useState(false);
   const [settingsVersion, setSettingsVersion] = useState(0);
-  const [settingsTab, setSettingsTab] = useState<"agents" | "github" | "sql" | "gcloud" | "embeddings">("agents");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("agents");
   const [newId, setNewId] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newDescription, setNewDescription] = useState("");
   const [newDraft, setNewDraft] = useState(false);
   const [newTags, setNewTags] = useState<string[]>([]);
   const [newWorkspace, setNewWorkspace] = useState<string>("");
-  const [targetChatWs, setTargetChatWs] = useState<string>("");
   const [pendingNewFiles, setPendingNewFiles] = useState<PendingWorkItemFile[]>([]);
   const [createAttempted, setCreateAttempted] = useState(false);
   const [createError, setCreateError] = useState("");
@@ -2005,7 +2030,7 @@ export function App() {
     return null;
   };
 
-  const normalizedQuery = agentCommandActive ? "" : searchQuery.trim().toLowerCase();
+  const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const existingTags = useMemo(() => {
     const all: string[] = [];
@@ -2032,14 +2057,14 @@ export function App() {
   };
 
   const launchIntakeChat = (overrideWs?: string) => {
-    const wsId = overrideWs || targetChatWs || activeWs || primaryWs;
+    const wsId = overrideWs || activeWs || primaryWs;
     if (!wsId) return;
     setNewMenuOpen(false);
     setActiveSection("workspaces");
     setPendingChatLaunch({
       nonce: Date.now(),
       workspace: wsId,
-      runner: visibleCommandRunners[0] ?? commandRunner,
+      runner: defaultWorkspaceRunner,
       purpose: "intake",
       title: "PRD intake",
     });
@@ -2095,74 +2120,112 @@ export function App() {
     setSelectedWorkspaces(workspaces.map((w) => w.id));
   };
 
-  const changeCommandMode = (active: boolean) => {
-    if (active && !agentCommandActive && searchQuery.trim() && !agentPrompt.trim()) {
-      setAgentPrompt(searchQuery);
+  const changeNavigationLayout = (layout: NavigationLayout) => {
+    if (layout === navigationLayout) return;
+
+    const panel = pagePanelRef.current;
+    if (panel && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const updateLayout = () => {
+        const before = panel.getBoundingClientRect();
+        panel.getAnimations().find((animation) => animation.id === "navigation-page")?.cancel();
+        flushSync(() => setNavigationLayout(layout));
+        const after = panel.getBoundingClientRect();
+        const style = getComputedStyle(panel);
+        const inlineOffset = style.direction === "rtl" ? after.right - before.right : before.left - after.left;
+        const marginInlineStart = style.marginInlineStart;
+        const marginBlockStart = style.marginBlockStart;
+
+        const phaseDuration = Number(style.getPropertyValue("--navigation-layout-phase-ms"));
+        const easing = style.getPropertyValue("--navigation-layout-easing").trim();
+        const start = {
+          marginInlineStart: `calc(${marginInlineStart} + ${inlineOffset}px)`,
+          marginBlockStart: `calc(${marginBlockStart} + ${before.top - after.top}px)`,
+          easing,
+        };
+        const end = { marginInlineStart, marginBlockStart };
+
+        // Reclaim the outgoing navigation's space before making room on the other axis.
+        panel.animate(
+          [
+            start,
+            {
+              marginInlineStart: layout === "topbar" ? end.marginInlineStart : start.marginInlineStart,
+              marginBlockStart: layout === "sidebar" ? end.marginBlockStart : start.marginBlockStart,
+              offset: 0.5,
+              easing,
+            },
+            end,
+          ],
+          { id: "navigation-page", duration: phaseDuration * 2 },
+        );
+      };
+
+      if (document.startViewTransition && CSS.supports("selector(:active-view-transition-type(navigation-layout))")) {
+        document.startViewTransition({ types: ["navigation-layout"], update: updateLayout });
+      } else {
+        updateLayout();
+      }
+    } else {
+      setNavigationLayout(layout);
     }
-    setAgentCommandActive(active);
-    setCommandError(false);
-    topbarInputRef.current?.focus();
-    window.requestAnimationFrame(() => {
-      topbarInputRef.current?.focus();
-    });
+
+    try {
+      window.localStorage.setItem(NAVIGATION_LAYOUT_KEY, layout);
+    } catch {
+      // The preference still applies for this session when storage is unavailable.
+    }
   };
+
+  const toggleSidebar = () => {
+    const collapsed = !sidebarCollapsed;
+    setSidebarCollapsed(collapsed);
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(collapsed));
+    } catch {
+      // The preference still applies for this session when storage is unavailable.
+    }
+  };
+
+  const selectMainSection = useCallback((section: MainSection) => {
+    setActiveSection(section);
+    if (section === "board") setActiveView("board");
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        !event.altKey || event.defaultPrevented || event.isComposing ||
+        event.ctrlKey || event.metaKey || event.shiftKey
+      ) return;
+
+      // On macOS, Option changes the character in event.key.
+      const digit = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
+      if (!digit) return;
+      const index = Number(digit[1]) - 1;
+      const destination = MAIN_NAVIGATION[index];
+      if (!destination || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+
+      event.preventDefault();
+      if (event.repeat) return;
+      selectMainSection(destination.id);
+      mainNavigationRef.current?.querySelectorAll("button")[index]?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectMainSection]);
 
   const showBoardSearch = activeSection === "board" && activeView === "board" && workspaces.length > 0;
 
   useEffect(() => {
+    if (!showBoardSearch || drawerOpen || newModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        e.key !== "/" || e.altKey || e.ctrlKey || e.metaKey || e.defaultPrevented ||
-        !showBoardSearch || drawerOpen || newModalOpen ||
-        target?.closest('input, textarea, select, [contenteditable="true"], [role="listbox"]')
-      ) return;
+      if (e.altKey || e.defaultPrevented || e.key.toLowerCase() !== "k" || (!e.metaKey && !e.ctrlKey)) return;
       e.preventDefault();
-      changeCommandMode(true);
+      boardSearchInputRef.current?.focus();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newModalOpen, drawerOpen, showBoardSearch]);
-
-  const handleAgentSubmit = async (value: string) => {
-    if (!agentCommandActive || topbarSubmitting) return;
-    const wsId = targetChatWs || activeWs || primaryWs;
-    if (!wsId) {
-      setCommandError(true);
-      return;
-    }
-    const text = value.trim();
-    if (!text && topbarAttachments.length === 0) return;
-
-    setTopbarSubmitting(true);
-    setCommandError(false);
-    try {
-      const uploadedFilenames: string[] = [];
-      for (const file of topbarAttachments) {
-        const uploaded = await uploadWorkspaceAttachment(wsId, file);
-        uploadedFilenames.push(uploaded.filename);
-      }
-      setTopbarAttachments([]);
-      setAgentPrompt("");
-      setAgentCommandActive(false);
-      setActiveSection("workspaces");
-      setPendingChatLaunch({
-        nonce: Date.now(),
-        workspace: wsId,
-        runner: commandRunner,
-        purpose: "general",
-        model: topbarModel,
-        thinkingLevel: topbarThinkingLevel,
-        initialPrompt: text,
-        attachmentFilenames: uploadedFilenames,
-        title: text ? text.slice(0, 48) : uploadedFilenames[0],
-      });
-    } catch {
-      setCommandError(true);
-    } finally {
-      setTopbarSubmitting(false);
-    }
-  };
+  }, [drawerOpen, newModalOpen, showBoardSearch]);
 
   const boardColumns: {
     id: "draft" | "planning" | "ready_to_dev" | "in_progress" | "verification" | "delivery";
@@ -2193,12 +2256,15 @@ export function App() {
     setActiveSection("settings");
   };
 
-  const navItems: { id: "dashboard" | "board" | "workspaces" | "settings"; label: string; icon: typeof RiDashboardLine }[] = [
-    { id: "dashboard", label: "Dashboard", icon: RiDashboardLine },
-    { id: "board", label: "Board", icon: RiKanbanView },
-    { id: "workspaces", label: "Workspaces", icon: RiFolder3Line },
-    { id: "settings", label: "Settings", icon: RiSettings3Line },
-  ];
+  const boardFilters = [
+    { id: "all", label: "All" },
+    { id: "FEATURE", label: "Features" },
+    { id: "ISSUE", label: "Issues" },
+    { id: "gate", label: `Needs gate (${reviewItems.length})` },
+  ] as const;
+  const usesMacShortcuts = /Mac|iPhone|iPad/.test(navigator.platform);
+  const searchShortcut = usesMacShortcuts ? "⌘K" : "Ctrl K";
+  const filledControl = "bg-text-primary text-background-primary-default hover:bg-text-primary active:bg-text-primary";
 
   const sectionTitle =
     activeSection === "dashboard"
@@ -2209,126 +2275,214 @@ export function App() {
           ? "Settings"
           : activeView === "review" ? "Review Board" : "Board";
 
+  const usesSidebar = navigationLayout === "sidebar";
+  const expandSidebarOnDesktop = usesSidebar && !sidebarCollapsed;
+  const sidebarAction = sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+  const brandLogo = theme === "light" ? "/ecplane-logo-light.webp" : "/ecplane-logo-dark.webp";
+  const NavigationContainer = usesSidebar ? "aside" : "header";
+  const mainNavigation = (
+    <nav
+      ref={mainNavigationRef}
+      className={cx(
+        "flex gap-0.5 p-1",
+        usesSidebar
+          ? cx("relative min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto px-1.5", sidebarCollapsed && "lg:pointer-events-none")
+          : "col-span-2 col-start-1 row-start-2 flex-wrap items-center justify-center md:col-span-1 md:col-start-2 md:row-start-1",
+      )}
+      aria-label="Main navigation"
+    >
+      {MAIN_NAVIGATION.map(({ id, label, path }, index) => {
+        const active = activeSection === id;
+        const shortcut = `${usesMacShortcuts ? "Option" : "Alt"} + ${index + 1}`;
+        const button = (
+          <Button
+            variant="ghost"
+            aria-label={usesSidebar ? label : undefined}
+            aria-current={active ? "page" : undefined}
+            aria-keyshortcuts={`Alt+${index + 1}`}
+            title={usesSidebar ? undefined : `${label} (${shortcut})`}
+            onClick={() => selectMainSection(id)}
+            className={cx(
+              "h-11 rounded-lg transition-colors duration-150 focus-visible:ring-offset-0",
+              usesSidebar
+                ? "relative mx-0.5 h-9 shrink-0 justify-start px-2.25 text-body-medium focus-visible:ring-inset [&>span]:px-0"
+                : "flex-1 px-1.5 sm:flex-none sm:px-3 md:h-10",
+              usesSidebar && sidebarCollapsed && "lg:pointer-events-auto",
+              active && !usesSidebar && "text-body-2-medium",
+              active
+                ? filledControl
+                : cx(
+                    "bg-transparent text-text-secondary active:bg-transparent active:text-text-primary",
+                    usesSidebar ? "hover:bg-background-secondary-hover hover:text-text-primary" : "text-body-2-regular hover:bg-transparent hover:text-text-primary",
+                    expandSidebarOnDesktop && "lg:hover:bg-transparent",
+                  ),
+            )}
+          >
+            {usesSidebar ? (
+              <span className="flex min-w-0 items-center gap-3">
+                <SidebarOutlineIcon path={path} className="size-4.5 shrink-0" />
+                <span className={cx(
+                  "block -translate-x-1 opacity-0 motion-safe:transition-[opacity,translate] motion-safe:duration-200 motion-safe:ease-out rtl:translate-x-1",
+                  expandSidebarOnDesktop && "lg:translate-x-0 lg:opacity-100 lg:delay-75",
+                )}>{label}</span>
+              </span>
+            ) : label}
+          </Button>
+        );
+
+        return usesSidebar ? (
+          <TooltipTrigger key={id} delay={500} isDisabled={!sidebarCollapsed}>
+            <Focusable>{button}</Focusable>
+            <Tooltip placement="end" offset={8} showArrow={false}>
+              {label} <span className="ms-1 text-text-tertiary">{shortcut}</span>
+            </Tooltip>
+          </TooltipTrigger>
+        ) : (
+          <Fragment key={id}>{button}</Fragment>
+        );
+      })}
+    </nav>
+  );
+
   return (
-    <div className="flex h-dvh flex-col gap-2 overflow-hidden bg-background-secondary-default p-2 sm:flex-row sm:gap-3 sm:p-3">
-      {/* Left Floating Island: Sidebar */}
-      <aside
+    <div className={cx(
+      "grid h-dvh overflow-hidden bg-background-secondary-default",
+      usesSidebar
+        ? "grid-cols-[auto_minmax(0,1fr)] grid-rows-[minmax(0,1fr)]"
+        : "grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] gap-y-2 sm:gap-y-3",
+    )}>
+      <NavigationContainer
+        id={usesSidebar ? "engineer-sidebar" : undefined}
         className={cx(
-          "flex shrink-0 items-center rounded-2xl border border-separator-border bg-background-primary-default shadow-xs sm:flex-col sm:items-stretch sm:rounded-3xl",
-          sidebarCollapsed ? "sm:w-17" : "sm:w-17 lg:w-56"
+          usesSidebar ? "app-sidebar" : "app-topbar",
+          usesSidebar
+            ? cx(
+                "relative ms-0.5 my-2 flex w-13 min-h-0 flex-col overflow-hidden sm:my-3 lg:motion-safe:transition-[width] lg:motion-safe:duration-300 lg:motion-safe:ease-[cubic-bezier(0.22,1,0.36,1)]",
+                expandSidebarOnDesktop && "lg:w-54",
+              )
+            : "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 border-b border-separator-border bg-background-primary-default px-3 py-2 sm:px-5 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:py-3 xl:px-6",
         )}
       >
-        <div className="hidden h-16 items-center border-b border-separator-border sm:flex">
-          <span className={cx(
-            "relative ms-4 h-12 w-8 shrink-0 overflow-hidden",
-            !sidebarCollapsed && "lg:w-36"
-          )}>
-            <img
-              className="absolute -left-2 top-0 h-12 w-36 max-w-none"
-              src={theme === "light" ? "/logo-light.png" : "/logo-dark.png"}
-              alt="Engineer"
-            />
-          </span>
-          {!sidebarCollapsed && (
-            <Button
-              variant="ghost"
-              size="small"
-              iconOnly
-              aria-label="Collapse sidebar"
-              title="Collapse sidebar"
-              className="ms-auto me-3 hidden shrink-0 lg:inline-flex"
-              leadingIcon={RiSidebarFoldLine}
-              onClick={() => setSidebarCollapsed(true)}
-            />
-          )}
-        </div>
-
-        <nav className="flex min-w-0 flex-1 items-stretch gap-1 p-1.5 sm:flex-col sm:p-2.5" aria-label="Main navigation">
-          {sidebarCollapsed && (
-            <Button
-              variant="ghost"
-              size="small"
-              iconOnly
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-              leadingIcon={RiSidebarUnfoldLine}
-              onClick={() => setSidebarCollapsed(false)}
-              className="mx-auto mb-1 hidden lg:inline-flex"
-            />
-          )}
-          {navItems.map((n) => {
-            const Icon = n.icon;
-            const active = activeSection === n.id;
-            return (
-              <button
-                key={n.id}
-                type="button"
-                aria-label={n.label}
-                aria-current={active ? "page" : undefined}
-                title={n.label}
-                onClick={() => {
-                  setActiveSection(n.id);
-                  setAgentCommandActive(false);
-                  setCommandError(false);
-                  if (n.id === "board") setActiveView("board");
-                }}
+        {usesSidebar && (
+          <TooltipTrigger delay={500} isDisabled={!sidebarCollapsed}>
+            <Focusable>
+              <Button
+                variant="ghost"
+                size="small"
+                aria-label={sidebarAction}
+                aria-expanded={!sidebarCollapsed}
+                aria-controls="engineer-sidebar"
+                onClick={toggleSidebar}
                 className={cx(
-                  "flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-caption-2-medium transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring sm:flex-none",
-                  !sidebarCollapsed && "lg:flex-row lg:justify-start lg:gap-2.5 lg:px-3 lg:text-body-medium",
-                  active
-                    ? "bg-accent-50 text-accent-600"
-                    : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary"
+                  "peer/sidebar-toggle absolute hidden bg-transparent p-0 text-foreground-icon-secondary active:bg-transparent focus-visible:ring-offset-0 lg:inline-flex",
+                  sidebarCollapsed
+                    ? "inset-0 size-auto cursor-ew-resize rounded-none hover:bg-transparent focus-visible:ring-0 [&>span]:hidden"
+                    : "end-3 top-8 z-10 size-7 -translate-y-1/2 rounded-md hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:ring-inset [&>span]:p-0",
                 )}
               >
-                <Icon aria-hidden className="size-4.5 shrink-0" />
-                <span className={cx("sm:hidden", !sidebarCollapsed && "lg:inline")}>{n.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <AgentLimitsSidebar
-          limits={agentLimits}
-          loading={agentLimitsLoading}
-          collapsed={sidebarCollapsed}
-          onRefresh={() => void fetchAgentLimits(true)}
-        />
-
-        <div className="flex shrink-0 items-center justify-center border-s border-separator-border p-1.5 sm:border-s-0 sm:border-t sm:p-2">
-          <div className={cx(!sidebarCollapsed && "lg:hidden")}>
-            <ThemeToggle collapsed />
-          </div>
-          {!sidebarCollapsed && (
-            <div className="hidden w-full lg:block">
-              <ThemeToggle />
-            </div>
-          )}
-        </div>
-      </aside>
-
-      {/* Right Floating Island: Topbar + Main Content */}
-      <div className="@container/shell flex min-h-0 flex-1 min-w-0 flex-col rounded-2xl sm:rounded-3xl border border-separator-border bg-background-primary-default shadow-xs overflow-hidden">
-        <header className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default px-3 @lg/topbar:px-5">
+                <SidebarOutlineIcon path={sidebarTogglePath} className="size-4.5 rtl:scale-x-[-1]" />
+              </Button>
+            </Focusable>
+            <Tooltip triggerRef={sidebarExpandIconRef} placement="end" offset={8} showArrow={false}>
+              Expand sidebar
+            </Tooltip>
+          </TooltipTrigger>
+        )}
+        {usesSidebar ? (
           <div className={cx(
-            "grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 py-2.5",
-            showBoardSearch && "@3xl/topbar:min-h-16 @3xl/topbar:grid-cols-[minmax(max-content,1fr)_minmax(0,36rem)_minmax(max-content,1fr)]"
+            "pointer-events-none relative my-2 h-12 shrink-0",
+            sidebarCollapsed && "lg:peer-hover/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0 lg:peer-hover/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:ring-2",
           )}>
-            <div className="flex min-h-10 min-w-0 items-center gap-1.5">
+            <div className="absolute start-1.25 top-1/2 h-9 w-27 -translate-y-1/2" role="img" aria-label="ecplane">
+              {/* The logo mark and wordmark share a single coordinate system. */}
+              <img src={brandLogo} alt="" width={4096} height={1403} className="sidebar-brand-mark block h-9 w-auto [clip-path:inset(0_58%_0_0)] motion-safe:transition-opacity motion-safe:duration-150" />
+              <img
+                src={brandLogo}
+                alt=""
+                width={4096}
+                height={1403}
+                className={cx(
+                  "absolute inset-0 block h-9 w-auto opacity-0 [clip-path:inset(0_0_0_42%)] motion-safe:transition-opacity motion-safe:duration-200 motion-safe:ease-out",
+                  expandSidebarOnDesktop && "lg:opacity-100 lg:delay-75",
+                )}
+              />
+            </div>
+            <div ref={sidebarExpandIconRef} aria-hidden className="sidebar-expand-icon absolute start-2.5 top-1/2 hidden size-8 -translate-y-1/2 items-center justify-center rounded-lg bg-background-secondary-hover text-foreground-icon-secondary opacity-0 ring-inset ring-border-focus-ring motion-safe:transition-opacity motion-safe:duration-150 lg:flex">
+              <SidebarOutlineIcon path={sidebarTogglePath} className="size-4.5 rtl:scale-x-[-1]" />
+            </div>
+          </div>
+        ) : (
+          <div className="col-start-1 row-start-1 flex min-w-0 items-center gap-4">
+            <img src={brandLogo} alt="ecplane" width={4096} height={1403} className="block h-auto w-32 object-contain md:w-36" />
+            <span aria-hidden className="hidden h-6 border-s border-separator-border md:block" />
+          </div>
+        )}
+
+        {mainNavigation}
+
+        <div className={cx(
+          "flex shrink-0 items-center",
+          usesSidebar
+            ? cx(
+                "relative flex-col gap-2 px-1 py-1",
+                expandSidebarOnDesktop && "lg:items-start",
+                sidebarCollapsed && "lg:pointer-events-none lg:[&_button]:pointer-events-auto",
+              )
+            : "col-start-2 row-start-1 justify-self-end gap-2 md:col-start-3",
+        )}>
+          <AgentLimitsMenu
+            limits={agentLimits}
+            loading={agentLimitsLoading}
+            onRefresh={() => void fetchAgentLimits(true)}
+            layout={navigationLayout}
+            sidebarCollapsed={sidebarCollapsed}
+          />
+          {!usesSidebar && agentLimits.length > 0 && (
+            <span aria-hidden className="h-6 shrink-0 border-s border-separator-border" />
+          )}
+          <ThemeToggle
+            collapsed
+            className={cx(
+              "size-11 md:size-10",
+              usesSidebar
+                ? cx("rounded-full border border-separator-border bg-background-primary-default shadow-xs", expandSidebarOnDesktop && "lg:hidden")
+                : "rounded-lg hover:bg-transparent",
+            )}
+          />
+          {expandSidebarOnDesktop && <ThemeToggle appearance="sidebar-segmented" className="hidden lg:flex" />}
+        </div>
+      </NavigationContainer>
+
+      <div ref={pagePanelRef} className={cx(
+        "@container/shell me-2 mb-2 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-xs sm:me-5 sm:mb-3 sm:rounded-3xl",
+        usesSidebar ? "ms-0.5 mt-2 sm:mt-3" : "ms-2 sm:ms-5 sm:mt-2",
+      )}>
+        <div className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default">
+          <div className={cx(
+            "grid min-h-14 items-start gap-x-3 gap-y-2 p-3 @lg/topbar:px-4",
+            showBoardSearch && "@min-[74rem]/topbar:grid-cols-[auto_minmax(0,1fr)]",
+          )}>
+            <div className="flex min-h-10 min-w-0 flex-wrap items-center gap-2">
               {activeSection === "board" ? (
                 <>
-                  {activeView === "review" && (
-                    <h1 id="engineer-page-title" tabIndex={-1} className="shrink-0 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring">{sectionTitle}</h1>
-                  )}
+                  <h1
+                    id="engineer-page-title"
+                    tabIndex={-1}
+                    className={showBoardSearch ? "sr-only" : "shrink-0 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring"}
+                  >
+                    {sectionTitle}
+                  </h1>
                   <PopoverTrigger>
                     <Button
                       variant="ghost"
                       size="small"
-                      isDisabled={workspaces.length === 0}
+                      disabled={workspaces.length === 0}
                       aria-label="Select workspaces"
                       leadingIcon={RiFolder3Line}
-                      className="min-h-11 max-w-60 justify-start px-2.5 text-text-primary"
+                      trailingIcon={RiArrowDownSLine}
+                      className="h-10 justify-start rounded-lg bg-background-secondary-default px-2.5 text-body-2-medium text-text-primary hover:bg-background-secondary-hover active:bg-background-primary-active"
                     >
-                      <span className="truncate">
+                      <span className="block max-w-36 truncate">
                         {selectedWorkspaces.length === 0
                           ? "Workspaces"
                           : selectedWorkspaces.length === workspaces.length && workspaces.length > 1
@@ -2385,259 +2539,94 @@ export function App() {
                       </div>
                     </Popover>
                   </PopoverTrigger>
+                  {showBoardSearch && (
+                    <>
+                      <span aria-hidden className="hidden h-6 border-s border-separator-border @min-[44rem]/topbar:mx-2 @min-[44rem]/topbar:block" />
+                      <div role="group" aria-label="Filter work items" className="flex flex-wrap gap-2">
+                        {boardFilters.map(({ id, label }) => (
+                          <Button
+                            key={id}
+                            variant="secondary"
+                            size="small"
+                            aria-pressed={boardFilter === id}
+                            className={cx("h-10 rounded-lg px-2.5 text-body-2-medium", boardFilter === id && filledControl)}
+                            onClick={() => setBoardFilter(id)}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+                      <Button
+                        ref={reviewBoardTriggerRef}
+                        variant="ghost"
+                        size="small"
+                        trailingIcon={RiArrowRightLine}
+                        className="h-10 rounded-lg bg-transparent px-2.5 text-body-2-medium text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary active:bg-background-primary-active"
+                        onClick={() => {
+                          setActiveView("review");
+                          setStatusMsg("");
+                          focusPageHeading();
+                        }}
+                      >
+                        Review Board ({reviewItems.length})
+                      </Button>
+                    </>
+                  )}
                 </>
               ) : (
-                <h1 id="engineer-page-title" tabIndex={-1} className="truncate text-title-2-semibold text-text-primary">{sectionTitle}</h1>
+                <>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <h1 id="engineer-page-title" tabIndex={-1} className="text-title-2-semibold text-text-primary focus-visible:outline-border-focus-ring">
+                      {sectionTitle}
+                    </h1>
+                    {activeSection === "dashboard" && workspaces.length > 0 && (
+                      <Chip variant="caption" color="soft">
+                        All {dashboard?.workspaces.length ?? workspaces.length} workspaces
+                      </Chip>
+                    )}
+                  </div>
+                  {activeSection === "dashboard" && workspaces.length > 0 && (
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      leadingIcon={RiRefreshLine}
+                      isDisabled={dashboardLoading}
+                      onClick={() => void fetchDashboard()}
+                      className="ms-auto h-10 rounded-lg px-2.5 text-body-2-medium"
+                    >
+                      Refresh
+                    </Button>
+                  )}
+                </>
               )}
             </div>
 
             {showBoardSearch && (
-              <div className="col-span-2 row-start-2 min-w-0 @3xl/topbar:col-span-1 @3xl/topbar:col-start-2 @3xl/topbar:row-start-1">
-                <div
-                  className={cx(
-                    "flex flex-col border transition-[border-radius,border-color,background-color,box-shadow,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-                    agentCommandActive
-                      ? "rounded-3xl border-border-button-default bg-background-primary-default p-2 shadow-sm focus-within:border-border-button-hover"
-                      : "rounded-xl border-border-button-default bg-background-secondary-default px-1.5 py-1 shadow-none focus-within:border-border-button-hover",
-                  )}
-                >
-                  {/* Persistent Row 1: ONE single <input> mounted across both modes so focus never drops */}
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <input
-                      ref={topbarFileInputRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      disabled={topbarSubmitting}
-                      onChange={(e) => {
-                        const picked = Array.from(e.target.files ?? []);
-                        if (picked.length > 0) setTopbarAttachments((prev) => [...prev, ...picked]);
-                        e.target.value = "";
-                      }}
-                    />
-                    {agentCommandActive ? (
-                      <button
-                        type="button"
-                        aria-label="Attach files to prompt"
-                        title="Attach files"
-                        disabled={topbarSubmitting}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => topbarFileInputRef.current?.click()}
-                        className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-background-secondary-default text-foreground-icon-secondary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary active:bg-background-primary-active focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
-                      >
-                        <RiAddLine aria-hidden className="size-4" />
-                      </button>
-                    ) : (
-                      <span className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
-                        <RiSearchLine aria-hidden className="size-4" />
-                      </span>
-                    )}
-                    <input
-                      ref={topbarInputRef}
-                      type="text"
-                      aria-label={agentCommandActive ? "Agent prompt" : "Search cards"}
-                      placeholder={agentCommandActive ? `Ask ${agentLabel(commandRunner)}…` : "Search cards or #tag…"}
-                      value={agentCommandActive ? agentPrompt : searchQuery}
-                      onChange={(e) => {
-                        if (agentCommandActive) {
-                          setAgentPrompt(e.target.value);
-                        } else {
-                          setSearchQuery(e.target.value);
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          if (agentCommandActive) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            changeCommandMode(false);
-                          } else if (searchQuery) {
-                            e.preventDefault();
-                            setSearchQuery("");
-                          }
-                          return;
-                        }
-                        if (e.key === "/" && !agentCommandActive && !searchQuery && !e.metaKey && !e.ctrlKey && !e.altKey) {
-                          e.preventDefault();
-                          changeCommandMode(true);
-                          return;
-                        }
-                        if (e.key === "Enter" && agentCommandActive && !e.shiftKey) {
-                          e.preventDefault();
-                          void handleAgentSubmit(agentPrompt);
-                        }
-                      }}
-                      className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body-regular text-text-primary placeholder:text-text-placeholder outline-none"
-                    />
-                    {agentCommandActive ? (
-                      <button
-                        type="button"
-                        aria-label="Return to card search"
-                        title="Return to card search (Esc)"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => changeCommandMode(false)}
-                        className="inline-flex shrink-0 cursor-pointer items-center rounded-md border border-separator-border bg-background-secondary-default px-1.5 py-0.5 text-caption-1-medium text-text-secondary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                      >
-                        Esc
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        aria-label="Ask AI"
-                        aria-pressed={false}
-                        title="Ask AI (/)"
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => changeCommandMode(true)}
-                        className="me-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-separator-border bg-background-primary-default px-2 py-1 text-caption-1-medium text-text-secondary outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-primary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                      >
-                        <RiSparklingLine aria-hidden className="size-3.5 text-accent-600" />
-                        <span>Ask AI</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {/* In-flow smoothly expanding Composer Drawer (agent mode only; pushes board down cleanly, never overlaps) */}
-                  <div
-                    className={cx(
-                      "grid transition-[grid-template-rows,opacity,transform,filter] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-                      agentCommandActive
-                        ? "grid-rows-[1fr] opacity-100 scale-100 blur-0 duration-220"
-                        : "pointer-events-none grid-rows-[0fr] opacity-0 scale-95 blur-[2px] duration-150",
-                    )}
-                  >
-                    <div className="overflow-hidden">
-                      {topbarAttachments.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5 px-1 pt-2">
-                          {topbarAttachments.map((file, idx) => (
-                            <span
-                              key={`${file.name}-${idx}`}
-                              className="inline-flex items-center gap-1 rounded-lg border border-separator-border bg-background-secondary-default px-2 py-0.5 text-caption-2-medium text-text-secondary"
-                            >
-                              <span className="max-w-40 truncate">{file.name}</span>
-                              <button
-                                type="button"
-                                aria-label={`Remove ${file.name}`}
-                                onClick={() => setTopbarAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                                className="cursor-pointer rounded-sm text-foreground-icon-tertiary outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                              >
-                                <RiCloseLine aria-hidden className="size-3" />
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      <div className="mt-2 flex items-center justify-between gap-2 border-t border-separator-border pt-2">
-                        <div className="flex min-w-0 items-center gap-1">
-                          {selectedWorkspaces.length > 1 && (
-                            <Select
-                              aria-label="Target workspace"
-                              size="sm"
-                              selectedKey={
-                                selectedWorkspaces.includes(targetChatWs)
-                                  ? targetChatWs
-                                  : selectedWorkspaces[0] ?? null
-                              }
-                              onSelectionChange={(key) => {
-                                if (key) setTargetChatWs(String(key));
-                              }}
-                              triggerClassName="min-h-8 gap-1 rounded-full border-transparent bg-transparent px-2 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default"
-                              popoverClassName="min-w-40"
-                              renderValue={() => (
-                                <span className="flex items-center gap-1">
-                                  <RiFolder3Line aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
-                                  <span className="max-w-24 truncate">
-                                    {selectedWorkspaces.includes(targetChatWs)
-                                      ? targetChatWs
-                                      : selectedWorkspaces[0]}
-                                  </span>
-                                </span>
-                              )}
-                            >
-                              {selectedWorkspaces.map((wsId) => (
-                                <SelectItem key={wsId} id={wsId} textValue={wsId}>
-                                  {wsId}
-                                </SelectItem>
-                              ))}
-                            </Select>
-                          )}
-                          <Select
-                            aria-label="Select agent runner"
-                          size="sm"
-                          isDisabled={visibleCommandRunners.length === 0}
-                          selectedKey={visibleCommandRunners.includes(commandRunner) ? commandRunner : null}
-                          onSelectionChange={(key) => {
-                            const next = visibleCommandRunners.find((option) => option === key);
-                            if (next) {
-                              setCommandRunner(next);
-                              setTopbarModel(null);
-                              setTopbarThinkingLevel(null);
-                            }
-                          }}
-                          triggerClassName="min-h-8 gap-1.5 rounded-full border-transparent bg-transparent px-2 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default"
-                          popoverClassName="min-w-44"
-                          renderValue={() => (
-                            <span className="flex items-center gap-1.5">
-                              {visibleCommandRunners.length > 0 ? (
-                                <>
-                                  <AgentIcon runner={commandRunner} size={16} />
-                                  <span>{agentLabel(commandRunner)}</span>
-                                </>
-                              ) : (
-                                <span className="text-caption-1-regular text-text-tertiary">No agents</span>
-                              )}
-                            </span>
-                          )}
-                        >
-                          {visibleCommandRunners.map((option) => (
-                            <SelectItem key={option} id={option} textValue={agentLabel(option)} className="justify-between gap-3">
-                              <span className="flex items-center gap-2.5">
-                                <AgentIcon runner={option} size={18} />
-                                {agentLabel(option)}
-                              </span>
-                              {option === commandRunner && <RiCheckLine aria-hidden className="size-4 shrink-0 text-accent-600" />}
-                            </SelectItem>
-                          ))}
-                        </Select>
-                        </div>
-
-                        <div className="flex items-center gap-1.5">
-                          <ModelSelector
-                            currentModel={topbarModel}
-                            availableModels={topbarModels}
-                            thinkingLevel={topbarThinkingLevel}
-                            onChangeModel={setTopbarModel}
-                            onChangeThinkingLevel={setTopbarThinkingLevel}
-                            loading={topbarModelsLoading}
-                            placement="bottom end"
-                          />
-                          <Button
-                            type="button"
-                            variant="primary"
-                            size="small"
-                            iconOnly
-                            leadingIcon={RiArrowUpLine}
-                            aria-label="Send prompt to workspace chat"
-                            disabled={topbarSubmitting || (!agentPrompt.trim() && topbarAttachments.length === 0)}
-                            className="size-8 shrink-0 rounded-full"
-                            onClick={() => void handleAgentSubmit(agentPrompt)}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+              <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-2 @min-[34rem]/topbar:flex @min-[34rem]/topbar:justify-end">
+                <div className="col-span-2 flex h-10 min-w-0 items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-1.5 transition-colors focus-within:border-border-focus-ring @min-[34rem]/topbar:flex-1 @min-[74rem]/topbar:max-w-80">
+                  <span aria-hidden className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
+                    <RiSearchLine className="size-4" />
+                  </span>
+                  <input
+                    ref={boardSearchInputRef}
+                    type="text"
+                    aria-label="Search cards"
+                    aria-keyshortcuts="Meta+K Control+K"
+                    placeholder="Search cards or #tag…"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" && searchQuery) {
+                        e.preventDefault();
+                        setSearchQuery("");
+                      }
+                    }}
+                    className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body-regular text-text-primary placeholder:text-text-placeholder outline-none"
+                  />
+                  <kbd aria-hidden className="hidden shrink-0 rounded-md border border-separator-border bg-background-primary-default px-1.5 text-caption-1-medium text-text-tertiary @min-[30rem]/topbar:inline-flex">
+                    {searchShortcut}
+                  </kbd>
                 </div>
-              </div>
-            )}
-
-            {showBoardSearch && commandError && (
-              <p role="status" className="col-span-full row-start-3 text-body-2-regular text-text-error-primary @3xl/topbar:col-start-2 @3xl/topbar:col-span-1 @3xl/topbar:row-start-2">
-                Select a workspace before launching a chat session.
-              </p>
-            )}
-
-            <div className={cx("col-start-2 row-start-1 flex min-h-10 items-center justify-end", showBoardSearch && "@3xl/topbar:col-start-3")}>
-              {showBoardSearch && (
                 <PopoverTrigger
                   isOpen={newMenuOpen}
                   onOpenChange={(open) => {
@@ -2649,15 +2638,16 @@ export function App() {
                   }}
                 >
                   <Button
-                    variant="primary"
+                    variant="secondary"
                     size="small"
                     leadingIcon={RiAddLine}
                     aria-label="New Work Item"
-                    disabled={workspaces.length === 0}
-                    title={workspaces.length === 0 ? "Add a workspace first" : undefined}
+                    className={cx(
+                      "col-start-2 h-10 justify-self-end rounded-lg px-2.5 text-body-2-medium",
+                      filledControl,
+                    )}
                   >
-                    <span className="hidden @sm/topbar:inline">New Work Item</span>
-                    <span className="@sm/topbar:hidden">New</span>
+                    New Work Item
                   </Button>
                   <Popover placement="bottom end" className="w-64 p-1.5">
                     {newMenuStep === "root" ? (
@@ -2747,12 +2737,19 @@ export function App() {
                     )}
                   </Popover>
                 </PopoverTrigger>
-              )}
-            </div>
+              </div>
+            )}
           </div>
-        </header>
+        </div>
 
-        <main className="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label={sectionTitle}>
+        <main
+          className={cx(
+            "flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full",
+            (activeSection === "dashboard" || (activeSection === "board" && activeView === "board")) &&
+              "bg-background-primary-default dark:bg-background-full",
+          )}
+          aria-labelledby="engineer-page-title"
+        >
         {workspaces.length > 0 && (
           <div
             className={
@@ -2765,7 +2762,7 @@ export function App() {
               isVisible={activeSection === "workspaces"}
               workspaces={workspaces}
               activeWorkspace={activeWs}
-              defaultRunner={visibleCommandRunners[0] ?? commandRunner}
+              defaultRunner={defaultWorkspaceRunner}
               existingTags={existingTags}
               pendingLaunch={pendingChatLaunch}
               onConsumeLaunch={() => setPendingChatLaunch(null)}
@@ -2800,8 +2797,6 @@ export function App() {
             workspaces={workspaces}
             agentSettings={agentSettings}
             dashboard={dashboard}
-            loading={dashboardLoading}
-            onRefresh={() => void fetchDashboard()}
             onSelectWorkItem={(itemId, wsId) => {
               if (wsId && !selectedWorkspaces.includes(wsId)) {
                 setSelectedWorkspaces((prev) => [...prev, wsId]);
@@ -2821,46 +2816,13 @@ export function App() {
             onCheckGcloud={checkGcloudStatus}
             onOpenGcloudModal={() => setGcloudModalOpen(true)}
             onAgentsChanged={setAgentSettings}
+            navigationLayout={navigationLayout}
+            onNavigationLayoutChange={changeNavigationLayout}
             initialTab={settingsTab}
           />
         ) : activeView === "board" ? (
           <>
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2 sm:px-5">
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <h1 id="engineer-page-title" tabIndex={-1} className="me-2 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring">Board</h1>
-                <ButtonGroup aria-label="Filter work items" size="small" className="max-w-full flex-wrap">
-                  <ButtonGroupItem selected={boardFilter === "all"} onClick={() => setBoardFilter("all")}>
-                    All
-                  </ButtonGroupItem>
-                  <ButtonGroupItem selected={boardFilter === "FEATURE"} onClick={() => setBoardFilter("FEATURE")}>
-                    Features
-                  </ButtonGroupItem>
-                  <ButtonGroupItem selected={boardFilter === "ISSUE"} onClick={() => setBoardFilter("ISSUE")}>
-                    Issues
-                  </ButtonGroupItem>
-                  <ButtonGroupItem selected={boardFilter === "gate"} onClick={() => setBoardFilter("gate")}>
-                    Needs gate ({reviewItems.length})
-                  </ButtonGroupItem>
-                </ButtonGroup>
-
-                <Button
-                  variant="secondary"
-                  size="small"
-                  trailingIcon={RiArrowRightLine}
-                  onClick={() => {
-                    setAgentCommandActive(false);
-                    setCommandError(false);
-                    setActiveView("review");
-                    setStatusMsg("");
-                    focusPageHeading();
-                  }}
-                >
-                  Review Board ({reviewItems.length})
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto bg-background-full p-3 @min-[57rem]/shell:flex-row @min-[57rem]/shell:gap-4 @min-[57rem]/shell:p-5">
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3 @lg/shell:px-4 @min-[57rem]/shell:flex-row @min-[57rem]/shell:gap-4">
               {boardColumns.map((col) => {
                 const colItems = filteredItems.filter(
                   (item) => col.kind === "draft"
@@ -3159,7 +3121,7 @@ export function App() {
             stageBadgeLabel={stageBadgeLabel}
             onBackToBoard={() => {
               setActiveView("board");
-              focusPageHeading();
+              requestAnimationFrame(() => reviewBoardTriggerRef.current?.focus());
             }}
             onSelectItem={setSelectedId}
             onOpenWorkspace={openCard}
@@ -3686,13 +3648,13 @@ export function App() {
                     </div>
                   </div>
                 ) : workTab === "tasks" && artifactMode === "hybrid" ? (
-                  <section
-                    key={selectedTask?.file}
-                    aria-label="Task content"
-                    tabIndex={0}
-                    className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
-                  >
-                    {selectedTask ? (
+                  selectedTask ? (
+                    <section
+                      key={selectedTask.file}
+                      aria-label="Task content"
+                      tabIndex={0}
+                      className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
+                    >
                       <article className="mx-auto max-w-3xl">
                         <header className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-separator-border pb-4">
                           <div className="min-w-0 flex-1 basis-64">
@@ -4048,79 +4010,22 @@ export function App() {
                         )}
                         <RichMarkdown content={fileContent} theme={theme} emptyMessage="This task has no written content." />
                       </article>
-                    ) : workTickets.length ? (
-                      <div className="mx-auto flex max-w-3xl flex-col gap-3">
-                        {workTickets.some((t) => (t.depends_on?.length ?? 0) > 0) && (() => {
-                          const sanitizeId = (s: string) => s.replace(/[^a-zA-Z0-9_]/g, "_");
-                          const lines = ["```mermaid", "flowchart LR"];
-                          for (const t of workTickets) {
-                            const safeTitle = t.title.replace(/"/g, "'").slice(0, 36);
-                            lines.push(`  ${sanitizeId(t.id)}["${t.id}: ${safeTitle}"]`);
-                          }
-                          for (const t of workTickets) {
-                            for (const dep of t.depends_on ?? []) {
-                              lines.push(`  ${sanitizeId(dep)} --> ${sanitizeId(t.id)}`);
-                            }
-                          }
-                          lines.push("```");
-                          return (
-                            <details className="rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5">
-                              <summary className="cursor-pointer text-caption-1-semibold text-text-secondary select-none">
-                                Dependency map
-                              </summary>
-                              <div className="mt-2">
-                                <RichMarkdown content={lines.join("\n")} theme={theme} stripLeadingH1={false} />
-                              </div>
-                            </details>
-                          );
-                        })()}
-                        <div className="flex flex-col gap-2.5">
-                        {workTickets.map((task) => {
-                          const deps = task.depends_on ?? [];
-                          return (
-                          <button
-                            key={task.file}
-                            type="button"
-                            onClick={() => {
-                              setSelectedTicketFile(task.file);
-                              setArtifactMode("hybrid");
-                              setRawEditing(false);
-                              void loadArtifact(activeWs, task.parent_id, `tickets/${task.file}`);
-                            }}
-                            className={cx(
-                              "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5 transition-colors hover:border-accent-400 hover:bg-background-secondary-hover",
-                              actionFocus
-                            )}
-                          >
-                            <div className="flex min-w-0 flex-1 flex-col gap-1 text-start">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono text-caption-2-medium text-text-secondary">
-                                  {task.id}
-                                </span>
-                                {renderTicketStateBadge(task, workTickets)}
-                              </div>
-                              <span className="wrap-anywhere text-body-medium text-text-primary">
-                                {task.title}
-                              </span>
-                              <span className="wrap-anywhere font-mono text-caption-2-medium text-text-tertiary">
-                                {task.target_repo} · {task.target_paths.join(", ") || "all paths"}
-                              </span>
-                              {deps.length > 0 && (
-                                <span className="wrap-anywhere font-mono text-caption-2-medium text-text-secondary">
-                                  Depends on: {deps.join(", ")}
-                                </span>
-                              )}
-                            </div>
-                            <RiArrowRightLine aria-hidden="true" className="size-4 shrink-0 text-foreground-icon-tertiary" />
-                          </button>
-                          );
-                        })}
-                        </div>
-                      </div>
-                    ) : (
-                      renderStageEmptyState("No tasks have been created yet.")
-                    )}
-                  </section>
+                    </section>
+                  ) : workTickets.length ? (
+                    <TaskList
+                      tickets={workTickets}
+                      theme={theme}
+                      renderState={(task) => renderTicketStateBadge(task, workTickets)}
+                      onOpen={(task) => {
+                        setSelectedTicketFile(task.file);
+                        setArtifactMode("hybrid");
+                        setRawEditing(false);
+                        void loadArtifact(activeWs, task.parent_id, `tickets/${task.file}`);
+                      }}
+                    />
+                  ) : (
+                    renderStageEmptyState("No tasks have been created yet.")
+                  )
                 ) : artifactMode === "raw" ? (
                   rawEditing ? (
                     <div className="flex flex-1 min-h-0">
