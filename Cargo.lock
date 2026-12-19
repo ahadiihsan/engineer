@@ -888,6 +888,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "engineer-core",
+ "engineer-icm",
  "serde",
  "serde_json",
  "tempfile",
@@ -904,6 +905,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "engineer-core",
+ "engineer-icm",
  "futures-util",
  "mime_guess",
  "notify",

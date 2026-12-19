@@ -334,6 +334,19 @@ impl AgentsConfig {
     }
 }
 
+/// Non-enforced global rollout/availability toggle for ICM workflow modes.
+///
+/// This is a rollout hook only; it does not enforce exclusivity at runtime.
+/// The eventual operating-mode exclusivity boundary is per-workspace (F-01).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IcmMode {
+    #[default]
+    Both,
+    BuiltIn,
+    Custom,
+}
+
 /// Global registry stored at `~/.engineer/config.yaml` (or `$ENGINEER_CONFIG`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobalConfig {
@@ -350,6 +363,8 @@ pub struct GlobalConfig {
     pub agents: AgentsConfig,
     #[serde(default)]
     pub embeddings: EmbeddingConfig,
+    #[serde(default)]
+    pub icm_mode: IcmMode,
 }
 
 /// Target codebase bound to a workspace.
@@ -969,6 +984,34 @@ mod tests {
         let once_len = unindexed.len();
         apply_context_resources_prompt_rule_with_counts(&mut unindexed, true, 0, 3);
         assert_eq!(unindexed.len(), once_len);
+    }
+
+    #[test]
+    fn icm_mode_defaults_to_both_and_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.yaml");
+        std::fs::write(&path, "active_workspace: demo\n").unwrap();
+
+        let cfg = GlobalConfig::load(&path).unwrap();
+        assert_eq!(cfg.icm_mode, IcmMode::Both);
+
+        for (mode, expected_yaml) in [
+            (IcmMode::BuiltIn, "icm_mode: built_in"),
+            (IcmMode::Custom, "icm_mode: custom"),
+        ] {
+            let mut updated = cfg.clone();
+            updated.icm_mode = mode;
+            updated.save(&path).unwrap();
+
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                raw.contains(expected_yaml),
+                "expected YAML to contain `{expected_yaml}`, got:\n{raw}"
+            );
+
+            let reloaded = GlobalConfig::load(&path).unwrap();
+            assert_eq!(reloaded.icm_mode, mode);
+        }
     }
 
     #[test]

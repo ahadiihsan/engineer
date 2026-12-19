@@ -12,6 +12,7 @@ base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 engineer-core = { path = "../engineer-core", features = ["rag-fastembed"] }
+engineer-icm = { path = "../engineer-icm" }
 futures-util.workspace = true
 mime_guess.workspace = true
 notify.workspace = true
