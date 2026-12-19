@@ -4,6 +4,7 @@
 //! This crate intentionally has no dependency on `engineer-core`,
 //! `engineer-server`, or `engineer-mcp`.
 
+pub mod engine;
 pub mod error;
 pub mod model;
 pub mod paths;
