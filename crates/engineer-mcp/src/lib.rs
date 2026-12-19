@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod context_resources;
+mod icm;
 mod sql_bridge;
 
 #[derive(Debug, Deserialize)]
@@ -320,6 +321,7 @@ fn tool_definitions(global_config_path: &Path) -> Value {
 
     if let Some(arr) = tools.as_array_mut() {
         arr.extend(context_resources::tool_definitions());
+        arr.extend(icm::tool_definitions());
     }
 
     if let Ok(global) = GlobalConfig::load(global_config_path) {
@@ -334,6 +336,9 @@ fn tool_definitions(global_config_path: &Path) -> Value {
 }
 
 fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) -> Value {
+    if let Some(res) = icm::try_call_tool(name, args, global_config_path, cwd) {
+        return res;
+    }
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
     let result = match name {
         "list_work_items" => handle_list(ws_override, global_config_path, cwd),
@@ -824,7 +829,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 13);
+        assert_eq!(tools, 22);
 
         let ctx_resp = handle_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_stage_context","arguments":{"id":"FEAT-7"}}}"#,
@@ -902,7 +907,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 19);
+        assert_eq!(tools, 28);
 
         // sql_list_databases filters to "demo" workspace and hides password
         let db_resp = handle_line(
@@ -932,7 +937,7 @@ mod tests {
             .as_array()
             .unwrap()
             .len();
-        assert_eq!(tools2, 13);
+        assert_eq!(tools2, 22);
     }
 
     #[test]
