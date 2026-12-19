@@ -3,15 +3,19 @@
 
 use std::collections::BTreeMap;
 
+use engineer_core::config::MergeStrategy;
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, CancelReason, ContextPolicyDef, ContextSnapshot, DriftPolicy,
     EnforcementLevel, GovernanceState, IcmWorkItem, InternalTask, InternalTaskStatus, ManagedTask,
-    NodeDef, NodeExecStatus, NodeResult, PolicyRef, PolicyScope, ResolvedInput, RunExecutionState,
-    WorkflowDef, WorkflowRun,
+    ManagedTaskPriority, ManagedTaskStatus, NodeDef, NodeExecStatus, NodeResult, PolicyRef,
+    PolicyScope, ResolvedInput, RunExecutionState, ScopeExceptionRecord, TaskExecRecord,
+    TrunkState, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::ValidationIssue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::icm::git::IcmDiffSummary;
 
 /// Request body for `POST /api/icm/workflows`.
 #[derive(Debug, Clone, Deserialize)]
@@ -271,4 +275,190 @@ pub(crate) struct ResolveReconciliationRequest {
     pub(crate) actor_id: String,
     #[serde(default)]
     pub(crate) note: String,
+}
+
+// ============================================================================
+// Managed tasks, execution runner, scope exceptions, merge & trunk integration
+// ============================================================================
+
+/// Request body for `POST /api/icm/workspaces/{workspace}/runs/{run_id}/tasks`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CreateManagedTaskRequest {
+    #[serde(default)]
+    pub(crate) id: Option<String>,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) body: String,
+    #[serde(default)]
+    pub(crate) priority: ManagedTaskPriority,
+    pub(crate) origin_node_id: String,
+    #[serde(default)]
+    pub(crate) expected_attempt: Option<u32>,
+    #[serde(default)]
+    pub(crate) executor_node_id: Option<String>,
+    #[serde(default)]
+    pub(crate) task_group: Option<String>,
+    #[serde(default)]
+    pub(crate) target_repo: Option<String>,
+    #[serde(default)]
+    pub(crate) target_paths: Vec<String>,
+    #[serde(default)]
+    pub(crate) depends_on: Vec<String>,
+}
+
+/// Request body for `PATCH /api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UpdateManagedTaskRequest {
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) body: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<ManagedTaskStatus>,
+    #[serde(default)]
+    pub(crate) priority: Option<ManagedTaskPriority>,
+    #[serde(default)]
+    pub(crate) executor_node_id: Option<String>,
+    #[serde(default)]
+    pub(crate) task_group: Option<String>,
+    #[serde(default)]
+    pub(crate) depends_on: Option<Vec<String>>,
+}
+
+/// Reconciliation decision for a task marked `ReconciliationRequired` after rewind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReconcileTaskAction {
+    Retain,
+    Rework,
+    Cancel,
+}
+
+/// Request body for `POST .../runs/{run_id}/tasks/{task_id}/reconcile`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ReconcileTaskRequest {
+    pub(crate) action: ReconcileTaskAction,
+    pub(crate) actor_id: String,
+}
+
+/// Request body for `POST .../runs/{run_id}/tasks/{task_id}/revise-scope`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ReviseScopeRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) added_paths: Vec<String>,
+    pub(crate) actor_id: String,
+    pub(crate) actor_role: String,
+    pub(crate) reason: String,
+}
+
+/// Response body for `POST .../runs/{run_id}/tasks/{task_id}/revise-scope`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ReviseScopeResponse {
+    pub(crate) task: ManagedTask,
+    pub(crate) exception: ScopeExceptionRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) diff: Option<IcmDiffSummary>,
+}
+
+/// Request body for `POST .../runs/{run_id}/execution/start`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct StartExecutionRequest {
+    #[serde(default)]
+    pub(crate) node_id: Option<String>,
+    #[serde(default)]
+    pub(crate) runner: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) thinking_level: Option<String>,
+}
+
+/// Request body for `POST .../runs/{run_id}/execution/stop`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct StopExecutionRequest {
+    #[serde(default)]
+    pub(crate) node_id: Option<String>,
+}
+
+/// Response body for `POST .../runs/{run_id}/execution/start` and `/stop`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ExecutionControlResponse {
+    pub(crate) active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) node_id: Option<String>,
+    pub(crate) scheduled_tasks: Vec<String>,
+    pub(crate) message: String,
+}
+
+/// Request body for `POST .../runs/{run_id}/tasks/{task_id}/execute`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ExecuteTaskRequest {
+    pub(crate) expected_attempt: u32,
+    #[serde(default)]
+    pub(crate) runner: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) thinking_level: Option<String>,
+}
+
+/// Response body for `GET .../runs/{run_id}/tasks/{task_id}/diff`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TaskDiffResponse {
+    pub(crate) task_id: String,
+    pub(crate) task_exec_attempt: u32,
+    pub(crate) executor_attempt: u32,
+    #[serde(flatten)]
+    pub(crate) diff: IcmDiffSummary,
+    pub(crate) scope_exceptions: Vec<ScopeExceptionRecord>,
+}
+
+/// Request body for `POST .../runs/{run_id}/tasks/{task_id}/merge`.
+///
+/// Intentionally carries NO scope-override field: out-of-scope edits must go
+/// through governed `/revise-scope` before merge is permitted.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct MergeTaskRequest {
+    pub(crate) expected_attempt: u32,
+    pub(crate) expected_task_exec_attempt: u32,
+    pub(crate) actor_id: String,
+    pub(crate) actor_role: String,
+    #[serde(default)]
+    pub(crate) strategy: Option<MergeStrategy>,
+}
+
+/// Response body for `POST .../runs/{run_id}/tasks/{task_id}/merge`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MergeTaskResponse {
+    pub(crate) task: ManagedTask,
+    pub(crate) exec_record: TaskExecRecord,
+    pub(crate) trunk: TrunkState,
+    pub(crate) node_auto_completed: bool,
+    pub(crate) run: RunDetailDto,
+}
+
+/// Explicit human-triggered delivery integration mode for a run trunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IntegrateMode {
+    Merge,
+    PrExport,
+}
+
+/// Request body for `POST .../runs/{run_id}/trunks/{repo}/integrate`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct IntegrateTrunkRequest {
+    pub(crate) mode: IntegrateMode,
+    #[serde(default)]
+    pub(crate) handoff_pr_url: Option<String>,
+    pub(crate) actor_id: String,
+    #[serde(default)]
+    pub(crate) strategy: Option<MergeStrategy>,
+}
+
+/// Response body for `POST .../runs/{run_id}/trunks/{repo}/integrate`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct IntegrateTrunkResponse {
+    pub(crate) trunk: TrunkState,
+    pub(crate) mode: IntegrateMode,
 }

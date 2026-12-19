@@ -47,7 +47,7 @@ use crate::icm::handlers_definitions::enforcement_summary;
 use crate::icm::{icm_err_to_api, repo_roots_for};
 use crate::{load_ws, AppState};
 
-const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
 const EXPECTED_ATTEMPT_HEADER: &str = "x-icm-expected-attempt";
 const QUARANTINE_DIR_NAME: &str = ".icm-quarantine";
 
@@ -115,21 +115,26 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
 }
 
-fn generate_slug(prefix: &str) -> String {
+pub(crate) fn generate_slug(prefix: &str) -> String {
     let ts = Utc::now().timestamp_millis().max(0);
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{ts}-{seq}")
 }
 
-fn run_lock_key(workspace: &str, work_item_id: &str, run_id: &str) -> String {
+pub(crate) fn run_lock_key(workspace: &str, work_item_id: &str, run_id: &str) -> String {
     format!("{workspace}:{work_item_id}:{run_id}")
 }
 
-fn node_lock_key(workspace: &str, work_item_id: &str, run_id: &str, node_id: &str) -> String {
+pub(crate) fn node_lock_key(
+    workspace: &str,
+    work_item_id: &str,
+    run_id: &str,
+    node_id: &str,
+) -> String {
     format!("{workspace}:{work_item_id}:{run_id}:{node_id}")
 }
 
-fn resolve_work_item_id(
+pub(crate) fn resolve_work_item_id(
     store: &IcmStore,
     run_id: &str,
     hint: Option<&str>,
@@ -191,7 +196,7 @@ fn resolve_workflow_for_create(
         .map_err(icm_err_to_api)
 }
 
-fn load_pinned_policies_for_node(
+pub(crate) fn load_pinned_policies_for_node(
     store: &IcmStore,
     run: &WorkflowRun,
     node: &NodeDef,
@@ -229,7 +234,7 @@ fn load_pinned_policies_for_node(
     Ok(policies)
 }
 
-fn verify_latest_attempt(
+pub(crate) fn verify_latest_attempt(
     run: &WorkflowRun,
     node_id: &str,
     expected_attempt: u32,
@@ -256,7 +261,7 @@ fn verify_latest_attempt(
     Ok(idx)
 }
 
-fn compute_artifact_digests(
+pub(crate) fn compute_artifact_digests(
     store: &IcmStore,
     work_item_id: &str,
     run_id: &str,
@@ -299,7 +304,7 @@ fn collect_completed_artifact_keys(
     set
 }
 
-fn build_run_detail(
+pub(crate) fn build_run_detail(
     store: &IcmStore,
     run: &WorkflowRun,
     work_item: &IcmWorkItem,
@@ -343,7 +348,7 @@ fn build_run_detail_from_store(
     build_run_detail(store, run, &work_item, &wf)
 }
 
-fn resolve_preview_snapshot_for_context(
+pub(crate) fn resolve_preview_snapshot_for_context(
     store: &IcmStore,
     ws: &WorkspaceConfig,
     run: &WorkflowRun,

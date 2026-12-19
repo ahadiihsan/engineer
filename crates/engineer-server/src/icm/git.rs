@@ -16,10 +16,6 @@ static TEMP_WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Summary of a task branch's changes relative to its run trunk branch, including
 /// any target-scope or hard-exclusion violations.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IcmDiffSummary {
     pub trunk_branch: String,
@@ -34,10 +30,6 @@ pub struct IcmDiffSummary {
 
 /// Snapshot of a task worktree's on-disk state used when inspecting or retrying
 /// interrupted tasks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorktreeInspection {
     pub exists: bool,
@@ -46,10 +38,6 @@ pub struct WorktreeInspection {
 }
 
 /// Outcome of merging a task branch into a trunk branch or integrating trunk into base.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmMergeOutcome {
     Merged,
@@ -57,37 +45,21 @@ pub enum IcmMergeOutcome {
 }
 
 /// Returns the branch name for a run's isolated integration trunk (`icm/trunk/{run_id}`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn run_trunk_branch(run_id: &str) -> String {
     format!("icm/trunk/{run_id}")
 }
 
 /// Returns the branch name for a task within a run (`icm/{run_id}/{task_id}`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn task_branch_name(run_id: &str, task_id: &str) -> String {
     format!("icm/{run_id}/{task_id}")
 }
 
 /// Returns the worktree path for a task within `repo` (`<repo>/.icm-worktrees/<run_id>/<task_id>`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn task_worktree_dir(repo: &Path, run_id: &str, task_id: &str) -> PathBuf {
     repo.join(".icm-worktrees").join(run_id).join(task_id)
 }
 
 /// Ensures `trunk_branch` exists in `repo`, creating it from `base_branch` if absent.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn ensure_run_trunk(repo: &Path, base_branch: &str, trunk_branch: &str) -> Result<(), String> {
     validate_branch_name(repo, base_branch)?;
     validate_branch_name(repo, trunk_branch)?;
@@ -112,10 +84,6 @@ pub fn ensure_run_trunk(repo: &Path, base_branch: &str, trunk_branch: &str) -> R
 /// If `worktree_dir` already exists and is checked out on `task_branch`, returns `Ok(())`.
 /// If `task_branch` already exists without a worktree (e.g. after cleanup during retry),
 /// attaches the worktree to the existing branch instead of recreating it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn create_task_worktree(
     repo: &Path,
     trunk_branch: &str,
@@ -180,10 +148,6 @@ pub fn create_task_worktree(
 }
 
 /// Inspects a task worktree for existence, uncommitted changes, and commits ahead of `trunk_branch`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn inspect_task_worktree(
     worktree_dir: &Path,
     trunk_branch: &str,
@@ -225,10 +189,6 @@ pub fn inspect_task_worktree(
 /// onto `trunk_branch` never appear as task changes or false scope violations. When
 /// `worktree_dir`'s `HEAD` matches `task_branch`, staged/unstaged tracked edits and
 /// non-ignored untracked files are also included.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn compute_task_diff(
     worktree_dir: &Path,
     trunk_branch: &str,
@@ -312,10 +272,6 @@ pub fn compute_task_diff(
 
 /// Merges `task_branch` into `trunk_branch` using a temporary worktree so the caller's
 /// main repository checkout is never disturbed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn merge_task_branch(
     repo: &Path,
     trunk_branch: &str,
@@ -347,10 +303,6 @@ pub fn merge_task_branch(
 /// If `base_branch` is not currently checked out in any worktree, a temporary worktree is
 /// used so the main repository checkout stays untouched. If `base_branch` is checked out
 /// (e.g. `main` in the user's repository), the worktree must be clean before merging.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "consumed by Phase 2 Task 5 icm::runner")
-)]
 pub fn integrate_trunk_to_base(
     repo: &Path,
     base_branch: &str,
