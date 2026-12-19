@@ -1,0 +1,251 @@
+//! Work item, workflow run, epoch/attempt node execution, governance, and reconciliation models.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::model::actor::AuthorityEnforcement;
+use crate::model::policy::PolicyScope;
+use crate::model::task::InternalTask;
+use crate::model::workflow::PinnedPolicyRef;
+
+/// Run-independent ICM work item (`work_item.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcmWorkItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub objective: String,
+    pub work_type: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Overall lifecycle status of a [`WorkflowRun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    #[default]
+    Active,
+    WaitingHuman,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Lifecycle status of a single [`NodeExecution`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeExecStatus {
+    #[default]
+    Pending,
+    Ready,
+    Blocked,
+    Running,
+    WaitingHuman,
+    AwaitingApproval,
+    Completed,
+    Failed,
+    Skipped,
+    Superseded,
+    Cancelled,
+}
+
+impl NodeExecStatus {
+    /// Returns `true` if this execution status is terminal and will not advance further.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Skipped | Self::Superseded | Self::Cancelled
+        )
+    }
+}
+
+/// Structured reason explaining why a node execution was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    JoinSatisfied,
+    ExplicitWaiver,
+    UserCancelled,
+    Superseded,
+}
+
+/// Evaluation state of a forward edge within a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeState {
+    #[default]
+    Pending,
+    Activated,
+    NotTaken,
+}
+
+/// Independent governance decision state for a node execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernanceState {
+    #[default]
+    NotRequired,
+    Pending,
+    Approved,
+    Rejected,
+    RevisionRequested,
+}
+
+/// Candidate work result produced by a node attempt (`result.yaml`).
+///
+/// Governance approvals never mutate `outcome` or `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeResult {
+    pub outcome: String,
+    #[serde(default)]
+    pub data: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub artifact_digests: BTreeMap<String, String>,
+    pub candidate_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_role: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    pub completed_at: String,
+}
+
+/// Decision recorded in an [`ApprovalRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+    RevisionRequested {
+        target_node_id: String,
+        reason: String,
+    },
+}
+
+/// Governance decision record bound to an exact `(attempt, candidate_digest)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub attempt: u32,
+    pub candidate_digest: String,
+    #[serde(default)]
+    pub authority_enforcement: AuthorityEnforcement,
+    pub actor_id: String,
+    pub actor_role: String,
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub comment: String,
+    pub decided_at: String,
+}
+
+/// Audit entry recorded whenever an upstream revision increments `run.epoch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionRecord {
+    pub epoch: u32,
+    pub from_node_id: String,
+    pub from_attempt: u32,
+    pub target_node_id: String,
+    pub new_attempt: u32,
+    pub reason: String,
+    pub actor_id: String,
+    pub requested_at: String,
+}
+
+/// Post-rewind side effect requiring explicit human resolution before run completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconciliationItem {
+    pub id: String,
+    pub epoch: u32,
+    pub kind: String,
+    pub description: String,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+}
+
+/// Single attempt of a node within a [`WorkflowRun`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeExecution {
+    pub node_id: String,
+    pub attempt: u32,
+    pub epoch: u32,
+    #[serde(default)]
+    pub status: NodeExecStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<CancelReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub governance_state: GovernanceState,
+    #[serde(default)]
+    pub internal_tasks: Vec<InternalTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<NodeResult>,
+    #[serde(default)]
+    pub approvals: Vec<ApprovalRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+/// Persistent state of a single ICM workflow run (`run.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: String,
+    pub work_item_id: String,
+    pub workflow_id: String,
+    pub workflow_scope: PolicyScope,
+    pub workflow_version: u32,
+    pub epoch: u32,
+    #[serde(default)]
+    pub status: RunStatus,
+    #[serde(default)]
+    pub pinned_policies: BTreeMap<String, PinnedPolicyRef>,
+    #[serde(default)]
+    pub executions: Vec<NodeExecution>,
+    #[serde(default)]
+    pub edge_states: BTreeMap<String, EdgeState>,
+    #[serde(default)]
+    pub revisions: Vec<RevisionRecord>,
+    #[serde(default)]
+    pub reconciliation_items: Vec<ReconciliationItem>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl WorkflowRun {
+    /// Returns the execution with the highest `attempt` for `node_id`.
+    pub fn latest_execution(&self, node_id: &str) -> Option<&NodeExecution> {
+        self.executions
+            .iter()
+            .filter(|e| e.node_id == node_id)
+            .max_by_key(|e| e.attempt)
+    }
+
+    /// Returns a mutable reference to the execution with the highest `attempt` for `node_id`.
+    pub fn latest_execution_mut(&mut self, node_id: &str) -> Option<&mut NodeExecution> {
+        self.executions
+            .iter_mut()
+            .filter(|e| e.node_id == node_id)
+            .max_by_key(|e| e.attempt)
+    }
+}
