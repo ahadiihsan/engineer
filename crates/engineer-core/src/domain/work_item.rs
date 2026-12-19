@@ -138,9 +138,29 @@ pub fn validate_work_item_id(id: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitHubAssignee {
+    pub login: String,
+    #[serde(default, alias = "avatarUrl", skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitHubIssueMetadata {
+    pub issue_type: Option<String>,
+    pub assignees: Vec<GitHubAssignee>,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitHubIssueVersion {
     pub url: String,
     pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<GitHubAssignee>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub(crate) inquiry_sha256: String,
 }
 

@@ -13,7 +13,7 @@ use engineer_core::config::{
 use engineer_core::error::EngineerError;
 use engineer_core::state::{
     list_archived_work_items, list_work_items, load_work_item_for_review, sync_github_issue,
-    GitHubSync, WorkItem,
+    GitHubAssignee, GitHubIssueMetadata, GitHubSync, WorkItem,
 };
 use futures_util::{stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -29,6 +29,31 @@ pub struct IssueContent {
     pub body: Option<String>,
     pub html_url: String,
     pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default, rename = "type")]
+    pub issue_type: Option<IssueNameField>,
+    #[serde(default)]
+    pub assignees: Vec<GitHubAssignee>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum IssueNameField {
+    Name(String),
+    Object {
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl IssueNameField {
+    pub fn name(self) -> Option<String> {
+        match self {
+            Self::Name(name) => Some(name),
+            Self::Object { name } => name,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -317,13 +342,31 @@ fn apply_issue(
     issue: IssueContent,
     report: &mut RefreshReport,
 ) -> Result<(), EngineerError> {
+    let IssueContent {
+        id,
+        title,
+        body,
+        html_url,
+        updated_at,
+        state,
+        issue_type,
+        assignees,
+    } = issue;
+    let metadata = GitHubIssueMetadata {
+        issue_type: issue_type
+            .and_then(IssueNameField::name)
+            .filter(|name| !name.trim().is_empty()),
+        assignees,
+        state: state.map(|state| state.to_ascii_lowercase()),
+    };
     match sync_github_issue(
         ws,
-        issue.id,
-        &issue.title,
-        issue.body.as_deref().unwrap_or_default(),
-        &issue.html_url,
-        issue.updated_at,
+        id,
+        &title,
+        body.as_deref().unwrap_or_default(),
+        &html_url,
+        updated_at,
+        metadata,
     )? {
         GitHubSync::Imported => report.imported += 1,
         GitHubSync::Updated => report.updated += 1,
@@ -801,6 +844,28 @@ mod tests {
         for invalid in ["owner", "owner/", "/repo", "owner/..", "owner/a/b"] {
             assert!(!valid_repository(invalid), "repo: {invalid}");
         }
+    }
+
+    #[test]
+    fn parses_issue_type_state_and_assignees() {
+        let issue: IssueContent = serde_json::from_value(serde_json::json!({
+            "id": 10,
+            "title": "Crash",
+            "body": "Stack",
+            "html_url": "https://github.com/acme/app/issues/7",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "state": "open",
+            "type": { "name": "Bug" },
+            "assignees": [{ "login": "octocat", "avatar_url": "https://example.com/a.png" }]
+        }))
+        .unwrap();
+        assert_eq!(issue.state.as_deref(), Some("open"));
+        assert_eq!(issue.issue_type.unwrap().name().as_deref(), Some("Bug"));
+        assert_eq!(issue.assignees[0].login, "octocat");
+        assert_eq!(
+            issue.assignees[0].avatar_url.as_deref(),
+            Some("https://example.com/a.png")
+        );
     }
 
     #[test]

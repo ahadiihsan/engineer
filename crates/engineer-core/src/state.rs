@@ -10,9 +10,9 @@ use crate::error::{EngineerError, Result};
 use crate::frontmatter::Document;
 
 pub use crate::domain::work_item::{
-    append_revision_log, normalize_tags, validate_work_item_id, Gate, GitHubIssueVersion,
-    GitHubSync, Stage, TaskAgentConfig, TaskAgentMode, TicketMeta, TicketPriority, TicketSeverity,
-    TicketStatus, WorkItemMeta, WorkType,
+    append_revision_log, normalize_tags, validate_work_item_id, Gate, GitHubAssignee,
+    GitHubIssueMetadata, GitHubIssueVersion, GitHubSync, Stage, TaskAgentConfig, TaskAgentMode,
+    TicketMeta, TicketPriority, TicketSeverity, TicketStatus, WorkItemMeta, WorkType,
 };
 
 /// Updates the tags on an existing work item's `README.md` frontmatter.
@@ -345,6 +345,7 @@ pub fn sync_github_issue(
     body: &str,
     url: &str,
     updated_at: Option<DateTime<Utc>>,
+    metadata: GitHubIssueMetadata,
 ) -> Result<GitHubSync> {
     let id = format!("GH-{number}");
     let description = format!("{GITHUB_INQUIRY_LINK}{url}>\n\n{}", body.trim());
@@ -355,14 +356,24 @@ pub fn sync_github_issue(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     };
+    let closed = metadata
+        .state
+        .as_deref()
+        .is_some_and(|state| state.eq_ignore_ascii_case("closed"));
     let version = GitHubIssueVersion {
         url: url.to_string(),
         updated_at,
+        issue_type: metadata.issue_type,
+        assignees: metadata.assignees,
+        state: metadata.state,
         inquiry_sha256: fingerprint(&inquiry),
     };
     let mut item = match load_work_item_for_review(ws, &id) {
         Ok(item) => item,
         Err(EngineerError::WorkItemNotFound(_)) => {
+            if closed {
+                return Ok(GitHubSync::Unchanged);
+            }
             let mut item = create_work_item_with_draft(
                 ws,
                 &id,
@@ -443,12 +454,9 @@ pub fn sync_github_issue(
     if changed || previous != Some(&version) {
         item.readme.meta.github_issue = Some(version);
         item.save_readme()?;
+        return Ok(GitHubSync::Updated);
     }
-    Ok(if changed {
-        GitHubSync::Updated
-    } else {
-        GitHubSync::Unchanged
-    })
+    Ok(GitHubSync::Unchanged)
 }
 
 pub fn move_draft_to_planning(item: &mut WorkItem) -> Result<()> {
@@ -957,7 +965,16 @@ mod tests {
         let edited = DateTime::from_timestamp(2000, 0);
         let delivered = DateTime::from_timestamp(3000, 0);
         assert!(matches!(
-            sync_github_issue(&ws, 7, "Original", "Initial body", url, initial).unwrap(),
+            sync_github_issue(
+                &ws,
+                7,
+                "Original",
+                "Initial body",
+                url,
+                initial,
+                GitHubIssueMetadata::default()
+            )
+            .unwrap(),
             GitHubSync::Imported
         ));
         let mut item = load_work_item(&ws, "GH-7").unwrap();
@@ -971,15 +988,42 @@ mod tests {
         std::fs::write(&path, format!("{inquiry}\nLocal note")).unwrap();
 
         assert!(matches!(
-            sync_github_issue(&ws, 7, "Edited", "New body", url, edited).unwrap(),
+            sync_github_issue(
+                &ws,
+                7,
+                "Edited",
+                "New body",
+                url,
+                edited,
+                GitHubIssueMetadata::default()
+            )
+            .unwrap(),
             GitHubSync::Updated
         ));
         assert!(matches!(
-            sync_github_issue(&ws, 7, "Edited", "New body", url, edited).unwrap(),
+            sync_github_issue(
+                &ws,
+                7,
+                "Edited",
+                "New body",
+                url,
+                edited,
+                GitHubIssueMetadata::default()
+            )
+            .unwrap(),
             GitHubSync::Unchanged
         ));
         assert!(matches!(
-            sync_github_issue(&ws, 7, "Original", "Initial body", url, initial).unwrap(),
+            sync_github_issue(
+                &ws,
+                7,
+                "Original",
+                "Initial body",
+                url,
+                initial,
+                GitHubIssueMetadata::default()
+            )
+            .unwrap(),
             GitHubSync::Unchanged
         ));
         let mut item = load_work_item(&ws, "GH-7").unwrap();
@@ -1003,7 +1047,16 @@ mod tests {
         item.save_readme().unwrap();
         archive_work_item(&ws, &mut item).unwrap();
         assert!(matches!(
-            sync_github_issue(&ws, 7, "Delivered edit", "Third body", url, delivered).unwrap(),
+            sync_github_issue(
+                &ws,
+                7,
+                "Delivered edit",
+                "Third body",
+                url,
+                delivered,
+                GitHubIssueMetadata::default()
+            )
+            .unwrap(),
             GitHubSync::Updated
         ));
         let archived = load_work_item_for_review(&ws, "GH-7").unwrap();

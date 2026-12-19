@@ -28,8 +28,8 @@ use engineer_core::state::{
     check_stage_parity, create_work_item_with_options, list_archived_work_items,
     list_evidence_files, list_work_items, load_work_item, load_work_item_for_review,
     move_draft_to_planning, set_work_item_tags, sync_artifact_index, sync_brief_additional_notes,
-    transition_ticket, Gate, ReadmeView, Stage, TaskAgentConfig, TicketMeta, TicketPriority,
-    TicketSeverity, TicketStatus, WorkItem, WorkType, EVIDENCE_DIR,
+    transition_ticket, Gate, GitHubAssignee, ReadmeView, Stage, TaskAgentConfig, TicketMeta,
+    TicketPriority, TicketSeverity, TicketStatus, WorkItem, WorkType, EVIDENCE_DIR,
 };
 use engineer_core::verify::{run_layer1_verify, run_layer1_verify_with_output};
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,12 @@ pub(crate) struct WorkItemSummaryDto {
     pub(crate) draft: bool,
     pub(crate) tags: Vec<String>,
     github_linked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_issue_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_issue_state: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    github_assignees: Vec<GitHubAssignee>,
     sequence_active: bool,
     artifacts: Vec<String>,
     attachments: Vec<AttachmentDto>,
@@ -1077,6 +1083,7 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
         }
     }
     let m = &item.readme.meta;
+    let github_issue = m.github_issue.as_ref();
     let sequence_active = load_execution_state(&item.dir)
         .map(|s| s.sequence_active)
         .unwrap_or(false);
@@ -1092,6 +1099,11 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
         draft: m.draft,
         tags: m.tags.clone(),
         github_linked: github::linked_issue(item)?.is_some(),
+        github_issue_type: github_issue.and_then(|issue| issue.issue_type.clone()),
+        github_issue_state: github_issue.and_then(|issue| issue.state.clone()),
+        github_assignees: github_issue
+            .map(|issue| issue.assignees.clone())
+            .unwrap_or_default(),
         sequence_active,
         artifacts,
         attachments,

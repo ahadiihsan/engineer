@@ -492,6 +492,17 @@ pub(crate) async fn put_embedding_settings(
     Ok(Json(build_settings_response(&state)?))
 }
 
+fn next_cloud_endpoint_id(endpoints: &[CloudEmbeddingEndpoint], timestamp_ms: i64) -> String {
+    let base = format!("cloud-{timestamp_ms}");
+    let mut id = base.clone();
+    let mut suffix = 1;
+    while endpoints.iter().any(|endpoint| endpoint.id == id) {
+        id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
 pub(crate) async fn post_cloud_endpoint(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CloudEndpointInput>,
@@ -525,7 +536,10 @@ pub(crate) async fn post_cloud_endpoint(
         .map(ToOwned::to_owned);
     let id = match &explicit_id {
         Some(id) => id.clone(),
-        None => format!("cloud-{}", Utc::now().timestamp_millis()),
+        None => next_cloud_endpoint_id(
+            &global.embeddings.cloud_endpoints,
+            Utc::now().timestamp_millis(),
+        ),
     };
     let existing = global
         .embeddings
@@ -1155,6 +1169,12 @@ mod tests {
         .0;
         assert_eq!(first.cloud_endpoints.len(), 1);
         let first_id = first.cloud_endpoints[0].id.clone();
+        let timestamp_ms = first_id.strip_prefix("cloud-").unwrap().parse().unwrap();
+        let saved = GlobalConfig::load(&state.global_config_path).unwrap();
+        assert_eq!(
+            next_cloud_endpoint_id(&saved.embeddings.cloud_endpoints, timestamp_ms),
+            format!("{first_id}-1")
+        );
 
         let second = post_cloud_endpoint(
             State(Arc::clone(&state)),
