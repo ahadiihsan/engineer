@@ -13,5 +13,5 @@ pub use error::{IcmError, Result};
 pub use paths::{sanitize_relative_path, validate_slug, verify_canonical_containment};
 pub use validate::{
     IssueSeverity, ValidationIssue, forward_ancestors, forward_descendants, has_errors,
-    validate_workflow,
+    validate_workflow, validate_workflow_with_policies,
 };

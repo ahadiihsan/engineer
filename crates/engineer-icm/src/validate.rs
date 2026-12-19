@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ConditionExpr, EdgeDef, EdgeKind, ExecutionProfile, JoinPolicy, NodeDef, NodeKind,
-    ParticipantSpec, PolicyRef, WorkflowDef,
+    ConditionExpr, ContextPolicyDef, EdgeDef, EdgeKind, ExecutionProfile, JoinPolicy, NodeDef,
+    NodeKind, ParticipantSpec, PolicyRef, WorkflowDef,
 };
 use crate::paths::validate_slug;
 
@@ -141,13 +141,49 @@ fn traverse_strict(start: &str, adj: &BTreeMap<&str, Vec<&str>>) -> BTreeSet<Str
     visited
 }
 
-/// Validates a [`WorkflowDef`] against all 12 static runnable-definition rules.
+/// Validates a [`WorkflowDef`] against all 12 static runnable-definition rules,
+/// resolving attached [`PolicyRef`] definitions to verify both existence (Rule 9)
+/// and target access coverage for repository-requiring `Execution` nodes (Rule 10).
 ///
 /// Publishing should be blocked whenever [`has_errors`] returns `true` for the
 /// returned diagnostics.
+pub fn validate_workflow_with_policies<F>(
+    wf: &WorkflowDef,
+    resolve_policy: F,
+) -> Vec<ValidationIssue>
+where
+    F: Fn(&PolicyRef) -> Option<ContextPolicyDef>,
+{
+    validate_workflow_inner(
+        wf,
+        |pref| match resolve_policy(pref) {
+            Some(policy) => (true, !policy.targets.is_empty()),
+            None => (false, false),
+        },
+        false,
+    )
+}
+
+/// Validates a [`WorkflowDef`] against all 12 static runnable-definition rules
+/// using a policy-existence predicate.
+///
+/// Because only existence is known, Rule 10 (`EXECUTION_MISSING_TARGET_POLICY`)
+/// triggers only when both `node.targets` and `node.context.policy_refs` are empty.
+/// Prefer [`validate_workflow_with_policies`] when resolved policy definitions are available.
 pub fn validate_workflow<F>(wf: &WorkflowDef, policy_exists: F) -> Vec<ValidationIssue>
 where
     F: Fn(&PolicyRef) -> bool,
+{
+    validate_workflow_inner(wf, |pref| (policy_exists(pref), false), true)
+}
+
+fn validate_workflow_inner<F>(
+    wf: &WorkflowDef,
+    check_policy: F,
+    assume_policy_refs_cover_targets: bool,
+) -> Vec<ValidationIssue>
+where
+    F: Fn(&PolicyRef) -> (bool, bool),
 {
     let mut issues = Vec::new();
 
@@ -488,8 +524,14 @@ where
         }
 
         // Rule 9: MISSING_POLICY.
+        let mut resolved_policy_has_targets = false;
         for pref in &node.context.policy_refs {
-            if !policy_exists(pref) {
+            let (exists, has_targets) = check_policy(pref);
+            if exists {
+                if has_targets {
+                    resolved_policy_has_targets = true;
+                }
+            } else {
                 let version_label = match pref.version {
                     Some(v) => format!("@{v}"),
                     None => String::new(),
@@ -507,13 +549,12 @@ where
         }
 
         // Rule 10: EXECUTION_MISSING_TARGET_POLICY.
-        // Note: `validate_workflow` only receives `policy_exists: Fn(&PolicyRef) -> bool`
-        // and cannot inspect referenced `ContextPolicyDef.targets`, so repo-requiring
-        // Execution nodes must declare at least one target access rule directly.
-        if node.profile == ExecutionProfile::Execution
-            && node.requires_repo
-            && node.targets.is_empty()
-        {
+        let has_target_policy = if assume_policy_refs_cover_targets {
+            !node.targets.is_empty() || !node.context.policy_refs.is_empty()
+        } else {
+            !node.targets.is_empty() || resolved_policy_has_targets
+        };
+        if node.profile == ExecutionProfile::Execution && node.requires_repo && !has_target_policy {
             issues.push(ValidationIssue::error(
                 "EXECUTION_MISSING_TARGET_POLICY",
                 Some(id.to_string()),
@@ -1308,6 +1349,86 @@ mod tests {
             vec![fwd("e1", "start", "exec"), fwd("e2", "exec", "end")],
         );
         assert!(!has_errors(&validate_workflow(&ok_wf, all_policies)));
+
+        // Convenience wrapper treats non-empty policy_refs as potentially covering targets.
+        let mut via_ref = node("exec", NodeKind::Task);
+        via_ref.profile = ExecutionProfile::Execution;
+        via_ref.requires_repo = true;
+        via_ref.context.policy_refs.push(PolicyRef {
+            scope: PolicyScope::Workspace,
+            id: "repo-policy".into(),
+            version: Some(1),
+        });
+        let via_ref_wf = wf(
+            "exec-via-policy",
+            vec![
+                node("start", NodeKind::Start),
+                via_ref,
+                node("end", NodeKind::End),
+            ],
+            vec![fwd("e1", "start", "exec"), fwd("e2", "exec", "end")],
+        );
+        assert!(!has_errors(&validate_workflow(&via_ref_wf, all_policies)));
+    }
+
+    #[test]
+    fn rule_10_validate_workflow_with_policies_checks_resolved_targets() {
+        let mut exec = node("exec", NodeKind::Task);
+        exec.profile = ExecutionProfile::Execution;
+        exec.requires_repo = true;
+        exec.context.policy_refs.push(PolicyRef {
+            scope: PolicyScope::Workspace,
+            id: "repo-access".into(),
+            version: Some(1),
+        });
+
+        let workflow = wf(
+            "exec-policy-wf",
+            vec![
+                node("start", NodeKind::Start),
+                exec,
+                node("end", NodeKind::End),
+            ],
+            vec![fwd("e1", "start", "exec"), fwd("e2", "exec", "end")],
+        );
+
+        let policy_with_targets = ContextPolicyDef {
+            id: "repo-access".into(),
+            scope: PolicyScope::Workspace,
+            name: "Repo Access".into(),
+            description: String::new(),
+            version: 1,
+            mount: Vec::new(),
+            reference: Vec::new(),
+            exclude: Vec::new(),
+            hard_exclude: Vec::new(),
+            targets: vec![TargetAccessRule {
+                repo: "main-repo".into(),
+                mode: TargetAccessMode::ReadWrite,
+                allowed_paths: vec!["src".into()],
+                excluded_paths: Vec::new(),
+            }],
+            instruction_constraints: Vec::new(),
+            updated_at: None,
+        };
+        let issues_ok = validate_workflow_with_policies(&workflow, |p| {
+            (p.scope == PolicyScope::Workspace && p.id == "repo-access" && p.version == Some(1))
+                .then(|| policy_with_targets.clone())
+        });
+        assert!(issues_ok.is_empty(), "expected no issues, got: {issues_ok:?}");
+
+        let mut policy_without_targets = policy_with_targets;
+        policy_without_targets.targets.clear();
+        let issues_err = validate_workflow_with_policies(&workflow, |p| {
+            (p.scope == PolicyScope::Workspace && p.id == "repo-access" && p.version == Some(1))
+                .then(|| policy_without_targets.clone())
+        });
+        assert!(has_code(
+            &issues_err,
+            "EXECUTION_MISSING_TARGET_POLICY",
+            IssueSeverity::Error
+        ));
+        assert!(has_errors(&issues_err));
     }
 
     #[test]
