@@ -320,9 +320,18 @@ async fn update_task_handler(
         .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(icm_err_to_api)?;
 
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
+
+    let prev_executor_node_id = task.meta.executor_node_id.clone();
+    let prev_task_group = task.meta.task_group.clone();
 
     if let Some(title) = body.title {
         task.meta.title = validate_non_empty(&title, "title")?.to_owned();
@@ -331,16 +340,35 @@ async fn update_task_handler(
         task.body = text;
     }
     if let Some(status) = body.status {
+        if task.meta.status == ManagedTaskStatus::ReconciliationRequired
+            && status != ManagedTaskStatus::ReconciliationRequired
+        {
+            return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+                "cannot change task '{task_id}' out of ReconciliationRequired via PATCH; use /reconcile"
+            ))));
+        }
+        if status == ManagedTaskStatus::Done && task.meta.target_repo.is_some() {
+            return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+                "cannot mark coding task '{task_id}' Done via PATCH; use /merge to enforce scope and trunk checks"
+            ))));
+        }
         task.meta.status = status;
     }
     if let Some(priority) = body.priority {
         task.meta.priority = priority;
     }
     if let Some(executor_node_id) = body.executor_node_id {
-        task.meta.executor_node_id = if executor_node_id.trim().is_empty() {
+        let trimmed = executor_node_id.trim();
+        task.meta.executor_node_id = if trimmed.is_empty() {
             None
         } else {
-            Some(executor_node_id)
+            if wf.node(trimmed).is_none() {
+                return Err(ApiError::not_found(format!(
+                    "Executor node '{trimmed}' not found in workflow '{}'",
+                    wf.id
+                )));
+            }
+            Some(trimmed.to_owned())
         };
     }
     if let Some(task_group) = body.task_group {
@@ -353,6 +381,19 @@ async fn update_task_handler(
     if let Some(depends_on) = body.depends_on {
         task.meta.depends_on = depends_on;
     }
+
+    let owner_changed = task.meta.executor_node_id != prev_executor_node_id
+        || task.meta.task_group != prev_task_group;
+    if owner_changed && (task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty()) {
+        let owner = find_owning_node(&wf, &task)?;
+        let owner_attempt = run
+            .latest_execution(&owner.id)
+            .map(|e| e.attempt)
+            .unwrap_or(1);
+        let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
+        let _ = resolve_task_allowed_paths(&task, &snapshot).map_err(icm_err_to_api)?;
+    }
+
     task.meta.updated_at = Utc::now();
 
     store
@@ -731,9 +772,15 @@ async fn merge_task_handler(
         .load_execution_state(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
 
-    if task.meta.status == ManagedTaskStatus::ReconciliationRequired {
+    if matches!(
+        task.meta.status,
+        ManagedTaskStatus::ReconciliationRequired
+            | ManagedTaskStatus::Cancelled
+            | ManagedTaskStatus::Done
+    ) {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-            "cannot merge task '{task_id}' while status is ReconciliationRequired"
+            "cannot merge task '{task_id}' from status {:?}",
+            task.meta.status
         ))));
     }
 
@@ -1719,5 +1766,111 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "cancel: {cancelled}");
         assert_eq!(cancelled["meta"]["status"], "cancelled");
         assert!(cancelled["meta"].get("retained_in_epoch").is_none());
+    }
+
+    #[tokio::test]
+    async fn patch_guards_reconciliation_done_and_owner_policy_and_merge_rejects_cancelled_or_done() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+
+        let (st, created) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-guard",
+                "title": "Guarded coding task",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create: {created}");
+
+        // 1. PATCH cannot mark a coding task (target_repo set) directly Done.
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            Some(json!({ "status": "done" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "direct done blocked: {err}");
+
+        // 2. PATCH rejects unknown executor_node_id.
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            Some(json!({ "executor_node_id": "nonexistent" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "unknown executor: {err}");
+
+        // 3. PATCH re-validates target_paths when reassigning to a node without ReadWrite target access (`end`).
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            Some(json!({ "executor_node_id": "end" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "reassigned scope violation: {err}");
+
+        // 4. PATCH cannot transition out of ReconciliationRequired.
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut task = store.load_managed_task(&wi_id, &run_id, "t-guard").expect("load");
+        task.meta.status = ManagedTaskStatus::ReconciliationRequired;
+        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            Some(json!({ "status": "open" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "reconcile bypass blocked: {err}");
+
+        // 5. POST /merge rejects both Cancelled and already-Done tasks.
+        seed_task_branch_with_files(
+            &env,
+            &wi_id,
+            &run_id,
+            "t-guard",
+            &[("src/backend/mod.rs", "pub fn api() -> u8 { 7 }\n")],
+            1,
+        );
+        for blocked_status in [ManagedTaskStatus::Cancelled, ManagedTaskStatus::Done] {
+            let mut task = store.load_managed_task(&wi_id, &run_id, "t-guard").expect("load");
+            task.meta.status = blocked_status;
+            store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+
+            let (st, err) = send_json(
+                &env.router,
+                "POST",
+                &format!(
+                    "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard/merge",
+                    env.ws_id
+                ),
+                Some(json!({
+                    "expected_attempt": 1,
+                    "expected_task_exec_attempt": 1,
+                    "actor_id": "alice",
+                    "actor_role": "lead"
+                })),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "merge should reject {blocked_status:?}: {err}"
+            );
+        }
     }
 }

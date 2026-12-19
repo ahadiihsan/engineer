@@ -74,10 +74,16 @@ impl IcmService {
         }
     }
 
-    /// Removes a runner cancellation handle after the runner exits normally.
-    pub async fn clear_runner_cancel(&self, run_key: &str) {
+    /// Removes a runner cancellation handle only when it still matches `rx`,
+    /// preventing an exiting loop from deleting a newer replacement loop's handle.
+    pub async fn clear_runner_cancel(&self, run_key: &str, rx: &watch::Receiver<bool>) {
         let mut cancels = self.runner_cancels.lock().await;
-        cancels.remove(run_key);
+        if cancels
+            .get(run_key)
+            .is_some_and(|tx| rx.same_channel(&tx.subscribe()))
+        {
+            cancels.remove(run_key);
+        }
     }
 
     /// Computes the global ICM library directory beside `global_config_path`
@@ -278,8 +284,18 @@ mod tests {
         assert!(*rx2.borrow());
         assert!(!svc.cancel_runner("ws:wi-1:run-1").await);
 
-        let _rx3 = svc.register_runner_cancel("ws:wi-1:run-2").await;
-        svc.clear_runner_cancel("ws:wi-1:run-2").await;
+        let rx3 = svc.register_runner_cancel("ws:wi-1:run-2").await;
+        let rx4 = svc.register_runner_cancel("ws:wi-1:run-2").await;
+        // Clearing with superseded rx3 must NOT remove replacement rx4.
+        svc.clear_runner_cancel("ws:wi-1:run-2", &rx3).await;
+        assert!(!*rx4.borrow());
+        // Replacement handle must still be registered and cancellable.
+        assert!(svc.cancel_runner("ws:wi-1:run-2").await);
+        assert!(*rx4.borrow());
         assert!(!svc.cancel_runner("ws:wi-1:run-2").await);
+
+        let rx5 = svc.register_runner_cancel("ws:wi-1:run-3").await;
+        svc.clear_runner_cancel("ws:wi-1:run-3", &rx5).await;
+        assert!(!svc.cancel_runner("ws:wi-1:run-3").await);
     }
 }
