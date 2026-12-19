@@ -840,9 +840,29 @@ fn resolve_source(
                 return Ok(None);
             }
 
-            let canon = verify_canonical_containment(input.artifacts_dir, &input.artifacts_dir.join(&rel))?;
+            let canon =
+                verify_canonical_containment(input.artifacts_dir, &input.artifacts_dir.join(&rel))?;
+            let resolved_rel = canonical_relative_path(input.artifacts_dir, &canon)?;
+            let resolved_logical = format!("workspace:{resolved_rel}");
+            if is_excluded_by_any(&resolved_rel, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_logical, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_rel, excluded_paths)
+                || is_excluded_by_any(&resolved_logical, excluded_paths)
+            {
+                return Ok(None);
+            }
+
             let copy_rel = PathBuf::from("workspace").join(&rel);
-            build_resolved_file(logical, canon, mode, &copy_rel, attempt_inputs_dir, input.run_dir, false).map(Some)
+            build_resolved_file(
+                logical,
+                canon,
+                mode,
+                &copy_rel,
+                attempt_inputs_dir,
+                input.run_dir,
+                false,
+            )
+            .map(Some)
         }
         ContextSource::WorkItemFile { path, .. } => {
             let rel = sanitize_relative_path(path)?;
@@ -856,9 +876,29 @@ fn resolve_source(
                 return Ok(None);
             }
 
-            let canon = verify_canonical_containment(input.work_item_dir, &input.work_item_dir.join(&rel))?;
+            let canon =
+                verify_canonical_containment(input.work_item_dir, &input.work_item_dir.join(&rel))?;
+            let resolved_rel = canonical_relative_path(input.work_item_dir, &canon)?;
+            let resolved_logical = format!("work_item:{resolved_rel}");
+            if is_excluded_by_any(&resolved_rel, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_logical, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_rel, excluded_paths)
+                || is_excluded_by_any(&resolved_logical, excluded_paths)
+            {
+                return Ok(None);
+            }
+
             let copy_rel = PathBuf::from("work_item").join(&rel);
-            build_resolved_file(logical, canon, mode, &copy_rel, attempt_inputs_dir, input.run_dir, false).map(Some)
+            build_resolved_file(
+                logical,
+                canon,
+                mode,
+                &copy_rel,
+                attempt_inputs_dir,
+                input.run_dir,
+                false,
+            )
+            .map(Some)
         }
         ContextSource::NodeArtifact {
             node_id, path, ..
@@ -897,8 +937,30 @@ fn resolve_source(
                 .join("artifacts");
             let canon = verify_canonical_containment(&artifact_root, &artifact_root.join(&rel))?;
             let _ = verify_canonical_containment(input.run_dir, &canon)?;
+            let resolved_rel = canonical_relative_path(&artifact_root, &canon)?;
+            let resolved_qualified = format!("{node_id}/{resolved_rel}");
+            let resolved_logical = format!("artifact:{node_id}:{resolved_rel}");
+            if is_excluded_by_any(&resolved_rel, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_qualified, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_logical, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_rel, excluded_paths)
+                || is_excluded_by_any(&resolved_qualified, excluded_paths)
+                || is_excluded_by_any(&resolved_logical, excluded_paths)
+            {
+                return Ok(None);
+            }
+
             let copy_rel = PathBuf::from("artifacts").join(node_id).join(&rel);
-            build_resolved_file(logical, canon, mode, &copy_rel, attempt_inputs_dir, input.run_dir, true).map(Some)
+            build_resolved_file(
+                logical,
+                canon,
+                mode,
+                &copy_rel,
+                attempt_inputs_dir,
+                input.run_dir,
+                true,
+            )
+            .map(Some)
         }
         ContextSource::RepoFile { repo, path, .. } => {
             let rel = sanitize_relative_path(path)?;
@@ -938,8 +1000,39 @@ fn resolve_source(
                 ))
             })?;
             let canon = verify_canonical_containment(repo_root, &repo_root.join(&rel))?;
+            let resolved_rel = canonical_relative_path(repo_root, &canon)?;
+            let resolved_logical = format!("repo:{repo}:{resolved_rel}");
+            if is_excluded_by_any(&resolved_rel, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_logical, hard_excluded_paths)
+                || is_excluded_by_any(&resolved_rel, excluded_paths)
+                || is_excluded_by_any(&resolved_logical, excluded_paths)
+                || is_excluded_by_any(&resolved_rel, &target.excluded_paths)
+            {
+                return Ok(None);
+            }
+            if !target.allowed_paths.is_empty()
+                && !target
+                    .allowed_paths
+                    .iter()
+                    .any(|allowed| path_matches_allowed(allowed, &resolved_rel))
+            {
+                return Err(IcmError::ScopeViolation(format!(
+                    "repo source '{logical}' resolves to '{resolved_rel}' outside allowed_paths {:?}",
+                    target.allowed_paths
+                )));
+            }
+
             let copy_rel = PathBuf::from("repo").join(repo).join(&rel);
-            build_resolved_file(logical, canon, mode, &copy_rel, attempt_inputs_dir, input.run_dir, false).map(Some)
+            build_resolved_file(
+                logical,
+                canon,
+                mode,
+                &copy_rel,
+                attempt_inputs_dir,
+                input.run_dir,
+                false,
+            )
+            .map(Some)
         }
     }
 }
@@ -1095,6 +1188,18 @@ fn missing_status(required: bool) -> InputResolutionStatus {
     } else {
         InputResolutionStatus::MissingOptional
     }
+}
+
+fn canonical_relative_path(root: &Path, canon_target: &Path) -> Result<String> {
+    let canon_root = fs::canonicalize(root).map_err(|source| IcmError::io(root, source))?;
+    let rel = canon_target.strip_prefix(&canon_root).map_err(|_| {
+        IcmError::ScopeViolation(format!(
+            "path '{}' escapes authorized root '{}'",
+            canon_target.display(),
+            canon_root.display()
+        ))
+    })?;
+    Ok(path_to_slash(rel))
 }
 
 fn path_to_slash(path: &Path) -> String {
@@ -1725,6 +1830,140 @@ mod tests {
 
         let err = resolve_inputs(&consumer, &run_with_prod, &dirs.run_dir, &[], &[]).unwrap_err();
         assert!(matches!(err, IcmError::ScopeViolation(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn internal_symlink_cannot_bypass_hard_exclude_exclude_or_allowed_paths_in_resolve_source() {
+        use std::os::unix::fs::symlink;
+
+        let dirs = TestDirs::new();
+
+        // WorkItemFile internal symlink: public.md -> secrets/api.key (hard_exclude + CapturedCopy)
+        let wi_secrets = dirs.work_item_dir.join("secrets");
+        fs::create_dir_all(&wi_secrets).unwrap();
+        fs::write(wi_secrets.join("api.key"), "super-secret").unwrap();
+        symlink(wi_secrets.join("api.key"), dirs.work_item_dir.join("public.md")).unwrap();
+
+        // WorkspaceFile internal symlink: ws_public.md -> tmp/scratch.md (exclude)
+        let ws_tmp = dirs.artifacts_dir.join("tmp");
+        fs::create_dir_all(&ws_tmp).unwrap();
+        fs::write(ws_tmp.join("scratch.md"), "excluded-scratch").unwrap();
+        symlink(ws_tmp.join("scratch.md"), dirs.artifacts_dir.join("ws_public.md")).unwrap();
+
+        // NodeArtifact internal symlink: out.md -> secrets/key.txt (hard_exclude)
+        let prod_art_dir = dirs.run_dir.join("attempts/spec/attempt-1/artifacts");
+        fs::create_dir_all(prod_art_dir.join("secrets")).unwrap();
+        fs::write(prod_art_dir.join("secrets/key.txt"), "artifact-secret").unwrap();
+        symlink(prod_art_dir.join("secrets/key.txt"), prod_art_dir.join("out.md")).unwrap();
+
+        // RepoFile internal symlink: src/link_secret.rs -> secrets/prod.key (hard_exclude)
+        fs::create_dir_all(dirs.repo_dir.join("src")).unwrap();
+        fs::create_dir_all(dirs.repo_dir.join("secrets")).unwrap();
+        fs::create_dir_all(dirs.repo_dir.join("other")).unwrap();
+        fs::write(dirs.repo_dir.join("secrets/prod.key"), "prod-secret").unwrap();
+        fs::write(dirs.repo_dir.join("other/private.rs"), "private-code").unwrap();
+        symlink(
+            dirs.repo_dir.join("secrets/prod.key"),
+            dirs.repo_dir.join("src/link_secret.rs"),
+        )
+        .unwrap();
+        symlink(
+            dirs.repo_dir.join("other/private.rs"),
+            dirs.repo_dir.join("src/link_outside_allowed.rs"),
+        )
+        .unwrap();
+
+        let mut policy = base_policy("sec", PolicyScope::Global);
+        policy.hard_exclude = vec!["secrets/".into()];
+        policy.exclude = vec!["tmp/".into()];
+
+        let mut run = base_run();
+        run.executions.push(execution(
+            "spec",
+            1,
+            1,
+            NodeExecStatus::Completed,
+            GovernanceState::NotRequired,
+        ));
+
+        let mut node = base_node("draft");
+        node.profile = ExecutionProfile::Execution;
+        node.targets = vec![TargetAccessRule {
+            repo: "app".into(),
+            mode: TargetAccessMode::ReadOnly,
+            allowed_paths: vec!["src/".into()],
+            excluded_paths: vec![],
+        }];
+        node.context.mount = vec![
+            ContextSource::WorkItemFile {
+                path: "public.md".into(),
+                resolution_mode: ResourceResolutionMode::CapturedCopy,
+            },
+            ContextSource::WorkspaceFile {
+                path: "ws_public.md".into(),
+                resolution_mode: ResourceResolutionMode::CapturedCopy,
+            },
+            ContextSource::NodeArtifact {
+                node_id: "spec".into(),
+                path: "out.md".into(),
+                resolution_mode: ResourceResolutionMode::CapturedCopy,
+            },
+            ContextSource::RepoFile {
+                repo: "app".into(),
+                path: "src/link_secret.rs".into(),
+                resolution_mode: ResourceResolutionMode::CapturedCopy,
+            },
+        ];
+
+        let snap = resolve_context_snapshot(ResolveContextInput {
+            node: &node,
+            attempt: 1,
+            epoch: 1,
+            run: &run,
+            policies: std::slice::from_ref(&policy),
+            artifacts_dir: &dirs.artifacts_dir,
+            work_item_dir: &dirs.work_item_dir,
+            run_dir: &dirs.run_dir,
+            repo_roots: &dirs.repo_roots(),
+            session_isolation: EnforcementLevel::Enforced,
+            now: t0(),
+        })
+        .unwrap();
+
+        assert!(
+            snap.mounted_files.is_empty(),
+            "expected all excluded symlink targets to be filtered out, got {:?}",
+            snap.mounted_files
+        );
+        let inputs_dir = dirs.run_dir.join("attempts/draft/attempt-1/inputs");
+        assert!(
+            !inputs_dir.exists(),
+            "excluded symlink targets must never be CapturedCopy'd into attempt inputs/"
+        );
+
+        // RepoFile internal symlink escaping allowed_paths must fail with ScopeViolation.
+        node.context.mount = vec![ContextSource::RepoFile {
+            repo: "app".into(),
+            path: "src/link_outside_allowed.rs".into(),
+            resolution_mode: ResourceResolutionMode::CapturedCopy,
+        }];
+        let err = resolve_context_snapshot(ResolveContextInput {
+            node: &node,
+            attempt: 1,
+            epoch: 1,
+            run: &run,
+            policies: &[policy],
+            artifacts_dir: &dirs.artifacts_dir,
+            work_item_dir: &dirs.work_item_dir,
+            run_dir: &dirs.run_dir,
+            repo_roots: &dirs.repo_roots(),
+            session_isolation: EnforcementLevel::Enforced,
+            now: t0(),
+        })
+        .unwrap_err();
+        assert!(matches!(err, IcmError::ScopeViolation(_)));
+        assert!(!inputs_dir.exists());
     }
 
     #[test]
