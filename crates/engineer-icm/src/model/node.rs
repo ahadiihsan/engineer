@@ -240,6 +240,12 @@ pub struct NodeDef {
     pub outputs: Vec<ArtifactContract>,
     #[serde(default)]
     pub governance: GovernanceSpec,
+    /// Optional column label for the run board projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_group: Option<String>,
+    /// Advisory local actor suggested for human work on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
     #[serde(default)]
     pub position_x: f64,
     #[serde(default)]

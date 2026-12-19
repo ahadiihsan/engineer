@@ -66,6 +66,8 @@ pub(crate) fn structural_node(id: &str, name: &str, kind: NodeKind, x: f64, y: f
         inputs: Vec::new(),
         outputs: Vec::new(),
         governance: GovernanceSpec::default(),
+        board_group: None,
+        assignee: None,
         position_x: x,
         position_y: y,
     }

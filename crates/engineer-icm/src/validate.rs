@@ -791,6 +791,8 @@ mod tests {
             inputs: Vec::new(),
             outputs: Vec::new(),
             governance: Default::default(),
+            board_group: None,
+            assignee: None,
             position_x: 0.0,
             position_y: 0.0,
         }

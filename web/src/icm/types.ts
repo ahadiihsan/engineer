@@ -287,6 +287,8 @@ export interface NodeDef {
   inputs: ArtifactRef[];
   outputs: ArtifactContract[];
   governance: GovernanceSpec;
+  board_group?: string | null;
+  assignee?: string | null;
   position_x: number;
   position_y: number;
 }
