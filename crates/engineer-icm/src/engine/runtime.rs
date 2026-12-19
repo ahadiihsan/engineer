@@ -270,6 +270,22 @@ pub fn start_node(
         }
     }
 
+    // Fail closed if any declared required input was omitted from resolved_inputs.
+    for req in &node.inputs {
+        if !req.required {
+            continue;
+        }
+        let provided = resolved_inputs
+            .iter()
+            .any(|ri| ri.node_id == req.node_id && ri.path == req.path);
+        if !provided {
+            blocking_reasons.push(format!(
+                "{}/{} (MissingRequired): omitted from resolved_inputs",
+                req.node_id, req.path
+            ));
+        }
+    }
+
     if !blocking_reasons.is_empty() {
         let reason = format!(
             "input contract(s) unsatisfied: {}",
@@ -1152,11 +1168,14 @@ fn apply_revision_graph(
     run.epoch += 1;
     let new_epoch = run.epoch;
 
-    // Supersede all current non-superseded executions in target + forward descendants.
-    for exec in &mut run.executions {
-        if affected.contains(&exec.node_id) && exec.status != NodeExecStatus::Superseded {
-            exec.status = NodeExecStatus::Superseded;
-            exec.cancel_reason = Some(CancelReason::Superseded);
+    // Supersede only each affected node's latest execution so older historical
+    // attempts (e.g. an earlier Failed attempt) remain immutable for audit history.
+    for node_id in &affected {
+        if let Some(latest) = run.latest_execution_mut(node_id) {
+            if latest.status != NodeExecStatus::Superseded {
+                latest.status = NodeExecStatus::Superseded;
+                latest.cancel_reason = Some(CancelReason::Superseded);
+            }
         }
     }
 
@@ -1239,10 +1258,31 @@ fn edge_matches_rejection(edge: &EdgeDef, ctx: &EvalContext<'_>) -> bool {
     if edge.is_default {
         return false;
     }
-    match &edge.condition {
-        None => false,
-        Some(expr) => expr_references_governance_decision(expr) && evaluate_condition(expr, ctx),
+    let Some(expr) = &edge.condition else {
+        return false;
+    };
+    if !expr_references_governance_decision(expr) || !evaluate_condition(expr, ctx) {
+        return false;
     }
+    // Verify the condition is genuinely gated on rejection and would not also
+    // match under Approved or Pending (prevents compound Any bypasses).
+    let approved_ctx = EvalContext {
+        work_item: ctx.work_item,
+        result: ctx.result,
+        governance_state: GovernanceState::Approved,
+        tasks: ctx.tasks,
+        trunks: ctx.trunks,
+        artifact_exists: ctx.artifact_exists,
+    };
+    let pending_ctx = EvalContext {
+        work_item: ctx.work_item,
+        result: ctx.result,
+        governance_state: GovernanceState::Pending,
+        tasks: ctx.tasks,
+        trunks: ctx.trunks,
+        artifact_exists: ctx.artifact_exists,
+    };
+    !evaluate_condition(expr, &approved_ctx) && !evaluate_condition(expr, &pending_ctx)
 }
 
 struct PropItem {
@@ -1355,6 +1395,8 @@ fn propagate_from(
                     }
                     None => {
                         // Fail the Decision node with explicit diagnostic.
+                        // Leave outgoing edges Pending (not NotTaken) so downstream joins
+                        // classify this path as FailedOrCancelled rather than NotSelected.
                         if let Some(exec) = run.latest_execution_mut(&item.node_id) {
                             exec.status = NodeExecStatus::Failed;
                             exec.blocked_reason = Some(format!(
@@ -1362,10 +1404,6 @@ fn propagate_from(
                                 item.node_id
                             ));
                             exec.completed_at = Some(now);
-                        }
-                        for edge in &outgoing {
-                            run.edge_states
-                                .insert(edge.id.clone(), EdgeState::NotTaken);
                         }
                         reevaluate_downstream_joins_after_failure(run, wf, &item.node_id, now);
                         continue;
@@ -1384,16 +1422,14 @@ fn propagate_from(
                 }
                 if act.is_empty() {
                     // No edge matches governance.decision == "rejected": fail node (keeping governance_state = Rejected).
+                    // Leave outgoing edges Pending (not NotTaken) so downstream joins
+                    // classify this path as FailedOrCancelled rather than NotSelected.
                     if let Some(exec) = run.latest_execution_mut(&item.node_id) {
                         exec.status = NodeExecStatus::Failed;
                         exec.blocked_reason = Some(format!(
                             "No outgoing edge matches governance.decision == \"rejected\" on node '{}'",
                             item.node_id
                         ));
-                    }
-                    for edge in &outgoing {
-                        run.edge_states
-                            .insert(edge.id.clone(), EdgeState::NotTaken);
                     }
                     reevaluate_downstream_joins_after_failure(run, wf, &item.node_id, now);
                     continue;
@@ -2358,7 +2394,31 @@ mod tests {
             assert_eq!(run.updated_at, later);
         }
 
-        // Allowed: Resolved + MissingOptional + ProducerNotActivated when allow_if_branch_not_taken=true
+        // Omitting declared required input `strict.md` must fail closed (InputBlocked).
+        let mut run_omitted = start_run("r_omit".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        let omit_err = start_node(
+            &mut run_omitted,
+            &wf,
+            "consumer",
+            1,
+            &[resolved_input(
+                "start",
+                "branch.md",
+                true,
+                InputResolutionStatus::ProducerNotActivated,
+            )],
+            t0(),
+        )
+        .unwrap_err();
+        assert!(matches!(omit_err, IcmError::InputBlocked(_)));
+        let omit_exec = run_omitted.latest_execution("consumer").unwrap();
+        assert_eq!(omit_exec.status, NodeExecStatus::Blocked);
+        assert!(omit_exec
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("strict.md") && r.contains("MissingRequired")));
+
+        // Allowed: Resolved (including strict.md) + MissingOptional + ProducerNotActivated when allow_if_branch_not_taken=true
         let mut run = start_run("r2".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
         start_node(
             &mut run,
@@ -2366,7 +2426,7 @@ mod tests {
             "consumer",
             1,
             &[
-                resolved_input("start", "ok.md", true, InputResolutionStatus::Resolved),
+                resolved_input("start", "strict.md", true, InputResolutionStatus::Resolved),
                 resolved_input("start", "opt.md", false, InputResolutionStatus::MissingOptional),
                 resolved_input(
                     "start",
@@ -4003,5 +4063,358 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Failed Decision & unhandled Rejected fail downstream joins (not Skip)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn failed_decision_and_unhandled_rejection_fail_downstream_joins() {
+        let wi = sample_work_item("feature");
+
+        // AllActivated / Any / Quorum with a Decision that matches 0 edges on branch A.
+        let mut never_match = fwd("e_dec_a", "dec", "a_after");
+        never_match.condition = Some(ConditionExpr::Compare {
+            field: "work_item.work_type".into(),
+            op: ConditionOp::Eq,
+            value: Some(json!("nonexistent")),
+        });
+        let wf_all = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("split", NodeKind::Split),
+                node("dec", NodeKind::Decision),
+                node("a_after", NodeKind::Task),
+                node("b", NodeKind::Task),
+                node(
+                    "join",
+                    NodeKind::Join {
+                        policy: JoinPolicy::AllActivated,
+                    },
+                ),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "split"),
+                fwd("e1", "split", "dec"),
+                never_match.clone(),
+                fwd("e_a_j", "a_after", "join"),
+                fwd("e2", "split", "b"),
+                fwd("e_b_j", "b", "join"),
+                fwd("e_j_end", "join", "end"),
+            ],
+        );
+        let mut run_all = start_run("r_all".into(), &wi, &wf_all, BTreeMap::new(), t0()).unwrap();
+        assert_eq!(run_all.latest_execution("dec").unwrap().status, NodeExecStatus::Failed);
+        assert_eq!(
+            run_all.edge_states.get("e_dec_a").copied(),
+            Some(EdgeState::Pending)
+        );
+        start_node(&mut run_all, &wf_all, "b", 1, &[], t0()).unwrap();
+        complete_node(
+            &mut run_all,
+            &wf_all,
+            &wi,
+            &[],
+            "b",
+            1,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_all.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
+        assert_eq!(run_all.status, RunStatus::Failed);
+
+        // Any join where branch A is a failed Decision and branch B is cancelled -> Failed (not Skipped).
+        let wf_any = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("split", NodeKind::Split),
+                node("dec", NodeKind::Decision),
+                node("a_after", NodeKind::Task),
+                node("b", NodeKind::Task),
+                node(
+                    "join",
+                    NodeKind::Join {
+                        policy: JoinPolicy::Any {
+                            cancel_remaining: false,
+                        },
+                    },
+                ),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "split"),
+                fwd("e1", "split", "dec"),
+                never_match.clone(),
+                fwd("e_a_j", "a_after", "join"),
+                fwd("e2", "split", "b"),
+                fwd("e_b_j", "b", "join"),
+                fwd("e_j_end", "join", "end"),
+            ],
+        );
+        let mut run_any = start_run("r_any".into(), &wi, &wf_any, BTreeMap::new(), t0()).unwrap();
+        cancel_node(&mut run_any, &wf_any, "b", 1, t0()).unwrap();
+        assert_eq!(
+            run_any.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
+
+        // Quorum(2) where branch A fails due to unhandled Rejected approval -> Failed (not Skipped).
+        let mut gate = node("gate", NodeKind::Task);
+        gate.governance.approval_required = true;
+        let wf_quorum = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("split", NodeKind::Split),
+                gate,
+                node("a_after", NodeKind::Task),
+                node("b", NodeKind::Task),
+                node(
+                    "join",
+                    NodeKind::Join {
+                        policy: JoinPolicy::Quorum {
+                            count: 2,
+                            cancel_remaining: false,
+                        },
+                    },
+                ),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "split"),
+                fwd("e1", "split", "gate"),
+                fwd("e_g_a", "gate", "a_after"),
+                fwd("e_a_j", "a_after", "join"),
+                fwd("e2", "split", "b"),
+                fwd("e_b_j", "b", "join"),
+                fwd("e_j_end", "join", "end"),
+            ],
+        );
+        let mut run_q = start_run("r_q".into(), &wi, &wf_quorum, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run_q, &wf_quorum, "gate", 1, &[], t0()).unwrap();
+        complete_node(
+            &mut run_q,
+            &wf_quorum,
+            &wi,
+            &[],
+            "gate",
+            1,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+        let dig = run_q
+            .latest_execution("gate")
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .candidate_digest
+            .clone();
+        approve_node(
+            &mut run_q,
+            &wf_quorum,
+            &wi,
+            &[],
+            "gate",
+            1,
+            &dig,
+            &BTreeMap::new(),
+            approval_record(1, &dig, ApprovalDecision::Rejected),
+            &|_| false,
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_q.edge_states.get("e_g_a").copied(),
+            Some(EdgeState::Pending)
+        );
+        assert_eq!(
+            run_q.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
+        // `b` is still Ready (in-flight) -> run stays Active until `b` finishes, then becomes Failed.
+        assert_eq!(run_q.status, RunStatus::Active);
+        start_node(&mut run_q, &wf_quorum, "b", 1, &[], t0()).unwrap();
+        complete_node(
+            &mut run_q,
+            &wf_quorum,
+            &wi,
+            &[],
+            "b",
+            1,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(run_q.status, RunStatus::Failed);
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. Historical Failed attempt stays immutable when later attempt is superseded
+    // -------------------------------------------------------------------------
+    #[test]
+    fn request_revision_supersedes_only_latest_attempt_preserving_historical_audit() {
+        let wi = sample_work_item("feature");
+        let wf = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("spec", NodeKind::Task),
+                node("design", NodeKind::Task),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "spec"),
+                fwd("e1", "spec", "design"),
+                fwd("e2", "design", "end"),
+                rev("rev_ds", "design", "spec"),
+            ],
+        );
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "spec", 1, &[], t0()).unwrap();
+        fail_node(&mut run, &wf, "spec", 1, "first failure".into(), t0()).unwrap();
+
+        let spec2 = retry_node(&mut run, &wf, "spec", 1, t0()).unwrap();
+        assert_eq!(spec2, 2);
+        start_node(&mut run, &wf, "spec", spec2, &[], t0()).unwrap();
+        complete_node(
+            &mut run,
+            &wf,
+            &wi,
+            &[],
+            "spec",
+            spec2,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+
+        start_node(&mut run, &wf, "design", 1, &[], t0()).unwrap();
+        let mut tasks = Vec::new();
+        let exec_state = RunExecutionState::default();
+        let spec3 = request_revision(
+            &mut run,
+            &wf,
+            &mut tasks,
+            &exec_state,
+            "design",
+            1,
+            "spec",
+            "rework".into(),
+            "alice".into(),
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(spec3, 3);
+
+        let spec_attempts: Vec<(u32, NodeExecStatus, Option<CancelReason>)> = run
+            .executions
+            .iter()
+            .filter(|e| e.node_id == "spec")
+            .map(|e| (e.attempt, e.status, e.cancel_reason))
+            .collect();
+        assert_eq!(
+            spec_attempts,
+            vec![
+                (1, NodeExecStatus::Failed, None),
+                (2, NodeExecStatus::Superseded, Some(CancelReason::Superseded)),
+                (3, NodeExecStatus::Ready, None),
+            ]
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Compound Any condition cannot bypass rejection routing
+    // -------------------------------------------------------------------------
+    #[test]
+    fn compound_any_condition_does_not_fire_on_rejected_approval() {
+        let wi = sample_work_item("feature");
+        let mut gate = node("gate", NodeKind::Task);
+        gate.governance.approval_required = true;
+        let mut e_bypass = fwd("e_bypass", "gate", "end_ok");
+        e_bypass.condition = Some(ConditionExpr::Any {
+            conditions: vec![
+                ConditionExpr::Compare {
+                    field: "work_item.work_type".into(),
+                    op: ConditionOp::Eq,
+                    value: Some(json!("feature")),
+                },
+                ConditionExpr::Compare {
+                    field: "governance.decision".into(),
+                    op: ConditionOp::Eq,
+                    value: Some(json!("approved")),
+                },
+            ],
+        });
+        let wf = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                gate,
+                node("end_ok", NodeKind::End),
+            ],
+            vec![fwd("e0", "start", "gate"), e_bypass],
+        );
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "gate", 1, &[], t0()).unwrap();
+        complete_node(
+            &mut run,
+            &wf,
+            &wi,
+            &[],
+            "gate",
+            1,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+        let dig = run
+            .latest_execution("gate")
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .candidate_digest
+            .clone();
+        approve_node(
+            &mut run,
+            &wf,
+            &wi,
+            &[],
+            "gate",
+            1,
+            &dig,
+            &BTreeMap::new(),
+            approval_record(1, &dig, ApprovalDecision::Rejected),
+            &|_| false,
+            t0(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            run.latest_execution("gate").unwrap().status,
+            NodeExecStatus::Failed
+        );
+        assert_eq!(
+            run.latest_execution("gate").unwrap().governance_state,
+            GovernanceState::Rejected
+        );
+        assert_eq!(
+            run.latest_execution("end_ok").unwrap().status,
+            NodeExecStatus::Pending
+        );
+        assert_eq!(
+            run.edge_states.get("e_bypass").copied(),
+            Some(EdgeState::Pending)
+        );
+        assert_eq!(run.status, RunStatus::Failed);
     }
 }
