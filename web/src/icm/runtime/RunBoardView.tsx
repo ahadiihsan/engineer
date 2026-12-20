@@ -99,6 +99,8 @@ function BoardProjection({ run, tasks, executions, onNode, onTask }: {
   const columns = new Map<string, { nodes: NodeDef[]; tasks: ManagedTask[] }>();
   const groupName = (node: NodeDef) => node.board_group?.trim() || node.name;
   for (const node of run.workflow.nodes) {
+    // Structural control nodes (start, decision, split, join, end) belong on the graph, not as empty board columns.
+    if (node.kind.type !== "task" && node.kind.type !== "approval") continue;
     const group = groupName(node);
     if (!columns.has(group)) columns.set(group, { nodes: [], tasks: [] });
     if (["ready", "blocked", "running", "waiting_human", "awaiting_approval", "failed"].includes(executions.get(node.id)?.status ?? "")) {

@@ -653,3 +653,53 @@ export function integrateTrunk(
     jsonInit("POST", body),
   );
 }
+
+// ============================================================================
+// Workspace Catalog, Live Node/Task Chat WS & Automation Runner
+// ============================================================================
+
+export function getWorkspaceCatalog(workspace: string): Promise<import("./types").WorkspaceCatalogDto> {
+  return requestJson<import("./types").WorkspaceCatalogDto>(
+    `/api/icm/workspaces/${enc(workspace)}/catalog`,
+  );
+}
+
+export function runNodeAutomation(
+  workspace: string,
+  runId: string,
+  nodeId: string,
+  body: import("./types").RunAutomationRequest,
+  query?: RunLookupQuery,
+): Promise<import("./types").RunAutomationResponse> {
+  return requestJson<import("./types").RunAutomationResponse>(
+    `/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/nodes/${enc(nodeId)}/run-automation${runLookupQs(query)}`,
+    jsonInit("POST", body),
+  );
+}
+
+export function nodeChatWsUrl(
+  workspace: string,
+  runId: string,
+  nodeId: string,
+  params: { work_item_id: string; attempt: number; runner?: string; model?: string },
+): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = buildQuery({
+    work_item_id: params.work_item_id,
+    attempt: params.attempt,
+    runner: params.runner,
+    model: params.model,
+  });
+  return `${proto}//${window.location.host}/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/nodes/${enc(nodeId)}/chat${qs}`;
+}
+
+export function taskChatWsUrl(
+  workspace: string,
+  runId: string,
+  taskId: string,
+  workItemId: string,
+): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = buildQuery({ work_item_id: workItemId });
+  return `${proto}//${window.location.host}/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/tasks/${enc(taskId)}/chat${qs}`;
+}

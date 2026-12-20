@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Background, Controls, ReactFlow, type OnNodesChange, type ReactFlowInstance } from "@xyflow/react";
+import { Background, Controls, MiniMap, ReactFlow, type OnNodesChange, type ReactFlowInstance } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/badges/chip";
@@ -9,7 +9,7 @@ import { Textarea } from "@/components/base/textarea/textarea";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import * as icmApi from "../api";
 import { Choice, ErrorNotice, readable } from "../fields";
-import type { ActorProfile, EdgeDef, NodeDef, NodeKind, PolicyScope, PolicySummary, ValidationResponse, WorkflowDef, WorkflowSummary } from "../types";
+import type { ActorProfile, EdgeDef, NodeDef, NodeKind, PolicyScope, PolicySummary, ValidationResponse, WorkflowDef, WorkflowSummary, WorkspaceCatalogDto } from "../types";
 import { ContextPreviewModal } from "./ContextPreviewModal";
 import { flowEdge, flowNode, nodeLabels, nodeTypes, type FlowNode } from "./CustomNodes";
 import { EdgeConditionModal } from "./EdgeConditionModal";
@@ -81,6 +81,7 @@ function Designer({ workspaceId }: { workspaceId: string }) {
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
   const [policies, setPolicies] = useState<PolicySummary[]>([]);
   const [actors, setActors] = useState<ActorProfile[]>([]);
+  const [catalog, setCatalog] = useState<WorkspaceCatalogDto | null>(null);
   const [draft, setDraft] = useState<WorkflowDef | null>(null);
   const [dirty, setDirty] = useState(false);
   const [unsavedNew, setUnsavedNew] = useState(false);
@@ -102,16 +103,20 @@ function Designer({ workspaceId }: { workspaceId: string }) {
 
   useEffect(() => {
     let active = true;
-    Promise.allSettled([icmApi.listWorkflows(workspaceId), icmApi.listPolicies(workspaceId), icmApi.getActors(workspaceId)]).then(
-      ([definitions, contextPolicies, directory]) => {
-        if (!active) return;
-        if (definitions.status === "fulfilled") setWorkflows(definitions.value);
-        if (contextPolicies.status === "fulfilled") setPolicies(contextPolicies.value);
-        if (directory.status === "fulfilled") setActors(directory.value.actors);
-        const failures = [definitions, contextPolicies, directory].filter((result) => result.status === "rejected");
-        if (failures.length) setError(failures.map((result) => String(result.reason)).join("\n"));
-      },
-    );
+    Promise.allSettled([
+      icmApi.listWorkflows(workspaceId),
+      icmApi.listPolicies(workspaceId),
+      icmApi.getActors(workspaceId),
+      icmApi.getWorkspaceCatalog(workspaceId),
+    ]).then(([definitions, contextPolicies, directory, wsCatalog]) => {
+      if (!active) return;
+      if (definitions.status === "fulfilled") setWorkflows(definitions.value);
+      if (contextPolicies.status === "fulfilled") setPolicies(contextPolicies.value);
+      if (directory.status === "fulfilled") setActors(directory.value.actors);
+      if (wsCatalog.status === "fulfilled") setCatalog(wsCatalog.value);
+      const failures = [definitions, contextPolicies, directory].filter((result) => result.status === "rejected");
+      if (failures.length) setError(failures.map((result) => String(result.reason)).join("\n"));
+    });
     return () => { active = false; };
   }, [workspaceId]);
 
@@ -234,6 +239,60 @@ function Designer({ workspaceId }: { workspaceId: string }) {
     }), false);
   };
 
+  function autoLayout() {
+    if (!draft) return;
+    const depth = new Map<string, number>();
+    const incoming = new Map<string, number>();
+    const adj = new Map<string, string[]>();
+    for (const node of draft.nodes) {
+      incoming.set(node.id, 0);
+      adj.set(node.id, []);
+    }
+    for (const edge of draft.edges) {
+      if (edge.kind !== "forward") continue;
+      if (!incoming.has(edge.to) || !adj.has(edge.from)) continue;
+      adj.get(edge.from)!.push(edge.to);
+      incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1);
+    }
+    const queue = draft.nodes.filter((n) => (incoming.get(n.id) ?? 0) === 0).map((n) => n.id);
+    for (const id of queue) depth.set(id, 0);
+    for (let i = 0; i < queue.length; i++) {
+      const u = queue[i];
+      const du = depth.get(u) ?? 0;
+      for (const v of adj.get(u) ?? []) {
+        depth.set(v, Math.max(depth.get(v) ?? 0, du + 1));
+        const rem = (incoming.get(v) ?? 1) - 1;
+        incoming.set(v, rem);
+        if (rem === 0) queue.push(v);
+      }
+    }
+    const columns = new Map<number, string[]>();
+    for (const node of draft.nodes) {
+      const col = depth.get(node.id) ?? 0;
+      const list = columns.get(col) ?? [];
+      list.push(node.id);
+      columns.set(col, list);
+    }
+    const pos = new Map<string, { x: number; y: number }>();
+    for (const [col, ids] of columns) {
+      const totalH = (ids.length - 1) * 160;
+      ids.forEach((id, idx) => {
+        pos.set(id, { x: col * 280 + 40, y: 200 - totalH / 2 + idx * 160 });
+      });
+    }
+    updateDraft(
+      (current) => ({
+        ...current,
+        nodes: current.nodes.map((node) => {
+          const p = pos.get(node.id);
+          return p ? { ...node, position_x: p.x, position_y: p.y } : node;
+        }),
+      }),
+      false,
+    );
+    window.setTimeout(() => void flow.current?.fitView({ padding: 0.2, duration: 200 }), 30);
+  }
+
   function focusNode(id: string) {
     setNodeId(id);
     const node = flow.current?.getNode(id);
@@ -253,6 +312,7 @@ function Designer({ workspaceId }: { workspaceId: string }) {
         <Button variant="secondary" size="small" disabled={busy} onClick={() => confirmDiscard(() => { setError(""); setCreateMode("template"); })}>+ From Template</Button>
         <div className="ms-auto flex flex-wrap items-center gap-2">
           {dirty && <Chip variant="caption" color="yellow">Unsaved changes</Chip>}
+          <Button variant="secondary" size="small" disabled={busy || !draft || !draft.nodes.length} onClick={autoLayout}>Auto-Layout</Button>
           <Button variant="secondary" size="small" disabled={busy || !draft} onClick={() => {
             if (draft) void runAction(async () => { await validate(draft); });
           }}>Validate</Button>
@@ -331,11 +391,12 @@ function Designer({ workspaceId }: { workspaceId: string }) {
             connectionLineStyle={{ stroke: "var(--color-accent-500)" }}
           >
             <Background color="var(--color-separator-border)" gap={20} />
+            <MiniMap pannable zoomable className="!bg-background-primary-default !border !border-separator-border !rounded-lg" />
             <Controls showInteractive={false} />
           </ReactFlow>
         </div>
-        {selectedNode && <div inert={busy} className="flex min-h-0 w-80 max-w-[40%] shrink-0">
-          <NodeInspector key={selectedNode.id} node={selectedNode} nodes={draft.nodes} policies={policies} actors={actors}
+        {selectedNode && <div inert={busy} className="flex min-h-0 w-96 max-w-[42%] shrink-0">
+          <NodeInspector key={selectedNode.id} node={selectedNode} nodes={draft.nodes} policies={policies} actors={actors} catalog={catalog}
             onChange={(patch) => updateDraft((current) => ({
               ...current, nodes: current.nodes.map((node) => node.id === selectedNode.id ? { ...node, ...patch } : node),
             }))}

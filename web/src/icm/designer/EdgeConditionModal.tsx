@@ -34,7 +34,10 @@ function toExpression(draft: ConditionDraft): ConditionExpr {
       try {
         return { type, field, op, value: JSON.parse(json) };
       } catch {
-        throw new Error("Enter a JSON comparison value. Use quotes for text values.");
+        // Allow plain text values without forcing users to type JSON quotes.
+        const trimmed = json.trim();
+        if (trimmed === "") throw new Error("Enter a comparison value.");
+        return { type, field, op, value: trimmed };
       }
     }
     case "artifact_exists":
@@ -98,7 +101,7 @@ function ConditionEditor({ draft, nodes, onChange }: {
                 ['"approved"', "Approved"], ['"rejected"', "Rejected"], ['"revision_requested"', "Revision requested"],
                 ['"pending"', "Pending"], ['"not_required"', "Not required"],
               ]} onChange={(json) => onChange({ ...draft, json })} />
-            : <Input label="Value (JSON)" size="small" placeholder={'"success", true, 3, or ["a", "b"]'}
+            : <Input label="Value" size="small" placeholder="e.g. approved, high, true, 3, or [a, b]"
                 value={draft.json} onChange={(json) => onChange({ ...draft, json })} />
         )}
       </>}
