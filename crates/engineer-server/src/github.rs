@@ -451,21 +451,14 @@ pub async fn work_item_branches(
     item: &WorkItem,
 ) -> Result<Vec<(String, String)>, String> {
     let execution = load_execution_state(&item.dir).map_err(|err| err.to_string())?;
-    let tickets = item.read_tickets().map_err(|err| err.to_string())?;
     let mut seen = HashSet::new();
     let mut branches = Vec::new();
-    for ticket in tickets {
-        let (_, doc) = ticket.map_err(|err| err.to_string())?;
-        let branch = execution
-            .tickets
-            .get(&doc.meta.id)
-            .and_then(|state| state.work_branch.as_deref())
-            .map(str::trim)
-            .filter(|branch| !branch.is_empty());
-        let Some(branch) = branch else {
+    for (target_name, branch) in &execution.work_trunks {
+        let branch = branch.trim();
+        if branch.is_empty() {
             continue;
-        };
-        let target = resolve_target(ws, &doc.meta.target_repo)?;
+        }
+        let target = resolve_target(ws, target_name)?;
         let repo = folder_repository_name(&target.path).await.ok_or_else(|| {
             format!(
                 "Could not resolve a GitHub repository for target `{}`",
@@ -1112,9 +1105,7 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use engineer_core::config::init_workspace;
-    use engineer_core::execution::{
-        save_execution_state, TicketExecutionState, WorkItemExecutionState,
-    };
+    use engineer_core::execution::{save_execution_state, WorkItemExecutionState};
     use engineer_core::state::{create_work_item, create_work_item_with_inquiry, WorkType};
     use tempfile::TempDir;
 
@@ -1267,7 +1258,7 @@ mod tests {
             url: format!("https://github.com/acme/app/pull/{number}"),
             title: format!("PR {number}"),
             state: PullRequestState::Open,
-            head_branch: format!("tasks/demo/T{number}"),
+            head_branch: format!("work/FEAT-{number}"),
             base_branch: "main".to_string(),
             author: "octocat".to_string(),
             check_status: Some("success".to_string()),
@@ -1331,26 +1322,12 @@ mod tests {
         create_work_item(ws, id, title, WorkType::Feature).unwrap()
     }
 
-    fn write_ticket(item: &WorkItem, filename: &str, id: &str, target_repo: &str) {
-        let tickets = item.dir.join("tickets");
-        std::fs::create_dir_all(&tickets).unwrap();
-        let content = format!(
-            "---\nid: {id}\nparent: {}\nstatus: ready\ntarget_repo: {target_repo}\n---\n\n# {id}\n",
-            item.readme.meta.id
-        );
-        std::fs::write(tickets.join(filename), content).unwrap();
-    }
-
-    fn write_execution_state(item: &WorkItem, tickets: &[(&str, Option<&str>)]) {
+    fn write_work_trunks(item: &WorkItem, trunks: &[(&str, &str)]) {
         let mut state = WorkItemExecutionState::default();
-        for &(id, branch) in tickets {
-            state.tickets.insert(
-                id.to_string(),
-                TicketExecutionState {
-                    work_branch: branch.map(str::to_string),
-                    ..TicketExecutionState::default()
-                },
-            );
+        for &(target, branch) in trunks {
+            state
+                .work_trunks
+                .insert(target.to_string(), branch.to_string());
         }
         save_execution_state(&item.dir, &state).unwrap();
     }
@@ -1449,39 +1426,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_discovery_dedupes_keys_and_maps_target_repo() {
-        let (_tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+    async fn branch_discovery_dedupes_work_trunk_keys_and_maps_target_repo() {
+        let (_tmp, mut ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let item = setup_item(&ws, "FEAT-1", "Branches");
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_ticket(&item, "ticket-02.md", "T2", "app");
-        write_ticket(&item, "ticket-03.md", "T3", "app");
-        write_execution_state(
-            &item,
-            &[
-                ("T1", Some("tasks/FEAT-1/T1")),
-                ("T2", Some("tasks/FEAT-1/T1")),
-                ("T3", None),
-            ],
-        );
+        let mut mirror = ws.targets[0].clone();
+        mirror.name = "mirror".to_string();
+        ws.targets.push(mirror);
+
+        write_work_trunks(&item, &[("app", "work/FEAT-1"), ("mirror", "work/FEAT-1")]);
         assert_eq!(
             work_item_branches(&ws, &item).await.unwrap(),
-            vec![("acme/app".to_string(), "tasks/FEAT-1/T1".to_string())]
+            vec![("acme/app".to_string(), "work/FEAT-1".to_string())]
         );
 
-        write_execution_state(
-            &item,
-            &[
-                ("T1", Some("tasks/FEAT-1/T1")),
-                ("T2", Some("tasks/FEAT-1/T2")),
-                ("T3", Some("  ")),
-            ],
+        write_work_trunks(&item, &[("app", "work/FEAT-1"), ("mirror", "work/FEAT-2")]);
+        let mut branches = work_item_branches(&ws, &item).await.unwrap();
+        branches.sort();
+        assert_eq!(
+            branches,
+            vec![
+                ("acme/app".to_string(), "work/FEAT-1".to_string()),
+                ("acme/app".to_string(), "work/FEAT-2".to_string()),
+            ]
         );
+
+        write_work_trunks(&item, &[("app", "work/FEAT-1"), ("mirror", "  ")]);
         assert_eq!(
             work_item_branches(&ws, &item).await.unwrap(),
-            vec![
-                ("acme/app".to_string(), "tasks/FEAT-1/T1".to_string()),
-                ("acme/app".to_string(), "tasks/FEAT-1/T2".to_string()),
-            ]
+            vec![("acme/app".to_string(), "work/FEAT-1".to_string())]
         );
     }
 
@@ -1489,15 +1461,13 @@ mod tests {
     async fn branch_discovery_errors_on_unresolved_target_or_repository() {
         let (_tmp, ws) = setup_workspace(None);
         let item = setup_item(&ws, "FEAT-1", "Unresolved");
-        write_ticket(&item, "ticket-01.md", "T1", "unknown");
-        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        write_work_trunks(&item, &[("unknown", "work/FEAT-1")]);
         assert!(work_item_branches(&ws, &item).await.is_err());
 
-        write_execution_state(&item, &[("T1", None)]);
+        write_work_trunks(&item, &[]);
         assert_eq!(work_item_branches(&ws, &item).await.unwrap(), Vec::new());
 
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        write_work_trunks(&item, &[("app", "work/FEAT-1")]);
         assert!(work_item_branches(&ws, &item).await.is_err());
     }
 
@@ -1506,8 +1476,7 @@ mod tests {
         let (_tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let mut item = setup_item(&ws, "FEAT-1", "No branches");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(1)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", None)]);
+        write_work_trunks(&item, &[]);
 
         let resolutions = resolve_workspace_pull_requests(&ws).await;
         assert_eq!(resolutions.len(), 1);
@@ -1525,8 +1494,7 @@ mod tests {
         let (_tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let mut item = setup_item(&ws, "FEAT-2", "Archived");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(1)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", None)]);
+        write_work_trunks(&item, &[]);
         std::fs::rename(&item.dir, ws.archive_dir().join("FEAT-2")).unwrap();
 
         let resolutions = resolve_workspace_pull_requests(&ws).await;
@@ -1647,13 +1615,12 @@ mod tests {
         enable_listener(&config);
         let mut item = setup_item(&ws, "FEAT-1", "Unlinked");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        write_work_trunks(&item, &[("app", "work/FEAT-1")]);
         let _gh = fake_gh(
             r#"case "$*" in
   *"repos/acme/app/pulls/1"*) printf '%s\n' '{"mergeable":true}' ;;
   *"repos/acme/app/commits/sha-1/check-runs"*) printf '%s\n' '{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}' ;;
-  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{"sha":"sha-1","ref":"tasks/FEAT-1/T1"},"base":{"ref":"main"},"user":{"login":"octocat"}}]]' ;;
+  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{"sha":"sha-1","ref":"work/FEAT-1"},"base":{"ref":"main"},"user":{"login":"octocat"}}]]' ;;
   *) echo "unexpected gh args: $*" >&2; exit 1 ;;
 esac"#,
         )
@@ -1671,7 +1638,7 @@ esac"#,
         let pull_requests = reloaded.readme.meta.pull_requests;
         assert_eq!(pull_requests.len(), 1);
         assert_eq!(pull_requests[0].number, 1);
-        assert_eq!(pull_requests[0].head_branch, "tasks/FEAT-1/T1");
+        assert_eq!(pull_requests[0].head_branch, "work/FEAT-1");
         assert_eq!(pull_requests[0].check_status.as_deref(), Some("success"));
     }
 
@@ -1690,8 +1657,7 @@ esac"#,
         )
         .unwrap();
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", Some("tasks/old-branch"))]);
+        write_work_trunks(&item, &[("app", "work/old-branch")]);
         let _gh = fake_gh(
             r#"case "$*" in
   *"repos/acme/app/issues/7"*) printf '%s\n' '{"id":7,"title":"Linked","body":"Old body","html_url":"https://github.com/acme/app/issues/7","updated_at":"2026-12-20T00:00:00Z","state":"open","created_at":"2026-12-19T00:00:00Z","pull_request":null}' ;;
@@ -1729,12 +1695,10 @@ esac"#,
         )
         .unwrap();
         assert!(set_pull_requests(&mut linked, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&linked, "ticket-01.md", "T1", "app");
-        write_execution_state(&linked, &[("T1", Some("tasks/linked"))]);
+        write_work_trunks(&linked, &[("app", "work/linked")]);
         let mut unlinked = setup_item(&ws, "FEAT-1", "Unlinked");
         assert!(set_pull_requests(&mut unlinked, vec![sample_pull_request(5)]).unwrap());
-        write_ticket(&unlinked, "ticket-01.md", "T1", "app");
-        write_execution_state(&unlinked, &[("T1", Some("tasks/unlinked"))]);
+        write_work_trunks(&unlinked, &[("app", "work/unlinked")]);
         let _gh = fake_gh("echo 'not logged in' >&2; exit 1").await;
         let state = crate::app_state(config);
         for id in ["GH-7", "FEAT-1"] {
@@ -1766,8 +1730,7 @@ esac"#,
         let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let config = tmp.path().join("config.yaml");
         let item = setup_item(&ws, "FEAT-1", "No branches");
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", None)]);
+        write_work_trunks(&item, &[]);
         let log = tmp.path().join("gh.log");
         let _gh = fake_gh(&format!("{}exit 1", log_gh_args(&log))).await;
         let state = crate::app_state(config.clone());
@@ -1800,17 +1763,14 @@ esac"#,
         enable_listener(&config);
         let mut active = setup_item(&ws, "FEAT-1", "Active");
         assert!(set_pull_requests(&mut active, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&active, "ticket-01.md", "T1", "app");
-        write_execution_state(&active, &[("T1", Some("tasks/shared"))]);
+        write_work_trunks(&active, &[("app", "work/shared")]);
         let mut archived = setup_item(&ws, "FEAT-2", "Archived");
         assert!(set_pull_requests(&mut archived, vec![sample_pull_request(8)]).unwrap());
-        write_ticket(&archived, "ticket-01.md", "T1", "app");
-        write_execution_state(&archived, &[("T1", Some("tasks/shared"))]);
+        write_work_trunks(&archived, &[("app", "work/shared")]);
         std::fs::rename(&archived.dir, ws.archive_dir().join("FEAT-2")).unwrap();
         let mut empty = setup_item(&ws, "FEAT-3", "Empty");
         assert!(set_pull_requests(&mut empty, vec![sample_pull_request(7)]).unwrap());
-        write_ticket(&empty, "ticket-01.md", "T1", "app");
-        write_execution_state(&empty, &[("T1", None)]);
+        write_work_trunks(&empty, &[]);
         let log = tmp.path().join("gh.log");
         let _gh = fake_gh(&format!(
             r#"{}
@@ -1819,7 +1779,7 @@ case "$*" in
   *"repos/acme/app/issues?state=all"*) printf '%s\n' '[[]]' ;;
   *"repos/acme/app/pulls/1"*) printf '%s\n' '{{"mergeable":true}}' ;;
   *"repos/acme/app/commits/sha-1/check-runs"*) printf '%s\n' '{{"total_count":1,"check_runs":[{{"status":"completed","conclusion":"success"}}]}}' ;;
-  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{{"sha":"sha-1","ref":"tasks/shared"}},"base":{{"ref":"main"}},"user":{{"login":"octocat"}}}}]]' ;;
+  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{{"sha":"sha-1","ref":"work/shared"}},"base":{{"ref":"main"}},"user":{{"login":"octocat"}}}}]]' ;;
   *) echo "unexpected gh args: $*" >&2; exit 1 ;;
 esac"#,
             log_gh_args(&log),
@@ -1858,8 +1818,7 @@ esac"#,
         enable_listener(&config);
         let mut item = setup_item(&ws, "FEAT-1", "Active");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        write_work_trunks(&item, &[("app", "work/FEAT-1")]);
         let _gh = fake_gh(
             r#"case "$*" in
   *"search/issues"*) printf '%s\n' '[{"items":[]}]' ;;
@@ -1884,8 +1843,7 @@ esac"#,
         let config = tmp.path().join("config.yaml");
         let mut item = setup_item(&ws, "FEAT-1", "Active");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        write_ticket(&item, "ticket-01.md", "T1", "app");
-        write_execution_state(&item, &[("T1", None)]);
+        write_work_trunks(&item, &[]);
         let state = crate::app_state(config);
         let report = poll(&state, Some("demo")).await.unwrap();
         assert!(!report.enabled);
