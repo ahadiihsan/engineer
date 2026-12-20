@@ -13,6 +13,27 @@ import type {
   RunDetailDto, TaskDiffResponse, TaskExecRecord, TrunkState,
 } from "../types";
 import { ActionError, ActorFields, taskOwner, useActor, useRunAction } from "./runActions";
+import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
+
+function StructuredDiffView({ diffText }: { diffText: string }) {
+  const lines = diffText.split("\n");
+  return (
+    <div dir="ltr" className="max-h-96 overflow-auto rounded-xl border border-separator-border bg-background-secondary-default font-mono text-caption-1-regular">
+      {lines.map((line, i) => {
+        const cls = line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
+          ? "bg-background-primary-default font-semibold text-text-primary px-3 py-0.5"
+          : line.startsWith("@@")
+            ? "bg-status-blue-background/40 text-status-blue-text px-3 py-0.5"
+            : line.startsWith("+")
+              ? "bg-status-lime-background/50 text-status-lime-text px-3"
+              : line.startsWith("-")
+                ? "bg-status-rose-background/50 text-status-rose-text px-3"
+                : "text-text-secondary px-3";
+        return <div key={i} className={`whitespace-pre ${cls}`}>{line || " "}</div>;
+      })}
+    </div>
+  );
+}
 
 type PanelProps = {
   workspaceId: string;
@@ -167,7 +188,7 @@ function TaskDiffModal({ workspaceId, run, task, execution, actors, refresh, onC
             </ul>
           </div>
         )}
-        {diff?.diff_text && <pre dir="ltr" className="overflow-x-auto rounded-xl border border-separator-border bg-background-secondary-default p-3 font-mono text-caption-1-regular">{diff.diff_text}</pre>}
+        {diff?.diff_text && <StructuredDiffView diffText={diff.diff_text} />}
         {!!task.meta.scope_exceptions.length && <section className="flex flex-col gap-2">
           <h3 className="text-headline-semibold">Recorded Scope Revisions</h3>
           {task.meta.scope_exceptions.map((entry, index) => <div key={index} className="text-body-2-regular">
@@ -258,6 +279,7 @@ export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, 
 }) {
   const [create, setCreate] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
+  const [watchTaskId, setWatchTaskId] = useState<string | null>(null);
   const [reconcile, setReconcile] = useState<{ task: ManagedTask; decision: ReconcileTaskAction } | null>(null);
   const [delivery, setDelivery] = useState<{ trunk: TrunkState; mode: IntegrateMode } | null>(null);
   const actor = useActor(workspaceId);
@@ -323,6 +345,11 @@ export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, 
                         if (execution) void action.perform(() => icmApi.executeTask(workspaceId, run.id, meta.id, { expected_attempt: execution.attempt }, query));
                       }}>Run</Button>
                     </>}
+                  {record?.status === "running" && (
+                    <Button variant="secondary" size="small" onClick={() => setWatchTaskId(meta.id)}>
+                      Watch Live
+                    </Button>
+                  )}
                   {record?.branch && <Button variant="secondary" size="small" onClick={() => setReviewId(meta.id)}>
                     {record.status === "awaiting_review" || record.status === "conflict" ? "View Diff & Merge" : "View Diff"}
                   </Button>}
@@ -361,6 +388,24 @@ export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, 
         <ScrollFade progress={fade.progress} surfaceClassName="from-background-full" />
       </div>
       {create && <AddTaskModal workspaceId={workspaceId} run={run} executions={executions} refresh={refresh} onClose={() => setCreate(false)} />}
+      {watchTaskId && (
+        <Modal size="xl" isOpen onOpenChange={(open) => { if (!open) setWatchTaskId(null); }}>
+          <ModalHeader title={`Live Coding Session · ${tasks.find((t) => t.meta.id === watchTaskId)?.meta.title ?? watchTaskId}`} />
+          <ModalBody className="flex min-h-[480px] flex-col">
+            <IcmLiveChatPanel
+              workspace={workspaceId}
+              itemId={run.work_item_id}
+              sessionId={watchTaskId}
+              wsUrl={icmApi.taskChatWsUrl(workspaceId, run.id, watchTaskId, run.work_item_id)}
+              readOnly
+              onTurnFinished={() => void refresh()}
+            />
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={() => setWatchTaskId(null)}>Close</Button>
+          </ModalFooter>
+        </Modal>
+      )}
       {selected && <TaskDiffModal key={selected.meta.id} workspaceId={workspaceId} run={run} task={selected}
         execution={selectedOwner && executions.get(selectedOwner.id)} actors={actors} refresh={refresh} onClose={() => setReviewId(null)} />}
       {delivery && <DeliveryModal selection={delivery} workspaceId={workspaceId} run={run} actors={actors} action={action} onClose={() => setDelivery(null)} />}

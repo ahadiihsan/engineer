@@ -8,7 +8,7 @@ import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/
 import { Choice, Lines, readable, Rows } from "../fields";
 import type {
   ActorProfile, ContextSource, JoinPolicy, ManagedTaskPolicy, NodeDef,
-  ParticipantSpec, PolicyRef, PolicySummary, ResourceResolutionMode, TargetAccessRule,
+  ParticipantSpec, PolicyRef, PolicySummary, ResourceResolutionMode, TargetAccessRule, WorkspaceCatalogDto,
 } from "../types";
 import { nodeLabels, participantLabels } from "./CustomNodes";
 
@@ -120,10 +120,17 @@ function PolicyReferences({ policies, refs, onChange }: {
   );
 }
 
-export function NodeInspector({ node, nodes, policies, actors, onChange, onPreview, onRemove }: {
-  node: NodeDef; nodes: NodeDef[]; policies: PolicySummary[]; actors: ActorProfile[];
+export function NodeInspector({ node, nodes, policies, actors, catalog, onChange, onPreview, onRemove }: {
+  node: NodeDef; nodes: NodeDef[]; policies: PolicySummary[]; actors: ActorProfile[]; catalog?: WorkspaceCatalogDto | null;
   onChange: (patch: Partial<NodeDef>) => void; onPreview: () => void; onRemove: () => void;
 }) {
+  const repoOptions: Array<[string, string]> = [
+    ["*", "All workspace repositories (*)"],
+    ...(catalog?.targets ?? []).map((t): [string, string] => [t.name, `${t.name} (${t.base_branch})`]),
+  ];
+  const agentOptions: Array<[string, string]> = (catalog?.agents ?? [])
+    .filter((a) => a.enabled)
+    .map((a): [string, string] => [a.id, a.label]);
   const fade = useScrollFade();
   const { context, participant, task_policy: tasks, governance, automation } = node;
   const managed = tasks.managed_tasks;
@@ -178,7 +185,17 @@ export function NodeInspector({ node, nodes, policies, actors, onChange, onPrevi
             <Rows<TargetAccessRule> label="Target rules" items={node.targets} onChange={(targets) => onChange({ targets })}
               create={() => ({ repo: "", mode: "read_only", allowed_paths: [], excluded_paths: [] })}>
               {(target, update) => <>
-                <Input label="Target repository" size="small" value={target.repo} onChange={(repo) => update({ ...target, repo })} />
+                {repoOptions.length > 1 ? (
+                  <Choice
+                    label="Target repository"
+                    value={repoOptions.some(([k]) => k === target.repo) ? target.repo : null}
+                    options={repoOptions}
+                    placeholder={target.repo || "Select repository"}
+                    onChange={(repo) => update({ ...target, repo })}
+                  />
+                ) : (
+                  <Input label="Target repository" size="small" value={target.repo} onChange={(repo) => update({ ...target, repo })} />
+                )}
                 <Choice<TargetAccessRule["mode"]> label="Access mode" value={target.mode}
                   options={[["read_only", "Read only"], ["read_write", "Read and write"]]}
                   onChange={(mode) => update({ ...target, mode })} />
@@ -202,8 +219,18 @@ export function NodeInspector({ node, nodes, policies, actors, onChange, onPrevi
                 onChange={(id) => onChange({ assignee: id === "unassigned" ? null : id.slice("actor:".length) })} />
             </>}
             {(participant.kind === "agent" || participant.kind === "human_agent") && <>
-              <Input label="Runner" size="small" value={participant.runner} onChange={(runner) => onChange({ participant: { ...participant, runner } })} />
-              <Input label="Model" size="small" value={participant.model ?? ""} onChange={(model) => onChange({ participant: { ...participant, model: model || null } })} />
+              {agentOptions.length > 0 ? (
+                <Choice
+                  label="Agent runner"
+                  value={agentOptions.some(([k]) => k === participant.runner) ? participant.runner : null}
+                  options={agentOptions}
+                  placeholder={participant.runner || catalog?.default_runner || "Workspace default"}
+                  onChange={(runner) => onChange({ participant: { ...participant, runner } })}
+                />
+              ) : (
+                <Input label="Runner" size="small" value={participant.runner} onChange={(runner) => onChange({ participant: { ...participant, runner } })} />
+              )}
+              <Input label="Model (optional override)" size="small" placeholder={catalog?.default_model || "Default model"} value={participant.model ?? ""} onChange={(model) => onChange({ participant: { ...participant, model: model || null } })} />
             </>}
           </Contract>
           <Contract title="Execution">

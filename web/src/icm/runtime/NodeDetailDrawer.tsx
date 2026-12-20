@@ -18,6 +18,7 @@ import type {
   NodeExecution, ReferenceFileResponse, RunDetailDto, RunLookupQuery,
 } from "../types";
 import { ActionError, ActorFields, useActor, useRunAction } from "./runActions";
+import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
 import { NodeStatus } from "./RunGraphCanvas";
 
 type NodeServices = {
@@ -281,13 +282,15 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
   const [targetId, setTargetId] = useState<string | null>(null);
   const [revising, setRevising] = useState(false);
   const [formError, setFormError] = useState("");
+  const [autoPreview, setAutoPreview] = useState<string | null>(null);
   const result = execution.result;
   const digest = result?.candidate_digest || context?.candidate_digest;
   const canApprove = execution.status === "awaiting_approval";
+  const isAutomation = node.profile === "automation" && !!node.automation;
   const stamp = { actor_id: actor.actorId.trim(), actor_role: actor.role.trim() };
   const allowed = revisionTargets(run, node);
 
-  function complete() {
+  function complete(presetOutcome?: string) {
     let resultData = {};
     try {
       if (data.trim()) {
@@ -300,9 +303,22 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
     }
     setFormError("");
     void action.perform(() => icmApi.completeNode(workspaceId, runId, nodeId, {
-      expected_attempt: query.attempt, outcome: outcome.trim(), data: resultData, summary: summary.trim(),
+      expected_attempt: query.attempt, outcome: (presetOutcome ?? outcome).trim() || "done", data: resultData, summary: summary.trim(),
       actor_id: stamp.actor_id || null, actor_role: stamp.actor_role || null,
     }, query));
+  }
+
+  async function runAutomation() {
+    setFormError("");
+    setAutoPreview(null);
+    await action.perform(async () => {
+      const res = await icmApi.runNodeAutomation(workspaceId, runId, nodeId, {
+        expected_attempt: query.attempt,
+        actor_id: stamp.actor_id || null,
+        actor_role: stamp.actor_role || null,
+      }, query);
+      setAutoPreview(res.output_preview);
+    });
   }
 
   return (
@@ -323,9 +339,29 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
         </li>)}
       </ul>}
       {execution.status === "running" && <>
-        <Input label="Outcome" size="small" value={outcome} onChange={setOutcome} />
-        <Textarea label="Result data (JSON object)" size="small" rows={3} value={data} onChange={setData} />
-        <Textarea label="Summary" size="small" rows={2} value={summary} onChange={setSummary} />
+        {isAutomation && (
+          <div className="flex flex-col gap-2 rounded-xl border border-separator-border bg-background-secondary-default p-3">
+            <p className="text-body-2-regular text-text-secondary">
+              Ready to run configured automation capability ({node.automation?.kind === "verify_target" ? `verify ${node.automation.repo}` : node.automation?.command_id}).
+            </p>
+            <Button size="small" className="self-start" disabled={action.busy} onClick={() => void runAutomation()}>
+              Run Automation
+            </Button>
+          </div>
+        )}
+        {autoPreview && (
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-xl border border-separator-border bg-background-secondary-default p-3 font-mono text-caption-1-regular">
+            {autoPreview}
+          </pre>
+        )}
+        <Textarea label="Completion summary (optional)" size="small" rows={2} placeholder="Brief note on what was completed…" value={summary} onChange={setSummary} />
+        <details className="rounded-xl border border-separator-border p-2.5">
+          <summary className="cursor-pointer text-caption-1-semibold text-text-secondary">Advanced outcome &amp; structured data</summary>
+          <div className="mt-2 flex flex-col gap-2">
+            <Input label="Outcome key" size="small" placeholder="done (or bypass, pass, fail…)" value={outcome} onChange={setOutcome} />
+            <Textarea label="Structured result data (JSON object)" size="small" rows={3} placeholder="{}" value={data} onChange={setData} />
+          </div>
+        </details>
         {formError && <ErrorNotice message={formError} />}
       </>}
       {canApprove && <Textarea label="Approval comment" size="small" rows={2} value={comment} onChange={setComment} />}
@@ -333,7 +369,12 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
         {(execution.status === "ready" || execution.status === "blocked") && <Button size="small" disabled={action.busy} onClick={() => {
           void action.perform(() => icmApi.startNode(workspaceId, runId, nodeId, { expected_attempt: query.attempt }, query));
         }}>Start Node</Button>}
-        {execution.status === "running" && <Button size="small" disabled={action.busy} onClick={complete}>Complete Node</Button>}
+        {execution.status === "running" && <Button size="small" disabled={action.busy} onClick={() => complete()}>Complete Node</Button>}
+        {execution.status === "running" && node.id === "triage" && (
+          <Button size="small" variant="secondary" disabled={action.busy} onClick={() => complete("bypass")}>
+            Fast-Track (Bypass)
+          </Button>
+        )}
         {canApprove && (["approved", "rejected"] as const).map((decision) =>
           <Button key={decision} variant={decision === "approved" ? "primary" : "secondary"} size="small"
             disabled={action.busy || !digest || !stamp.actor_id || !stamp.actor_role} onClick={() => {
@@ -408,24 +449,34 @@ export function NodeDetailDrawer({ workspaceId, run, node, execution, actors, re
     return match ? [match] : [];
   });
   const drift = run.context_drift[node.id] ?? [];
+  const hasAgent = node.participant.kind === "agent" || node.participant.kind === "human_agent";
+  const canChat = hasAgent && ["running", "waiting_human"].includes(execution.status);
+  const defaultTab = canChat ? "chat" : execution.status === "awaiting_approval" ? "governance" : "work";
   return (
-    <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) onClose(); }} size="lg"
+    <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) onClose(); }} size="xl"
       overlayClassName="items-stretch justify-end p-0 sm:p-0"
       className="h-full gap-0 rounded-none border-y-0 border-e-0 py-0">
       <ModalHeader title={node.name} className="border-b border-separator-border py-3" description={node.description || undefined}>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <NodeStatus execution={execution} />
-          <Chip variant="caption" color="soft">Attempt {execution.attempt}</Chip>
-          <Chip variant="caption" color="soft">Epoch {execution.epoch}</Chip>
+          <Chip variant="caption" color="soft">{readable(node.profile)}</Chip>
+          {(execution.status === "ready" || execution.status === "blocked") && (
+            <Button size="xs" disabled={action.busy} onClick={() => {
+              void action.perform(() => icmApi.startNode(workspaceId, run.id, node.id, { expected_attempt: execution.attempt }, services.query));
+            }}>Start Node</Button>
+          )}
         </div>
-        <p className="mt-2 break-all text-caption-1-regular text-text-secondary">
-          {run.workflow.name} · {readable(run.workflow_scope)} v{run.workflow_version}
-        </p>
-        {!!pinned.length && <ul className="flex flex-wrap gap-1">
-          {pinned.map((policy) => <li key={`${policy.scope}:${policy.id}:${policy.version}`}>
-            <Chip variant="caption" color="neutral">{readable(policy.scope)} · {policy.id} v{policy.version}</Chip>
-          </li>)}
-        </ul>}
+        <details className="mt-2 text-caption-1-regular text-text-secondary">
+          <summary className="cursor-pointer select-none">Audit &amp; Provenance (Attempt {execution.attempt} · Epoch {execution.epoch})</summary>
+          <div className="mt-1.5 flex flex-col gap-1">
+            <p className="break-all">{run.workflow.name} · {readable(run.workflow_scope)} v{run.workflow_version}</p>
+            {!!pinned.length && <ul className="flex flex-wrap gap-1">
+              {pinned.map((policy) => <li key={`${policy.scope}:${policy.id}:${policy.version}`}>
+                <Chip variant="caption" color="neutral">{readable(policy.scope)} · {policy.id} v{policy.version}</Chip>
+              </li>)}
+            </ul>}
+          </div>
+        </details>
         {(execution.blocked_reason || execution.revision_reason || execution.cancel_reason) &&
           <div className="mt-2 flex flex-col gap-1 rounded-xl bg-status-yellow-background p-2 text-body-2-regular text-status-yellow-text">
             {execution.blocked_reason && <p>Blocked: {execution.blocked_reason}</p>}
@@ -434,12 +485,47 @@ export function NodeDetailDrawer({ workspaceId, run, node, execution, actors, re
           </div>}
         <ActionError error={action.error ?? contextError} busy={action.busy} refresh={() => void action.reload()} />
       </ModalHeader>
-      <Tabs className="flex min-h-0 flex-1 flex-col">
+      <Tabs defaultSelectedKey={defaultTab} className="flex min-h-0 flex-1 flex-col">
         <TabList aria-label="Node details" wrap className="shrink-0 px-3">
-          <Tab id="context">Inputs &amp; Context</Tab>
-          <Tab id="work">Work &amp; Collaboration</Tab>
-          <Tab id="governance">Governance</Tab>
+          {hasAgent && <Tab id="chat">Agent Chat</Tab>}
+          <Tab id="work">Work &amp; Artifacts</Tab>
+          <Tab id="governance">Actions &amp; Approval</Tab>
+          <Tab id="context">Context &amp; Inputs</Tab>
         </TabList>
+        {hasAgent && (
+          <TabPanel id="chat" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
+            <ModalBody className="flex min-h-0 flex-1 flex-col py-3">
+              {canChat ? (
+                <IcmLiveChatPanel
+                  key={`${run.id}:${node.id}:${execution.attempt}`}
+                  workspace={workspaceId}
+                  itemId={run.work_item_id}
+                  sessionId={`${run.id}:${node.id}:attempt-${execution.attempt}`}
+                  wsUrl={icmApi.nodeChatWsUrl(workspaceId, run.id, node.id, {
+                    work_item_id: run.work_item_id,
+                    attempt: execution.attempt,
+                  })}
+                  suggestions={[
+                    { label: "Start work on this node", prompt: `Inspect the mounted context and begin work on "${node.name}". Produce the required output artifacts and let me know when ready.` },
+                    { label: "Summarize mounted context", prompt: "Summarize what context and upstream artifacts are mounted for this node, and flag any gaps or open questions." },
+                  ]}
+                  onTurnFinished={() => void action.reload()}
+                />
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+                  <p className="text-body-2-regular text-text-secondary">
+                    Start this node to launch a fresh, context-bounded agent session.
+                  </p>
+                  {(execution.status === "ready" || execution.status === "blocked") && (
+                    <Button size="small" disabled={action.busy} onClick={() => {
+                      void action.perform(() => icmApi.startNode(workspaceId, run.id, node.id, { expected_attempt: execution.attempt }, services.query));
+                    }}>Start Node &amp; Open Chat</Button>
+                  )}
+                </div>
+              )}
+            </ModalBody>
+          </TabPanel>
+        )}
         <TabPanel id="context" className="flex min-h-0 flex-1 flex-col">
           <ModalBody className="flex flex-col gap-3 py-3">
             {current ? <InputsAndContext key={execution.attempt} context={current} services={services}

@@ -8,6 +8,7 @@ pub(crate) mod dto;
 pub mod git;
 pub(crate) mod handlers_definitions;
 pub(crate) mod handlers_runs;
+pub(crate) mod handlers_runtime_ext;
 pub(crate) mod handlers_tasks;
 pub mod runner;
 
@@ -186,6 +187,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(handlers_definitions::routes())
         .merge(handlers_runs::routes())
+        .merge(handlers_runtime_ext::routes())
         .merge(handlers_tasks::routes())
 }
 

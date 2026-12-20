@@ -914,3 +914,52 @@ export interface IntegrateTrunkResponse {
   trunk: TrunkState;
   mode: IntegrateMode;
 }
+
+// ============================================================================
+// Workspace Catalog & Automation Execution (handlers_runtime_ext.rs)
+// ============================================================================
+
+export interface CatalogTargetDto {
+  name: string;
+  path: string;
+  base_branch: string;
+  has_verify_cmd: boolean;
+}
+
+export interface CatalogAgentDto {
+  id: string;
+  label: string;
+  enabled: boolean;
+  default_model?: string | null;
+  default_thinking_level?: string | null;
+}
+
+export interface CatalogResourceDto {
+  id: string;
+  name: string;
+  path: string;
+  status: string;
+}
+
+export interface WorkspaceCatalogDto {
+  workspace: string;
+  default_runner: string;
+  default_model?: string | null;
+  targets: CatalogTargetDto[];
+  agents: CatalogAgentDto[];
+  context_resources: CatalogResourceDto[];
+}
+
+export interface RunAutomationRequest {
+  expected_attempt: number;
+  actor_id?: string | null;
+  actor_role?: string | null;
+}
+
+export interface RunAutomationResponse {
+  exit_code: number;
+  succeeded: boolean;
+  artifact_path: string;
+  output_preview: string;
+  run: RunDetailDto;
+}
