@@ -260,7 +260,6 @@ pub async fn gh_api<T: DeserializeOwned>(args: &[&str]) -> Result<T, String> {
     parse_gh_json(&output.stdout)
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct PullJson {
     number: u64,
@@ -275,7 +274,6 @@ struct PullJson {
     user: PullUserJson,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct PullHeadJson {
     sha: String,
@@ -283,27 +281,23 @@ struct PullHeadJson {
     branch: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct PullBaseJson {
     #[serde(rename = "ref")]
     branch: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct PullUserJson {
     login: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 struct PullDetailJson {
     #[serde(default)]
     mergeable: Option<bool>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct CheckRunsJson {
     total_count: u64,
@@ -311,7 +305,6 @@ struct CheckRunsJson {
     check_runs: Vec<CheckRunJson>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct CheckRunJson {
     status: String,
@@ -319,7 +312,6 @@ struct CheckRunJson {
     conclusion: Option<String>,
 }
 
-#[allow(dead_code)]
 fn pull_request_state(pull: &PullJson) -> PullRequestState {
     if pull.merged_at.is_some() {
         PullRequestState::Merged
@@ -332,12 +324,10 @@ fn pull_request_state(pull: &PullJson) -> PullRequestState {
     }
 }
 
-#[allow(dead_code)]
 fn pull_request_conflict(state: PullRequestState, mergeable: Option<bool>) -> bool {
     matches!(state, PullRequestState::Draft | PullRequestState::Open) && mergeable == Some(false)
 }
 
-#[allow(dead_code)]
 fn check_status(check_runs: &CheckRunsJson) -> Option<String> {
     if check_runs.total_count == 0 {
         return None;
@@ -361,7 +351,6 @@ fn check_status(check_runs: &CheckRunsJson) -> Option<String> {
     Some("success".to_string())
 }
 
-#[allow(dead_code)]
 fn normalize_pull_requests(pull_requests: Vec<PullRequest>) -> Vec<PullRequest> {
     let mut seen = HashSet::new();
     let mut normalized: Vec<PullRequest> = pull_requests
@@ -373,7 +362,6 @@ fn normalize_pull_requests(pull_requests: Vec<PullRequest>) -> Vec<PullRequest> 
     normalized
 }
 
-#[allow(dead_code)]
 async fn fetch_branch_pull_requests(repo: &str, branch: &str) -> Result<Vec<PullJson>, String> {
     let owner = repo
         .split_once('/')
@@ -399,20 +387,17 @@ async fn fetch_branch_pull_requests(repo: &str, branch: &str) -> Result<Vec<Pull
     Ok(pages.into_iter().flatten().collect())
 }
 
-#[allow(dead_code)]
 async fn fetch_pull_request_mergeable(repo: &str, number: u64) -> Result<Option<bool>, String> {
     let endpoint = format!("repos/{repo}/pulls/{number}");
     Ok(gh_api::<PullDetailJson>(&[&endpoint]).await?.mergeable)
 }
 
-#[allow(dead_code)]
 async fn fetch_pull_request_checks(repo: &str, sha: &str) -> Result<Option<String>, String> {
     let endpoint = format!("repos/{repo}/commits/{sha}/check-runs");
     let response: CheckRunsJson = gh_api(&[&endpoint]).await?;
     Ok(check_status(&response))
 }
 
-#[allow(dead_code)]
 async fn resolve_pull_request(repo: &str, pull: PullJson) -> Result<PullRequest, String> {
     let state = pull_request_state(&pull);
     let mergeable = if matches!(state, PullRequestState::Draft | PullRequestState::Open) {
@@ -435,7 +420,6 @@ async fn resolve_pull_request(repo: &str, pull: PullJson) -> Result<PullRequest,
     })
 }
 
-#[allow(dead_code)]
 pub async fn resolve_branch_pull_requests(
     repo: &str,
     branch: &str,
@@ -448,7 +432,6 @@ pub async fn resolve_branch_pull_requests(
     Ok(normalize_pull_requests(resolved))
 }
 
-#[allow(dead_code)]
 fn resolve_target<'a>(ws: &'a WorkspaceConfig, name: &str) -> Result<&'a TargetRepo, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -463,7 +446,6 @@ fn resolve_target<'a>(ws: &'a WorkspaceConfig, name: &str) -> Result<&'a TargetR
         .ok_or_else(|| format!("Target repo `{name}` is not registered in this workspace"))
 }
 
-#[allow(dead_code)]
 pub async fn work_item_branches(
     ws: &WorkspaceConfig,
     item: &WorkItem,
@@ -498,10 +480,8 @@ pub async fn work_item_branches(
     Ok(branches)
 }
 
-#[allow(dead_code)]
 type BranchPullRequestCache = HashMap<(String, String), Result<Vec<PullRequest>, String>>;
 
-#[allow(dead_code)]
 async fn resolve_item_with_cache(
     ws: &WorkspaceConfig,
     item: &WorkItem,
@@ -523,7 +503,6 @@ async fn resolve_item_with_cache(
     Ok(normalize_pull_requests(pull_requests))
 }
 
-#[allow(dead_code)]
 pub async fn resolve_item_pull_requests(
     ws: &WorkspaceConfig,
     item: &WorkItem,
@@ -532,7 +511,6 @@ pub async fn resolve_item_pull_requests(
     resolve_item_with_cache(ws, item, &mut cache).await
 }
 
-#[allow(dead_code)]
 pub async fn resolve_workspace_pull_requests(
     ws: &WorkspaceConfig,
 ) -> Vec<(String, Result<Vec<PullRequest>, String>)> {
@@ -547,7 +525,6 @@ pub async fn resolve_workspace_pull_requests(
     resolutions
 }
 
-#[allow(dead_code)]
 pub fn record_pull_requests(
     ws: &WorkspaceConfig,
     item_id: &str,
@@ -934,24 +911,37 @@ pub async fn refresh_issue(
     require_listener(&state)?;
     let ws = load_ws(&state, &workspace)?;
     let item = load_work_item_for_review(&ws, &item_id)?;
-    let (id, repo, number) = linked_issue(&item)?.ok_or_else(|| {
-        ApiError::bad_request("This work item is not linked to a GitHub issue.".to_string())
-    })?;
-    let (name, issue) = fetch_tracked_issue(id, repo, number).await;
-    let issue = issue.map_err(|error| ApiError::bad_gateway(format!("{name}: {error}")))?;
+    let linked = linked_issue(&item)?;
+    let issue = match &linked {
+        Some((id, repo, number)) => {
+            let (_, issue) = fetch_tracked_issue(*id, repo.clone(), *number).await;
+            match issue {
+                Ok(issue) => Some(issue),
+                Err(_) => return Ok(Json(serde_json::json!({ "updated": false }))),
+            }
+        }
+        None => None,
+    };
+    let pull_requests = resolve_item_pull_requests(&ws, &item).await;
 
     let _guard = crate::http::lock_unpoisoned(&state.mutations);
     require_listener(&state)?;
     let ws = load_ws(&state, &workspace)?;
-    let item = load_work_item_for_review(&ws, &item_id)?;
-    if linked_issue(&item)?.map(|(id, _, _)| id) != Some(id) {
+    let current = load_work_item_for_review(&ws, &item_id)?;
+    if linked_issue(&current)? != linked {
         return Err(ApiError::conflict(
             "The linked GitHub issue changed during refresh.".to_string(),
         ));
     }
     let mut report = RefreshReport::default();
-    apply_issue(&ws, issue, &mut report)?;
-    Ok(Json(serde_json::json!({ "updated": report.updated > 0 })))
+    if let Some(issue) = issue {
+        apply_issue(&ws, issue, &mut report)?;
+    }
+    let issue_updated = report.updated > 0;
+    let prs_changed = record_pull_requests(&ws, &item_id, pull_requests)?;
+    Ok(Json(
+        serde_json::json!({ "updated": issue_updated || prs_changed }),
+    ))
 }
 
 fn require_listener(state: &AppState) -> Result<(), ApiError> {
@@ -1017,9 +1007,10 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
         let mut seen = HashSet::new();
         let sources = ws
             .github_repositories
-            .into_iter()
+            .iter()
+            .cloned()
             .map(Source::Repository)
-            .chain(ws.github_projects.into_iter().map(Source::Project));
+            .chain(ws.github_projects.iter().cloned().map(Source::Project));
         for source in sources {
             report.sources += 1;
             let name = source.name();
@@ -1096,6 +1087,19 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
                 Err(error) => report.errors.push(format!("{name}: {error}")),
             }
         }
+        let resolutions = resolve_workspace_pull_requests(&ws).await;
+        let _guard = crate::http::lock_unpoisoned(&state.mutations);
+        let enabled = GlobalConfig::load(&state.global_config_path)?.github_issue_listener;
+        let Ok(ws) = load_ws(state, &id) else {
+            continue;
+        };
+        if !enabled {
+            report.enabled = false;
+            return Ok(report);
+        }
+        for (item_id, result) in resolutions {
+            let _ = record_pull_requests(&ws, &item_id, result);
+        }
     }
     if workspace.is_none() {
         cursors.retain(|key, _| connected.contains(key));
@@ -1106,11 +1110,12 @@ async fn poll(state: &AppState, workspace: Option<&str>) -> Result<RefreshReport
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use engineer_core::config::init_workspace;
     use engineer_core::execution::{
         save_execution_state, TicketExecutionState, WorkItemExecutionState,
     };
-    use engineer_core::state::{create_work_item, WorkType};
+    use engineer_core::state::{create_work_item, create_work_item_with_inquiry, WorkType};
     use tempfile::TempDir;
 
     #[test]
@@ -1576,5 +1581,319 @@ mod tests {
             "mergeable": "unexpected"
         }))
         .is_err());
+    }
+
+    fn enable_listener(config: &std::path::Path) {
+        let mut global = GlobalConfig::load(config).unwrap();
+        global.github_issue_listener = true;
+        global.save(config).unwrap();
+    }
+
+    #[cfg(unix)]
+    static GH_PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(unix)]
+    struct FakeGh {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        previous_path: Option<std::ffi::OsString>,
+        _dir: TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeGh {
+        fn drop(&mut self) {
+            match &self.previous_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn fake_gh(script: &str) -> FakeGh {
+        use std::os::unix::fs::PermissionsExt;
+
+        let guard = GH_PATH_LOCK.lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join("gh");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let previous_path = std::env::var_os("PATH");
+        let path_value = match &previous_path {
+            Some(previous) => format!("{}:{}", bin.display(), previous.to_string_lossy()),
+            None => bin.display().to_string(),
+        };
+        std::env::set_var("PATH", path_value);
+        FakeGh {
+            _guard: guard,
+            previous_path,
+            _dir: dir,
+        }
+    }
+
+    fn log_gh_args(log: &std::path::Path) -> String {
+        format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_refresh_unlinked_item_resolves_pull_requests() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        enable_listener(&config);
+        let mut item = setup_item(&ws, "FEAT-1", "Unlinked");
+        assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&item, "ticket-01.md", "T1", "app");
+        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        let _gh = fake_gh(
+            r#"case "$*" in
+  *"repos/acme/app/pulls/1"*) printf '%s\n' '{"mergeable":true}' ;;
+  *"repos/acme/app/commits/sha-1/check-runs"*) printf '%s\n' '{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}' ;;
+  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{"sha":"sha-1","ref":"tasks/FEAT-1/T1"},"base":{"ref":"main"},"user":{"login":"octocat"}}]]' ;;
+  *) echo "unexpected gh args: $*" >&2; exit 1 ;;
+esac"#,
+        )
+        .await;
+        let state = crate::app_state(config);
+        let response = refresh_issue(
+            State(Arc::clone(&state)),
+            Path(("demo".to_string(), "FEAT-1".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0, serde_json::json!({ "updated": true }));
+        let reloaded = load_work_item_for_review(&ws, "FEAT-1").unwrap();
+        let pull_requests = reloaded.readme.meta.pull_requests;
+        assert_eq!(pull_requests.len(), 1);
+        assert_eq!(pull_requests[0].number, 1);
+        assert_eq!(pull_requests[0].head_branch, "tasks/FEAT-1/T1");
+        assert_eq!(pull_requests[0].check_status.as_deref(), Some("success"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_refresh_linked_item_clears_stale_prs_for_stale_branch() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        enable_listener(&config);
+        let mut item = create_work_item_with_inquiry(
+            &ws,
+            "GH-7",
+            "Linked",
+            WorkType::Issue,
+            Some("**GitHub issue** <https://github.com/acme/app/issues/7>\n\nOld body"),
+        )
+        .unwrap();
+        assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&item, "ticket-01.md", "T1", "app");
+        write_execution_state(&item, &[("T1", Some("tasks/old-branch"))]);
+        let _gh = fake_gh(
+            r#"case "$*" in
+  *"repos/acme/app/issues/7"*) printf '%s\n' '{"id":7,"title":"Linked","body":"Old body","html_url":"https://github.com/acme/app/issues/7","updated_at":"2026-12-20T00:00:00Z","state":"open","created_at":"2026-12-19T00:00:00Z","pull_request":null}' ;;
+  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[]]' ;;
+  *) echo "unexpected gh args: $*" >&2; exit 1 ;;
+esac"#,
+        )
+        .await;
+        let state = crate::app_state(config);
+        let response = refresh_issue(
+            State(Arc::clone(&state)),
+            Path(("demo".to_string(), "GH-7".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0, serde_json::json!({ "updated": true }));
+        let reloaded = load_work_item_for_review(&ws, "GH-7").unwrap();
+        assert!(reloaded.readme.meta.pull_requests.is_empty());
+        assert!(reloaded.readme.meta.github_issue.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_refresh_is_quiet_when_gh_fails() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        enable_listener(&config);
+        let mut linked = create_work_item_with_inquiry(
+            &ws,
+            "GH-7",
+            "Linked",
+            WorkType::Issue,
+            Some("**GitHub issue** <https://github.com/acme/app/issues/7>\n\nOld body"),
+        )
+        .unwrap();
+        assert!(set_pull_requests(&mut linked, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&linked, "ticket-01.md", "T1", "app");
+        write_execution_state(&linked, &[("T1", Some("tasks/linked"))]);
+        let mut unlinked = setup_item(&ws, "FEAT-1", "Unlinked");
+        assert!(set_pull_requests(&mut unlinked, vec![sample_pull_request(5)]).unwrap());
+        write_ticket(&unlinked, "ticket-01.md", "T1", "app");
+        write_execution_state(&unlinked, &[("T1", Some("tasks/unlinked"))]);
+        let _gh = fake_gh("echo 'not logged in' >&2; exit 1").await;
+        let state = crate::app_state(config);
+        for id in ["GH-7", "FEAT-1"] {
+            let response = refresh_issue(
+                State(Arc::clone(&state)),
+                Path(("demo".to_string(), id.to_string())),
+                Json(serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.0, serde_json::json!({ "updated": false }));
+        }
+        let linked = load_work_item_for_review(&ws, "GH-7").unwrap();
+        assert!(linked.readme.meta.github_issue.is_none());
+        assert_eq!(
+            linked.readme.meta.pull_requests,
+            vec![sample_pull_request(9)]
+        );
+        let unlinked = load_work_item_for_review(&ws, "FEAT-1").unwrap();
+        assert_eq!(
+            unlinked.readme.meta.pull_requests,
+            vec![sample_pull_request(5)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_refresh_gates_on_listener_and_allows_unlinked_without_branches() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        let item = setup_item(&ws, "FEAT-1", "No branches");
+        write_ticket(&item, "ticket-01.md", "T1", "app");
+        write_execution_state(&item, &[("T1", None)]);
+        let log = tmp.path().join("gh.log");
+        let _gh = fake_gh(&format!("{}exit 1", log_gh_args(&log))).await;
+        let state = crate::app_state(config.clone());
+        let error = refresh_issue(
+            State(Arc::clone(&state)),
+            Path(("demo".to_string(), "FEAT-1".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+
+        enable_listener(&config);
+        let response = refresh_issue(
+            State(Arc::clone(&state)),
+            Path(("demo".to_string(), "FEAT-1".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0, serde_json::json!({ "updated": false }));
+        assert!(!log.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_poll_refreshes_active_and_archived_items_once_per_branch() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        enable_listener(&config);
+        let mut active = setup_item(&ws, "FEAT-1", "Active");
+        assert!(set_pull_requests(&mut active, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&active, "ticket-01.md", "T1", "app");
+        write_execution_state(&active, &[("T1", Some("tasks/shared"))]);
+        let mut archived = setup_item(&ws, "FEAT-2", "Archived");
+        assert!(set_pull_requests(&mut archived, vec![sample_pull_request(8)]).unwrap());
+        write_ticket(&archived, "ticket-01.md", "T1", "app");
+        write_execution_state(&archived, &[("T1", Some("tasks/shared"))]);
+        std::fs::rename(&archived.dir, ws.archive_dir().join("FEAT-2")).unwrap();
+        let mut empty = setup_item(&ws, "FEAT-3", "Empty");
+        assert!(set_pull_requests(&mut empty, vec![sample_pull_request(7)]).unwrap());
+        write_ticket(&empty, "ticket-01.md", "T1", "app");
+        write_execution_state(&empty, &[("T1", None)]);
+        let log = tmp.path().join("gh.log");
+        let _gh = fake_gh(&format!(
+            r#"{}
+case "$*" in
+  *"search/issues"*) printf '%s\n' '[{{"items":[]}}]' ;;
+  *"repos/acme/app/issues?state=all"*) printf '%s\n' '[[]]' ;;
+  *"repos/acme/app/pulls/1"*) printf '%s\n' '{{"mergeable":true}}' ;;
+  *"repos/acme/app/commits/sha-1/check-runs"*) printf '%s\n' '{{"total_count":1,"check_runs":[{{"status":"completed","conclusion":"success"}}]}}' ;;
+  *"repos/acme/app/pulls -f"*) printf '%s\n' '[[{{"number":1,"html_url":"https://github.com/acme/app/pull/1","title":"PR 1","state":"open","draft":false,"merged_at":null,"head":{{"sha":"sha-1","ref":"tasks/shared"}},"base":{{"ref":"main"}},"user":{{"login":"octocat"}}}}]]' ;;
+  *) echo "unexpected gh args: $*" >&2; exit 1 ;;
+esac"#,
+            log_gh_args(&log),
+        ))
+        .await;
+        let state = crate::app_state(config);
+        let report = poll(&state, Some("demo")).await.unwrap();
+        assert!(report.errors.is_empty());
+        assert!(report.enabled);
+        for id in ["FEAT-1", "FEAT-2"] {
+            let reloaded = load_work_item_for_review(&ws, id).unwrap();
+            let numbers: Vec<u64> = reloaded
+                .readme
+                .meta
+                .pull_requests
+                .iter()
+                .map(|pr| pr.number)
+                .collect();
+            assert_eq!(numbers, vec![1], "item {id}");
+        }
+        let reloaded = load_work_item_for_review(&ws, "FEAT-3").unwrap();
+        assert!(reloaded.readme.meta.pull_requests.is_empty());
+        let log = std::fs::read_to_string(&log).unwrap();
+        let list_calls = log
+            .lines()
+            .filter(|line| line.contains("repos/acme/app/pulls -f"))
+            .count();
+        assert_eq!(list_calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listener_poll_pr_errors_stay_quiet() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        enable_listener(&config);
+        let mut item = setup_item(&ws, "FEAT-1", "Active");
+        assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&item, "ticket-01.md", "T1", "app");
+        write_execution_state(&item, &[("T1", Some("tasks/FEAT-1/T1"))]);
+        let _gh = fake_gh(
+            r#"case "$*" in
+  *"search/issues"*) printf '%s\n' '[{"items":[]}]' ;;
+  *"repos/acme/app/issues?state=all"*) printf '%s\n' '[[]]' ;;
+  *) echo "not logged in" >&2; exit 1 ;;
+esac"#,
+        )
+        .await;
+        let state = crate::app_state(config);
+        let report = poll(&state, Some("demo")).await.unwrap();
+        assert!(report.errors.is_empty());
+        let reloaded = load_work_item_for_review(&ws, "FEAT-1").unwrap();
+        assert_eq!(
+            reloaded.readme.meta.pull_requests,
+            vec![sample_pull_request(9)]
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_disabled_skips_pull_request_refresh() {
+        let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let config = tmp.path().join("config.yaml");
+        let mut item = setup_item(&ws, "FEAT-1", "Active");
+        assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
+        write_ticket(&item, "ticket-01.md", "T1", "app");
+        write_execution_state(&item, &[("T1", None)]);
+        let state = crate::app_state(config);
+        let report = poll(&state, Some("demo")).await.unwrap();
+        assert!(!report.enabled);
+        assert!(report.errors.is_empty());
+        let reloaded = load_work_item_for_review(&ws, "FEAT-1").unwrap();
+        assert_eq!(
+            reloaded.readme.meta.pull_requests,
+            vec![sample_pull_request(9)]
+        );
     }
 }
