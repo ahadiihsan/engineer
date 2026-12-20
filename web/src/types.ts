@@ -56,6 +56,24 @@ export interface GitHubAssignee {
   avatar_url?: string | null;
 }
 
+export type PullRequestState = "draft" | "open" | "merged" | "closed";
+
+export interface PullRequestSummary {
+  repo: string;
+  number: number;
+  url: string;
+  title: string;
+  state: PullRequestState;
+  conflict: boolean;
+}
+
+export interface PullRequest extends PullRequestSummary {
+  head_branch: string;
+  base_branch: string;
+  author: string;
+  check_status?: string | null;
+}
+
 export interface WorkItemAttachment {
   id: string;
   filename: string;
@@ -339,6 +357,7 @@ export interface WorkItemSummary {
   github_issue_state?: string;
   github_issue_type?: string;
   github_assignees?: GitHubAssignee[];
+  pull_requests?: PullRequestSummary[];
   sequence_active?: boolean;
   artifacts: string[];
   attachments?: WorkItemAttachment[];
@@ -367,6 +386,7 @@ export interface ReadmeView {
     gate: Gate;
     rewind_target: Stage | null;
     active_ticket: string | null;
+    pull_requests?: PullRequest[];
   };
   description: string;
   explanation: string;
