@@ -23,6 +23,7 @@ import {
   RiFolder3Line,
   RiGitRepositoryLine,
   RiHistoryLine,
+  RiLayoutRightLine,
   RiTerminalBoxLine,
   RiListCheck2,
   RiLockLine,
@@ -60,6 +61,7 @@ import { ReviewBoardView } from "./components/ReviewBoardView";
 import { EngineerSettings, WorkspaceSettings, type SettingsTab } from "./components/WorkspaceSettings";
 import { TagChip, TagInput, normalizeTags } from "./components/TagInput";
 import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
+import { WorkspaceRightPanel, type RightPanelTab } from "./components/WorkspaceRightPanel";
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
 import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
 import { GcloudAuthModal } from "./components/GcloudSettings";
@@ -68,7 +70,7 @@ import { BriefView } from "./components/BriefView";
 import { DashboardView } from "./components/DashboardView";
 import { TaskList } from "./components/TaskList";
 import { TaskDiffReview } from "./components/TaskDiffReview";
-import { RichMarkdown, extractMarkdownHeadings } from "./components/RichMarkdown";
+import { RichMarkdown, extractMarkdownHeadings, type LocalFileCitation } from "./components/RichMarkdown";
 import { PullRequestLinks } from "./components/PullRequestLinks";
 import { streamVerification, VerificationConsole, type VerificationState } from "./components/VerificationConsole";
 import {
@@ -76,6 +78,7 @@ import {
   AgentLimitsResponse,
   AgentSetting,
   ChatApprovalLevel,
+  ChatCitation,
   ChatMessage,
   ChatModelOption,
   ChatQueuedPrompt,
@@ -274,6 +277,16 @@ function GitHubAssigneeStack({
   );
 }
 
+function cleanCitationPath(raw: string): string {
+  return raw.split("#")[0].replace(/:\d+(?:-\d+)?(?::\d+)?$/, "");
+}
+
+function positiveLineNumber(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const line = Math.trunc(value);
+  return line > 0 ? line : undefined;
+}
+
 export function App() {
   const theme = useThemeMode();
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
@@ -414,6 +427,10 @@ export function App() {
   const [chatQueuedPrompts, setChatQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
   const [chatLiveThinking, setChatLiveThinking] = useState("");
   const [chatLiveText, setChatLiveText] = useState("");
+  const [chatLiveCitations, setChatLiveCitations] = useState<ChatCitation[]>([]);
+  const [chatRightPanelOpen, setChatRightPanelOpen] = useState(false);
+  const [chatRightTabs, setChatRightTabs] = useState<RightPanelTab[]>([]);
+  const [chatActiveRightTabId, setChatActiveRightTabId] = useState<string | null>(null);
 
   const termElRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -995,6 +1012,7 @@ export function App() {
     setChatAvailableModels([]);
     setChatLiveThinking("");
     setChatLiveText("");
+    setChatLiveCitations([]);
     setChatActiveTurn(false);
     setChatQueuedPrompts([]);
     setLiveSessionId(params.get("attach"));
@@ -1035,6 +1053,9 @@ export function App() {
           setChatActiveTurn(Boolean(data.active_turn));
           setChatLiveThinking(data.live_thinking ?? "");
           setChatLiveText(data.live_text ?? "");
+          setChatLiveCitations(
+            Array.isArray(data.live_citations) ? (data.live_citations as ChatCitation[]) : []
+          );
           {
             const item = params.get("item");
             const workspace = params.get("workspace");
@@ -1045,6 +1066,7 @@ export function App() {
           setChatMessages((prev) => [...prev, data.message]);
           setChatLiveThinking("");
           setChatLiveText("");
+          setChatLiveCitations([]);
           break;
         case "assistant_delta":
           if (data.kind === "reasoning") {
@@ -1053,10 +1075,16 @@ export function App() {
             setChatLiveText((prev) => prev + (data.delta ?? ""));
           }
           break;
+        case "citations_updated":
+          setChatLiveCitations(
+            Array.isArray(data.citations) ? (data.citations as ChatCitation[]) : []
+          );
+          break;
         case "assistant_message":
           setChatMessages((prev) => [...prev, data.message]);
           setChatLiveThinking("");
           setChatLiveText("");
+          setChatLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
           break;
         case "tool_call":
           setChatMessages((prev) => [
@@ -1124,6 +1152,7 @@ export function App() {
           setChatActiveTurn(false);
           setChatLiveThinking("");
           setChatLiveText("");
+          setChatLiveCitations([]);
           {
             const item = params.get("item");
             const workspace = params.get("workspace");
@@ -1135,6 +1164,7 @@ export function App() {
           if (!data.active_turn) {
             setChatLiveThinking("");
             setChatLiveText("");
+            setChatLiveCitations([]);
           }
           break;
         case "error":
@@ -1615,6 +1645,9 @@ export function App() {
     detachPtySocket();
     setLiveSessionId(null);
     setAgentPanelExpanded(false);
+    setChatRightPanelOpen(false);
+    setChatRightTabs([]);
+    setChatActiveRightTabId(null);
     setDrawerOpen(false);
   };
 
@@ -2030,6 +2063,103 @@ export function App() {
     } else if (base === "verification-report.md") {
       selectWorkTab("verify");
     }
+  };
+
+  const openChatFilePreviewTab = useCallback(
+    (citation: LocalFileCitation) => {
+      if (!activeWs) return;
+      const cleanPath = cleanCitationPath(citation.ref);
+      const filename = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
+      const tabId = `file:${cleanPath}`;
+      setChatRightTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            line: citation.line,
+            endLine: citation.endLine,
+            title: filename,
+          };
+          return next;
+        }
+        return [
+          ...prev,
+          {
+            id: tabId,
+            kind: "file",
+            title: filename,
+            workspace: activeWs,
+            fileRef: citation.ref,
+            line: citation.line,
+            endLine: citation.endLine,
+          },
+        ];
+      });
+      setChatActiveRightTabId(tabId);
+      setChatRightPanelOpen(true);
+    },
+    [activeWs],
+  );
+
+  const openChatCitationTab = useCallback(
+    (citation: ChatCitation) => {
+      if (!activeWs) return;
+      const resourceId = citation.resource_id?.trim() || undefined;
+      const cleanPath = citation.path?.trim() ? cleanCitationPath(citation.path.trim()) : "";
+      if (!resourceId && !cleanPath) return;
+      const filename = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
+      const displayTitle = citation.title?.trim();
+      const title = resourceId
+        ? displayTitle || filename || resourceId
+        : filename || displayTitle || cleanPath;
+      const tabId = resourceId ? `res:${resourceId}` : `file:${cleanPath}`;
+      const line = positiveLineNumber(citation.start_line);
+      let endLine = positiveLineNumber(citation.end_line);
+      if (line !== undefined && endLine !== undefined && endLine < line) {
+        endLine = line;
+      }
+      setChatRightTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            title,
+            line,
+            endLine,
+            resourceId,
+            ...(cleanPath ? { fileRef: cleanPath } : {}),
+          };
+          return next;
+        }
+        return [
+          ...prev,
+          {
+            id: tabId,
+            kind: "file",
+            title,
+            workspace: activeWs,
+            fileRef: cleanPath || undefined,
+            line,
+            endLine,
+            resourceId,
+          },
+        ];
+      });
+      setChatActiveRightTabId(tabId);
+      setChatRightPanelOpen(true);
+    },
+    [activeWs],
+  );
+
+  const closeChatRightTab = (tabId: string) => {
+    const remaining = chatRightTabs.filter((tab) => tab.id !== tabId);
+    setChatRightTabs(remaining);
+    setChatActiveRightTabId((prev) =>
+      prev === tabId ? (remaining.length > 0 ? remaining[remaining.length - 1].id : null) : prev,
+    );
+    if (remaining.length === 0) setChatRightPanelOpen(false);
   };
 
   const renderTicketStateBadge = (t: TicketCard, siblings: TicketCard[], options?: { compact?: boolean }) => {
@@ -4811,7 +4941,8 @@ export function App() {
 
                       {sessionViewMode === "chat" ? (
                         <div className="flex flex-1 min-h-0 flex-col p-2">
-                          <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-sm">
+                          <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-sm">
+                            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                             <div className="flex items-center justify-between border-b border-separator-border bg-background-secondary-default px-3.5 py-2 text-caption-1-medium text-text-secondary">
                               <div className="flex items-center gap-2 min-w-0 truncate">
                                 <AgentIcon
@@ -4828,16 +4959,34 @@ export function App() {
                                     : `chat · ${selectedSessionId}`}
                                 </span>
                               </div>
-                              <span
-                                className={cx(
-                                  "ms-2 shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
-                                  chatConnected
-                                    ? "bg-notification-success-background text-notification-success-foreground"
-                                    : "bg-background-tertiary-default text-text-tertiary"
-                                )}
-                              >
-                                {chatConnected ? "connected" : inspectedSess?.status === "closed" ? "closed" : "connecting"}
-                              </span>
+                              <div className="ms-2 flex shrink-0 items-center gap-1.5">
+                                <span
+                                  className={cx(
+                                    "shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
+                                    chatConnected
+                                      ? "bg-notification-success-background text-notification-success-foreground"
+                                      : "bg-background-tertiary-default text-text-tertiary"
+                                  )}
+                                >
+                                  {chatConnected ? "connected" : inspectedSess?.status === "closed" ? "closed" : "connecting"}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={chatRightPanelOpen ? "Collapse file panel" : "Open file panel"}
+                                  aria-pressed={chatRightPanelOpen}
+                                  title={chatRightPanelOpen ? "Collapse file panel" : "Open file panel"}
+                                  disabled={!activeWs}
+                                  onClick={() => setChatRightPanelOpen((open) => !open)}
+                                  className={cx(
+                                    "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-40",
+                                    chatRightPanelOpen
+                                      ? "bg-background-primary-default text-text-primary"
+                                      : "text-foreground-icon-tertiary hover:bg-background-secondary-hover hover:text-text-primary"
+                                  )}
+                                >
+                                  <RiLayoutRightLine aria-hidden className="size-4" />
+                                </button>
+                              </div>
                             </div>
                             <AgentChatView
                               key={JSON.stringify([activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
@@ -4859,6 +5008,7 @@ export function App() {
                               activeTurn={chatActiveTurn}
                               liveThinking={chatLiveThinking}
                               liveText={chatLiveText}
+                              liveCitations={chatLiveCitations}
                               connected={chatConnected}
                               queuedPrompts={chatQueuedPrompts}
                               onRemoveQueuedPrompt={(id) => {
@@ -4870,6 +5020,8 @@ export function App() {
                               }}
                               readOnly={selectedSessionId !== "live" || (!chatConnected && inspectedSess?.status === "closed")}
                               suggestions={chatSuggestions}
+                              onOpenLocalFile={activeWs ? openChatFilePreviewTab : undefined}
+                              onOpenCitation={activeWs ? openChatCitationTab : undefined}
                               onChangeRunner={(runner) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
                                   chatWsRef.current.send(
@@ -4928,6 +5080,19 @@ export function App() {
                                 }
                               }}
                             />
+                            </div>
+                            {chatRightPanelOpen && (
+                              <div className="flex min-h-0 w-[45%] min-w-[260px] max-w-[560px] shrink-0 overflow-hidden">
+                                <WorkspaceRightPanel
+                                  tabs={chatRightTabs}
+                                  activeTabId={chatActiveRightTabId}
+                                  theme={theme}
+                                  onSelectTab={setChatActiveRightTabId}
+                                  onCloseTab={closeChatRightTab}
+                                  onCollapse={() => setChatRightPanelOpen(false)}
+                                />
+                              </div>
+                            )}
                           </div>
                         </div>
                       ) : (

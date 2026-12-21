@@ -331,7 +331,7 @@ fn session_usage_with_pricing(
                     msg_count += 1;
                     for block in &msg.blocks {
                         match block {
-                            crate::chat::ChatBlock::Text { text } => {
+                            crate::chat::ChatBlock::Text { text, .. } => {
                                 if msg.role == "user" {
                                     est_input_chars += text.len() as u64;
                                 } else {

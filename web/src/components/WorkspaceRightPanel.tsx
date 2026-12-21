@@ -21,6 +21,8 @@ export interface RightPanelTab {
   cwd?: string;
   fileRef?: string;
   line?: number;
+  endLine?: number;
+  resourceId?: string;
   focusFileKey?: string;
 }
 
@@ -30,7 +32,7 @@ export interface WorkspaceRightPanelProps {
   theme?: "light" | "dark";
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
-  onNewTerminal: () => void;
+  onNewTerminal?: () => void;
   onCollapse: () => void;
   onOpenInDirectory?: (target: { targetId: string; path: string; line?: number }) => void;
 }
@@ -115,15 +117,17 @@ export function WorkspaceRightPanel({
               </div>
             );
           })}
-          <button
-            type="button"
-            aria-label="New terminal tab"
-            title="New terminal"
-            onClick={onNewTerminal}
-            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-          >
-            <RiAddLine aria-hidden className="size-4" />
-          </button>
+          {onNewTerminal && (
+            <button
+              type="button"
+              aria-label="New terminal tab"
+              title="New terminal"
+              onClick={onNewTerminal}
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            >
+              <RiAddLine aria-hidden className="size-4" />
+            </button>
+          )}
         </div>
 
         <button
@@ -145,14 +149,16 @@ export function WorkspaceRightPanel({
             <p className="text-body-2-regular text-text-secondary">
               No panes open.
             </p>
-            <button
-              type="button"
-              onClick={onNewTerminal}
-              className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-caption-1-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-            >
-              <RiAddLine aria-hidden className="size-3.5" />
-              New terminal
-            </button>
+            {onNewTerminal && (
+              <button
+                type="button"
+                onClick={onNewTerminal}
+                className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-caption-1-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+              >
+                <RiAddLine aria-hidden className="size-3.5" />
+                New terminal
+              </button>
+            )}
           </div>
         ) : (
           tabs.map((tab) => {
@@ -177,7 +183,7 @@ export function WorkspaceRightPanel({
                 </div>
               );
             }
-            if (tab.kind === "file" && tab.fileRef) {
+            if (tab.kind === "file" && (tab.fileRef || tab.resourceId)) {
               return (
                 <div
                   key={tab.id}
@@ -190,6 +196,8 @@ export function WorkspaceRightPanel({
                     workspace={tab.workspace}
                     fileRef={tab.fileRef}
                     line={tab.line}
+                    endLine={tab.endLine}
+                    resourceId={tab.resourceId}
                     active={isActive}
                     theme={theme}
                     onOpenInDirectory={onOpenInDirectory}

@@ -36,6 +36,7 @@ import type {
   ChatApprovalLevel,
   ChatAttachmentRef,
   ChatBlock,
+  ChatCitation,
   ChatMessage,
   ChatModelOption,
   ChatQueuedPrompt,
@@ -84,6 +85,7 @@ interface AgentChatViewProps {
   activeTurn: boolean;
   liveThinking: string;
   liveText: string;
+  liveCitations?: ChatCitation[];
   connected: boolean;
   readOnly?: boolean;
   queuedPrompts: ChatQueuedPrompt[];
@@ -102,6 +104,7 @@ interface AgentChatViewProps {
   footerSlot?: ReactNode;
   suggestions?: AgentChatSuggestion[];
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
+  onOpenCitation?: (citation: ChatCitation) => void;
   onReviewChanges?: (focusKey?: string) => void;
   renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
 }
@@ -526,6 +529,7 @@ export function AgentChatView({
   activeTurn,
   liveThinking,
   liveText,
+  liveCitations,
   connected,
   readOnly = false,
   queuedPrompts,
@@ -544,6 +548,7 @@ export function AgentChatView({
   footerSlot,
   suggestions,
   onOpenLocalFile,
+  onOpenCitation,
   onReviewChanges,
   renderToolCall,
 }: AgentChatViewProps) {
@@ -949,6 +954,8 @@ export function AgentChatView({
                             content={block.text}
                             theme={theme}
                             onOpenLocalFile={onOpenLocalFile}
+                            citations={block.citations}
+                            onOpenCitation={onOpenCitation}
                           />
                         </div>
                       );
@@ -999,6 +1006,8 @@ export function AgentChatView({
                       content={liveText}
                       theme={theme}
                       onOpenLocalFile={onOpenLocalFile}
+                      citations={liveCitations}
+                      onOpenCitation={onOpenCitation}
                     />
                   </div>
                 ) : (

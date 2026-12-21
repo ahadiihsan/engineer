@@ -7,6 +7,7 @@
 //!
 //! Legacy top-level modules remain re-exported for backwards compatibility across workspace crates.
 
+pub mod citations;
 pub mod config;
 pub mod domain;
 pub mod embedding_secrets;

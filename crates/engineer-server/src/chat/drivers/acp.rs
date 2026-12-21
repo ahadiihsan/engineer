@@ -75,6 +75,7 @@ fn prompt_user_message(prompt: &PendingPrompt) -> ChatMessage {
     if !prompt.text.trim().is_empty() {
         blocks.push(ChatBlock::Text {
             text: prompt.text.clone(),
+            citations: Vec::new(),
         });
     }
     ChatMessage {
@@ -798,6 +799,7 @@ where
                                                 role: "user".to_string(),
                                                 blocks: vec![ChatBlock::Text {
                                                     text: seed.to_string(),
+                                                    citations: Vec::new(),
                                                 }],
                                                 created_at: now_timestamp(),
                                             })
@@ -1304,6 +1306,7 @@ mod tests {
                 active_turn: false,
                 live_thinking: String::new(),
                 live_text: String::new(),
+                live_citations: Vec::new(),
                 status: "idle".to_string(),
                 agent_session_id: None,
                 title_sync_started: false,
@@ -1572,7 +1575,7 @@ mod tests {
         let mut parts = Vec::new();
         for block in &message.blocks {
             match block {
-                ChatBlock::Text { text } => parts.push(text.clone()),
+                ChatBlock::Text { text, .. } => parts.push(text.clone()),
                 ChatBlock::Reasoning { text } => parts.push(text.clone()),
                 ChatBlock::ToolCall { name, .. } => parts.push(format!("tool:{name}")),
                 ChatBlock::ToolResult { output, .. } => parts.push(output.clone()),

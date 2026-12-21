@@ -68,7 +68,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_context_resources",
-            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval. Requires an embedding model configured in Engineer Settings > Embeddings.",
+            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval. Requires an embedding model configured in Engineer Settings > Embeddings. When you use information from a returned hit in your answer, copy its citation_marker verbatim next to the claim in normal prose.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -265,7 +265,7 @@ fn handle_search(
                 "Context Resources search needs an embedding model: {err}. Open Settings > Embeddings in Engineer to configure it.",
             )
         })?;
-    let hits = search_workspace_resources(
+    let mut hits = search_workspace_resources(
         ws,
         &global_cfg.embeddings,
         Some(embedder.as_ref()),
@@ -273,6 +273,10 @@ fn handle_search(
         limit,
     )
     .map_err(|e| e.to_string())?;
+    let batch = rand::random::<u64>();
+    for (index, hit) in hits.iter_mut().enumerate() {
+        hit.citation_marker = Some(format!("[cite:{batch:016x}-{index}]"));
+    }
     Ok(json!({
         "workspace": ws.id,
         "query": query,

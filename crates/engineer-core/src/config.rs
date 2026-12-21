@@ -158,6 +158,7 @@ fn migrate_legacy_embeddings(cfg: &mut GlobalConfig) {
 pub const CONTEXT_RESOURCES_PROMPT_RULE: &str = "\n\nWorkspace Context Resources:\n\
 - This workspace has built-in Context Resources indexed for background retrieval.\n\
 - Whenever you need background knowledge about this workspace (architecture, specs, PRDs, TRDs, docs, decisions, conventions, or reference files), silently call `search_context_resources(query)` without asking the user first.\n\
+- When you use information from a `search_context_resources` hit, copy its `citation_marker` verbatim next to the claim in normal prose.\n\
 - Use `list_context_resources` to see what files are tracked and their sync status; only call `add_context_resource` or `remove_context_resource` when the user asks you to change the tracked resources.";
 
 /// Prompt rule appended when Context Resources exist but have not been indexed yet.
@@ -957,6 +958,7 @@ mod tests {
         let mut synced = "Base".to_string();
         apply_context_resources_prompt_rule_with_counts(&mut synced, true, 2, 1);
         assert!(synced.contains("search_context_resources(query)"));
+        assert!(synced.contains("copy its `citation_marker` verbatim"));
         assert!(synced.contains("list_context_resources"));
         let once_len = synced.len();
         apply_context_resources_prompt_rule_with_counts(&mut synced, true, 2, 1);
