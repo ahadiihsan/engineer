@@ -12,10 +12,10 @@ use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::embeddings::embedding_setup_state;
 use engineer_core::error::EngineerError;
 use engineer_core::rag::{
-    compute_file_sha256, guess_mime_type, resolve_model_preset, resolve_target_repo_path,
-    ActiveModelInfo, ContextResourcesRegistry, ResourceAddedBy, ResourceEntry, ResourceSourceKind,
-    ResourceStatusCounts, ResourceVectorStatus, VectorLogAction, VectorLogRun, VectorStore,
-    EXCLUDED_DIR_NAMES,
+    compute_file_sha256, guess_mime_type, resolve_model_preset, resolve_resource_abs_path,
+    resolve_target_repo_path, ActiveModelInfo, ContextResourcesRegistry, ResourceAddedBy,
+    ResourceEntry, ResourceSourceKind, ResourceStatusCounts, ResourceVectorStatus, VectorLogAction,
+    VectorLogRun, VectorStore, EXCLUDED_DIR_NAMES,
 };
 use engineer_core::rag_store::{
     is_model_mismatch, search_workspace_resources, sync_workspace_resources, EnrichedSearchHit,
@@ -30,7 +30,13 @@ pub(crate) struct DirectoryQuery {
     pub target_id: Option<String>,
     pub path: Option<String>,
     pub abs_path: Option<String>,
+    pub resource_id: Option<String>,
 }
+
+/// Pseudo target id reported for files under `ws.artifacts_dir`.
+const WORKSPACE_TARGET_ID: &str = "__workspace__";
+/// Location of uploaded resources relative to `ws.artifacts_dir`.
+const UPLOADED_RESOURCES_PREFIX: &str = ".workspace/resources";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct DirectoryEntryDto {
@@ -406,20 +412,84 @@ fn strip_file_uri_and_line(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
     let without_hash = without_scheme.split('#').next().unwrap_or(without_scheme);
-    // Strip trailing `:line` or `:line:col` suffixes (preserving Windows drive letters if any).
+    // Strip trailing `:line`, `:line:col`, or `:start-end` suffixes (preserving Windows drive letters if any).
+    let is_number = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let is_line_ref = |s: &str| match s.split_once('-') {
+        Some((start, end)) => is_number(start) && is_number(end),
+        None => is_number(s),
+    };
     let mut candidate = without_hash;
     for _ in 0..2 {
-        if let Some((head, tail)) = candidate.rsplit_once(':') {
-            if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
-                candidate = head;
-            } else {
-                break;
-            }
-        } else {
-            break;
+        match candidate.rsplit_once(':') {
+            Some((head, tail)) if !head.is_empty() && is_line_ref(tail) => candidate = head,
+            _ => break,
         }
     }
     candidate.replace("%20", " ")
+}
+
+/// Finds the registry entry backing a resolved file, if it is linked into context.
+/// `rel` is relative to the target repo root for `DirectoryFile`, otherwise to `ws.artifacts_dir`.
+fn find_linked_entry<'a>(
+    reg: &'a ContextResourcesRegistry,
+    source_kind: ResourceSourceKind,
+    target_id: &str,
+    rel: &Path,
+) -> Option<&'a ResourceEntry> {
+    if source_kind == ResourceSourceKind::DirectoryFile {
+        return reg.find_by_ref(source_kind, Some(target_id), rel);
+    }
+    if let Ok(uploaded_rel) = rel.strip_prefix(UPLOADED_RESOURCES_PREFIX) {
+        return reg.find_by_ref(ResourceSourceKind::Uploaded, None, uploaded_rel);
+    }
+    reg.entries.iter().find(|e| {
+        matches!(
+            e.source_kind,
+            ResourceSourceKind::WorkspaceFile | ResourceSourceKind::Attachment
+        ) && e.target_id.is_none()
+            && e.path == rel
+    })
+}
+
+/// Resolves a registry entry to its on-disk file, returning `(target_id, display_path, abs)`.
+/// Uploaded resources are reported relative to `ws.artifacts_dir` to match `abs_path` lookups.
+fn resolve_registry_entry(
+    ws: &WorkspaceConfig,
+    entry: &ResourceEntry,
+) -> Result<(String, String, PathBuf), ApiError> {
+    let abs = resolve_resource_abs_path(
+        ws,
+        entry.source_kind,
+        entry.target_id.as_deref(),
+        &entry.path,
+    )
+    .map_err(|err| match err {
+        EngineerError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::NotFound => {
+            ApiError::not_found(format!(
+                "Context resource file not found: {}",
+                entry.path.display()
+            ))
+        }
+        EngineerError::CommandFailed { reason, .. } => ApiError::forbidden(reason),
+        other => other.into(),
+    })?;
+    if !abs.is_file() {
+        return Err(ApiError::bad_request(
+            "Context resource is not a file.".to_string(),
+        ));
+    }
+    let rel = entry.path.to_string_lossy().into_owned();
+    let (target_id, path) = match entry.source_kind {
+        ResourceSourceKind::Uploaded => (
+            WORKSPACE_TARGET_ID.to_string(),
+            format!("{UPLOADED_RESOURCES_PREFIX}/{rel}"),
+        ),
+        ResourceSourceKind::WorkspaceFile | ResourceSourceKind::Attachment => {
+            (WORKSPACE_TARGET_ID.to_string(), rel)
+        }
+        ResourceSourceKind::DirectoryFile => (entry.target_id.clone().unwrap_or_default(), rel),
+    };
+    Ok((target_id, path, abs))
 }
 
 fn resolve_any_workspace_file(
@@ -441,14 +511,14 @@ fn resolve_any_workspace_file(
             )));
         }
         let canon = fs::canonicalize(candidate).map_err(|e| ApiError::internal(e.to_string()))?;
-        if !canon.is_file() {
-            return Err(ApiError::bad_request(
-                "Cited path is not a file.".to_string(),
-            ));
-        }
         for target in &ws.targets {
             if let Ok(canon_root) = fs::canonicalize(&target.path) {
                 if let Ok(rel) = canon.strip_prefix(&canon_root) {
+                    if !canon.is_file() {
+                        return Err(ApiError::bad_request(
+                            "Cited path is not a file.".to_string(),
+                        ));
+                    }
                     return Ok((
                         target.name.clone(),
                         rel.to_string_lossy().into_owned(),
@@ -460,6 +530,11 @@ fn resolve_any_workspace_file(
         }
         if let Ok(canon_artifacts) = fs::canonicalize(&ws.artifacts_dir) {
             if let Ok(rel) = canon.strip_prefix(&canon_artifacts) {
+                if !canon.is_file() {
+                    return Err(ApiError::bad_request(
+                        "Cited path is not a file.".to_string(),
+                    ));
+                }
                 return Ok((
                     "__workspace__".to_string(),
                     rel.to_string_lossy().into_owned(),
@@ -478,10 +553,12 @@ fn resolve_any_workspace_file(
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::forbidden(
             "Invalid relative file reference.".to_string(),
         ));
     }
+
+    let mut escaped = false;
 
     // Try `<target_name>/<rel_path>` first.
     if let Some((first, rest)) = cleaned.split_once('/') {
@@ -498,6 +575,7 @@ fn resolve_any_workspace_file(
                                 ResourceSourceKind::DirectoryFile,
                             ));
                         }
+                        escaped = true;
                     }
                 }
             }
@@ -518,6 +596,7 @@ fn resolve_any_workspace_file(
                             ResourceSourceKind::DirectoryFile,
                         ));
                     }
+                    escaped = true;
                 }
             }
         }
@@ -536,8 +615,15 @@ fn resolve_any_workspace_file(
                         ResourceSourceKind::WorkspaceFile,
                     ));
                 }
+                escaped = true;
             }
         }
+    }
+
+    if escaped {
+        return Err(ApiError::forbidden(
+            "Cited file is outside the active workspace roots.".to_string(),
+        ));
     }
 
     Err(ApiError::not_found(format!(
@@ -551,10 +637,21 @@ pub(crate) async fn get_directory_file(
     Query(q): Query<DirectoryQuery>,
 ) -> Result<Json<DirectoryFilePreviewDto>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
+    let reg = ContextResourcesRegistry::load(&ws)?;
 
-    let (target_id, rel, abs, source_kind) =
-        if let Some(abs_ref) = q.abs_path.as_deref().filter(|s| !s.trim().is_empty()) {
-            resolve_any_workspace_file(&ws, abs_ref)?
+    let (target_id, rel, abs, entry) =
+        if let Some(resource_id) = q.resource_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let entry = reg
+                .entries
+                .iter()
+                .find(|e| e.id == resource_id)
+                .ok_or_else(|| ApiError::not_found("Context resource not found.".to_string()))?;
+            let (target_id, rel, abs) = resolve_registry_entry(&ws, entry)?;
+            (target_id, rel, abs, Some(entry))
+        } else if let Some(abs_ref) = q.abs_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let (target_id, rel, abs, source_kind) = resolve_any_workspace_file(&ws, abs_ref)?;
+            let entry = find_linked_entry(&reg, source_kind, &target_id, Path::new(&rel));
+            (target_id, rel, abs, entry)
         } else {
             let target_id = q
                 .target_id
@@ -570,12 +667,13 @@ pub(crate) async fn get_directory_file(
             if !abs.is_file() {
                 return Err(ApiError::not_found("File not found.".to_string()));
             }
-            (
-                target_id.to_string(),
-                rel.to_string(),
-                abs,
+            let entry = find_linked_entry(
+                &reg,
                 ResourceSourceKind::DirectoryFile,
-            )
+                target_id,
+                Path::new(rel),
+            );
+            (target_id.to_string(), rel.to_string(), abs, entry)
         };
 
     let meta = fs::metadata(&abs).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -598,17 +696,6 @@ pub(crate) async fn get_directory_file(
         &raw[..]
     };
     let content = String::from_utf8_lossy(slice).into_owned();
-
-    let reg = ContextResourcesRegistry::load(&ws)?;
-    let entry = if source_kind == ResourceSourceKind::DirectoryFile {
-        reg.find_by_ref(
-            ResourceSourceKind::DirectoryFile,
-            Some(target_id.as_str()),
-            Path::new(&rel),
-        )
-    } else {
-        reg.entries.iter().find(|e| e.path == Path::new(&rel))
-    };
 
     Ok(Json(DirectoryFilePreviewDto {
         target_id,
@@ -958,4 +1045,384 @@ pub(crate) async fn post_search_context_resources(
         query: body.query,
         hits,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state;
+    use engineer_core::config::init_workspace;
+    use tempfile::TempDir;
+
+    struct Fixture {
+        tmp: TempDir,
+        state: Arc<AppState>,
+        ws: WorkspaceConfig,
+        repo: PathBuf,
+        artifacts: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &config).unwrap();
+        let state = app_state(config);
+        Fixture {
+            tmp,
+            state,
+            ws,
+            repo,
+            artifacts,
+        }
+    }
+
+    fn save_raw_entry(
+        ws: &WorkspaceConfig,
+        id: &str,
+        source_kind: ResourceSourceKind,
+        target_id: Option<&str>,
+        rel: &str,
+        status: ResourceVectorStatus,
+    ) {
+        let mut reg = ContextResourcesRegistry::load(ws).unwrap();
+        reg.entries.push(ResourceEntry {
+            id: id.to_string(),
+            source_kind,
+            target_id: target_id.map(str::to_string),
+            path: PathBuf::from(rel),
+            display_name: rel.to_string(),
+            mime_type: guess_mime_type(rel),
+            size_bytes: 0,
+            mtime_ms: None,
+            sha256: None,
+            indexed_sha256: None,
+            chunk_count: 0,
+            status,
+            last_indexed_at: None,
+            last_error: None,
+            added_by: ResourceAddedBy::UserUi,
+            added_at: Utc::now(),
+        });
+        reg.save(ws).unwrap();
+    }
+
+    fn query(
+        resource_id: Option<&str>,
+        abs_path: Option<&str>,
+        target_id: Option<&str>,
+        path: Option<&str>,
+    ) -> DirectoryQuery {
+        DirectoryQuery {
+            target_id: target_id.map(str::to_string),
+            path: path.map(str::to_string),
+            abs_path: abs_path.map(str::to_string),
+            resource_id: resource_id.map(str::to_string),
+        }
+    }
+
+    async fn fetch(fx: &Fixture, q: DirectoryQuery) -> Result<DirectoryFilePreviewDto, ApiError> {
+        get_directory_file(
+            State(Arc::clone(&fx.state)),
+            AxumPath("demo".to_string()),
+            Query(q),
+        )
+        .await
+        .map(|Json(dto)| dto)
+    }
+
+    #[test]
+    fn strip_file_uri_and_line_handles_lines_cols_ranges_and_file_uris() {
+        assert_eq!(
+            strip_file_uri_and_line("/repo/src/main.rs:12"),
+            "/repo/src/main.rs"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("/repo/src/main.rs:12:4"),
+            "/repo/src/main.rs"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("/repo/src/main.rs:12-20"),
+            "/repo/src/main.rs"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("file:///repo/src/main.rs:12-20"),
+            "/repo/src/main.rs"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("file://localhost/repo/a%20b.ts:3"),
+            "/repo/a b.ts"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("/repo/src/main.rs#L12-L20"),
+            "/repo/src/main.rs"
+        );
+        assert_eq!(
+            strip_file_uri_and_line("C:\\repo\\main.rs:12"),
+            "C:\\repo\\main.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_directory_file_resolves_resource_id_for_each_source_kind() {
+        let fx = fixture();
+
+        let res_dir = ContextResourcesRegistry::resources_dir(&fx.ws);
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(res_dir.join("guide.md"), "# Uploaded Guide").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_up1",
+            ResourceSourceKind::Uploaded,
+            None,
+            "guide.md",
+            ResourceVectorStatus::Synced,
+        );
+
+        fs::create_dir_all(&fx.artifacts).unwrap();
+        fs::write(fx.artifacts.join("notes.md"), "# Workspace Notes").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_ws1",
+            ResourceSourceKind::WorkspaceFile,
+            None,
+            "notes.md",
+            ResourceVectorStatus::Stale,
+        );
+
+        let attachment = fx.artifacts.join(".workspace/attachments/design.txt");
+        fs::create_dir_all(attachment.parent().unwrap()).unwrap();
+        fs::write(&attachment, "attachment body").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_att1",
+            ResourceSourceKind::Attachment,
+            None,
+            ".workspace/attachments/design.txt",
+            ResourceVectorStatus::Unindexed,
+        );
+
+        let repo_file = fx.repo.join("src/auth.rs");
+        fs::create_dir_all(repo_file.parent().unwrap()).unwrap();
+        fs::write(&repo_file, "fn verify_token() {}").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_dir1",
+            ResourceSourceKind::DirectoryFile,
+            Some("app"),
+            "src/auth.rs",
+            ResourceVectorStatus::Error,
+        );
+
+        let uploaded = fetch(&fx, query(Some("res_up1"), None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(uploaded.target_id, "__workspace__");
+        assert_eq!(uploaded.path, ".workspace/resources/guide.md");
+        assert_eq!(uploaded.filename, "guide.md");
+        assert_eq!(uploaded.content, "# Uploaded Guide");
+        assert!(uploaded.in_context);
+        assert_eq!(uploaded.resource_id.as_deref(), Some("res_up1"));
+        assert_eq!(uploaded.context_status, Some(ResourceVectorStatus::Synced));
+
+        let workspace = fetch(&fx, query(Some("res_ws1"), None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(workspace.target_id, "__workspace__");
+        assert_eq!(workspace.path, "notes.md");
+        assert_eq!(workspace.content, "# Workspace Notes");
+        assert!(workspace.in_context);
+        assert_eq!(workspace.resource_id.as_deref(), Some("res_ws1"));
+        assert_eq!(workspace.context_status, Some(ResourceVectorStatus::Stale));
+
+        let attached = fetch(&fx, query(Some("res_att1"), None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(attached.target_id, "__workspace__");
+        assert_eq!(attached.path, ".workspace/attachments/design.txt");
+        assert_eq!(attached.content, "attachment body");
+        assert!(attached.in_context);
+        assert_eq!(attached.resource_id.as_deref(), Some("res_att1"));
+        assert_eq!(
+            attached.context_status,
+            Some(ResourceVectorStatus::Unindexed)
+        );
+
+        let directory = fetch(&fx, query(Some("res_dir1"), None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(directory.target_id, "app");
+        assert_eq!(directory.path, "src/auth.rs");
+        assert_eq!(directory.content, "fn verify_token() {}");
+        assert!(directory.in_context);
+        assert_eq!(directory.resource_id.as_deref(), Some("res_dir1"));
+        assert_eq!(directory.context_status, Some(ResourceVectorStatus::Error));
+    }
+
+    #[tokio::test]
+    async fn get_directory_file_abs_path_matches_uploaded_resource() {
+        let fx = fixture();
+        let res_dir = ContextResourcesRegistry::resources_dir(&fx.ws);
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(res_dir.join("guide.md"), "# Guide body").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_up1",
+            ResourceSourceKind::Uploaded,
+            None,
+            "guide.md",
+            ResourceVectorStatus::Synced,
+        );
+
+        let relative = fetch(
+            &fx,
+            query(None, Some(".workspace/resources/guide.md"), None, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relative.target_id, "__workspace__");
+        assert_eq!(relative.path, ".workspace/resources/guide.md");
+        assert_eq!(relative.content, "# Guide body");
+        assert!(relative.in_context);
+        assert_eq!(relative.resource_id.as_deref(), Some("res_up1"));
+        assert_eq!(relative.context_status, Some(ResourceVectorStatus::Synced));
+
+        let abs = res_dir.join("guide.md").to_string_lossy().into_owned();
+        let absolute = fetch(&fx, query(None, Some(&abs), None, None))
+            .await
+            .unwrap();
+        assert_eq!(absolute.target_id, "__workspace__");
+        assert_eq!(absolute.path, ".workspace/resources/guide.md");
+        assert!(absolute.in_context);
+        assert_eq!(absolute.resource_id.as_deref(), Some("res_up1"));
+    }
+
+    #[tokio::test]
+    async fn get_directory_file_returns_404_for_unknown_and_missing_resources() {
+        let fx = fixture();
+
+        let err = fetch(&fx, query(Some("res_missing"), None, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        let repo_file = fx.repo.join("gone.rs");
+        fs::write(&repo_file, "x").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_dir1",
+            ResourceSourceKind::DirectoryFile,
+            Some("app"),
+            "gone.rs",
+            ResourceVectorStatus::Synced,
+        );
+        fs::remove_file(&repo_file).unwrap();
+        let err = fetch(&fx, query(Some("res_dir1"), None, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        let res_dir = ContextResourcesRegistry::resources_dir(&fx.ws);
+        fs::create_dir_all(&res_dir).unwrap();
+        fs::write(res_dir.join("deleted.md"), "x").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_up2",
+            ResourceSourceKind::Uploaded,
+            None,
+            "deleted.md",
+            ResourceVectorStatus::Synced,
+        );
+        fs::remove_file(res_dir.join("deleted.md")).unwrap();
+        let err = fetch(&fx, query(Some("res_up2"), None, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        let err = fetch(&fx, query(None, Some("does-not-exist.md"), None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_directory_file_returns_403_for_path_escapes() {
+        let fx = fixture();
+        let outside = fx.tmp.path().join("outside.md");
+        fs::write(&outside, "secret").unwrap();
+
+        let traversal_file = fx.artifacts.join(".workspace/outside.md");
+        fs::create_dir_all(traversal_file.parent().unwrap()).unwrap();
+        fs::write(&traversal_file, "secret").unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_escape",
+            ResourceSourceKind::Uploaded,
+            None,
+            "../outside.md",
+            ResourceVectorStatus::Synced,
+        );
+        let err = fetch(&fx, query(Some("res_escape"), None, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let err = fetch(
+            &fx,
+            query(None, Some(&outside.to_string_lossy()), None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let err = fetch(&fx, query(None, Some("../outside.md"), None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let err = fetch(
+            &fx,
+            query(None, Some(&fx.tmp.path().to_string_lossy()), None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_directory_file_forbids_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        let outside = fx.tmp.path().join("outside.md");
+        fs::write(&outside, "secret").unwrap();
+        let link = fx.repo.join("leak.md");
+        symlink(&outside, &link).unwrap();
+        save_raw_entry(
+            &fx.ws,
+            "res_link",
+            ResourceSourceKind::DirectoryFile,
+            Some("app"),
+            "leak.md",
+            ResourceVectorStatus::Synced,
+        );
+
+        let err = fetch(&fx, query(Some("res_link"), None, None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let err = fetch(&fx, query(None, Some("leak.md"), None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let err = fetch(&fx, query(None, Some(&link.to_string_lossy()), None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
 }
