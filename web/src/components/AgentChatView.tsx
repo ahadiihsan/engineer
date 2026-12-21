@@ -1,3 +1,6 @@
+import { ChatQuestions } from "./ChatQuestions";
+import { transcriptActivity } from "../utils/chatActivity";
+import { ActivityOutput, ChatActivity } from "./ChatActivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
 import {
@@ -199,6 +202,7 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 function ToolCallCard({
+  progress,
   name,
   input,
   result,
@@ -206,6 +210,7 @@ function ToolCallCard({
 }: {
   name: string;
   input: unknown;
+  progress?: string;
   result?: Extract<ChatBlock, { type: "tool_result" }>;
   onPreviewImage: (url: string, alt: string) => void;
 }) {
@@ -228,7 +233,7 @@ function ToolCallCard({
           />
         )}
         <span className="shrink-0 text-text-secondary group-hover:text-text-primary">
-          {name}
+          {name === "commandExecution" ? "Command" : name === "fileChange" ? "File changes" : name === "mcpToolCall" ? "Tool" : name}
         </span>
         {summary && (
           <span className="truncate font-mono text-caption-2-regular text-text-tertiary">
@@ -262,6 +267,7 @@ function ToolCallCard({
               </pre>
             </div>
           )}
+          {!result && progress && <ActivityOutput text={progress} />}
           {result && (
             <div>
               <div className="mb-1 text-caption-2-semibold text-text-tertiary">Output</div>
@@ -568,6 +574,8 @@ export function AgentChatView({
   const [dragging, setDragging] = useState(false);
   const [listening, setListening] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; alt: string } | null>(null);
+  const followTail = useRef(true);
+  useEffect(() => { followTail.current = true; }, [sessionId]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fade = useScrollFade();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -649,17 +657,17 @@ export function AgentChatView({
     return map;
   }, [messages]);
 
-  const visibleMessages = useMemo(
-    () => messages.filter((m) => m.blocks.some((b) => b.type !== "tool_result")),
+  const { progress: toolProgress, patches, visible: visibleMessages, pendingQuestions } = useMemo(
+    () => transcriptActivity(messages),
     [messages]
   );
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
+    if (el && followTail.current) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages.length, liveText, liveThinking, pendingApprovals.length]);
+  }, [messages, liveText, liveThinking, pendingApprovals.length, sessionId]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -767,7 +775,7 @@ export function AgentChatView({
 
   return (
     <div
-      className="relative flex min-h-0 flex-1 flex-col bg-background-primary-default"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default"
       onDragOver={(e) => {
         if (readOnly) return;
         e.preventDefault();
@@ -786,7 +794,11 @@ export function AgentChatView({
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
-          onScroll={fade.onScroll}
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            followTail.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+            fade.onScroll(event);
+          }}
           className="h-full overflow-y-auto px-5 py-4"
         >
           <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
@@ -820,12 +832,12 @@ export function AgentChatView({
               const prevWasMetaOnly =
                 prevMsg?.role === "assistant" &&
                 prevMsg.blocks.every(
-                  (b) => b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
+                  (b) => b.type === "activity" || b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
                 );
               const currIsMetaOnly =
                 msg.role === "assistant" &&
                 msg.blocks.every(
-                  (b) => b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
+                  (b) => b.type === "activity" || b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
                 );
 
               const spacingClass =
@@ -924,6 +936,20 @@ export function AgentChatView({
                     if (block.type === "reasoning") {
                       return <ReasoningBlock key={idx} text={block.text} />;
                     }
+                    if (block.type === "questions") {
+                      if (readOnly || !pendingQuestions.has(msg.id)) {
+                        return <div key={idx} className="whitespace-pre-wrap wrap-anywhere text-body-regular text-text-secondary">{block.text}</div>;
+                      }
+                      return (
+                        <ChatQuestions
+                          key={msg.id}
+                          questions={block.questions}
+                          disabled={!connected || !sessionId || activeTurn}
+                          onReply={(text) => onSendMessage(text, [])}
+                        />
+                      );
+                    }
+                    if (block.type === "activity") return <ChatActivity key={msg.id} activity={block.activity} />;
                     if (block.type === "tool_call") {
                       const custom = renderToolCall?.(block);
                       if (custom) {
@@ -934,6 +960,7 @@ export function AgentChatView({
                           key={block.call_id || idx}
                           name={block.name}
                           input={block.input}
+                          progress={toolProgress.get(block.call_id)}
                           result={toolResultsById.get(block.call_id)}
                           onPreviewImage={(url, alt) => setLightbox({ url, alt })}
                         />
@@ -965,6 +992,7 @@ export function AgentChatView({
                         <ChangedFilesCard
                           key={idx}
                           diff={block}
+                          patch={patches.get(msg.id)}
                           onReview={(focusKey) => onReviewChanges?.(focusKey)}
                           onSelectFile={(file) =>
                             onReviewChanges?.(`${file.target_id}::${file.path}`)

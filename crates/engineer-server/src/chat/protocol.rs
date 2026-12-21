@@ -177,6 +177,13 @@ impl ChatCitation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatBlock {
+    Questions {
+        text: String,
+        questions: Vec<ChatQuestion>,
+    },
+    Activity {
+        activity: super::activity::Activity,
+    },
     Text {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -218,6 +225,12 @@ pub struct ChatMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatQuestion {
+    pub title: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalQuestionOption {
     pub label: String,
     #[serde(default)]
@@ -249,6 +262,9 @@ pub struct PendingApproval {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatServerEvent {
+    ActivityUpdated {
+        message: ChatMessage,
+    },
     Snapshot {
         session_id: String,
         runner: String,

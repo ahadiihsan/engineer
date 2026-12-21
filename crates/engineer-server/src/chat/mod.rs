@@ -1,5 +1,6 @@
 //! Structured chat session hub, WebSocket attachment, and driver orchestration.
 
+pub mod activity;
 pub mod agent_title;
 pub mod citations;
 mod drivers;
@@ -91,9 +92,25 @@ impl RunningChat {
         self.turn_tx.subscribe()
     }
 
-    pub(crate) async fn build_snapshot(&self, branch: Option<String>) -> ChatServerEvent {
+    // Publish snapshot-backed events under the same lock used to subscribe.
+    // Each update then reaches a subscriber through the snapshot or the receiver.
+    fn publish(
+        &self,
+        _state: &tokio::sync::MutexGuard<'_, ChatRuntimeState>,
+        event: &ChatServerEvent,
+    ) {
+        if let Ok(json) = serde_json::to_string(event) {
+            let _ = self.tx.send(json);
+        }
+    }
+
+    async fn subscribe_snapshot(
+        &self,
+        branch: Option<String>,
+    ) -> (ChatServerEvent, broadcast::Receiver<String>) {
         let st = self.state.lock().await;
-        ChatServerEvent::Snapshot {
+        let rx = self.tx.subscribe();
+        let snapshot = ChatServerEvent::Snapshot {
             session_id: self.session_id.clone(),
             runner: st.runner.clone(),
             branch,
@@ -109,7 +126,8 @@ impl RunningChat {
             live_thinking: st.live_thinking.clone(),
             live_text: st.live_text.clone(),
             live_citations: st.live_citations.clone(),
-        }
+        };
+        (snapshot, rx)
     }
 
     fn send_driver_cmd(&self, cmd: DriverCommand) -> bool {
@@ -150,13 +168,13 @@ impl RunningChat {
             return false;
         }
         state.queued_prompts.clear();
-        let emitter = ChatEmitter {
-            running: Arc::clone(self),
-        };
-        emitter.broadcast(&ChatServerEvent::QueueUpdated {
-            session_id: self.session_id.clone(),
-            queued_prompts: Vec::new(),
-        });
+        self.publish(
+            &state,
+            &ChatServerEvent::QueueUpdated {
+                session_id: self.session_id.clone(),
+                queued_prompts: Vec::new(),
+            },
+        );
         true
     }
 
@@ -252,7 +270,7 @@ impl RunningChat {
             return Err("Chat session is closed".to_string());
         }
 
-        let (from_runner, divider_msg, new_gen, current_model) = {
+        let new_gen = {
             let mut st = self.state.lock().await;
             if st.runner == new_runner {
                 return Ok(());
@@ -287,28 +305,40 @@ impl RunningChat {
                 created_at: now_timestamp(),
             };
             st.messages.push(divider_msg.clone());
-            (from_runner, divider_msg, new_gen, st.current_model.clone())
+            let _ = update_session_runner(&self.item_dir, &self.session_id, &new_runner);
+            let _ = update_session_model(
+                &self.item_dir,
+                &self.session_id,
+                st.current_model.as_deref(),
+            );
+            let emitter = ChatEmitter {
+                running: Arc::clone(self),
+            };
+            self.publish(
+                &st,
+                &ChatServerEvent::QueueUpdated {
+                    session_id: self.session_id.clone(),
+                    queued_prompts: Vec::new(),
+                },
+            );
+            emitter.persist_message(&divider_msg);
+            self.publish(
+                &st,
+                &ChatServerEvent::RunnerSwitched {
+                    from_runner,
+                    runner: new_runner.clone(),
+                    message: divider_msg,
+                },
+            );
+            self.publish(
+                &st,
+                &ChatServerEvent::ModelsUpdated {
+                    current_model: st.current_model.clone(),
+                    available_models: Vec::new(),
+                },
+            );
+            new_gen
         };
-
-        let _ = update_session_runner(&self.item_dir, &self.session_id, &new_runner);
-        let _ = update_session_model(&self.item_dir, &self.session_id, current_model.as_deref());
-        let emitter = ChatEmitter {
-            running: Arc::clone(self),
-        };
-        emitter.broadcast(&ChatServerEvent::QueueUpdated {
-            session_id: self.session_id.clone(),
-            queued_prompts: Vec::new(),
-        });
-        emitter.persist_message(&divider_msg);
-        emitter.broadcast(&ChatServerEvent::RunnerSwitched {
-            from_runner,
-            runner: new_runner.clone(),
-            message: divider_msg,
-        });
-        emitter.broadcast(&ChatServerEvent::ModelsUpdated {
-            current_model,
-            available_models: Vec::new(),
-        });
 
         self.spawn_model_probe(new_runner, new_gen);
         Ok(())
@@ -457,18 +487,17 @@ impl RunningChat {
     /// Updates the selected model immediately in session state (even when the driver
     /// is deferred after `switch_runner`) and forwards `SetModel` to the active driver.
     pub async fn set_model(&self, model: String) {
-        let (cur, avail) = {
+        {
             let mut st = self.state.lock().await;
             st.current_model = Some(model.clone());
-            (st.current_model.clone(), st.available_models.clone())
-        };
-        let _ = update_session_model(&self.item_dir, &self.session_id, Some(&model));
-        let evt = ChatServerEvent::ModelsUpdated {
-            current_model: cur,
-            available_models: avail,
-        };
-        if let Ok(json) = serde_json::to_string(&evt) {
-            let _ = self.tx.send(json);
+            let _ = update_session_model(&self.item_dir, &self.session_id, Some(&model));
+            self.publish(
+                &st,
+                &ChatServerEvent::ModelsUpdated {
+                    current_model: st.current_model.clone(),
+                    available_models: st.available_models.clone(),
+                },
+            );
         }
         self.send_driver_cmd(DriverCommand::SetModel { model });
     }
@@ -642,9 +671,13 @@ fn forward_stderr_errors(
             let clean = strip_ansi(&line);
             let trimmed = clean.trim();
             if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
-                emitter
-                    .push_error(format!("[{runner} stderr] {trimmed}"))
-                    .await;
+                if runner == "codex" {
+                    emitter.diagnostic(trimmed).await;
+                } else {
+                    emitter
+                        .push_error(format!("[{runner} stderr] {trimmed}"))
+                        .await;
+                }
             }
         }
     });
@@ -666,15 +699,13 @@ pub fn load_persisted_chat_messages(item_dir: &Path, session_id: &str) -> Vec<Ch
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    raw.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            serde_json::from_str::<ChatMessage>(trimmed).ok()
-        })
-        .collect()
+    activity::replay(raw.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<ChatMessage>(trimmed).ok()
+    }))
 }
 
 #[derive(Clone)]
@@ -698,12 +729,6 @@ impl ChatEmitter {
         });
     }
 
-    fn broadcast(&self, event: &ChatServerEvent) {
-        if let Ok(json) = serde_json::to_string(event) {
-            let _ = self.running.tx.send(json);
-        }
-    }
-
     pub async fn push_user_message(&self, msg: ChatMessage) {
         let targets = self.running.base_cfg.mention_targets.clone();
         let baseline = if targets.is_empty() {
@@ -715,74 +740,76 @@ impl ChatEmitter {
             .await
             .ok()
         };
-        {
-            let mut st = self.running.state.lock().await;
-            st.messages.push(msg.clone());
-            st.active_turn = true;
-            st.live_thinking.clear();
-            st.live_text.clear();
-            st.live_citations.clear();
-            st.turn_diff_baseline = baseline;
-        }
+        let mut st = self.running.state.lock().await;
+        st.messages.push(msg.clone());
+        st.active_turn = true;
+        st.live_thinking.clear();
+        st.live_text.clear();
+        st.live_citations.clear();
+        st.turn_diff_baseline = baseline;
         self.persist_message(&msg);
-        self.broadcast(&ChatServerEvent::UserMessage { message: msg });
-        self.broadcast(&ChatServerEvent::TurnState {
-            active_turn: true,
-            status: "running".to_string(),
-        });
+        self.running
+            .publish(&st, &ChatServerEvent::UserMessage { message: msg });
+        self.running.publish(
+            &st,
+            &ChatServerEvent::TurnState {
+                active_turn: true,
+                status: "running".to_string(),
+            },
+        );
     }
 
     pub async fn push_delta(&self, kind: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
-        {
-            let mut st = self.running.state.lock().await;
-            st.active_turn = true;
-            if kind == "reasoning" {
-                st.live_thinking.push_str(delta);
-            } else {
-                st.live_text.push_str(delta);
-            }
+        let mut st = self.running.state.lock().await;
+        st.active_turn = true;
+        if kind == "reasoning" {
+            st.live_thinking.push_str(delta);
+        } else {
+            st.live_text.push_str(delta);
         }
-        self.broadcast(&ChatServerEvent::AssistantDelta {
-            kind: kind.to_string(),
-            delta: delta.to_string(),
-        });
+        self.running.publish(
+            &st,
+            &ChatServerEvent::AssistantDelta {
+                kind: kind.to_string(),
+                delta: delta.to_string(),
+            },
+        );
     }
 
     pub async fn push_assistant_message(&self, mut msg: ChatMessage) {
-        {
-            let mut st = self.running.state.lock().await;
-            let mut has_text_block = false;
-            for block in &mut msg.blocks {
-                if let ChatBlock::Text { text, citations } = block {
-                    has_text_block = true;
-                    if citations.is_empty() {
-                        citations.extend(
-                            st.live_citations
-                                .iter()
-                                .filter(|citation| {
-                                    citation
-                                        .citation_marker
-                                        .as_deref()
-                                        .is_none_or(|marker| text.contains(marker))
-                                })
-                                .cloned(),
-                        );
-                    }
+        let mut st = self.running.state.lock().await;
+        let mut has_text_block = false;
+        for block in &mut msg.blocks {
+            if let ChatBlock::Text { text, citations } = block {
+                has_text_block = true;
+                if citations.is_empty() {
+                    citations.extend(
+                        st.live_citations
+                            .iter()
+                            .filter(|citation| {
+                                citation
+                                    .citation_marker
+                                    .as_deref()
+                                    .is_none_or(|marker| text.contains(marker))
+                            })
+                            .cloned(),
+                    );
                 }
             }
-            if has_text_block {
-                st.live_citations
-                    .retain(|citation| citation.citation_marker.is_some());
-            }
-            st.messages.push(msg.clone());
-            st.live_thinking.clear();
-            st.live_text.clear();
         }
+        if has_text_block {
+            st.live_citations
+                .retain(|citation| citation.citation_marker.is_some());
+        }
+        st.messages.push(msg.clone());
+        st.live_thinking.clear();
+        st.live_text.clear();
         self.persist_message(&msg);
-        self.broadcast(&ChatServerEvent::AssistantMessage { message: msg });
+        self.running
+            .publish(&st, &ChatServerEvent::AssistantMessage { message: msg });
     }
 
     pub async fn flush_assistant_buffers(
@@ -827,16 +854,17 @@ impl ChatEmitter {
             }],
             created_at: now_timestamp(),
         };
-        {
-            let mut st = self.running.state.lock().await;
-            st.messages.push(msg.clone());
-        }
+        let mut st = self.running.state.lock().await;
+        st.messages.push(msg.clone());
         self.persist_message(&msg);
-        self.broadcast(&ChatServerEvent::ToolCall {
-            call_id,
-            name,
-            input,
-        });
+        self.running.publish(
+            &st,
+            &ChatServerEvent::ToolCall {
+                call_id,
+                name,
+                input,
+            },
+        );
     }
 
     pub async fn push_tool_result(
@@ -847,61 +875,62 @@ impl ChatEmitter {
         is_error: bool,
         images: Vec<ChatAttachmentRef>,
     ) {
+        let display_output = activity::bounded(&output);
         let msg = ChatMessage {
             id: format!("toolres-{call_id}"),
             role: "assistant".to_string(),
             blocks: vec![ChatBlock::ToolResult {
                 call_id: call_id.clone(),
                 name: name.clone(),
-                output: output.clone(),
+                output: display_output.clone(),
                 is_error,
                 images: images.clone(),
             }],
             created_at: now_timestamp(),
         };
-        let citations_update = {
-            let mut st = self.running.state.lock().await;
-            st.messages.push(msg.clone());
-            if !is_error {
-                if citations::collect_tool_citations(&mut st.live_citations, &name, &output) {
-                    Some(st.live_citations.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+        let mut st = self.running.state.lock().await;
+        st.messages.retain(|m| !matches!(m.blocks.as_slice(), [ChatBlock::Activity{activity}] if activity.kind == activity::ActivityKind::Progress && activity.title == call_id));
+        st.messages.push(msg.clone());
+        let citations_changed =
+            !is_error && citations::collect_tool_citations(&mut st.live_citations, &name, &output);
         self.persist_message(&msg);
-        self.broadcast(&ChatServerEvent::ToolResult {
-            call_id,
-            name,
-            output,
-            is_error,
-            images,
-        });
-        if let Some(citations) = citations_update {
-            self.broadcast(&ChatServerEvent::CitationsUpdated { citations });
+        self.running.publish(
+            &st,
+            &ChatServerEvent::ToolResult {
+                call_id,
+                name,
+                output: display_output,
+                is_error,
+                images,
+            },
+        );
+        if citations_changed {
+            self.running.publish(
+                &st,
+                &ChatServerEvent::CitationsUpdated {
+                    citations: st.live_citations.clone(),
+                },
+            );
         }
     }
 
     pub async fn push_approval_request(&self, approval: PendingApproval) {
-        {
-            let mut st = self.running.state.lock().await;
-            st.pending_approvals.push(approval.clone());
-        }
-        self.broadcast(&ChatServerEvent::ApprovalRequest { approval });
+        let mut st = self.running.state.lock().await;
+        st.pending_approvals.push(approval.clone());
+        self.running
+            .publish(&st, &ChatServerEvent::ApprovalRequest { approval });
     }
 
     pub async fn resolve_approval(&self, request_id: &str, decision: &str) {
-        {
-            let mut st = self.running.state.lock().await;
-            st.pending_approvals.retain(|p| p.request_id != request_id);
-        }
-        self.broadcast(&ChatServerEvent::ApprovalResolved {
-            request_id: request_id.to_string(),
-            decision: decision.to_string(),
-        });
+        let mut st = self.running.state.lock().await;
+        st.pending_approvals.retain(|p| p.request_id != request_id);
+        self.running.publish(
+            &st,
+            &ChatServerEvent::ApprovalResolved {
+                request_id: request_id.to_string(),
+                decision: decision.to_string(),
+            },
+        );
     }
 
     pub async fn set_turn_active(&self, active_turn: bool, status: &str) {
@@ -949,18 +978,37 @@ impl ChatEmitter {
                 st.live_text.clear();
                 st.live_citations.clear();
             }
+            self.running.publish(
+                &st,
+                &ChatServerEvent::TurnState {
+                    active_turn,
+                    status: status.to_string(),
+                },
+            );
+            let _ = self.running.turn_tx.send((active_turn, status.to_string()));
         }
-        self.broadcast(&ChatServerEvent::TurnState {
-            active_turn,
-            status: status.to_string(),
-        });
-        let _ = self.running.turn_tx.send((active_turn, status.to_string()));
         if !active_turn {
             // A finished turn is when agents typically finalize their title.
             self.spawn_title_sync();
         }
     }
 
+    async fn diagnostic(&self, line: &str) {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        // Strip a changing log timestamp from the deduplication key.
+        line.split_once(" ERROR ")
+            .map_or(line, |(_, body)| body)
+            .hash(&mut hash);
+        let a = activity::Activity::new(
+            activity::ActivityKind::Notice,
+            "Codex diagnostic",
+            "warning",
+            line,
+        );
+        self.activity(&format!("diagnostic:{}", hash.finish()), a, true)
+            .await;
+    }
     pub async fn push_error(&self, message: impl Into<String>) {
         let message = message.into();
         let msg = ChatMessage {
@@ -972,12 +1020,11 @@ impl ChatEmitter {
             }],
             created_at: now_timestamp(),
         };
-        {
-            let mut st = self.running.state.lock().await;
-            st.messages.push(msg.clone());
-        }
+        let mut st = self.running.state.lock().await;
+        st.messages.push(msg.clone());
         self.persist_message(&msg);
-        self.broadcast(&ChatServerEvent::Error { message });
+        self.running
+            .publish(&st, &ChatServerEvent::Error { message });
     }
 
     pub async fn approval_level(&self) -> ChatApprovalLevel {
@@ -985,14 +1032,15 @@ impl ChatEmitter {
     }
 
     pub async fn set_queued_prompts(&self, queued_prompts: Vec<QueuedPrompt>) {
-        {
-            let mut st = self.running.state.lock().await;
-            st.queued_prompts = queued_prompts.clone();
-        }
-        self.broadcast(&ChatServerEvent::QueueUpdated {
-            session_id: self.running.session_id.clone(),
-            queued_prompts,
-        });
+        let mut st = self.running.state.lock().await;
+        st.queued_prompts = queued_prompts.clone();
+        self.running.publish(
+            &st,
+            &ChatServerEvent::QueueUpdated {
+                session_id: self.running.session_id.clone(),
+                queued_prompts,
+            },
+        );
     }
 
     pub async fn set_models(
@@ -1000,20 +1048,20 @@ impl ChatEmitter {
         current_model: Option<String>,
         available_models: Vec<ModelOption>,
     ) {
-        let (cur, avail) = {
-            let mut st = self.running.state.lock().await;
-            if let Some(m) = current_model {
-                st.current_model = Some(m);
-            }
-            if !available_models.is_empty() {
-                st.available_models = available_models;
-            }
-            (st.current_model.clone(), st.available_models.clone())
-        };
-        self.broadcast(&ChatServerEvent::ModelsUpdated {
-            current_model: cur,
-            available_models: avail,
-        });
+        let mut st = self.running.state.lock().await;
+        if let Some(m) = current_model {
+            st.current_model = Some(m);
+        }
+        if !available_models.is_empty() {
+            st.available_models = available_models;
+        }
+        self.running.publish(
+            &st,
+            &ChatServerEvent::ModelsUpdated {
+                current_model: st.current_model.clone(),
+                available_models: st.available_models.clone(),
+            },
+        );
     }
 
     /// Persists the upstream agent session/thread ID once a driver reports it,
@@ -1078,15 +1126,15 @@ impl ChatEmitter {
     }
 
     pub async fn set_current_model(&self, current_model: Option<String>) {
-        let (cur, avail) = {
-            let mut st = self.running.state.lock().await;
-            st.current_model = current_model;
-            (st.current_model.clone(), st.available_models.clone())
-        };
-        self.broadcast(&ChatServerEvent::ModelsUpdated {
-            current_model: cur,
-            available_models: avail,
-        });
+        let mut st = self.running.state.lock().await;
+        st.current_model = current_model;
+        self.running.publish(
+            &st,
+            &ChatServerEvent::ModelsUpdated {
+                current_model: st.current_model.clone(),
+                available_models: st.available_models.clone(),
+            },
+        );
     }
 
     pub async fn record_usage(&self, usage: crate::usage::StoredSessionUsage) {
@@ -1325,20 +1373,19 @@ pub async fn attach_chat_socket(
     item_id: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut rx = running.tx.subscribe();
-
     let cwd = running.base_cfg.cwd.clone();
     let branch = tokio::task::spawn_blocking(move || crate::detect_git_branch(&cwd))
         .await
         .ok()
         .flatten();
-    let snapshot = running.build_snapshot(branch).await;
+    let (snapshot, mut rx) = running.subscribe_snapshot(branch.clone()).await;
     if let Ok(json) = serde_json::to_string(&snapshot) {
         if ws_tx.send(Message::Text(json.into())).await.is_err() {
             return;
         }
     }
 
+    let snapshot_source = running.clone();
     let send_task = tokio::spawn(async move {
         loop {
             match rx.recv().await {
@@ -1347,7 +1394,16 @@ pub async fn attach_chat_socket(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (snapshot, fresh) =
+                        snapshot_source.subscribe_snapshot(branch.clone()).await;
+                    rx = fresh;
+                    if let Ok(json) = serde_json::to_string(&snapshot) {
+                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1566,6 +1622,228 @@ mod tests {
         running
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_waits_for_a_message_that_is_still_being_published() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "codex", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "codex");
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+
+        let state = running.state.lock().await;
+        let (disk_locked, disk_ready) = tokio::sync::oneshot::channel();
+        let (release_disk, disk_released) = std::sync::mpsc::channel();
+        let disk_session = running.clone();
+        let disk_holder = std::thread::spawn(move || {
+            let _disk = disk_session.disk_writes.lock().unwrap();
+            disk_locked.send(()).unwrap();
+            let _ = disk_released.recv();
+        });
+        disk_ready.await.unwrap();
+        let mut publish = Box::pin(async move {
+            emitter
+                .push_assistant_message(ChatMessage {
+                    id: "assistant-message".into(),
+                    role: "assistant".into(),
+                    blocks: vec![ChatBlock::Text {
+                        text: "Final answer".into(),
+                        citations: Vec::new(),
+                    }],
+                    created_at: now_timestamp(),
+                })
+                .await;
+        });
+        // Queue the publisher first, then let it update state while the disk
+        // lock prevents it from finishing the write and sending the event.
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        let publisher = tokio::spawn(publish);
+        drop(state);
+        let mut snapshot = Box::pin(running.subscribe_snapshot(None));
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(250), &mut snapshot)
+            .await
+            .is_err();
+        release_disk.send(()).unwrap();
+        disk_holder.join().unwrap();
+
+        publisher.await.unwrap();
+        assert!(
+            blocked,
+            "snapshot captured a message before its event was sent"
+        );
+        let (snapshot, mut stream) = snapshot.await;
+        let ChatServerEvent::Snapshot { messages, .. } = snapshot else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "assistant-message");
+        assert!(matches!(
+            stream.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        emitter.push_delta("text", "Next response").await;
+        let event = parse_event(&stream.recv().await.unwrap());
+        assert_eq!(event["type"], "assistant_delta");
+        assert_eq!(event["delta"], "Next response");
+    }
+
+    #[tokio::test]
+    async fn reconnect_replaces_missed_updates_with_one_revision() {
+        use super::activity::{Activity, ActivityKind};
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "codex", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "codex");
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        let mut slow = running.tx.subscribe();
+        for i in 0..50 {
+            emitter
+                .activity(
+                    "plan",
+                    Activity::new(ActivityKind::Plan, "Plan", "", &i.to_string()),
+                    i == 0,
+                )
+                .await;
+        }
+        assert!(matches!(
+            slow.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let (snapshot, mut stream) = running.subscribe_snapshot(None).await;
+        let ChatServerEvent::Snapshot { messages, .. } = snapshot else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(messages.len(), 1);
+        assert!(
+            matches!(&messages[0].blocks[0],ChatBlock::Activity{activity} if activity.revision==50 && activity.detail=="49")
+        );
+        emitter
+            .activity(
+                "plan",
+                Activity::new(ActivityKind::Plan, "Plan", "completed", "done"),
+                true,
+            )
+            .await;
+        let update = parse_event(&stream.recv().await.unwrap());
+        assert_eq!(update["message"]["blocks"][0]["activity"]["revision"], 51);
+        let saved = load_persisted_chat_messages(tmp.path(), &rec.id);
+        assert_eq!(saved.len(), 1);
+        assert!(
+            matches!(&saved[0].blocks[0],ChatBlock::Activity{activity} if activity.status=="completed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_activity_survives_replay_and_child_completion() {
+        for outcome in ["completed", "failed", "interrupted"] {
+            check_codex_outcome(outcome).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_codex_outcome(outcome: &str) {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "codex", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "codex");
+        let mut cfg = running.base_cfg.clone();
+        cfg.seed_prompt = Some("test".into());
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        let mut events = running.tx.subscribe();
+        let (send, recv) = mpsc::unbounded_channel();
+        // Drive the real stdio loop without credentials, network, or a model.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(r#"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r models
+read -r thread
+echo '{"id":2,"result":{"data":[]}}'
+echo '{"id":3,"result":{"thread":{"id":"parent"}}}'
+read -r input
+cat <<'EVENTS'
+{"method":"turn/started","params":{"threadId":"parent","turn":{"id":"a"}}}
+{"method":"turn/plan/updated","params":{"threadId":"parent","turnId":"a","plan":[{"step":"Check UI","status":"inProgress"}]}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"agentMessage","id":"ask","text":"Framework?","delivery":"async","questions":[{"title":"Framework?","options":["Vue","React"]}]}}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"agentMessage","id":"echo","text":"Framework?"}}}
+{"method":"item/tool/requestUserInput","id":99,"params":{"threadId":"parent","questions":[]}}
+{"method":"serverRequest/resolved","params":{"threadId":"parent","requestId":99}}
+{"method":"item/started","params":{"threadId":"parent","turnId":"a","item":{"id":"cmd","type":"commandExecution","command":"echo ok"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"parent","turnId":"a","itemId":"cmd","delta":"live output"}}
+{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"a","status":"failed"}}}
+EVENTS
+sleep 0.2
+cat <<'EVENTS'
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"id":"cmd","type":"commandExecution","aggregatedOutput":"final output","exitCode":0}}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"collabAgentToolCall","id":"bad","tool":"spawnAgent","status":"failed"}}}
+{"method":"item/started","params":{"threadId":"parent","turnId":"a","item":{"id":"pending","type":"commandExecution","command":"pending"}}}
+{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"a","status":"OUTCOME"}}}
+EVENTS
+read -r end
+"#.replace("OUTCOME",outcome));
+        let driver = tokio::spawn(drivers::codex::run_app_server(cmd, cfg, emitter, recv));
+        let mut progress = false;
+        let mut resolved = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let v: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if v["type"] == "approval_resolved" {
+                    resolved = true;
+                }
+                if event.contains("live output") {
+                    progress = true;
+                }
+                if v["type"] == "turn_state" && v["active_turn"] == false {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        send.send(DriverCommand::Shutdown).unwrap();
+        driver.await.unwrap().unwrap();
+        assert!(progress && resolved);
+        let messages = load_persisted_chat_messages(tmp.path(), &rec.id);
+        let json = serde_json::to_string(&messages).unwrap();
+        assert!(!json.contains("live output"));
+        assert!(json.contains("final output"));
+        assert!(json.contains("attempt:bad"));
+        assert!(json.contains("Check UI"));
+        assert!(!messages.iter().any(|m| m.id == "echo"));
+        assert!(messages.iter().any(|m| matches!(&m.blocks[0], ChatBlock::Questions{questions,..} if questions[0].options==["Vue","React"])));
+        assert!(json.contains(&format!("Turn {outcome} without a final tool result")));
+        assert!(messages.iter().any(|m|matches!(&m.blocks[0],ChatBlock::Activity{activity} if activity.kind==activity::ActivityKind::Turn && activity.status==outcome)));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.id == "activity-parent:a:turn")
+                .count(),
+            1
+        );
+        let state = running.state.lock().await;
+        assert!(state.pending_approvals.is_empty());
+        assert_eq!(
+            state.status,
+            if outcome == "completed" {
+                "idle"
+            } else {
+                outcome
+            }
+        );
+        assert_eq!(state.messages.len(), messages.len());
+    }
     #[tokio::test]
     async fn set_queued_prompts_updates_state_broadcasts_event_and_snapshots_in_order() {
         let tmp = TempDir::new().unwrap();
@@ -1602,7 +1880,7 @@ mod tests {
         assert_eq!(prompts[1]["text"], "third");
         assert_eq!(prompts[1]["order"], 2);
 
-        match running.build_snapshot(None).await {
+        match running.subscribe_snapshot(None).await.0 {
             ChatServerEvent::Snapshot {
                 session_id,
                 queued_prompts,
@@ -2135,7 +2413,7 @@ mod tests {
             assert!(st.live_citations[0].resolvable);
         }
 
-        match running.build_snapshot(None).await {
+        match running.subscribe_snapshot(None).await.0 {
             ChatServerEvent::Snapshot { live_citations, .. } => {
                 assert_eq!(live_citations.len(), 1);
                 assert_eq!(live_citations[0].id, 1);

@@ -90,3 +90,4 @@ mod tests {
         assert!(driver_for_runner("unknown").is_none());
     }
 }
+mod codex_activity;

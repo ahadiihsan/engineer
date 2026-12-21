@@ -642,10 +642,16 @@ fn build_codex_server_response(
 pub async fn run_codex_driver(
     cfg: ChatLaunchConfig,
     emitter: ChatEmitter,
-    mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+    cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
 ) -> Result<(), String> {
     let mut cmd = Command::new("codex");
-    cmd.args(["app-server", "--stdio"]);
+    // This tool is opt-in on Codex 0.179. Scope the setting to this process.
+    cmd.args([
+        "app-server",
+        "--stdio",
+        "-c",
+        "tools.update_plan.enabled=true",
+    ]);
     if let Ok(exe) = std::env::current_exe() {
         let exe_str = exe
             .to_string_lossy()
@@ -659,6 +665,15 @@ pub async fn run_codex_driver(
         ]);
     }
     apply_common_env(&mut cmd, &cfg);
+    run_app_server(cmd, cfg, emitter, cmd_rx).await
+}
+
+pub(in crate::chat) async fn run_app_server(
+    mut cmd: Command,
+    cfg: ChatLaunchConfig,
+    emitter: ChatEmitter,
+    mut cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
+) -> Result<(), String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -706,13 +721,16 @@ pub async fn run_codex_driver(
         crate::chat::sanitize_thinking_level(cfg.thinking_level.as_deref());
     let mut effort_explicit = selected_effort.is_some();
     let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
-    let mut buffered_text = String::new();
+    let mut activities = super::codex_activity::TurnActivities::default();
+    let mut batch = tokio::time::interval(std::time::Duration::from_millis(80));
+    batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffered_thinking = String::new();
     let mut sent_seed = false;
     let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
 
     loop {
         tokio::select! {
+            _ = batch.tick(), if activities.has_pending() => { activities.flush(&emitter, false).await; }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else { break; };
                 match cmd {
@@ -744,7 +762,7 @@ pub async fn run_codex_driver(
                             emitter.set_turn_active(true, "starting").await;
                             continue;
                         };
-                        buffered_text.clear();
+                        activities.text.clear();
                         buffered_thinking.clear();
                         let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                         let mut turn_params = json!({
@@ -828,10 +846,21 @@ pub async fn run_codex_driver(
             maybe_line = stdout_lines.next_line() => {
                 let line = match maybe_line {
                     Ok(Some(l)) => l,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        if active_turn_id.is_some() {
+                            activities
+                                .finish(&emitter, "failed", "Codex disconnected")
+                                .await;
+                        }
+                        return Err("Codex app-server disconnected".into());
+                    }
                     Err(e) => {
-                        emitter.push_error(format!("Codex stdout read error: {e}")).await;
-                        break;
+                        if active_turn_id.is_some() {
+                            activities
+                                .finish(&emitter, "failed", "Codex transport failed")
+                                .await;
+                        }
+                        return Err(format!("Codex stdout read error: {e}"));
                     }
                 };
                 let trimmed = line.trim();
@@ -961,7 +990,7 @@ pub async fn run_codex_driver(
                                     ).await?;
                                 } else if let (Some(tid_val), false) = (tid.as_deref(), pending_prompts.is_empty()) {
                                     for (queued_text, queued_atts) in pending_prompts.drain(..) {
-                                        buffered_text.clear();
+                                        activities.text.clear();
                                         buffered_thinking.clear();
                                         let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                                         let mut params = json!({
@@ -990,6 +1019,9 @@ pub async fn run_codex_driver(
                             } else {
                                 emitter.set_turn_active(false, "idle").await;
                             }
+                        } else if let Some(error) = val.get("error") {
+                            emitter.push_error(format!("Codex request failed: {error}")).await;
+                            if active_turn_id.is_none() { emitter.set_turn_active(false, "failed").await; }
                         }
                         continue;
                     }
@@ -1043,6 +1075,54 @@ pub async fn run_codex_driver(
                     continue;
                 }
 
+                if method == "serverRequest/resolved" {
+                    if let Some(id) = params.get("requestId") {
+                        let key = format!("codex-{id}");
+                        if pending_server_reqs.remove(&key).is_some() {
+                            emitter.resolve_approval(&key, "resolved").await;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(tid) = params["threadId"].as_str() {
+                    if Some(tid) != thread_id.as_deref() {
+                        continue;
+                    }
+                }
+                let incoming = params["turnId"]
+                    .as_str()
+                    .or_else(|| params.pointer("/turn/id").and_then(Value::as_str));
+                if method == "turn/started" {
+                    if active_turn_id.is_some() || incoming.is_none() {
+                        continue;
+                    }
+                    activities.start(
+                        thread_id.as_deref().unwrap_or_default(),
+                        incoming.unwrap_or_default(),
+                    );
+                } else if incoming.is_some() && incoming != active_turn_id.as_deref() {
+                    continue;
+                }
+                if active_turn_id.is_some() {
+                    if method == "item/completed"
+                        && params["item"]["id"]
+                            .as_str()
+                            .is_some_and(|id| activities.completed.contains(id))
+                    {
+                        continue;
+                    }
+                    activities.observe(method, &params);
+                } else if matches!(
+                    method,
+                    "warning" | "configWarning" | "guardianWarning" | "error"
+                ) {
+                    let detail = params["message"]
+                        .as_str()
+                        .or(params["summary"].as_str())
+                        .or(params["error"]["message"].as_str())
+                        .unwrap_or_default();
+                    emitter.diagnostic(detail).await;
+                }
                 match method {
                     "turn/started" => {
                         active_turn_id = params
@@ -1053,11 +1133,12 @@ pub async fn run_codex_driver(
                     }
                     "item/agentMessage/delta" => {
                         if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
-                            buffered_text.push_str(d);
-                            emitter.push_delta("text", d).await;
+                            let id = params["itemId"].as_str().unwrap_or_default();
+                            let delta = activities.text_delta(id, d);
+                            emitter.push_delta("text", &delta).await;
                         }
                     }
-                    "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    "item/reasoning/summaryTextDelta" => {
                         if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
                             buffered_thinking.push_str(d);
                             emitter.push_delta("reasoning", d).await;
@@ -1068,26 +1149,38 @@ pub async fn run_codex_driver(
                             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             if matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
                                 let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                emitter.push_tool_call(call_id, kind.to_string(), item.clone()).await;
+                                if !activities.completed.contains(&call_id)
+                                    && activities.started.insert(call_id.clone())
+                                {
+                                    let (name, _) = codex_tool_call_details(item, kind);
+                                    emitter
+                                        .push_tool_call(activities.call_id(&call_id), name, item.clone())
+                                        .await;
+                                }
                             }
                         }
                     }
                     "item/completed" => {
                         if let Some(item) = params.get("item") {
                             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            let id = item["id"].as_str().unwrap_or_default();
+                            if !id.is_empty() && !activities.completed.insert(id.into()) { continue; }
                             match kind {
                                 "agentMessage" => {
+                                    let streamed = activities.text.remove(id).unwrap_or_default();
                                     let text = item
                                         .get("text")
                                         .and_then(|v| v.as_str())
                                         .map(str::to_string)
-                                        .unwrap_or_else(|| std::mem::take(&mut buffered_text));
+                                        .unwrap_or(streamed);
                                     let thinking = std::mem::take(&mut buffered_thinking);
                                     let mut blocks = Vec::new();
                                     if !thinking.trim().is_empty() {
                                         blocks.push(ChatBlock::Reasoning { text: thinking });
                                     }
-                                    if !text.trim().is_empty() {
+                                    if let Some(questions) = activities.questions(item, &text) {
+                                        blocks.push(ChatBlock::Questions { text, questions });
+                                    } else if !text.trim().is_empty() && !activities.is_question_echo(&text) {
                                         blocks.push(ChatBlock::Text {
                                             text,
                                             citations: Vec::new(),
@@ -1107,13 +1200,42 @@ pub async fn run_codex_driver(
                                             })
                                             .await;
                                     }
-                                    buffered_text.clear();
                                 }
                                 "commandExecution" | "fileChange" | "mcpToolCall" => {
                                     let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let (name, output) = codex_tool_call_details(item, kind);
-                                    let is_error = item.get("status").and_then(|v| v.as_str()) == Some("failed");
-                                    emitter.push_tool_result(call_id, name, output, is_error, Vec::new()).await;
+                                    let (name, mut output) = codex_tool_call_details(item, kind);
+                                    let progress = activities.take_output(&call_id);
+                                    if kind == "fileChange" && output.is_empty() {
+                                        output = super::codex_activity::patch(item);
+                                    }
+                                    if let Some(err) = item["error"]["message"].as_str() {
+                                        output = err.into();
+                                    }
+                                    if output.is_empty() {
+                                        output = progress;
+                                    }
+                                    if let Some(code) = item["exitCode"].as_i64() {
+                                        output.push_str(&format!("\nExit code {code}"));
+                                    }
+                                    if let Some(ms) = item["durationMs"]
+                                        .as_i64()
+                                        .filter(|_| kind == "commandExecution")
+                                    {
+                                        output.push_str(&format!(" · {ms} ms"));
+                                    }
+                                    let is_error = matches!(
+                                        item["status"].as_str(),
+                                        Some("failed" | "declined" | "interrupted")
+                                    ) || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+                                    let key = activities.call_id(&call_id);
+                                    if !activities.started.contains(&call_id) {
+                                        emitter
+                                            .push_tool_call(key.clone(), name.clone(), Value::Null)
+                                            .await;
+                                    }
+                                    emitter
+                                        .push_tool_result(key, name, output, is_error, Vec::new())
+                                        .await;
                                 }
                                 _ => {}
                             }
@@ -1141,6 +1263,11 @@ pub async fn run_codex_driver(
                         }
                     }
                     "turn/completed" => {
+                        if active_turn_id.is_none() { continue; }
+                        let mut buffered_text = std::mem::take(&mut activities.text).into_values().collect::<Vec<_>>().join("\n");
+                        if activities.is_question_echo(&buffered_text) {
+                            buffered_text.clear();
+                        }
                         if !buffered_text.trim().is_empty() || !buffered_thinking.trim().is_empty() {
                             let mut blocks = Vec::new();
                             let thinking = std::mem::take(&mut buffered_thinking);
@@ -1163,8 +1290,33 @@ pub async fn run_codex_driver(
                                 })
                                 .await;
                         }
+                        let status = params["turn"]["status"].as_str().unwrap_or("completed");
+                        let unresolved: Vec<_> = pending_server_reqs
+                            .iter()
+                            .filter(|(_, (_, _, request))| {
+                                request["turnId"].as_str() == active_turn_id.as_deref()
+                            })
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        for key in unresolved {
+                            pending_server_reqs.remove(&key);
+                            emitter.resolve_approval(&key, "expired").await;
+                        }
+                        let error = params["turn"]["error"]["message"]
+                            .as_str()
+                            .unwrap_or_default();
+                        activities.finish(&emitter, status, error).await;
                         active_turn_id = None;
-                        emitter.set_turn_active(false, "idle").await;
+                        emitter
+                            .set_turn_active(
+                                false,
+                                if status == "completed" {
+                                    "idle"
+                                } else {
+                                    status
+                                },
+                            )
+                            .await;
                     }
                     _ => {}
                 }

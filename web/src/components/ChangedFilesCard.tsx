@@ -1,3 +1,4 @@
+import { ActivityOutput } from "./ChatActivity";
 import { useState } from "react";
 import {
   RiArrowDownSLine,
@@ -23,11 +24,13 @@ function splitFilePath(path: string): { name: string; dir: string } {
 
 export function ChangedFilesCard({
   diff,
+  patch,
   onReview,
   onSelectFile,
   defaultExpanded = false,
 }: {
   diff: ChangedFilesSummary;
+  patch?: string;
   onReview: (focusKey?: string) => void;
   onSelectFile: (file: TurnFileChange) => void;
   defaultExpanded?: boolean;
@@ -106,6 +109,7 @@ export function ChangedFilesCard({
           })}
         </ul>
       )}
+      {expanded && patch && <ActivityOutput text={patch} />}
     </div>
   );
 }
