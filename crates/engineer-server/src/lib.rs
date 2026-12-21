@@ -252,6 +252,8 @@ mod api_tests {
         )
         .unwrap();
         assert_eq!(fresh.cwd, saved.cwd);
+        let execution = engineer_core::execution::load_execution_state(&item.dir).unwrap();
+        assert_eq!(execution.work_trunks["app"], "work/FEAT-1");
         assert_eq!(saved.session_id, session.id);
         assert_eq!(saved.runner, "agy");
         assert_eq!(

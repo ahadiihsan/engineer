@@ -450,7 +450,22 @@ pub async fn work_item_branches(
     ws: &WorkspaceConfig,
     item: &WorkItem,
 ) -> Result<Vec<(String, String)>, String> {
-    let execution = load_execution_state(&item.dir).map_err(|err| err.to_string())?;
+    let mut execution = load_execution_state(&item.dir).map_err(|err| err.to_string())?;
+    // Older Whole Work Item sessions opened the first target without recording its trunk.
+    if let Some(target) = ws.targets.first() {
+        if !execution.work_trunks.contains_key(&target.name)
+            && !execution.work_trunks.contains_key("")
+            && engineer_core::sessions::list_sessions(&item.dir)
+                .map_err(|err| err.to_string())?
+                .iter()
+                .any(|session| session.stage.is_none() && session.ticket.is_none())
+        {
+            execution.work_trunks.insert(
+                target.name.clone(),
+                crate::orchestrator::Orchestrator::trunk_branch(&item.readme.meta.id),
+            );
+        }
+    }
     let mut seen = HashSet::new();
     let mut branches = Vec::new();
     for (target_name, branch) in &execution.work_trunks {
@@ -907,11 +922,8 @@ pub async fn refresh_issue(
     let linked = linked_issue(&item)?;
     let issue = match &linked {
         Some((id, repo, number)) => {
-            let (_, issue) = fetch_tracked_issue(*id, repo.clone(), *number).await;
-            match issue {
-                Ok(issue) => Some(issue),
-                Err(_) => return Ok(Json(serde_json::json!({ "updated": false }))),
-            }
+            let (name, issue) = fetch_tracked_issue(*id, repo.clone(), *number).await;
+            Some(issue.map_err(|error| ApiError::bad_gateway(format!("{name}: {error}")))?)
         }
         None => None,
     };
@@ -1458,6 +1470,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_session_fallback_only_fills_missing_primary_trunk() {
+        let (_tmp, mut ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
+        let item = setup_item(&ws, "FEAT-1", "Legacy");
+        let mut secondary = ws.targets[0].clone();
+        secondary.name = "secondary".to_string();
+        ws.targets.push(secondary);
+        write_work_trunks(&item, &[("secondary", "work/other")]);
+        engineer_core::sessions::create_session(
+            &item.dir,
+            Some(engineer_core::state::Stage::Dev),
+            None,
+            "shell",
+        )
+        .unwrap();
+        assert_eq!(work_item_branches(&ws, &item).await.unwrap().len(), 1);
+
+        engineer_core::sessions::create_session(&item.dir, None, None, "shell").unwrap();
+        assert_eq!(
+            work_item_branches(&ws, &item).await.unwrap(),
+            vec![
+                ("acme/app".to_string(), "work/FEAT-1".to_string()),
+                ("acme/app".to_string(), "work/other".to_string()),
+            ]
+        );
+        write_work_trunks(&item, &[("app", "work/custom")]);
+        assert_eq!(
+            work_item_branches(&ws, &item).await.unwrap(),
+            vec![("acme/app".to_string(), "work/custom".to_string())]
+        );
+    }
+
+    #[tokio::test]
     async fn branch_discovery_errors_on_unresolved_target_or_repository() {
         let (_tmp, ws) = setup_workspace(None);
         let item = setup_item(&ws, "FEAT-1", "Unresolved");
@@ -1609,13 +1653,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn manual_refresh_unlinked_item_resolves_pull_requests() {
+    async fn manual_refresh_discovers_legacy_whole_work_item_pull_requests() {
         let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let config = tmp.path().join("config.yaml");
         enable_listener(&config);
         let mut item = setup_item(&ws, "FEAT-1", "Unlinked");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        write_work_trunks(&item, &[("app", "work/FEAT-1")]);
+        engineer_core::sessions::create_session(&item.dir, None, None, "shell").unwrap();
         let _gh = fake_gh(
             r#"case "$*" in
   *"repos/acme/app/pulls/1"*) printf '%s\n' '{"mergeable":true}' ;;
@@ -1682,7 +1726,7 @@ esac"#,
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn manual_refresh_is_quiet_when_gh_fails() {
+    async fn manual_refresh_reports_issue_errors_and_preserves_cached_pull_requests() {
         let (tmp, ws) = setup_workspace(Some("git@github.com:Acme/App.git"));
         let config = tmp.path().join("config.yaml");
         enable_listener(&config);
@@ -1701,16 +1745,22 @@ esac"#,
         write_work_trunks(&unlinked, &[("app", "work/unlinked")]);
         let _gh = fake_gh("echo 'not logged in' >&2; exit 1").await;
         let state = crate::app_state(config);
-        for id in ["GH-7", "FEAT-1"] {
-            let response = refresh_issue(
-                State(Arc::clone(&state)),
-                Path(("demo".to_string(), id.to_string())),
-                Json(serde_json::json!({})),
-            )
-            .await
-            .unwrap();
-            assert_eq!(response.0, serde_json::json!({ "updated": false }));
-        }
+        let error = refresh_issue(
+            State(Arc::clone(&state)),
+            Path(("demo".to_string(), "GH-7".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        let response = refresh_issue(
+            State(state),
+            Path(("demo".to_string(), "FEAT-1".to_string())),
+            Json(serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.0, serde_json::json!({ "updated": false }));
         let linked = load_work_item_for_review(&ws, "GH-7").unwrap();
         assert!(linked.readme.meta.github_issue.is_none());
         assert_eq!(

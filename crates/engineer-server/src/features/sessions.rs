@@ -11,7 +11,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::error::EngineerError;
-use engineer_core::execution::load_execution_state;
+use engineer_core::execution::{load_execution_state, save_execution_state};
 use engineer_core::manifest::build_context_manifest;
 use engineer_core::playbook::{intake_prompt, workspace_prompt};
 use engineer_core::sessions::{
@@ -471,8 +471,19 @@ pub(crate) fn prepare_session_launch(
                 .join(".worktrees")
                 .join("work-items")
                 .join(&item_id);
-            git_worktree::open_work_trunk(&target.path, &target.base_branch, &branch, &worktree)
-                .map_err(|err| ApiError::conflict(format!("Could not open {branch}: {err}")))?
+            let cwd = git_worktree::open_work_trunk(
+                &target.path,
+                &target.base_branch,
+                &branch,
+                &worktree,
+            )
+            .map_err(|err| ApiError::conflict(format!("Could not open {branch}: {err}")))?;
+            let mut execution = load_execution_state(&item.dir)?;
+            if execution.work_trunks.get(&target.name) != Some(&branch) {
+                execution.work_trunks.insert(target.name.clone(), branch);
+                save_execution_state(&item.dir, &execution)?;
+            }
+            cwd
         } else {
             item.dir.clone()
         };
