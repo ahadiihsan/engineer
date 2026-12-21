@@ -180,7 +180,7 @@ export function WorkspaceSettingsPanel({ workspace, onChanged, onManageFiles, on
   onManageFiles?: (workspaceId: string) => void;
   onClose: () => void;
 }) {
-  return <WorkspaceModal workspace={workspace} onChanged={onChanged} onManageFiles={onManageFiles} onClose={onClose} asPanel />;
+  return <WorkspaceModal key={workspace.id} workspace={workspace} onChanged={onChanged} onManageFiles={onManageFiles} onClose={onClose} asPanel />;
 }
 
 function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel = false }: {

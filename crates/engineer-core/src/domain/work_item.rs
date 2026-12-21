@@ -86,6 +86,55 @@ pub enum Gate {
     Bypassed,
 }
 
+/// Lifecycle state of a tracked pull request.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestState {
+    Draft,
+    Open,
+    Merged,
+    Closed,
+}
+
+/// Persisted pull request record attached to a work item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequest {
+    #[serde(default)]
+    pub repo: String,
+    pub number: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    pub state: PullRequestState,
+    #[serde(default)]
+    pub head_branch: String,
+    #[serde(default)]
+    pub base_branch: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_status: Option<String>,
+    #[serde(default)]
+    pub conflict: bool,
+}
+
+/// Deserializes pull request records independently, dropping malformed entries.
+fn deserialize_pull_requests<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<PullRequest>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Option::<Vec<serde_yaml::Value>>::deserialize(deserializer)?;
+    Ok(entries
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| serde_yaml::from_value::<PullRequest>(entry).ok())
+        .filter(|pr| !pr.repo.is_empty() && !pr.url.is_empty())
+        .collect())
+}
+
 /// YAML frontmatter for `<artifacts_dir>/active-work/<ID>/README.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkItemMeta {
@@ -103,6 +152,12 @@ pub struct WorkItemMeta {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_issue: Option<GitHubIssueVersion>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_pull_requests",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub pull_requests: Vec<PullRequest>,
 }
 
 /// Normalizes freeform work item tags: trim, lowercase, collapse whitespace to `-`,
@@ -378,6 +433,89 @@ mod tests {
         assert!(validate_work_item_id("..").is_err());
         assert!(validate_work_item_id("a/b").is_err());
         assert!(validate_work_item_id("a\\b").is_err());
+    }
+
+    #[test]
+    fn pull_request_states_serialize_as_snake_case() {
+        for (state, expected) in [
+            (PullRequestState::Draft, "draft"),
+            (PullRequestState::Open, "open"),
+            (PullRequestState::Merged, "merged"),
+            (PullRequestState::Closed, "closed"),
+        ] {
+            assert_eq!(serde_yaml::to_string(&state).unwrap().trim(), expected);
+        }
+    }
+
+    #[test]
+    fn work_item_meta_legacy_frontmatter_defaults_pull_requests_to_empty() {
+        let yaml = "id: GH-1\ntitle: Legacy\ntype: ISSUE\nstage: triage\ngate: pending\n";
+        let meta: WorkItemMeta = serde_yaml::from_str(yaml).unwrap();
+        assert!(meta.pull_requests.is_empty());
+    }
+
+    #[test]
+    fn work_item_meta_skips_malformed_pull_requests_and_keeps_valid_entries() {
+        let yaml = r#"
+id: GH-2
+title: PRs
+type: ISSUE
+stage: dev
+gate: pending
+pull_requests:
+  - repo: acme/app
+    number: 12
+    url: https://github.com/acme/app/pull/12
+    title: Valid PR
+    state: open
+    head_branch: feat/a
+    base_branch: main
+    author: ade
+    check_status: passing
+    conflict: true
+  - repo: acme/app
+    number: 13
+    url: https://github.com/acme/app/pull/13
+    state: draft
+  - number: 14
+    url: https://github.com/acme/app/pull/14
+    state: open
+  - repo: acme/app
+    url: https://github.com/acme/app/pull/15
+    state: open
+  - repo: acme/app
+    number: 16
+    state: open
+  - repo: acme/app
+    number: 17
+    url: https://github.com/acme/app/pull/17
+  - repo: ""
+    number: 18
+    url: https://github.com/acme/app/pull/18
+    state: closed
+  - repo: acme/app
+    number: 19
+    url: ""
+    state: closed
+  - repo: acme/app
+    number: 20
+    url: https://github.com/acme/app/pull/20
+    state: bogus
+"#;
+        let meta: WorkItemMeta = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(meta.pull_requests.len(), 2);
+        assert_eq!(meta.pull_requests[0].number, 12);
+        assert_eq!(meta.pull_requests[0].state, PullRequestState::Open);
+        assert!(meta.pull_requests[0].conflict);
+        assert_eq!(
+            meta.pull_requests[0].check_status.as_deref(),
+            Some("passing")
+        );
+        assert_eq!(meta.pull_requests[1].number, 13);
+        assert_eq!(meta.pull_requests[1].state, PullRequestState::Draft);
+        assert_eq!(meta.pull_requests[1].title, "");
+        assert!(!meta.pull_requests[1].conflict);
+        assert_eq!(meta.pull_requests[1].check_status, None);
     }
 
     #[test]

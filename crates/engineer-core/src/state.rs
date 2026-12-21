@@ -11,8 +11,9 @@ use crate::frontmatter::Document;
 
 pub use crate::domain::work_item::{
     append_revision_log, normalize_tags, validate_work_item_id, Gate, GitHubAssignee,
-    GitHubIssueMetadata, GitHubIssueVersion, GitHubSync, Stage, TaskAgentConfig, TaskAgentMode,
-    TicketMeta, TicketPriority, TicketSeverity, TicketStatus, WorkItemMeta, WorkType,
+    GitHubIssueMetadata, GitHubIssueVersion, GitHubSync, PullRequest, PullRequestState, Stage,
+    TaskAgentConfig, TaskAgentMode, TicketMeta, TicketPriority, TicketSeverity, TicketStatus,
+    WorkItemMeta, WorkType,
 };
 
 /// Updates the tags on an existing work item's `README.md` frontmatter.
@@ -21,6 +22,18 @@ pub fn set_work_item_tags(item: &mut WorkItem, tags: &[String]) -> Result<Vec<St
     item.readme.meta.tags = normalized.clone();
     item.save_readme()?;
     Ok(normalized)
+}
+
+/// Replaces a work item's persisted pull requests, sorted by number.
+/// Saves `README.md` only when the stored list changes.
+pub fn set_pull_requests(item: &mut WorkItem, mut pull_requests: Vec<PullRequest>) -> Result<bool> {
+    pull_requests.sort_by_key(|pr| pr.number);
+    if item.readme.meta.pull_requests == pull_requests {
+        return Ok(false);
+    }
+    item.readme.meta.pull_requests = pull_requests;
+    item.save_readme()?;
+    Ok(true)
 }
 
 /// Loaded work item with its directory path and parsed `README.md`.
@@ -249,6 +262,7 @@ pub fn create_work_item_with_options(
         draft,
         tags: normalize_tags(tags),
         github_issue: None,
+        pull_requests: Vec::new(),
     };
 
     let inquiry_body = inquiry_markdown
@@ -1295,6 +1309,127 @@ mod tests {
         assert_eq!(item.readme.meta.gate, Gate::Passed);
         let next = advance_work_item(&ws, &mut item).unwrap();
         assert_eq!(next, Stage::Spec);
+    }
+
+    fn sample_pull_request(number: u64) -> PullRequest {
+        PullRequest {
+            repo: "acme/app".to_string(),
+            number,
+            url: format!("https://github.com/acme/app/pull/{number}"),
+            title: format!("PR {number}"),
+            state: PullRequestState::Open,
+            head_branch: format!("feat/{number}"),
+            base_branch: "main".to_string(),
+            author: "ade".to_string(),
+            check_status: Some("success".to_string()),
+            conflict: false,
+        }
+    }
+
+    #[test]
+    fn pull_requests_round_trip_in_frontmatter_and_survive_reload() {
+        let tmp = TempDir::new().unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            None,
+            &tmp.path().join("config.yaml"),
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "GH-10", "PR tracking", WorkType::Issue).unwrap();
+        let prs = vec![sample_pull_request(4), sample_pull_request(2)];
+        assert!(set_pull_requests(&mut item, prs).unwrap());
+
+        let raw = std::fs::read_to_string(item.dir.join("README.md")).unwrap();
+        assert!(raw.contains("pull_requests:"));
+
+        let reloaded = load_work_item(&ws, "GH-10").unwrap();
+        let numbers: Vec<u64> = reloaded
+            .readme
+            .meta
+            .pull_requests
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(numbers, vec![2, 4]);
+        assert_eq!(
+            reloaded.readme.meta.pull_requests[0],
+            sample_pull_request(2)
+        );
+
+        let view = ReadmeView::from_document(&reloaded.readme);
+        let reparsed = ReadmeView::from_document(&view.to_document());
+        assert_eq!(
+            reparsed.meta.pull_requests,
+            reloaded.readme.meta.pull_requests
+        );
+    }
+
+    #[test]
+    fn set_pull_requests_saves_only_on_change_and_reports_changed_flag() {
+        let tmp = TempDir::new().unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            None,
+            &tmp.path().join("config.yaml"),
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "GH-11", "PR sync", WorkType::Issue).unwrap();
+        let first = vec![sample_pull_request(7)];
+        assert!(set_pull_requests(&mut item, first.clone()).unwrap());
+        assert!(!set_pull_requests(&mut item, first.clone()).unwrap());
+
+        let readme_path = item.dir.join("README.md");
+        let sentinel = format!(
+            "{}\n<!-- sentinel -->\n",
+            std::fs::read_to_string(&readme_path).unwrap()
+        );
+        std::fs::write(&readme_path, &sentinel).unwrap();
+        assert!(!set_pull_requests(&mut item, first).unwrap());
+        assert_eq!(std::fs::read_to_string(&readme_path).unwrap(), sentinel);
+
+        let updated = vec![sample_pull_request(9), sample_pull_request(3)];
+        assert!(set_pull_requests(&mut item, updated).unwrap());
+        let reloaded = load_work_item(&ws, "GH-11").unwrap();
+        let numbers: Vec<u64> = reloaded
+            .readme
+            .meta
+            .pull_requests
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        assert_eq!(numbers, vec![3, 9]);
+    }
+
+    #[test]
+    fn set_work_item_tags_preserves_pull_requests() {
+        let tmp = TempDir::new().unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            None,
+            &tmp.path().join("config.yaml"),
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "GH-12", "Tags", WorkType::Issue).unwrap();
+        assert!(set_pull_requests(&mut item, vec![sample_pull_request(1)]).unwrap());
+        set_work_item_tags(&mut item, &["Backend".to_string()]).unwrap();
+        let reloaded = load_work_item(&ws, "GH-12").unwrap();
+        assert_eq!(reloaded.readme.meta.tags, vec!["backend"]);
+        assert_eq!(
+            reloaded.readme.meta.pull_requests,
+            vec![sample_pull_request(1)]
+        );
     }
 
     #[test]

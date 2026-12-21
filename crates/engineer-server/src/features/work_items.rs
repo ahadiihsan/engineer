@@ -28,8 +28,8 @@ use engineer_core::state::{
     check_stage_parity, create_work_item_with_options, list_archived_work_items,
     list_evidence_files, list_work_items, load_work_item, load_work_item_for_review,
     move_draft_to_planning, set_work_item_tags, sync_artifact_index, sync_brief_additional_notes,
-    transition_ticket, Gate, GitHubAssignee, ReadmeView, Stage, TaskAgentConfig, TicketMeta,
-    TicketPriority, TicketSeverity, TicketStatus, WorkItem, WorkType, EVIDENCE_DIR,
+    transition_ticket, Gate, GitHubAssignee, PullRequestState, ReadmeView, Stage, TaskAgentConfig,
+    TicketMeta, TicketPriority, TicketSeverity, TicketStatus, WorkItem, WorkType, EVIDENCE_DIR,
 };
 use engineer_core::verify::{run_layer1_verify, run_layer1_verify_with_output};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,16 @@ pub(crate) struct AttachmentDto {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct PullRequestSummaryDto {
+    repo: String,
+    number: u64,
+    url: String,
+    title: String,
+    state: PullRequestState,
+    conflict: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct WorkItemSummaryDto {
     id: String,
     pub(crate) title: String,
@@ -157,6 +167,7 @@ pub(crate) struct WorkItemSummaryDto {
     attachments: Vec<AttachmentDto>,
     tickets: Vec<String>,
     ticket_errors: Vec<String>,
+    pull_requests: Vec<PullRequestSummaryDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1087,6 +1098,19 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
     let sequence_active = load_execution_state(&item.dir)
         .map(|s| s.sequence_active)
         .unwrap_or(false);
+    let mut pull_requests = m.pull_requests.iter().collect::<Vec<_>>();
+    pull_requests.sort_by_key(|pr| pr.number);
+    let pull_requests = pull_requests
+        .into_iter()
+        .map(|pr| PullRequestSummaryDto {
+            repo: pr.repo.clone(),
+            number: pr.number,
+            url: pr.url.clone(),
+            title: pr.title.clone(),
+            state: pr.state,
+            conflict: pr.conflict,
+        })
+        .collect();
     Ok(WorkItemSummaryDto {
         id: m.id.clone(),
         title: m.title.clone(),
@@ -1109,5 +1133,210 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
         attachments,
         tickets,
         ticket_errors,
+        pull_requests,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engineer_core::config::init_workspace;
+    use engineer_core::state::{
+        create_work_item, load_work_item, set_pull_requests, PullRequest, WorkType,
+    };
+    use tempfile::TempDir;
+
+    fn test_workspace(tmp: &TempDir) -> WorkspaceConfig {
+        init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            None,
+            &tmp.path().join("config.yaml"),
+        )
+        .unwrap()
+    }
+
+    fn sample_pull_request(number: u64, state: PullRequestState, conflict: bool) -> PullRequest {
+        PullRequest {
+            repo: "acme/app".to_string(),
+            number,
+            url: format!("https://github.com/acme/app/pull/{number}"),
+            title: format!("PR {number}"),
+            state,
+            head_branch: format!("feat/{number}"),
+            base_branch: "main".to_string(),
+            author: "ade".to_string(),
+            check_status: Some("success".to_string()),
+            conflict,
+        }
+    }
+
+    #[test]
+    fn summary_always_serializes_pull_requests_for_legacy_items() {
+        let tmp = TempDir::new().unwrap();
+        let ws = test_workspace(&tmp);
+        let item = create_work_item(&ws, "GH-1", "Legacy", WorkType::Issue).unwrap();
+        let raw = std::fs::read_to_string(item.readme_path()).unwrap();
+        assert!(!raw.contains("pull_requests:"));
+
+        let json = serde_json::to_value(summarize_item(&item, false).unwrap()).unwrap();
+        assert_eq!(json["pull_requests"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn summary_lists_sorted_pull_requests_with_summary_fields_only() {
+        let tmp = TempDir::new().unwrap();
+        let ws = test_workspace(&tmp);
+        let mut item = create_work_item(&ws, "GH-2", "PRs", WorkType::Issue).unwrap();
+        set_pull_requests(
+            &mut item,
+            vec![
+                sample_pull_request(9, PullRequestState::Draft, true),
+                sample_pull_request(3, PullRequestState::Open, false),
+            ],
+        )
+        .unwrap();
+
+        let reloaded = load_work_item(&ws, "GH-2").unwrap();
+        let json = serde_json::to_value(summarize_item(&reloaded, false).unwrap()).unwrap();
+        let prs = json["pull_requests"].as_array().unwrap();
+        assert_eq!(prs.len(), 2);
+        assert_eq!(
+            prs[0],
+            serde_json::json!({
+                "repo": "acme/app",
+                "number": 3,
+                "url": "https://github.com/acme/app/pull/3",
+                "title": "PR 3",
+                "state": "open",
+                "conflict": false,
+            })
+        );
+        assert_eq!(prs[1]["number"], 9);
+        assert_eq!(prs[1]["state"], "draft");
+        assert!(prs[1]["conflict"].as_bool().unwrap());
+        for pr in prs {
+            let object = pr.as_object().unwrap();
+            assert_eq!(object.len(), 6);
+            for field in ["head_branch", "base_branch", "author", "check_status"] {
+                assert!(!object.contains_key(field), "{field} leaked into summary");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readme_endpoint_returns_full_pull_request_records() {
+        let tmp = TempDir::new().unwrap();
+        let ws = test_workspace(&tmp);
+        let mut item = create_work_item(&ws, "GH-3", "Detail", WorkType::Issue).unwrap();
+        set_pull_requests(
+            &mut item,
+            vec![sample_pull_request(7, PullRequestState::Merged, false)],
+        )
+        .unwrap();
+
+        let state = crate::app_state(tmp.path().join("config.yaml"));
+        let Json(view) = get_readme(
+            State(state),
+            AxumPath("GH-3".to_string()),
+            Query(WorkspaceQuery {
+                workspace: "demo".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let json = serde_json::to_value(view).unwrap();
+        assert_eq!(
+            json["meta"]["pull_requests"][0],
+            serde_json::json!({
+                "repo": "acme/app",
+                "number": 7,
+                "url": "https://github.com/acme/app/pull/7",
+                "title": "PR 7",
+                "state": "merged",
+                "head_branch": "feat/7",
+                "base_branch": "main",
+                "author": "ade",
+                "check_status": "success",
+                "conflict": false,
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_stored_pull_requests_are_ignored_while_valid_records_are_exposed() {
+        let tmp = TempDir::new().unwrap();
+        let ws = test_workspace(&tmp);
+        let item = create_work_item(&ws, "GH-4", "Malformed", WorkType::Issue).unwrap();
+        std::fs::write(
+            item.readme_path(),
+            r#"---
+id: GH-4
+title: Malformed
+type: ISSUE
+stage: dev
+gate: pending
+pull_requests:
+  - repo: acme/app
+    number: 12
+    url: https://github.com/acme/app/pull/12
+    title: Valid open
+    state: open
+    head_branch: feat/12
+    base_branch: main
+    author: ade
+    check_status: success
+    conflict: false
+  - repo: acme/app
+    number: not-a-number
+    url: https://github.com/acme/app/pull/13
+    state: open
+  - repo: acme/app
+    number: 14
+    url: https://github.com/acme/app/pull/14
+    state: bogus
+  - number: 15
+    url: https://github.com/acme/app/pull/15
+    state: open
+  - repo: ""
+    number: 16
+    url: https://github.com/acme/app/pull/16
+    state: closed
+  - repo: acme/app
+    number: 17
+    url: https://github.com/acme/app/pull/17
+    title: Valid merged
+    state: merged
+    head_branch: feat/17
+    base_branch: main
+    author: ade
+    conflict: true
+---
+
+# GH-4: Malformed
+"#,
+        )
+        .unwrap();
+
+        let reloaded = load_work_item(&ws, "GH-4").unwrap();
+        let summary = serde_json::to_value(summarize_item(&reloaded, false).unwrap()).unwrap();
+        let prs = summary["pull_requests"].as_array().unwrap();
+        let numbers: Vec<u64> = prs
+            .iter()
+            .map(|pr| pr["number"].as_u64().unwrap())
+            .collect();
+        assert_eq!(numbers, vec![12, 17]);
+        assert_eq!(prs[1]["state"], "merged");
+
+        let detail = serde_json::to_value(ReadmeView::from_document(&reloaded.readme)).unwrap();
+        let detail_prs = detail["meta"]["pull_requests"].as_array().unwrap();
+        assert_eq!(detail_prs.len(), 2);
+        assert_eq!(detail_prs[1]["head_branch"], "feat/17");
+        assert!(detail_prs[1].get("check_status").is_none());
+        assert!(detail_prs[1]["conflict"].as_bool().unwrap());
+    }
 }
