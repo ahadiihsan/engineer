@@ -97,7 +97,6 @@ pub fn merge_resource_citations(
             path: Some(hit.path.clone()),
             start_line: u32::try_from(hit.start_line).ok(),
             end_line: u32::try_from(hit.end_line).ok(),
-            symbol: None,
             score: Some(hit.score),
             resolvable: false,
         };
@@ -115,37 +114,6 @@ pub fn merge_resource_citations(
         changed = true;
     }
     changed
-}
-
-#[allow(dead_code)]
-pub fn build_code_citation(
-    id: u32,
-    path: &str,
-    start_line: Option<u32>,
-    end_line: Option<u32>,
-    symbol: Option<&str>,
-    excerpt: Option<&str>,
-) -> ChatCitation {
-    let mut citation = ChatCitation {
-        id,
-        kind: ChatCitationKind::Code,
-        title: path.to_string(),
-        excerpt: excerpt.map(str::to_string),
-        resource_id: None,
-        source_kind: None,
-        target_id: None,
-        path: Some(path.to_string()),
-        start_line,
-        end_line,
-        symbol: symbol
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        score: None,
-        resolvable: false,
-    };
-    citation.normalize();
-    citation
 }
 
 #[cfg(test)]
@@ -333,39 +301,5 @@ mod tests {
         let mut existing_orphan = Vec::new();
         assert!(merge_resource_citations(&mut existing_orphan, &[orphan]));
         assert!(!existing_orphan[0].resolvable);
-    }
-
-    #[test]
-    fn build_code_citation_normalizes_path_range_symbol_and_excerpt() {
-        let citation = build_code_citation(
-            2,
-            "src/auth.rs",
-            Some(42),
-            Some(50),
-            Some("verify_token"),
-            Some("  fn verify_token() {}  "),
-        );
-        assert_eq!(citation.id, 2);
-        assert_eq!(citation.kind, ChatCitationKind::Code);
-        assert_eq!(citation.title, "src/auth.rs");
-        assert_eq!(citation.path.as_deref(), Some("src/auth.rs"));
-        assert_eq!(citation.start_line, Some(42));
-        assert_eq!(citation.end_line, Some(50));
-        assert_eq!(citation.symbol.as_deref(), Some("verify_token"));
-        assert_eq!(citation.excerpt.as_deref(), Some("fn verify_token() {}"));
-        assert!(citation.resolvable);
-        assert_eq!(citation.resource_id, None);
-        assert_eq!(citation.source_kind, None);
-
-        let normalized = build_code_citation(3, "src/lib.rs", Some(10), Some(4), None, Some("   "));
-        assert_eq!(normalized.start_line, Some(10));
-        assert_eq!(normalized.end_line, Some(10));
-        assert_eq!(normalized.symbol, None);
-        assert_eq!(normalized.excerpt, None);
-
-        let zero = build_code_citation(4, "src/lib.rs", Some(0), Some(7), Some("  "), None);
-        assert_eq!(zero.start_line, None);
-        assert_eq!(zero.end_line, Some(7));
-        assert_eq!(zero.symbol, None);
     }
 }

@@ -434,7 +434,7 @@ export interface ChatQueuedPrompt {
   order: number;
 }
 
-export type ChatCitationKind = "resource" | "code";
+export type ChatCitationKind = "resource";
 
 export interface ChatCitation {
   id: number;
@@ -447,7 +447,6 @@ export interface ChatCitation {
   path?: string;
   start_line?: number;
   end_line?: number;
-  symbol?: string;
   score?: number;
   resolvable: boolean;
 }

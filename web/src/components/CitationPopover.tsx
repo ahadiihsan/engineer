@@ -49,21 +49,15 @@ function formatLineLabel(start: number | undefined, end: number | undefined): st
 function citationFields(citation: ChatCitation) {
   const title = citation.title?.trim() ?? "";
   const path = citation.path?.trim() ?? "";
-  const symbol = citation.symbol?.trim() ?? "";
   const excerpt = citation.excerpt?.trim() ?? "";
   const start = positiveLine(citation.start_line);
   const rawEnd = positiveLine(citation.end_line);
   const end = start !== undefined && rawEnd !== undefined && rawEnd < start ? start : rawEnd;
   const location = formatPathWithRange(path, start, end);
-  const titleIsPath = Boolean(location && title && (title === path || path.endsWith(`/${title}`)));
-  let primaryTitle: string | null = title || location;
-  if (citation.kind === "code" && location && titleIsPath) {
-    primaryTitle = location;
-  }
+  const primaryTitle: string | null = title || location;
   const rangeAlreadyShown = Boolean(primaryTitle && location && primaryTitle === location);
   const rangeLabel = rangeAlreadyShown ? null : formatLineLabel(start, end);
-  const kindLabel = citation.kind === "resource" ? "Resource" : "Code";
-  return { symbol, excerpt, kindLabel, primaryTitle, rangeLabel };
+  return { excerpt, primaryTitle, rangeLabel };
 }
 
 export function citationAriaLabel(citation: ChatCitation): string {
@@ -137,7 +131,7 @@ export function CitationPopover({
 
   if (typeof document === "undefined") return null;
 
-  const { symbol, excerpt, kindLabel, primaryTitle, rangeLabel } = citationFields(citation);
+  const { excerpt, primaryTitle, rangeLabel } = citationFields(citation);
 
   return createPortal(
     <div
@@ -162,17 +156,12 @@ export function CitationPopover({
             {citation.id}
           </span>
           <span className="rounded-md bg-accent-50 px-1.5 py-0.5 text-caption-2-semibold text-accent-600">
-            {kindLabel}
+            Resource
           </span>
         </div>
         {primaryTitle && (
           <div className="text-caption-1-semibold text-text-primary wrap-anywhere">
             {primaryTitle}
-          </div>
-        )}
-        {symbol && (
-          <div className="font-mono text-caption-2-medium text-text-secondary wrap-anywhere">
-            {symbol}
           </div>
         )}
         {rangeLabel && (

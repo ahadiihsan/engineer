@@ -118,7 +118,6 @@ pub struct QueuedPrompt {
 #[serde(rename_all = "snake_case")]
 pub enum ChatCitationKind {
     Resource,
-    Code,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -140,8 +139,6 @@ pub struct ChatCitation {
     pub start_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
     pub resolvable: bool,
@@ -520,7 +517,6 @@ mod tests {
             path: None,
             start_line: None,
             end_line: None,
-            symbol: None,
             score: None,
             resolvable: true,
         }
