@@ -111,6 +111,7 @@ impl ChatEmitter {
         if persist {
             self.persist_message(&message);
         }
-        self.broadcast(&ChatServerEvent::ActivityUpdated { message });
+        self.running
+            .publish(&state, &ChatServerEvent::ActivityUpdated { message });
     }
 }
