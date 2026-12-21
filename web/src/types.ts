@@ -473,7 +473,14 @@ export interface ChatCitation {
   resolvable: boolean;
 }
 
+export interface ChatQuestion {
+  title: string;
+  options: string[];
+}
+
 export type ChatBlock =
+  | { type: "questions"; questions: ChatQuestion[]; text: string }
+  | { type: "activity"; activity: import("./utils/chatActivity").Activity }
   | { type: "text"; text: string; citations?: ChatCitation[] }
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; call_id: string; name: string; input: unknown }

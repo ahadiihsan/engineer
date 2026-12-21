@@ -1,3 +1,4 @@
+import { reduceActivity } from "@/src/utils/chatActivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiAddLine,
@@ -666,44 +667,11 @@ export function WorkspaceChatView({
               setLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
               break;
             }
-            case "tool_call": {
-              const callId = typeof msg.call_id === "string" ? msg.call_id : String(Date.now());
-              const name = typeof msg.name === "string" ? msg.name : "tool";
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: `tool-${callId}`,
-                  role: "assistant",
-                  blocks: [{ type: "tool_call", call_id: callId, name, input: msg.input }],
-                  created_at: "",
-                },
-              ]);
+            case "tool_call":
+            case "tool_result":
+            case "activity_updated":
+              setMessages((prev) => reduceActivity(prev, msg));
               break;
-            }
-            case "tool_result": {
-              const callId = typeof msg.call_id === "string" ? msg.call_id : String(Date.now());
-              const name = typeof msg.name === "string" ? msg.name : "tool";
-              const output = typeof msg.output === "string" ? msg.output : "";
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: `toolres-${callId}`,
-                  role: "assistant",
-                  blocks: [
-                    {
-                      type: "tool_result",
-                      call_id: callId,
-                      name,
-                      output,
-                      is_error: Boolean(msg.is_error),
-                      images: Array.isArray(msg.images) ? (msg.images as []) : [],
-                    },
-                  ],
-                  created_at: "",
-                },
-              ]);
-              break;
-            }
             case "approval_request": {
               const req = msg.approval as PendingApproval | undefined;
               if (req) setPendingApprovals((prev) => [...prev, req]);

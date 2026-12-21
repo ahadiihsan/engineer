@@ -1,5 +1,6 @@
 //! Structured chat session hub, WebSocket attachment, and driver orchestration.
 
+pub mod activity;
 pub mod agent_title;
 pub mod citations;
 mod drivers;
@@ -91,9 +92,15 @@ impl RunningChat {
         self.turn_tx.subscribe()
     }
 
-    pub(crate) async fn build_snapshot(&self, branch: Option<String>) -> ChatServerEvent {
+    // Subscribe under the same lock as the snapshot so an activity cannot
+    // land in the gap, including when a lagging receiver resubscribes.
+    async fn subscribe_snapshot(
+        &self,
+        branch: Option<String>,
+    ) -> (ChatServerEvent, broadcast::Receiver<String>) {
         let st = self.state.lock().await;
-        ChatServerEvent::Snapshot {
+        let rx = self.tx.subscribe();
+        let snapshot = ChatServerEvent::Snapshot {
             session_id: self.session_id.clone(),
             runner: st.runner.clone(),
             branch,
@@ -109,7 +116,8 @@ impl RunningChat {
             live_thinking: st.live_thinking.clone(),
             live_text: st.live_text.clone(),
             live_citations: st.live_citations.clone(),
-        }
+        };
+        (snapshot, rx)
     }
 
     fn send_driver_cmd(&self, cmd: DriverCommand) -> bool {
@@ -642,9 +650,13 @@ fn forward_stderr_errors(
             let clean = strip_ansi(&line);
             let trimmed = clean.trim();
             if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("error") {
-                emitter
-                    .push_error(format!("[{runner} stderr] {trimmed}"))
-                    .await;
+                if runner == "codex" {
+                    emitter.diagnostic(trimmed).await;
+                } else {
+                    emitter
+                        .push_error(format!("[{runner} stderr] {trimmed}"))
+                        .await;
+                }
             }
         }
     });
@@ -666,15 +678,13 @@ pub fn load_persisted_chat_messages(item_dir: &Path, session_id: &str) -> Vec<Ch
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    raw.lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            serde_json::from_str::<ChatMessage>(trimmed).ok()
-        })
-        .collect()
+    activity::replay(raw.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<ChatMessage>(trimmed).ok()
+    }))
 }
 
 #[derive(Clone)]
@@ -847,13 +857,14 @@ impl ChatEmitter {
         is_error: bool,
         images: Vec<ChatAttachmentRef>,
     ) {
+        let display_output = activity::bounded(&output);
         let msg = ChatMessage {
             id: format!("toolres-{call_id}"),
             role: "assistant".to_string(),
             blocks: vec![ChatBlock::ToolResult {
                 call_id: call_id.clone(),
                 name: name.clone(),
-                output: output.clone(),
+                output: display_output.clone(),
                 is_error,
                 images: images.clone(),
             }],
@@ -861,6 +872,7 @@ impl ChatEmitter {
         };
         let citations_update = {
             let mut st = self.running.state.lock().await;
+            st.messages.retain(|m| !matches!(m.blocks.as_slice(), [ChatBlock::Activity{activity}] if activity.kind == activity::ActivityKind::Progress && activity.title == call_id));
             st.messages.push(msg.clone());
             if !is_error {
                 if citations::collect_tool_citations(&mut st.live_citations, &name, &output) {
@@ -876,7 +888,7 @@ impl ChatEmitter {
         self.broadcast(&ChatServerEvent::ToolResult {
             call_id,
             name,
-            output,
+            output: display_output,
             is_error,
             images,
         });
@@ -961,6 +973,22 @@ impl ChatEmitter {
         }
     }
 
+    async fn diagnostic(&self, line: &str) {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        // Strip a changing log timestamp from the deduplication key.
+        line.split_once(" ERROR ")
+            .map_or(line, |(_, body)| body)
+            .hash(&mut hash);
+        let a = activity::Activity::new(
+            activity::ActivityKind::Notice,
+            "Codex diagnostic",
+            "warning",
+            line,
+        );
+        self.activity(&format!("diagnostic:{}", hash.finish()), a, true)
+            .await;
+    }
     pub async fn push_error(&self, message: impl Into<String>) {
         let message = message.into();
         let msg = ChatMessage {
@@ -1325,20 +1353,19 @@ pub async fn attach_chat_socket(
     item_id: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut rx = running.tx.subscribe();
-
     let cwd = running.base_cfg.cwd.clone();
     let branch = tokio::task::spawn_blocking(move || crate::detect_git_branch(&cwd))
         .await
         .ok()
         .flatten();
-    let snapshot = running.build_snapshot(branch).await;
+    let (snapshot, mut rx) = running.subscribe_snapshot(branch.clone()).await;
     if let Ok(json) = serde_json::to_string(&snapshot) {
         if ws_tx.send(Message::Text(json.into())).await.is_err() {
             return;
         }
     }
 
+    let snapshot_source = running.clone();
     let send_task = tokio::spawn(async move {
         loop {
             match rx.recv().await {
@@ -1347,7 +1374,16 @@ pub async fn attach_chat_socket(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (snapshot, fresh) =
+                        snapshot_source.subscribe_snapshot(branch.clone()).await;
+                    rx = fresh;
+                    if let Ok(json) = serde_json::to_string(&snapshot) {
+                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1567,6 +1603,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_replaces_missed_updates_with_one_revision() {
+        use super::activity::{Activity, ActivityKind};
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "codex", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "codex");
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        let mut slow = running.tx.subscribe();
+        for i in 0..50 {
+            emitter
+                .activity(
+                    "plan",
+                    Activity::new(ActivityKind::Plan, "Plan", "", &i.to_string()),
+                    i == 0,
+                )
+                .await;
+        }
+        assert!(matches!(
+            slow.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let (snapshot, mut stream) = running.subscribe_snapshot(None).await;
+        let ChatServerEvent::Snapshot { messages, .. } = snapshot else {
+            panic!("expected snapshot")
+        };
+        assert_eq!(messages.len(), 1);
+        assert!(
+            matches!(&messages[0].blocks[0],ChatBlock::Activity{activity} if activity.revision==50 && activity.detail=="49")
+        );
+        emitter
+            .activity(
+                "plan",
+                Activity::new(ActivityKind::Plan, "Plan", "completed", "done"),
+                true,
+            )
+            .await;
+        let update = parse_event(&stream.recv().await.unwrap());
+        assert_eq!(update["message"]["blocks"][0]["activity"]["revision"], 51);
+        let saved = load_persisted_chat_messages(tmp.path(), &rec.id);
+        assert_eq!(saved.len(), 1);
+        assert!(
+            matches!(&saved[0].blocks[0],ChatBlock::Activity{activity} if activity.status=="completed")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_activity_survives_replay_and_child_completion() {
+        for outcome in ["completed", "failed", "interrupted"] {
+            check_codex_outcome(outcome).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_codex_outcome(outcome: &str) {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "codex", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "codex");
+        let mut cfg = running.base_cfg.clone();
+        cfg.seed_prompt = Some("test".into());
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        let mut events = running.tx.subscribe();
+        let (send, recv) = mpsc::unbounded_channel();
+        // Drive the real stdio loop without credentials, network, or a model.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg(r#"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r models
+read -r thread
+echo '{"id":2,"result":{"data":[]}}'
+echo '{"id":3,"result":{"thread":{"id":"parent"}}}'
+read -r input
+cat <<'EVENTS'
+{"method":"turn/started","params":{"threadId":"parent","turn":{"id":"a"}}}
+{"method":"turn/plan/updated","params":{"threadId":"parent","turnId":"a","plan":[{"step":"Check UI","status":"inProgress"}]}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"agentMessage","id":"ask","text":"Framework?","delivery":"async","questions":[{"title":"Framework?","options":["Vue","React"]}]}}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"agentMessage","id":"echo","text":"Framework?"}}}
+{"method":"item/tool/requestUserInput","id":99,"params":{"threadId":"parent","questions":[]}}
+{"method":"serverRequest/resolved","params":{"threadId":"parent","requestId":99}}
+{"method":"item/started","params":{"threadId":"parent","turnId":"a","item":{"id":"cmd","type":"commandExecution","command":"echo ok"}}}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"parent","turnId":"a","itemId":"cmd","delta":"live output"}}
+{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"a","status":"failed"}}}
+EVENTS
+sleep 0.2
+cat <<'EVENTS'
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"id":"cmd","type":"commandExecution","aggregatedOutput":"final output","exitCode":0}}}
+{"method":"item/completed","params":{"threadId":"parent","turnId":"a","item":{"type":"collabAgentToolCall","id":"bad","tool":"spawnAgent","status":"failed"}}}
+{"method":"item/started","params":{"threadId":"parent","turnId":"a","item":{"id":"pending","type":"commandExecution","command":"pending"}}}
+{"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"a","status":"OUTCOME"}}}
+EVENTS
+read -r end
+"#.replace("OUTCOME",outcome));
+        let driver = tokio::spawn(drivers::codex::run_app_server(cmd, cfg, emitter, recv));
+        let mut progress = false;
+        let mut resolved = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                let v: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if v["type"] == "approval_resolved" {
+                    resolved = true;
+                }
+                if event.contains("live output") {
+                    progress = true;
+                }
+                if v["type"] == "turn_state" && v["active_turn"] == false {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        send.send(DriverCommand::Shutdown).unwrap();
+        driver.await.unwrap().unwrap();
+        assert!(progress && resolved);
+        let messages = load_persisted_chat_messages(tmp.path(), &rec.id);
+        let json = serde_json::to_string(&messages).unwrap();
+        assert!(!json.contains("live output"));
+        assert!(json.contains("final output"));
+        assert!(json.contains("attempt:bad"));
+        assert!(json.contains("Check UI"));
+        assert!(!messages.iter().any(|m| m.id == "echo"));
+        assert!(messages.iter().any(|m| matches!(&m.blocks[0], ChatBlock::Questions{questions,..} if questions[0].options==["Vue","React"])));
+        assert!(json.contains(&format!("Turn {outcome} without a final tool result")));
+        assert!(messages.iter().any(|m|matches!(&m.blocks[0],ChatBlock::Activity{activity} if activity.kind==activity::ActivityKind::Turn && activity.status==outcome)));
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.id == "activity-parent:a:turn")
+                .count(),
+            1
+        );
+        let state = running.state.lock().await;
+        assert!(state.pending_approvals.is_empty());
+        assert_eq!(
+            state.status,
+            if outcome == "completed" {
+                "idle"
+            } else {
+                outcome
+            }
+        );
+        assert_eq!(state.messages.len(), messages.len());
+    }
+    #[tokio::test]
     async fn set_queued_prompts_updates_state_broadcasts_event_and_snapshots_in_order() {
         let tmp = TempDir::new().unwrap();
         let rec =
@@ -1602,7 +1790,7 @@ mod tests {
         assert_eq!(prompts[1]["text"], "third");
         assert_eq!(prompts[1]["order"], 2);
 
-        match running.build_snapshot(None).await {
+        match running.subscribe_snapshot(None).await.0 {
             ChatServerEvent::Snapshot {
                 session_id,
                 queued_prompts,
@@ -2135,7 +2323,7 @@ mod tests {
             assert!(st.live_citations[0].resolvable);
         }
 
-        match running.build_snapshot(None).await {
+        match running.subscribe_snapshot(None).await.0 {
             ChatServerEvent::Snapshot { live_citations, .. } => {
                 assert_eq!(live_citations.len(), 1);
                 assert_eq!(live_citations[0].id, 1);

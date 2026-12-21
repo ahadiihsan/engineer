@@ -151,7 +151,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
             let mut parts = Vec::new();
             for block in &msg.blocks {
                 match block {
-                    ChatBlock::Text { text, .. } => {
+                    ChatBlock::Text { text, .. } | ChatBlock::Questions { text, .. } => {
                         let t = text.trim();
                         if !t.is_empty() {
                             parts.push(t.to_string());
@@ -179,6 +179,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                     }
                     ChatBlock::ToolResult { .. }
                     | ChatBlock::Image { .. }
+                    | ChatBlock::Activity { .. }
                     | ChatBlock::FileChanges { .. } => {}
                 }
             }

@@ -1575,12 +1575,14 @@ mod tests {
         let mut parts = Vec::new();
         for block in &message.blocks {
             match block {
-                ChatBlock::Text { text, .. } => parts.push(text.clone()),
+                ChatBlock::Text { text, .. } | ChatBlock::Questions { text, .. } => {
+                    parts.push(text.clone())
+                }
                 ChatBlock::Reasoning { text } => parts.push(text.clone()),
                 ChatBlock::ToolCall { name, .. } => parts.push(format!("tool:{name}")),
                 ChatBlock::ToolResult { output, .. } => parts.push(output.clone()),
                 ChatBlock::Image { .. } => parts.push("[image]".to_string()),
-                ChatBlock::FileChanges { .. } => {}
+                ChatBlock::Activity { .. } | ChatBlock::FileChanges { .. } => {}
             }
         }
         parts.join("\n")

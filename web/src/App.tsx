@@ -1,3 +1,4 @@
+import { reduceActivity } from "@/src/utils/chatActivity";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Focusable } from "react-aria-components";
@@ -1087,35 +1088,9 @@ export function App() {
           setChatLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
           break;
         case "tool_call":
-          setChatMessages((prev) => [
-            ...prev,
-            {
-              id: `tool-${data.call_id}`,
-              role: "assistant",
-              blocks: [{ type: "tool_call", call_id: data.call_id, name: data.name, input: data.input }],
-              created_at: "",
-            },
-          ]);
-          break;
         case "tool_result":
-          setChatMessages((prev) => [
-            ...prev,
-            {
-              id: `toolres-${data.call_id}`,
-              role: "assistant",
-              blocks: [
-                {
-                  type: "tool_result",
-                  call_id: data.call_id,
-                  name: data.name,
-                  output: data.output,
-                  is_error: Boolean(data.is_error),
-                  images: data.images ?? [],
-                },
-              ],
-              created_at: "",
-            },
-          ]);
+        case "activity_updated":
+          setChatMessages((prev) => reduceActivity(prev, data));
           break;
         case "approval_request":
           setChatPendingApprovals((prev) => [...prev, data.approval]);
