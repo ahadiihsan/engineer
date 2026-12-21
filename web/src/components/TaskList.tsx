@@ -38,7 +38,7 @@ export function TaskList({ tickets, theme, renderState, onOpen }: TaskListProps)
   const hasDependencies = tickets.some((ticket) => ticket.depends_on?.length);
 
   return (
-    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="stage-enter @container flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-6 sm:py-5">
         <Chip
           variant="caption"
