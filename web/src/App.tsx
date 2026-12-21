@@ -69,6 +69,7 @@ import { DashboardView } from "./components/DashboardView";
 import { TaskList } from "./components/TaskList";
 import { TaskDiffReview } from "./components/TaskDiffReview";
 import { RichMarkdown, extractMarkdownHeadings } from "./components/RichMarkdown";
+import { PullRequestLinks } from "./components/PullRequestLinks";
 import { streamVerification, VerificationConsole, type VerificationState } from "./components/VerificationConsole";
 import {
   AgentLimit,
@@ -3011,9 +3012,19 @@ export function App() {
                           const planningStages: Stage[] = ["brief", "spec", "design", "tickets"];
                           const activeStageIdx = planningStages.indexOf(item.stage);
                           return (
-                            <button type="button" aria-haspopup="dialog"
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              aria-haspopup="dialog"
                               key={item.id}
                               onClick={() => openCard(item)}
+                              onKeyDown={(e) => {
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  openCard(item);
+                                }
+                              }}
                               className={cx(
                                 "group flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
                                 actionFocus
@@ -3039,7 +3050,8 @@ export function App() {
                               <span className="block text-body-medium text-text-primary">{item.title}</span>
                               {((item.tags && item.tags.length > 0) ||
                                 item.github_issue_type ||
-                                (item.github_assignees && item.github_assignees.length > 0)) && (
+                                (item.github_assignees && item.github_assignees.length > 0) ||
+                                (item.pull_requests && item.pull_requests.length > 0)) && (
                                 <span className="flex items-end justify-between gap-2 pt-0.5">
                                   <span className="flex flex-wrap gap-1">
                                     {item.tags?.slice(0, 3).map((tag) => (
@@ -3051,6 +3063,7 @@ export function App() {
                                   </span>
                                   <span className="ms-auto flex shrink-0 items-center gap-1.5">
                                     {item.github_issue_type && <GitHubIssueTypeBadge type={item.github_issue_type} />}
+                                    <PullRequestLinks pullRequests={item.pull_requests} />
                                     {item.github_assignees && item.github_assignees.length > 0 && (
                                       <GitHubAssigneeStack assignees={item.github_assignees} />
                                     )}
@@ -3075,7 +3088,7 @@ export function App() {
                                   </span>
                                 </span>
                               )}
-                            </button>
+                            </div>
                           );
                         })
                       ) : (
@@ -3095,8 +3108,19 @@ export function App() {
                                   key={parentId}
                                   className="flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-tertiary-default/45 p-1.5"
                                 >
-                                  <button type="button" aria-haspopup="dialog" disabled={!parent}
+                                  <div
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-haspopup="dialog"
+                                    aria-disabled={!parent}
                                     onClick={() => parent && openCard(parent)}
+                                    onKeyDown={(e) => {
+                                      if (e.target !== e.currentTarget) return;
+                                      if (e.key === "Enter" || e.key === " ") {
+                                        e.preventDefault();
+                                        if (parent) openCard(parent);
+                                      }
+                                    }}
                                     className={cx(
                                       "flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 cursor-pointer transition-colors hover:bg-background-primary-default/70 disabled:cursor-default",
                                       actionFocus
@@ -3111,11 +3135,12 @@ export function App() {
                                       <span className="truncate text-body-2-semibold text-text-primary">
                                         {parent?.title ?? childTickets[0]?.parent_title}
                                       </span>
+                                      <PullRequestLinks pullRequests={parent?.pull_requests} />
                                     </span>
                                     <span className="shrink-0 rounded-md bg-background-primary-default/80 px-2 py-0.5 text-caption-1-medium font-mono text-text-tertiary">
                                       {childTickets.length}/{totalTickets}
                                     </span>
-                                  </button>
+                                  </div>
                                   <div className="flex flex-col gap-1.5">
                                     {childTickets.map((t) => {
                                       const parentSiblings = ticketCards.filter((c) => c.parent_id === t.parent_id);
@@ -3149,9 +3174,19 @@ export function App() {
                             });
                           })()}
                           {unslicedItems.map((item) => (
-                            <button type="button" aria-haspopup="dialog"
+                            <div
+                              role="button"
+                              tabIndex={0}
+                              aria-haspopup="dialog"
                               key={item.id}
                               onClick={() => openCard(item)}
+                              onKeyDown={(e) => {
+                                if (e.target !== e.currentTarget) return;
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  openCard(item);
+                                }
+                              }}
                               className={cx(
                                 "flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
                                 actionFocus
@@ -3171,7 +3206,8 @@ export function App() {
                               <span className="block text-body-medium text-text-primary">{item.title}</span>
                               {((item.tags && item.tags.length > 0) ||
                                 item.github_issue_type ||
-                                (item.github_assignees && item.github_assignees.length > 0)) && (
+                                (item.github_assignees && item.github_assignees.length > 0) ||
+                                (item.pull_requests && item.pull_requests.length > 0)) && (
                                 <span className="flex items-end justify-between gap-2 pt-0.5">
                                   <span className="flex flex-wrap gap-1">
                                     {item.tags?.slice(0, 3).map((tag) => (
@@ -3183,13 +3219,14 @@ export function App() {
                                   </span>
                                   <span className="ms-auto flex shrink-0 items-center gap-1.5">
                                     {item.github_issue_type && <GitHubIssueTypeBadge type={item.github_issue_type} />}
+                                    <PullRequestLinks pullRequests={item.pull_requests} />
                                     {item.github_assignees && item.github_assignees.length > 0 && (
                                       <GitHubAssigneeStack assignees={item.github_assignees} />
                                     )}
                                   </span>
                                 </span>
                               )}
-                            </button>
+                            </div>
                           ))}
                         </>
                       )}
@@ -3270,6 +3307,7 @@ export function App() {
                     </span>
                   );
                 })()}
+                <PullRequestLinks pullRequests={selectedItem.pull_requests} />
                 {selectedItem.github_assignees && selectedItem.github_assignees.length > 0 && (
                   <GitHubAssigneeStack assignees={selectedItem.github_assignees} />
                 )}
