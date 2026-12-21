@@ -97,6 +97,32 @@ fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value
     input
 }
 
+fn codex_tool_call_details(item: &Value, kind: &str) -> (String, String) {
+    let name = if kind == "mcpToolCall" {
+        item.get("tool")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(kind)
+            .to_string()
+    } else {
+        kind.to_string()
+    };
+    let output = item
+        .get("aggregatedOutput")
+        .or_else(|| item.get("output"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            item.get("result")
+                .filter(|result| !result.is_null())
+                .and_then(|result| serde_json::to_string(result).ok())
+        })
+        .unwrap_or_default();
+    (name, output)
+}
+
 fn parse_codex_questions(params: &Value) -> Vec<ApprovalQuestion> {
     let Some(arr) = params.get("questions").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -1085,14 +1111,9 @@ pub async fn run_codex_driver(
                                 }
                                 "commandExecution" | "fileChange" | "mcpToolCall" => {
                                     let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let output = item
-                                        .get("aggregatedOutput")
-                                        .or_else(|| item.get("output"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
+                                    let (name, output) = codex_tool_call_details(item, kind);
                                     let is_error = item.get("status").and_then(|v| v.as_str()) == Some("failed");
-                                    emitter.push_tool_result(call_id, kind.to_string(), output, is_error, Vec::new()).await;
+                                    emitter.push_tool_result(call_id, name, output, is_error, Vec::new()).await;
                                 }
                                 _ => {}
                             }
@@ -1317,6 +1338,75 @@ mod tests {
                 "scope": "session"
             })
         );
+    }
+
+    #[test]
+    fn mcp_tool_call_item_preserves_tool_name_and_result_fallback() {
+        let hits_payload = json!({
+            "workspace": "ws",
+            "query": "oauth",
+            "hits": [{
+                "resource_id": "res-1",
+                "display_name": "auth-spec.md",
+                "source_kind": "uploaded",
+                "target_id": null,
+                "path": ".workspace/resources/auth-spec.md",
+                "chunk_index": 0,
+                "start_line": 10,
+                "end_line": 18,
+                "content": "All endpoints require Bearer tokens.",
+                "score": 0.9
+            }]
+        });
+        let item = json!({
+            "type": "mcpToolCall",
+            "id": "call-1",
+            "server": "engineer",
+            "tool": "search_context_resources",
+            "result": {
+                "content": [{ "type": "text", "text": hits_payload.to_string() }],
+                "isError": false
+            },
+            "status": "completed"
+        });
+
+        let (name, output) = codex_tool_call_details(&item, "mcpToolCall");
+        assert_eq!(name, "search_context_resources");
+        let serialized: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(serialized["content"][0]["type"], "text");
+        assert_eq!(serialized["isError"], false);
+        let hits = crate::chat::citations::extract_search_hits(&name, &output);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].resource_id, "res-1");
+
+        let named_item = json!({
+            "type": "mcpToolCall",
+            "id": "call-2",
+            "name": "search_context_resources",
+            "result": hits_payload,
+            "status": "completed"
+        });
+        let (name, output) = codex_tool_call_details(&named_item, "mcpToolCall");
+        assert_eq!(name, "search_context_resources");
+        let hits = crate::chat::citations::extract_search_hits(&name, &output);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].resource_id, "res-1");
+
+        let with_output = json!({
+            "type": "mcpToolCall",
+            "tool": "search_context_resources",
+            "output": "plain output",
+            "result": { "hits": [] }
+        });
+        let (_, output) = codex_tool_call_details(&with_output, "mcpToolCall");
+        assert_eq!(output, "plain output");
+
+        let fallback_name = json!({
+            "type": "mcpToolCall",
+            "result": { "hits": [] }
+        });
+        let (name, _) = codex_tool_call_details(&fallback_name, "mcpToolCall");
+        assert_eq!(name, "mcpToolCall");
     }
 
     #[test]

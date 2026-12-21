@@ -1306,6 +1306,7 @@ mod tests {
                 active_turn: false,
                 live_thinking: String::new(),
                 live_text: String::new(),
+                live_citations: Vec::new(),
                 status: "idle".to_string(),
                 agent_session_id: None,
                 title_sync_started: false,

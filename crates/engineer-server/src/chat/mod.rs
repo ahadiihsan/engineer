@@ -1,6 +1,7 @@
 //! Structured chat session hub, WebSocket attachment, and driver orchestration.
 
 pub mod agent_title;
+pub mod citations;
 mod drivers;
 pub mod handoff;
 mod models;
@@ -46,6 +47,7 @@ struct ChatRuntimeState {
     active_turn: bool,
     live_thinking: String,
     live_text: String,
+    live_citations: Vec<ChatCitation>,
     status: String,
     agent_session_id: Option<String>,
     title_sync_started: bool,
@@ -106,7 +108,7 @@ impl RunningChat {
             active_turn: st.active_turn,
             live_thinking: st.live_thinking.clone(),
             live_text: st.live_text.clone(),
-            live_citations: Vec::new(),
+            live_citations: st.live_citations.clone(),
         }
     }
 
@@ -273,6 +275,7 @@ impl RunningChat {
             st.active_turn = false;
             st.live_thinking.clear();
             st.live_text.clear();
+            st.live_citations.clear();
 
             let divider_msg = ChatMessage {
                 id: format!("switch-{}", chrono::Local::now().timestamp_millis()),
@@ -718,6 +721,7 @@ impl ChatEmitter {
             st.active_turn = true;
             st.live_thinking.clear();
             st.live_text.clear();
+            st.live_citations.clear();
             st.turn_diff_baseline = baseline;
         }
         self.persist_message(&msg);
@@ -747,9 +751,27 @@ impl ChatEmitter {
         });
     }
 
-    pub async fn push_assistant_message(&self, msg: ChatMessage) {
+    pub async fn push_assistant_message(&self, mut msg: ChatMessage) {
         {
             let mut st = self.running.state.lock().await;
+            let has_text_block = msg
+                .blocks
+                .iter()
+                .any(|block| matches!(block, ChatBlock::Text { .. }));
+            let live_citations = if has_text_block {
+                std::mem::take(&mut st.live_citations)
+            } else {
+                Vec::new()
+            };
+            if !live_citations.is_empty() {
+                for block in &mut msg.blocks {
+                    if let ChatBlock::Text { citations, .. } = block {
+                        if citations.is_empty() {
+                            *citations = live_citations.clone();
+                        }
+                    }
+                }
+            }
             st.messages.push(msg.clone());
             st.live_thinking.clear();
             st.live_text.clear();
@@ -832,10 +854,20 @@ impl ChatEmitter {
             }],
             created_at: now_timestamp(),
         };
-        {
+        let citations_update = {
             let mut st = self.running.state.lock().await;
             st.messages.push(msg.clone());
-        }
+            if !is_error {
+                let hits = citations::extract_search_hits(&name, &output);
+                if citations::merge_resource_citations(&mut st.live_citations, &hits) {
+                    Some(st.live_citations.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
         self.persist_message(&msg);
         self.broadcast(&ChatServerEvent::ToolResult {
             call_id,
@@ -844,6 +876,9 @@ impl ChatEmitter {
             is_error,
             images,
         });
+        if let Some(citations) = citations_update {
+            self.broadcast(&ChatServerEvent::CitationsUpdated { citations });
+        }
     }
 
     pub async fn push_approval_request(&self, approval: PendingApproval) {
@@ -908,6 +943,7 @@ impl ChatEmitter {
             if !active_turn {
                 st.live_thinking.clear();
                 st.live_text.clear();
+                st.live_citations.clear();
             }
         }
         self.broadcast(&ChatServerEvent::TurnState {
@@ -1216,6 +1252,7 @@ pub fn launch_headless_chat_with_turns(
             active_turn: !start_deferred && cfg.seed_prompt.is_some(),
             live_thinking: String::new(),
             live_text: String::new(),
+            live_citations: Vec::new(),
             status: "running".to_string(),
             agent_session_id: cfg.agent_session_id.clone(),
             title_sync_started: false,
@@ -1429,6 +1466,31 @@ mod tests {
         serde_json::from_str(json).expect("expected valid event json")
     }
 
+    fn search_output(
+        resource_id: &str,
+        display_name: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> String {
+        serde_json::json!({
+            "workspace": "ws",
+            "query": "oauth",
+            "hits": [{
+                "resource_id": resource_id,
+                "display_name": display_name,
+                "source_kind": "uploaded",
+                "target_id": null,
+                "path": format!(".workspace/resources/{display_name}"),
+                "chunk_index": 0,
+                "start_line": start_line,
+                "end_line": end_line,
+                "content": "All endpoints require Bearer tokens.",
+                "score": 0.9
+            }]
+        })
+        .to_string()
+    }
+
     fn test_running_chat(item_dir: &Path, session_id: &str, runner: &str) -> Arc<RunningChat> {
         let hub = Arc::new(ChatHub::default());
         let key = ChatHub::key("ws", "item", session_id);
@@ -1486,6 +1548,7 @@ mod tests {
                 active_turn: true,
                 live_thinking: "thinking".to_string(),
                 live_text: "draft".to_string(),
+                live_citations: Vec::new(),
                 status: "running".to_string(),
                 agent_session_id: None,
                 title_sync_started: false,
@@ -2024,6 +2087,307 @@ mod tests {
             assert_eq!(st.messages.len(), 2);
             match &st.messages[1].blocks[..] {
                 [ChatBlock::Text { text: answer, .. }] => assert_eq!(answer, "second answer"),
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_tool_hits_stream_and_attach_to_flushed_text_block() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let mut rx = running.tx.subscribe();
+
+        let output = search_output("res-1", "auth-spec.md", 10, 18);
+        emitter
+            .push_tool_result(
+                "call-1".to_string(),
+                "mcp__engineer__search_context_resources".to_string(),
+                output,
+                false,
+                Vec::new(),
+            )
+            .await;
+
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.live_citations.len(), 1);
+            assert_eq!(st.live_citations[0].id, 1);
+            assert_eq!(st.live_citations[0].kind, ChatCitationKind::Resource);
+            assert_eq!(st.live_citations[0].resource_id.as_deref(), Some("res-1"));
+            assert_eq!(st.live_citations[0].title, "auth-spec.md");
+            assert_eq!(st.live_citations[0].start_line, Some(10));
+            assert_eq!(st.live_citations[0].end_line, Some(18));
+            assert_eq!(
+                st.live_citations[0].excerpt.as_deref(),
+                Some("All endpoints require Bearer tokens.")
+            );
+            assert!(st.live_citations[0].resolvable);
+        }
+
+        match running.build_snapshot(None).await {
+            ChatServerEvent::Snapshot { live_citations, .. } => {
+                assert_eq!(live_citations.len(), 1);
+                assert_eq!(live_citations[0].id, 1);
+                assert_eq!(live_citations[0].resource_id.as_deref(), Some("res-1"));
+            }
+            _ => panic!("expected Snapshot"),
+        }
+
+        let mut saw_tool_result = false;
+        let mut saw_citations_updated = false;
+        while let Ok(json) = rx.try_recv() {
+            let event = parse_event(&json);
+            match event["type"].as_str() {
+                Some("tool_result") => saw_tool_result = true,
+                Some("citations_updated") => {
+                    saw_citations_updated = true;
+                    assert_eq!(event["citations"][0]["id"], 1);
+                    assert_eq!(event["citations"][0]["kind"], "resource");
+                    assert_eq!(event["citations"][0]["resource_id"], "res-1");
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_tool_result);
+        assert!(saw_citations_updated);
+
+        let error_output = search_output("res-2", "other.md", 1, 2);
+        emitter
+            .push_tool_result(
+                "call-2".to_string(),
+                "search_context_resources".to_string(),
+                error_output,
+                true,
+                Vec::new(),
+            )
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.live_citations.len(), 1);
+            assert_eq!(st.live_citations[0].resource_id.as_deref(), Some("res-1"));
+        }
+        let mut saw_citations_updated_after_error = false;
+        while let Ok(json) = rx.try_recv() {
+            let event = parse_event(&json);
+            if event["type"] == "citations_updated" {
+                saw_citations_updated_after_error = true;
+            }
+        }
+        assert!(!saw_citations_updated_after_error);
+
+        let duplicate_output = search_output("res-1", "auth-spec.md", 10, 18);
+        emitter
+            .push_tool_result(
+                "call-3".to_string(),
+                "search_context_resources".to_string(),
+                duplicate_output,
+                false,
+                Vec::new(),
+            )
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.live_citations.len(), 1);
+        }
+        let mut saw_duplicate_update = false;
+        while let Ok(json) = rx.try_recv() {
+            let event = parse_event(&json);
+            if event["type"] == "citations_updated" {
+                saw_duplicate_update = true;
+            }
+        }
+        assert!(!saw_duplicate_update);
+
+        let mut thinking = "reasoned".to_string();
+        let mut text = "The API enforces OAuth [1].".to_string();
+        emitter
+            .flush_assistant_buffers(&mut thinking, &mut text)
+            .await;
+
+        {
+            let st = running.state.lock().await;
+            assert!(st.live_citations.is_empty());
+            let last = st.messages.last().unwrap();
+            match &last.blocks[..] {
+                [ChatBlock::Reasoning { text: thought }, ChatBlock::Text { text, citations }] => {
+                    assert_eq!(thought, "reasoned");
+                    assert_eq!(text, "The API enforces OAuth [1].");
+                    assert_eq!(citations.len(), 1);
+                    assert_eq!(citations[0].id, 1);
+                    assert_eq!(citations[0].kind, ChatCitationKind::Resource);
+                    assert_eq!(citations[0].resource_id.as_deref(), Some("res-1"));
+                    assert_eq!(citations[0].title, "auth-spec.md");
+                    assert_eq!(citations[0].start_line, Some(10));
+                    assert_eq!(citations[0].end_line, Some(18));
+                    assert_eq!(
+                        citations[0].excerpt.as_deref(),
+                        Some("All endpoints require Bearer tokens.")
+                    );
+                    assert!(citations[0].resolvable);
+                }
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
+
+        let persisted = load_persisted_chat_messages(tmp.path(), &rec.id);
+        let persisted_citations = persisted
+            .iter()
+            .rev()
+            .find_map(|message| {
+                message.blocks.iter().find_map(|block| match block {
+                    ChatBlock::Text { citations, .. } if !citations.is_empty() => {
+                        Some(citations.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .expect("expected persisted text block with citations");
+        assert_eq!(persisted_citations.len(), 1);
+        assert_eq!(persisted_citations[0].resource_id.as_deref(), Some("res-1"));
+        assert_eq!(
+            persisted_citations[0].excerpt.as_deref(),
+            Some("All endpoints require Bearer tokens.")
+        );
+
+        let next_output = search_output("res-3", "next.md", 4, 6);
+        emitter
+            .push_tool_result(
+                "call-4".to_string(),
+                "search_context_resources".to_string(),
+                next_output,
+                false,
+                Vec::new(),
+            )
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert_eq!(st.live_citations.len(), 1);
+            assert_eq!(st.live_citations[0].id, 1);
+            assert_eq!(st.live_citations[0].resource_id.as_deref(), Some("res-3"));
+        }
+
+        let mut next_thinking = String::new();
+        let mut next_text = "Next [1].".to_string();
+        emitter
+            .flush_assistant_buffers(&mut next_thinking, &mut next_text)
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert!(st.live_citations.is_empty());
+            let last = st.messages.last().unwrap();
+            match &last.blocks[..] {
+                [ChatBlock::Text { text, citations }] => {
+                    assert_eq!(text, "Next [1].");
+                    assert_eq!(citations.len(), 1);
+                    assert_eq!(citations[0].id, 1);
+                    assert_eq!(citations[0].resource_id.as_deref(), Some("res-3"));
+                }
+                other => panic!("unexpected blocks: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_citations_reset_on_user_message_runner_switch_turn_end_and_assistant_message() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "commandcode", SessionMode::Chat)
+                .unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "commandcode");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        let output = search_output("res-1", "auth-spec.md", 10, 18);
+
+        emitter
+            .push_tool_result(
+                "call-1".to_string(),
+                "search_context_resources".to_string(),
+                output.clone(),
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(running.state.lock().await.live_citations.len(), 1);
+        emitter
+            .push_user_message(ChatMessage {
+                id: "user-1".to_string(),
+                role: "user".to_string(),
+                blocks: vec![ChatBlock::Text {
+                    text: "hello".to_string(),
+                    citations: Vec::new(),
+                }],
+                created_at: now_timestamp(),
+            })
+            .await;
+        assert!(running.state.lock().await.live_citations.is_empty());
+
+        emitter
+            .push_tool_result(
+                "call-2".to_string(),
+                "search_context_resources".to_string(),
+                output.clone(),
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(running.state.lock().await.live_citations.len(), 1);
+        running
+            .switch_runner("codex".to_string(), None)
+            .await
+            .unwrap();
+        assert!(running.state.lock().await.live_citations.is_empty());
+
+        emitter
+            .push_tool_result(
+                "call-3".to_string(),
+                "search_context_resources".to_string(),
+                output.clone(),
+                false,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(running.state.lock().await.live_citations.len(), 1);
+        emitter.set_turn_active(false, "idle").await;
+        assert!(running.state.lock().await.live_citations.is_empty());
+
+        emitter
+            .push_tool_result(
+                "call-4".to_string(),
+                "search_context_resources".to_string(),
+                output,
+                false,
+                Vec::new(),
+            )
+            .await;
+        emitter
+            .push_assistant_message(ChatMessage {
+                id: "asst-direct".to_string(),
+                role: "assistant".to_string(),
+                blocks: vec![ChatBlock::Text {
+                    text: "See [1].".to_string(),
+                    citations: Vec::new(),
+                }],
+                created_at: now_timestamp(),
+            })
+            .await;
+        {
+            let st = running.state.lock().await;
+            assert!(st.live_citations.is_empty());
+            let last = st.messages.last().unwrap();
+            match &last.blocks[..] {
+                [ChatBlock::Text { citations, .. }] => {
+                    assert_eq!(citations.len(), 1);
+                    assert_eq!(citations[0].id, 1);
+                    assert_eq!(citations[0].resource_id.as_deref(), Some("res-1"));
+                }
                 other => panic!("unexpected blocks: {other:?}"),
             }
         }
