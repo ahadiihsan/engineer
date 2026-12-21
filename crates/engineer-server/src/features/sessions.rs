@@ -499,6 +499,8 @@ pub(crate) fn prepare_session_launch(
             ),
         )
     };
+    seed_prompt.push_str("\n\n");
+    seed_prompt.push_str(engineer_core::citations::CODE_CITATION_PROMPT);
     engineer_core::config::apply_gcloud_prompt_rule(&mut seed_prompt, &global.gcloud);
     let ctx_ready = engineer_core::embeddings::embedding_setup_state(&global.embeddings).ready;
     engineer_core::config::apply_workspace_context_resources_prompt_rule_with_embeddings(
@@ -814,6 +816,8 @@ async fn ws_chat(
         } else {
             workspace_prompt().to_string()
         };
+        instruction.push_str("\n\n");
+        instruction.push_str(engineer_core::citations::CODE_CITATION_PROMPT);
         let ctx_ready = GlobalConfig::load(&state.global_config_path)
             .map(|global| {
                 engineer_core::embeddings::embedding_setup_state(&global.embeddings).ready

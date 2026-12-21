@@ -434,10 +434,12 @@ export interface ChatQueuedPrompt {
   order: number;
 }
 
-export type ChatCitationKind = "resource";
+export type ChatCitationKind = "resource" | "code";
 
 export interface ChatCitation {
   id: number;
+  citation_marker?: string;
+  symbol?: string;
   kind: ChatCitationKind;
   title: string;
   excerpt?: string;

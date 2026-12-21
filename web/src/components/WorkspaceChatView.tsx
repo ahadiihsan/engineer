@@ -663,7 +663,7 @@ export function WorkspaceChatView({
               if (assistantMsg) setMessages((prev) => [...prev, assistantMsg]);
               setLiveThinking("");
               setLiveText("");
-              setLiveCitations([]);
+              setLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
               break;
             }
             case "tool_call": {

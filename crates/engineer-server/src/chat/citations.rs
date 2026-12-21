@@ -1,4 +1,6 @@
+use engineer_core::citations::CodeCitationSource;
 use engineer_core::rag_store::EnrichedSearchHit;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 
 use super::{ChatCitation, ChatCitationKind};
@@ -15,7 +17,7 @@ pub fn extract_search_hits(tool_name: &str, output: &str) -> Vec<EnrichedSearchH
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
         return Vec::new();
     };
-    if let Some(hits) = parse_hits_value(&value) {
+    if let Some(SearchResult { hits }) = find_tool_payload(&value, "hits") {
         return hits;
     }
     if is_search_tool {
@@ -30,47 +32,104 @@ pub fn extract_search_hits(tool_name: &str, output: &str) -> Vec<EnrichedSearchH
     Vec::new()
 }
 
-fn parse_hits_value(value: &Value) -> Option<Vec<EnrichedSearchHit>> {
+fn find_tool_payload<T: DeserializeOwned>(value: &Value, field: &str) -> Option<T> {
     match value {
         Value::Object(map) => {
-            if let Some(hits) = map.get("hits") {
-                return serde_json::from_value::<Vec<EnrichedSearchHit>>(hits.clone()).ok();
+            if map.get("isError").and_then(Value::as_bool) == Some(true) {
+                return None;
             }
-            for key in [
+            if map.contains_key(field) {
+                return serde_json::from_value(value.clone()).ok();
+            }
+            [
                 "structuredContent",
                 "structured_content",
                 "result",
                 "content",
                 "text",
                 "output",
-            ] {
-                if let Some(inner) = map.get(key) {
-                    if let Some(hits) = parse_hits_value(inner) {
-                        return Some(hits);
-                    }
-                }
-            }
-            None
+            ]
+            .into_iter()
+            .filter_map(|key| map.get(key))
+            .find_map(|inner| find_tool_payload(inner, field))
         }
-        Value::Array(items) => items.iter().find_map(parse_hits_value),
+        Value::Array(items) => items.iter().find_map(|item| find_tool_payload(item, field)),
         Value::String(text) => {
-            let trimmed = text.trim();
-            if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
-                return parse_hits_value(&parsed);
-            }
-            None
+            let parsed = serde_json::from_str::<Value>(text).ok()?;
+            find_tool_payload(&parsed, field)
         }
         _ => None,
     }
 }
 
-fn citation_key(citation: &ChatCitation) -> (Option<&str>, Option<&str>, Option<u32>, Option<u32>) {
-    (
-        citation.resource_id.as_deref(),
-        citation.path.as_deref(),
-        citation.start_line,
-        citation.end_line,
+#[derive(Deserialize)]
+struct SearchResult {
+    hits: Vec<EnrichedSearchHit>,
+}
+
+#[derive(Deserialize)]
+struct CodeResult {
+    citation_marker: String,
+    code_source: CodeCitationSource,
+}
+
+fn append_citation(existing: &mut Vec<ChatCitation>, mut citation: ChatCitation) -> bool {
+    // Explicit markers are safe to reuse when an event is replayed. Legacy search
+    // results still consume one position per hit, including repeated sources.
+    if let Some(marker) = citation.citation_marker.as_deref() {
+        if existing
+            .iter()
+            .any(|entry| entry.citation_marker.as_deref() == Some(marker))
+        {
+            return false;
+        }
+    }
+    citation.id = existing.last().map_or(1, |last| last.id + 1);
+    citation.normalize();
+    existing.push(citation);
+    true
+}
+
+pub fn collect_tool_citations(existing: &mut Vec<ChatCitation>, name: &str, output: &str) -> bool {
+    let hits = extract_search_hits(name, output);
+    if !hits.is_empty() {
+        return merge_resource_citations(existing, &hits);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return false;
+    };
+    let Some(CodeResult {
+        citation_marker,
+        code_source,
+    }) = find_tool_payload(&value, "code_source")
+    else {
+        return false;
+    };
+
+    let title = code_source.path.clone().unwrap_or_else(|| {
+        code_source
+            .symbol
+            .clone()
+            .unwrap_or_else(|| "Code".to_string())
+    });
+    append_citation(
+        existing,
+        ChatCitation {
+            id: 0,
+            citation_marker: Some(citation_marker),
+            symbol: code_source.symbol,
+            kind: ChatCitationKind::Code,
+            title,
+            excerpt: code_source.excerpt,
+            resource_id: None,
+            source_kind: None,
+            target_id: None,
+            path: code_source.path,
+            start_line: code_source.start_line,
+            end_line: code_source.end_line,
+            score: None,
+            resolvable: false,
+        },
     )
 }
 
@@ -78,40 +137,27 @@ pub fn merge_resource_citations(
     existing: &mut Vec<ChatCitation>,
     hits: &[EnrichedSearchHit],
 ) -> bool {
-    let mut next_id = existing
-        .iter()
-        .map(|citation| citation.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
     let mut changed = false;
     for hit in hits {
-        let mut citation = ChatCitation {
-            id: 0,
-            kind: ChatCitationKind::Resource,
-            title: hit.display_name.clone(),
-            excerpt: Some(hit.content.clone()),
-            resource_id: Some(hit.resource_id.clone()),
-            source_kind: Some(hit.source_kind),
-            target_id: hit.target_id.clone(),
-            path: Some(hit.path.clone()),
-            start_line: u32::try_from(hit.start_line).ok(),
-            end_line: u32::try_from(hit.end_line).ok(),
-            score: Some(hit.score),
-            resolvable: false,
-        };
-        citation.normalize();
-        let key = citation_key(&citation);
-        if existing
-            .iter()
-            .any(|existing_citation| citation_key(existing_citation) == key)
-        {
-            continue;
-        }
-        citation.id = next_id;
-        next_id = next_id.saturating_add(1);
-        existing.push(citation);
-        changed = true;
+        changed |= append_citation(
+            existing,
+            ChatCitation {
+                id: 0,
+                citation_marker: hit.citation_marker.clone(),
+                symbol: None,
+                kind: ChatCitationKind::Resource,
+                title: hit.display_name.clone(),
+                excerpt: Some(hit.content.clone()),
+                resource_id: Some(hit.resource_id.clone()),
+                source_kind: Some(hit.source_kind),
+                target_id: hit.target_id.clone(),
+                path: Some(hit.path.clone()),
+                start_line: u32::try_from(hit.start_line).ok(),
+                end_line: u32::try_from(hit.end_line).ok(),
+                score: Some(hit.score),
+                resolvable: false,
+            },
+        );
     }
     changed
 }
@@ -124,6 +170,7 @@ mod tests {
 
     fn sample_hit(resource_id: &str, start_line: usize, end_line: usize) -> EnrichedSearchHit {
         EnrichedSearchHit {
+            citation_marker: None,
             resource_id: resource_id.to_string(),
             display_name: "auth-spec.md".to_string(),
             source_kind: ResourceSourceKind::Uploaded,
@@ -209,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_resource_citations_assigns_one_based_ids_and_deduplicates() {
+    fn merge_resource_citations_assigns_one_based_ids_and_preserves_overlapping_positions() {
         let mut existing = Vec::new();
         let hits = vec![sample_hit("res-1", 10, 18), sample_hit("res-2", 5, 5)];
 
@@ -235,29 +282,13 @@ mod tests {
         assert_eq!(existing[0].score, Some(0.75));
         assert!(existing[0].resolvable);
 
-        assert!(!merge_resource_citations(&mut existing, &hits));
-
-        let mut with_new = hits.clone();
-        with_new.push(sample_hit("res-3", 30, 40));
-        assert!(merge_resource_citations(&mut existing, &with_new));
-        assert_eq!(existing.len(), 3);
-        assert_eq!(existing[2].id, 3);
-        assert_eq!(existing[2].resource_id.as_deref(), Some("res-3"));
-
-        let duplicate_batch = vec![sample_hit("res-4", 1, 2), sample_hit("res-4", 1, 2)];
-        let mut batch_existing = Vec::new();
-        assert!(merge_resource_citations(
-            &mut batch_existing,
-            &duplicate_batch
-        ));
-        assert_eq!(batch_existing.len(), 1);
-        assert_eq!(batch_existing[0].id, 1);
-
-        let mut different_path = sample_hit("res-1", 10, 18);
-        different_path.path = ".workspace/resources/other.md".to_string();
-        assert!(merge_resource_citations(&mut existing, &[different_path]));
+        let overlapping = [hits[0].clone(), sample_hit("res-3", 30, 40)];
+        assert!(merge_resource_citations(&mut existing, &overlapping));
         assert_eq!(existing.len(), 4);
+        assert_eq!(existing[2].id, 3);
+        assert_eq!(existing[2].resource_id.as_deref(), Some("res-1"));
         assert_eq!(existing[3].id, 4);
+        assert_eq!(existing[3].resource_id.as_deref(), Some("res-3"));
     }
 
     #[test]
@@ -275,25 +306,14 @@ mod tests {
         assert!(!excerpt.ends_with(' '));
         assert!(citation.resolvable);
 
-        let mut reversed = sample_hit("res-rev", 20, 5);
+        let reversed = sample_hit("res-rev", 20, 5);
         let mut existing_reversed = Vec::new();
         assert!(merge_resource_citations(
             &mut existing_reversed,
-            &[reversed.clone()]
+            &[reversed]
         ));
         assert_eq!(existing_reversed[0].start_line, Some(20));
         assert_eq!(existing_reversed[0].end_line, Some(20));
-        assert!(!merge_resource_citations(
-            &mut existing_reversed,
-            &[reversed.clone()]
-        ));
-        reversed.start_line = 20;
-        reversed.end_line = 20;
-        assert!(!merge_resource_citations(
-            &mut existing_reversed,
-            &[reversed]
-        ));
-
         let mut orphan = sample_hit("", 1, 1);
         orphan.resource_id = String::new();
         orphan.path = String::new();

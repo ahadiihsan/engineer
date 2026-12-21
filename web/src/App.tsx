@@ -1083,7 +1083,7 @@ export function App() {
           setChatMessages((prev) => [...prev, data.message]);
           setChatLiveThinking("");
           setChatLiveText("");
-          setChatLiveCitations([]);
+          setChatLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
           break;
         case "tool_call":
           setChatMessages((prev) => [

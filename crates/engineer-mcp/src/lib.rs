@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use engineer_core::citations::{CodeCitationSource, CODE_CITATION_PROMPT};
 use engineer_core::config::{resolve_workspace, GlobalConfig, WorkspaceConfig};
 use engineer_core::domain::paths::{
     is_protected_control_plane_path, sanitize_relative_path as core_sanitize_relative_path,
@@ -320,6 +321,21 @@ fn tool_definitions(global_config_path: &Path) -> Value {
 
     if let Some(arr) = tools.as_array_mut() {
         arr.extend(context_resources::tool_definitions());
+        arr.push(json!({
+            "name": "cite_code",
+            "description": CODE_CITATION_PROMPT,
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path of the inspected file, including its worktree when applicable." },
+                    "start_line": { "type": "integer", "minimum": 1 },
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "symbol": { "type": "string", "description": "Function, type, or other symbol at the cited location." },
+                    "excerpt": { "type": "string", "description": "Short excerpt of the code you inspected." }
+                }
+            }
+        }));
     }
 
     if let Ok(global) = GlobalConfig::load(global_config_path) {
@@ -352,6 +368,7 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
         }
         "propose_work_items" => handle_propose_work_items(args),
         "propose_branch_switch" => handle_propose_branch_switch(args, is_workspace_session()),
+        "cite_code" => handle_cite_code(args, cwd),
         "list_context_resources"
         | "add_context_resource"
         | "remove_context_resource"
@@ -373,6 +390,31 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
             "isError": true
         }),
     }
+}
+
+fn handle_cite_code(args: &Value, cwd: &Path) -> Result<Value, String> {
+    let mut source: CodeCitationSource = serde_json::from_value(args.clone())
+        .map_err(|err| format!("Invalid code source: {err}"))?;
+    source.path = source
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| cwd.join(path).to_string_lossy().into_owned());
+    if source.path.is_none()
+        && !source
+            .symbol
+            .as_deref()
+            .is_some_and(|symbol| !symbol.trim().is_empty())
+        && !source
+            .excerpt
+            .as_deref()
+            .is_some_and(|excerpt| !excerpt.trim().is_empty())
+    {
+        return Err("Provide a code path, symbol, or excerpt.".to_string());
+    }
+    let id = rand::random::<u64>();
+    Ok(json!({ "citation_marker": format!("[cite:{id:016x}]"), "code_source": source }))
 }
 
 fn resolve_ws(
@@ -798,6 +840,33 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn code_citation_tool_returns_an_explicit_marker_and_source() {
+        let cwd = Path::new("/repo");
+        let response = call_tool(
+            "cite_code",
+            &json!({"path":"src/lib.rs","start_line":7,"end_line":10,"symbol":"run","excerpt":"fn run() {}"}),
+            Path::new("config.toml"),
+            cwd,
+        );
+        assert_eq!(response["isError"], false);
+        let payload: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        let marker = payload["citation_marker"].as_str().unwrap();
+        assert!(marker.starts_with("[cite:") && marker.ends_with(']'));
+        assert_eq!(
+            payload["code_source"]["path"],
+            cwd.join("src/lib.rs").to_string_lossy().as_ref()
+        );
+        assert_eq!(payload["code_source"]["start_line"], 7);
+        assert_eq!(payload["code_source"]["end_line"], 10);
+        assert_eq!(payload["code_source"]["symbol"], "run");
+        assert_eq!(payload["code_source"]["excerpt"], "fn run() {}");
+
+        let result = handle_cite_code(&json!({"symbol":"unlocated"}), cwd).unwrap();
+        assert!(result["code_source"]["path"].is_null());
+    }
+
+    #[test]
     fn mcp_initialize_tools_list_and_context_roundtrip() {
         let tmp = TempDir::new().unwrap();
         let global_cfg = tmp.path().join("config.yaml");
@@ -823,8 +892,10 @@ mod tests {
             &repo,
         )
         .unwrap();
-        let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 13);
+        let result = list_resp.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 14);
+        assert!(tools.iter().any(|tool| tool["name"] == "cite_code"));
 
         let ctx_resp = handle_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_stage_context","arguments":{"id":"FEAT-7"}}}"#,
@@ -894,7 +965,7 @@ mod tests {
         });
         global.save(&global_cfg).unwrap();
 
-        // Both enabled + mcp_internal => 14 tools
+        // Expose the six SQL tools when the internal bridge is enabled.
         let list_resp = handle_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
             &global_cfg,
@@ -902,7 +973,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 19);
+        assert_eq!(tools, 20);
 
         // sql_list_databases filters to "demo" workspace and hides password
         let db_resp = handle_line(
@@ -919,7 +990,7 @@ mod tests {
         assert!(!text.contains("db_other"));
         assert!(!text.contains("supersecret"));
 
-        // Disable mcp_internal => back to 7 tools
+        // Disabling the internal bridge leaves only the built-in tools.
         global.sql_mcp.mcp_internal = false;
         global.save(&global_cfg).unwrap();
         let list_resp2 = handle_line(
@@ -932,7 +1003,7 @@ mod tests {
             .as_array()
             .unwrap()
             .len();
-        assert_eq!(tools2, 13);
+        assert_eq!(tools2, 14);
     }
 
     #[test]

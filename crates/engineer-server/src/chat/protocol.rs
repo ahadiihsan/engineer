@@ -118,11 +118,16 @@ pub struct QueuedPrompt {
 #[serde(rename_all = "snake_case")]
 pub enum ChatCitationKind {
     Resource,
+    Code,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChatCitation {
     pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     pub kind: ChatCitationKind,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +512,8 @@ mod tests {
 
     fn sample_citation() -> ChatCitation {
         ChatCitation {
+            citation_marker: None,
+            symbol: None,
             id: 1,
             kind: ChatCitationKind::Resource,
             title: "Guide".to_string(),

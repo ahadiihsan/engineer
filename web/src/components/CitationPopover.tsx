@@ -54,7 +54,7 @@ function citationFields(citation: ChatCitation) {
   const rawEnd = positiveLine(citation.end_line);
   const end = start !== undefined && rawEnd !== undefined && rawEnd < start ? start : rawEnd;
   const location = formatPathWithRange(path, start, end);
-  const primaryTitle: string | null = title || location;
+  const primaryTitle: string | null = citation.kind === "code" ? location || title : title || location;
   const rangeAlreadyShown = Boolean(primaryTitle && location && primaryTitle === location);
   const rangeLabel = rangeAlreadyShown ? null : formatLineLabel(start, end);
   return { excerpt, primaryTitle, rangeLabel };
@@ -156,13 +156,16 @@ export function CitationPopover({
             {citation.id}
           </span>
           <span className="rounded-md bg-accent-50 px-1.5 py-0.5 text-caption-2-semibold text-accent-600">
-            Resource
+            {citation.kind === "code" ? "Code" : "Resource"}
           </span>
         </div>
         {primaryTitle && (
           <div className="text-caption-1-semibold text-text-primary wrap-anywhere">
             {primaryTitle}
           </div>
+        )}
+        {citation.symbol && citation.symbol !== primaryTitle && (
+          <div className="text-caption-2-medium text-text-tertiary wrap-anywhere">{citation.symbol}</div>
         )}
         {rangeLabel && (
           <div className="text-caption-2-medium text-text-tertiary">{rangeLabel}</div>

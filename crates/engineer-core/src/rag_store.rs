@@ -595,6 +595,8 @@ pub fn sync_workspace_resources(
 /// Enriched search result returned by API and MCP tools.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EnrichedSearchHit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_marker: Option<String>,
     pub resource_id: String,
     pub display_name: String,
     pub source_kind: crate::rag::ResourceSourceKind,
@@ -639,6 +641,7 @@ pub fn search_workspace_resources(
     for h in hits {
         if let Some(entry) = by_id.get(h.resource_id.as_str()) {
             out.push(EnrichedSearchHit {
+                citation_marker: None,
                 resource_id: h.resource_id,
                 display_name: entry.display_name.clone(),
                 source_kind: entry.source_kind,

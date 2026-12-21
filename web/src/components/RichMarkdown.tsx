@@ -252,7 +252,7 @@ interface RichMarkdownProps {
 
 interface CitationMount {
   key: string;
-  id: number;
+  citation: ChatCitation;
   node: HTMLSpanElement;
 }
 
@@ -283,9 +283,9 @@ export function RichMarkdown({
     });
   }, [trimmed]);
   const citationMap = useMemo(() => {
-    const map = new Map<number, ChatCitation>();
+    const map = new Map<string, ChatCitation>();
     for (const citation of citations ?? []) {
-      map.set(citation.id, citation);
+      map.set(citation.citation_marker ?? `[${citation.id}]`, citation);
     }
     return map;
   }, [citations]);
@@ -306,7 +306,7 @@ export function RichMarkdown({
       el.id = `${effectiveIdPrefix}-${idx}`;
     });
 
-    const nextMounts: Array<{ id: number; node: HTMLSpanElement }> = [];
+    const nextMounts: Array<{ citation: ChatCitation; node: HTMLSpanElement }> = [];
     if (citationMap.size > 0) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const textNodes: Text[] = [];
@@ -322,13 +322,13 @@ export function RichMarkdown({
       for (const textNode of textNodes) {
         const text = textNode.textContent ?? "";
         if (!text.includes("[")) continue;
-        const pattern = /\[(\d+)\]/g;
-        const matches: Array<{ start: number; end: number; id: number }> = [];
+        const pattern = /\[(?:\d+|cite:[0-9a-f]+(?:-\d+)?)\]/g;
+        const matches: Array<{ start: number; end: number; citation: ChatCitation }> = [];
         let match: RegExpExecArray | null;
         while ((match = pattern.exec(text)) !== null) {
-          const id = Number.parseInt(match[1], 10);
-          if (citationMap.has(id)) {
-            matches.push({ start: match.index, end: match.index + match[0].length, id });
+          const citation = citationMap.get(match[0]);
+          if (citation) {
+            matches.push({ start: match.index, end: match.index + match[0].length, citation });
           }
         }
         if (matches.length === 0) continue;
@@ -340,14 +340,13 @@ export function RichMarkdown({
             fragment.appendChild(document.createTextNode(text.slice(cursor, entry.start)));
           }
           const mount = document.createElement("span");
-          mount.dataset.citationId = String(entry.id);
-          mount.setAttribute("data-citation-id", String(entry.id));
+          mount.dataset.citationId = String(entry.citation.id);
           mount.style.setProperty("display", "inline-flex");
           mount.style.setProperty("align-items", "center");
           mount.style.setProperty("vertical-align", "baseline");
           mount.style.setProperty("margin-inline", "2px");
           fragment.appendChild(mount);
-          nextMounts.push({ id: entry.id, node: mount });
+          nextMounts.push({ citation: entry.citation, node: mount });
           cursor = entry.end;
         }
         if (cursor < text.length) {
@@ -363,8 +362,8 @@ export function RichMarkdown({
       const generation = ++mountGenerationRef.current;
       setCitationMounts(
         nextMounts.map((mount, index) => ({
-          key: `${generation}-${mount.id}-${index}`,
-          id: mount.id,
+          key: `${generation}-${mount.citation.id}-${index}`,
+          citation: mount.citation,
           node: mount.node,
         }))
       );
@@ -501,10 +500,8 @@ export function RichMarkdown({
         dangerouslySetInnerHTML={{ __html: safeHtml }}
       />
       {citationMounts.map((mount) => {
-        const citation = citationMap.get(mount.id);
-        if (!citation) return null;
         return createPortal(
-          <CitationChip citation={citation} onOpenCitation={onOpenCitation} />,
+          <CitationChip citation={mount.citation} onOpenCitation={onOpenCitation} />,
           mount.node,
           mount.key
         );
