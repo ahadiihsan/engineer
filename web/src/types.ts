@@ -434,8 +434,26 @@ export interface ChatQueuedPrompt {
   order: number;
 }
 
+export type ChatCitationKind = "resource" | "code";
+
+export interface ChatCitation {
+  id: number;
+  kind: ChatCitationKind;
+  title: string;
+  excerpt?: string;
+  resource_id?: string;
+  source_kind?: ResourceSourceKind;
+  target_id?: string;
+  path?: string;
+  start_line?: number;
+  end_line?: number;
+  symbol?: string;
+  score?: number;
+  resolvable: boolean;
+}
+
 export type ChatBlock =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; citations?: ChatCitation[] }
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; call_id: string; name: string; input: unknown }
   | {
