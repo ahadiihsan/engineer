@@ -37,6 +37,7 @@ import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
 import type {
   ChatApprovalLevel,
+  ChatCitation,
   ChatMessage,
   ChatModelOption,
   ChatQueuedPrompt,
@@ -70,6 +71,16 @@ function shortTime(createdAt: string): string {
   const parts = createdAt.split(" ");
   if (parts.length === 2) return parts[1].slice(0, 5);
   return createdAt.slice(0, 10);
+}
+
+function cleanCitationPath(raw: string): string {
+  return raw.split("#")[0].replace(/:\d+(?:-\d+)?(?::\d+)?$/, "");
+}
+
+function positiveLineNumber(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const line = Math.trunc(value);
+  return line > 0 ? line : undefined;
 }
 
 export function WorkspaceChatView({
@@ -168,6 +179,7 @@ export function WorkspaceChatView({
   const [activeTurn, setActiveTurn] = useState(false);
   const [liveThinking, setLiveThinking] = useState("");
   const [liveText, setLiveText] = useState("");
+  const [liveCitations, setLiveCitations] = useState<ChatCitation[]>([]);
   const [connected, setConnected] = useState(false);
   const [wsError, setWsError] = useState("");
 
@@ -241,7 +253,7 @@ export function WorkspaceChatView({
   const openFilePreviewTab = useCallback(
     (citation: LocalFileCitation) => {
       if (!selectedWs) return;
-      const cleanPath = citation.ref.split("#")[0].replace(/:\d+(?::\d+)?$/, "");
+      const cleanPath = cleanCitationPath(citation.ref);
       const filename = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
       const tabId = `file:${cleanPath}`;
       setRightTabsByWs((prev) => {
@@ -249,7 +261,12 @@ export function WorkspaceChatView({
         const idx = existing.findIndex((t) => t.id === tabId);
         if (idx >= 0) {
           const next = [...existing];
-          next[idx] = { ...next[idx], line: citation.line, title: filename };
+          next[idx] = {
+            ...next[idx],
+            line: citation.line,
+            endLine: citation.endLine,
+            title: filename,
+          };
           return { ...prev, [selectedWs]: next };
         }
         return {
@@ -263,6 +280,62 @@ export function WorkspaceChatView({
               workspace: selectedWs,
               fileRef: citation.ref,
               line: citation.line,
+              endLine: citation.endLine,
+            },
+          ],
+        };
+      });
+      setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: tabId }));
+      setRightPanelOpen(true);
+    },
+    [selectedWs],
+  );
+
+  const openCitationTab = useCallback(
+    (citation: ChatCitation) => {
+      if (!selectedWs) return;
+      const resourceId = citation.resource_id?.trim() || undefined;
+      const cleanPath = citation.path?.trim() ? cleanCitationPath(citation.path.trim()) : "";
+      if (!resourceId && !cleanPath) return;
+      const filename = cleanPath.split("/").filter(Boolean).pop() || cleanPath;
+      const displayTitle = citation.title?.trim();
+      const title = resourceId
+        ? displayTitle || filename || resourceId
+        : filename || displayTitle || cleanPath;
+      const tabId = resourceId ? `res:${resourceId}` : `file:${cleanPath}`;
+      const line = positiveLineNumber(citation.start_line);
+      let endLine = positiveLineNumber(citation.end_line);
+      if (line !== undefined && endLine !== undefined && endLine < line) {
+        endLine = line;
+      }
+      setRightTabsByWs((prev) => {
+        const existing = prev[selectedWs] ?? [];
+        const idx = existing.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          const next = [...existing];
+          next[idx] = {
+            ...next[idx],
+            title,
+            line,
+            endLine,
+            resourceId,
+            ...(cleanPath ? { fileRef: cleanPath } : {}),
+          };
+          return { ...prev, [selectedWs]: next };
+        }
+        return {
+          ...prev,
+          [selectedWs]: [
+            ...existing,
+            {
+              id: tabId,
+              kind: "file",
+              title,
+              workspace: selectedWs,
+              fileRef: cleanPath || undefined,
+              line,
+              endLine,
+              resourceId,
             },
           ],
         };
@@ -510,6 +583,7 @@ export function WorkspaceChatView({
               setActiveTurn(Boolean(msg.active_turn));
               setLiveThinking(typeof msg.live_thinking === "string" ? msg.live_thinking : "");
               setLiveText(typeof msg.live_text === "string" ? msg.live_text : "");
+              setLiveCitations(Array.isArray(msg.live_citations) ? (msg.live_citations as ChatCitation[]) : []);
               void fetchSessions(opts.wsId);
 
               if (initialPayloadRef.current && ws.readyState === WebSocket.OPEN) {
@@ -559,6 +633,7 @@ export function WorkspaceChatView({
               setActiveTurn(false);
               setLiveThinking("");
               setLiveText("");
+              setLiveCitations([]);
               void fetchSessions(opts.wsId);
               break;
             }
@@ -567,6 +642,7 @@ export function WorkspaceChatView({
               if (userMsg) setMessages((prev) => [...prev, userMsg]);
               setLiveThinking("");
               setLiveText("");
+              setLiveCitations([]);
               break;
             }
             case "assistant_delta": {
@@ -578,11 +654,16 @@ export function WorkspaceChatView({
               }
               break;
             }
+            case "citations_updated": {
+              setLiveCitations(Array.isArray(msg.citations) ? (msg.citations as ChatCitation[]) : []);
+              break;
+            }
             case "assistant_message": {
               const assistantMsg = msg.message as ChatMessage | undefined;
               if (assistantMsg) setMessages((prev) => [...prev, assistantMsg]);
               setLiveThinking("");
               setLiveText("");
+              setLiveCitations([]);
               break;
             }
             case "tool_call": {
@@ -639,6 +720,7 @@ export function WorkspaceChatView({
               if (!running) {
                 setLiveThinking("");
                 setLiveText("");
+                setLiveCitations([]);
               }
               break;
             }
@@ -691,6 +773,7 @@ export function WorkspaceChatView({
       setQueuedPrompts([]);
       setLiveThinking("");
       setLiveText("");
+      setLiveCitations([]);
       setPanelMode({ kind: "chat" });
       setSelectedWs(wsId);
       setActiveSessionId(session.id);
@@ -1494,6 +1577,7 @@ export function WorkspaceChatView({
                   ) : undefined
                 }
                 onOpenLocalFile={selectedWs ? openFilePreviewTab : undefined}
+                onOpenCitation={selectedWs ? openCitationTab : undefined}
                 onReviewChanges={openDiffReviewTab}
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
@@ -1507,6 +1591,7 @@ export function WorkspaceChatView({
                 activeTurn={activeTurn}
                 liveThinking={liveThinking}
                 liveText={liveText}
+                liveCitations={liveCitations}
                 readOnly={Boolean(activeSession?.archived)}
                 connected={connected}
                 queuedPrompts={queuedPrompts}

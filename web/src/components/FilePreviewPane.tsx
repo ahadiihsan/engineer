@@ -102,7 +102,7 @@ export function FilePreviewPane({
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [active, preview, rangeStart]);
+  }, [active, preview, rangeStart, rangeEnd]);
 
   const toggleContextLink = async () => {
     if (!preview) return;
