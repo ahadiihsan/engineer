@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiBookmarkFill,
   RiBookmarkLine,
@@ -25,13 +25,17 @@ export function FilePreviewPane({
   workspace,
   fileRef,
   line,
+  endLine,
+  resourceId,
   active,
   theme = "light",
   onOpenInDirectory,
 }: {
   workspace: string;
-  fileRef: string;
+  fileRef?: string;
   line?: number;
+  endLine?: number;
+  resourceId?: string;
   active: boolean;
   theme?: "light" | "dark";
   onOpenInDirectory?: (target: { targetId: string; path: string; line?: number }) => void;
@@ -41,13 +45,33 @@ export function FilePreviewPane({
   const [error, setError] = useState("");
   const [toggling, setToggling] = useState(false);
   const fade = useScrollFade();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const normalizedLine = typeof line === "number" && line > 0 ? line : undefined;
+  const normalizedEndLine = typeof endLine === "number" && endLine > 0 ? endLine : undefined;
+  const rangeStart = normalizedLine ?? normalizedEndLine;
+  const rangeEnd =
+    rangeStart === undefined
+      ? undefined
+      : Math.max(rangeStart, normalizedEndLine ?? rangeStart);
+  const rangeLabel =
+    rangeStart === undefined
+      ? null
+      : rangeEnd !== undefined && rangeEnd > rangeStart
+        ? `L${rangeStart}-L${rangeEnd}`
+        : `L${rangeStart}`;
 
   const loadPreview = useCallback(async () => {
-    if (!workspace || !fileRef) return;
+    const trimmedResourceId = resourceId?.trim();
+    if (!workspace || (!fileRef && !trimmedResourceId)) return;
     setLoading(true);
     setError("");
     try {
-      const params = new URLSearchParams({ abs_path: fileRef });
+      const params = new URLSearchParams(
+        trimmedResourceId
+          ? { resource_id: trimmedResourceId }
+          : { abs_path: fileRef ?? "" },
+      );
       const res = await fetch(
         `/api/workspaces/${encodeURIComponent(workspace)}/directory/file?${params.toString()}`,
       );
@@ -58,24 +82,27 @@ export function FilePreviewPane({
       const json: DirectoryFilePreview = await res.json();
       setPreview(json);
     } catch (err) {
+      setPreview(null);
       setError(err instanceof Error ? err.message : "Could not open cited file.");
     } finally {
       setLoading(false);
     }
-  }, [workspace, fileRef]);
+  }, [workspace, fileRef, resourceId]);
 
   useEffect(() => {
     void loadPreview();
   }, [loadPreview]);
 
   useEffect(() => {
-    if (!active || !preview || !line) return;
+    if (!active || !preview || rangeStart === undefined) return;
     const raf = window.requestAnimationFrame(() => {
-      const el = document.querySelector(`[data-side-preview-line="${line}"]`);
+      const el = scrollContainerRef.current?.querySelector(
+        `[data-side-preview-line="${rangeStart}"]`,
+      );
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [active, preview, line]);
+  }, [active, preview, rangeStart]);
 
   const toggleContextLink = async () => {
     if (!preview) return;
@@ -124,10 +151,12 @@ export function FilePreviewPane({
     return lower.endsWith(".md") || lower.endsWith(".markdown");
   }, [preview?.filename]);
 
+  const hasRange = rangeStart !== undefined;
+
   const highlightedLines = useMemo(() => {
-    if (!preview || (isMarkdown && !line)) return [];
+    if (!preview || (isMarkdown && !hasRange)) return [];
     return highlightCodeLines(preview.content, preview.filename);
-  }, [preview, isMarkdown, line]);
+  }, [preview, isMarkdown, hasRange]);
 
   if (loading && !preview) {
     return (
@@ -143,7 +172,7 @@ export function FilePreviewPane({
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
         <p className="text-body-2-medium text-text-error-primary">{error}</p>
         <p className="max-w-xs break-all font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
-          {fileRef}
+          {fileRef || resourceId}
         </p>
       </div>
     );
@@ -163,7 +192,7 @@ export function FilePreviewPane({
               : `${preview.target_id}/${preview.path}`}
             {" · "}
             {formatBytes(preview.size)}
-            {line ? ` · L${line}` : ""}
+            {rangeLabel ? ` · ${rangeLabel}` : ""}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -210,7 +239,7 @@ export function FilePreviewPane({
                 onOpenInDirectory({
                   targetId: preview.target_id,
                   path: preview.path,
-                  line,
+                  line: rangeStart,
                 })
               }
             />
@@ -227,8 +256,12 @@ export function FilePreviewPane({
       {/* Content */}
       <div className="relative min-h-0 flex-1">
         <ScrollFade progress={fade.progress} />
-        <div onScroll={fade.onScroll} className="h-full overflow-auto p-3.5">
-          {isMarkdown && !line ? (
+        <div
+          ref={scrollContainerRef}
+          onScroll={fade.onScroll}
+          className="h-full overflow-auto p-3.5"
+        >
+          {isMarkdown && !hasRange ? (
             <RichMarkdown content={preview.content} stripLeadingH1={false} theme={theme} />
           ) : (
             <div
@@ -237,7 +270,11 @@ export function FilePreviewPane({
             >
               {highlightedLines.map((lineHtml, idx) => {
                 const lineNum = idx + 1;
-                const isHit = line === lineNum;
+                const isHit =
+                  rangeStart !== undefined &&
+                  rangeEnd !== undefined &&
+                  lineNum >= rangeStart &&
+                  lineNum <= rangeEnd;
                 return (
                   <div
                     key={lineNum}
