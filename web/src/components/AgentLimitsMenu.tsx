@@ -10,10 +10,18 @@ import { cx } from "@/utils/cx";
 import type { AgentLimit, NavigationLayout } from "../types";
 import { AgentIcon } from "./AgentIcon";
 
-function remainingTone(remaining: number): MeterTone {
+type QuotaTone = Exclude<MeterTone, "accent">;
+
+const quotaDotColors = {
+  success: "bg-notification-success-foreground",
+  warning: "bg-chart-8-active",
+  error: "bg-notification-error-foreground",
+} satisfies Record<QuotaTone, string>;
+
+function remainingTone(remaining: number): QuotaTone {
   if (remaining <= 20) return "error";
   if (remaining <= 45) return "warning";
-  return "accent";
+  return "success";
 }
 
 function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: boolean }) {
@@ -28,11 +36,7 @@ function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: b
         className="min-h-0 max-h-104 divide-y divide-separator-border overflow-y-auto overscroll-contain px-5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
       >
         {limits.map((agent) => {
-          const showAllWindows = agent.id === "codex" || agent.id === "agy";
-          const summarize = compact && !showAllWindows;
-          const windows = agent.status === "ok"
-            ? (showAllWindows ? agent.windows : agent.windows.slice(0, 4))
-            : [];
+          const windows = agent.status === "ok" ? agent.windows : [];
           return (
             <li key={agent.id} className={cx("flex flex-col", compact ? "gap-2 py-3" : "gap-3 py-4")}>
               <div className={cx("flex items-center gap-x-3 gap-y-1", compact ? "flex-wrap" : "justify-between")}>
@@ -41,15 +45,7 @@ function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: b
                   <span className="text-body-semibold text-text-primary">{agent.label}</span>
                 </div>
                 {windows.length > 0 ? (
-                  summarize ? (
-                    <span className="ms-auto flex flex-wrap justify-end gap-x-2 gap-y-1 text-caption-1-regular tabular-nums text-text-secondary">
-                      {windows.map((window) => (
-                        <span key={window.label} title={window.label}>
-                          {window.label.match(/\(([^)]+)\)$/)?.[1] ?? window.label} · {Math.round(window.remaining_percent)}%
-                        </span>
-                      ))}
-                    </span>
-                  ) : !compact ? (
+                  !compact ? (
                     <span className="shrink-0 font-mono text-body-2-regular text-text-secondary">
                       {Math.round(windows[0].remaining_percent)}% left
                     </span>
@@ -81,7 +77,7 @@ function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: b
 
               {windows.length > 0 ? (
                 <div className="flex flex-col gap-3">
-                  {(summarize ? windows.slice(0, 1) : windows).map((w) => (
+                  {windows.map((w) => (
                     <Meter
                       key={w.label}
                       aria-label={`${agent.label} ${w.label} remaining`}
@@ -89,9 +85,7 @@ function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: b
                       maxValue={100}
                       size={compact ? "md" : "lg"}
                       tone={remainingTone(w.remaining_percent)}
-                      label={summarize ? undefined : (
-                        <span className="text-body-2-regular text-text-secondary">{w.label}</span>
-                      )}
+                      label={<span className="text-body-2-regular text-text-secondary">{w.label}</span>}
                       valueLabel={`${Math.round(w.remaining_percent)}%`}
                     />
                   ))}
@@ -133,7 +127,7 @@ export function AgentLimitsMenu({
     .map((agent) => ({
       id: agent.id,
       label: agent.label,
-      remaining: Math.round(agent.windows[0].remaining_percent),
+      remaining: agent.windows[0].remaining_percent,
     }));
 
   return (
@@ -141,7 +135,7 @@ export function AgentLimitsMenu({
       <Button
         variant="ghost"
         aria-label={["Agent remaining usage limits", ...summary.map(
-          ({ label, remaining }) => `${label} ${remaining}% left`,
+          ({ label, remaining }) => `${label} ${Math.round(remaining)}% left`,
         )].join(", ")}
         className={cx(
           "group h-11 min-w-11 px-2 md:h-10 md:min-w-10",
@@ -169,7 +163,7 @@ export function AgentLimitsMenu({
             {summary.map(({ id, label, remaining }) => (
               <span
                 key={id}
-                title={`${label} ${remaining}% left`}
+                title={`${label} ${Math.round(remaining)}% left`}
                 className={cx(
                   "flex items-center text-text-secondary group-hover:text-text-primary",
                   usesSidebar
@@ -178,14 +172,12 @@ export function AgentLimitsMenu({
                 )}
               >
                 <AgentIcon runner={id} size={usesSidebar ? 12 : 16} />
-                <span className="tabular-nums">{remaining}%</span>
+                <span className="tabular-nums">{Math.round(remaining)}%</span>
                 <StatusDot
                   halo={false}
-                  color={remaining <= 45 ? "yellow" : "green"}
                   className={cx(
                     usesSidebar ? "size-1.5" : "size-2",
-                    remaining > 45 && "bg-accent-500",
-                    remaining <= 20 && "bg-text-error-primary",
+                    quotaDotColors[remainingTone(remaining)],
                   )}
                 />
               </span>
