@@ -565,3 +565,15 @@
     clip-path: var(--navigation-clip);
   }
 }
+
+@keyframes stage-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stage-enter,
+  .stage-pane > * {
+    animation: stage-enter 200ms ease-out;
+  }
+}

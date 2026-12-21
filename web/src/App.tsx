@@ -1,3 +1,4 @@
+import { StageGeneration } from "@/src/components/StageGeneration";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Focusable } from "react-aria-components";
@@ -1845,6 +1846,19 @@ export function App() {
     return () => request.abort();
   }, [activeSection, activeView, activeWs, reviewFile, reviewItemId, reviewKey]);
 
+  const currentStage = selectedItem?.stage;
+  const runningStageSessions = sessions.filter(
+    (session) =>
+      !session.archived &&
+      session.stage === currentStage &&
+      !session.ticket &&
+      session.status === "running"
+  );
+
+  const activeStageSession = runningStageSessions[0];
+  // A connected session can be idle while the user decides whether to generate.
+  const generatingStage = chatActiveTurn && runningStageSessions.some((session) => session.id === liveSessionId);
+
   useEffect(() => {
     if (!drawerOpen || !selectedItem || selectedDraft || selectedItem.archived) return;
     if (tabForStage(selectedItem.stage) !== workTab) return;
@@ -1862,13 +1876,6 @@ export function App() {
     } else {
       return;
     }
-    const activeStageSession = sessions.find(
-      (session) =>
-        !session.archived &&
-        session.stage === selectedItem.stage &&
-        !session.ticket &&
-        session.status === "running"
-    );
     if (!activeStageSession) return;
     stageAutoOpenVisitRef.current = stageVisit;
     if (selectedSessionId === "live" && (!liveSessionId || liveSessionId === activeStageSession.id)) {
@@ -1886,7 +1893,7 @@ export function App() {
     workTab,
     artifactLoading,
     fileContent,
-    sessions,
+    activeStageSession,
     stageVisit,
     selectedSessionId,
     liveSessionId,
@@ -2012,7 +2019,6 @@ export function App() {
     return [];
   };
 
-  const currentStage = selectedItem?.stage;
   const canOpenStageSessions = currentStage && !selectedDraft && !selectedItem.archived &&
     currentStage !== "dev" && currentStage !== "delivery" && tabForStage(currentStage) === workTab;
   const showStageSessionsInToolbar = canOpenStageSessions &&
@@ -2020,8 +2026,11 @@ export function App() {
 
   const renderStageEmptyState = (title: string) => {
     if (artifactLoading) return <p role="status" className="text-body-regular text-text-secondary">Loading artifact…</p>;
+    if (canOpenStageSessions && generatingStage) {
+      return <StageGeneration stage={currentStage} theme={theme} />;
+    }
     return (
-      <div className="mx-auto flex max-w-xl flex-col items-center gap-4 px-4 py-12 text-center">
+      <div className="stage-enter mx-auto flex max-w-xl flex-col items-center gap-4 px-4 py-12 text-center">
         <div className="flex flex-col items-center gap-2">
           <RiTerminalBoxLine aria-hidden="true" className="size-7 text-foreground-icon-secondary" />
           <h3 className="text-title-3-semibold text-text-primary">{title}</h3>
@@ -4341,7 +4350,7 @@ export function App() {
                     </div>
                   )
                 ) : workTab === "brief" ? (
-                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5">
+                  <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5">
                     {activeFile.startsWith("evidence/") || extraArtifactFiles.includes(activeFile) ? (
                       <RichMarkdown
                         content={fileContent}
@@ -4362,7 +4371,7 @@ export function App() {
                     )}
                   </div>
                 ) : workTab === "verify" ? (
-                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
+                  <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
                     <div className="flex items-center justify-between gap-4 rounded-2xl border border-separator-border bg-background-secondary-default p-4">
                       <div>
                         <div className="text-body-medium text-text-primary">Layer 1 Verification</div>
@@ -4397,7 +4406,7 @@ export function App() {
                       : renderStageEmptyState("No verification report yet.")}
                   </div>
                 ) : (
-                  <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5">
+                  <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5">
                     {!fileContent.trim() && (workTab === "spec" || workTab === "design")
                       ? renderStageEmptyState(workTab === "spec" ? "No specification has been created yet." : "No design has been created yet.")
                       : <RichMarkdown
