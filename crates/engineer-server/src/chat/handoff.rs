@@ -54,7 +54,7 @@ pub fn switch_divider_text(from_runner: &str, to_runner: &str) -> String {
 pub fn should_handoff_on_cold_resume(messages: &[ChatMessage]) -> Option<String> {
     let last = messages.iter().rev().find(|m| {
         m.blocks.iter().any(|b| match b {
-            ChatBlock::Text { text } => !text.trim().is_empty(),
+            ChatBlock::Text { text, .. } => !text.trim().is_empty(),
             _ => true,
         })
     })?;
@@ -62,7 +62,7 @@ pub fn should_handoff_on_cold_resume(messages: &[ChatMessage]) -> Option<String>
         return None;
     }
     let text = last.blocks.iter().find_map(|b| match b {
-        ChatBlock::Text { text } => Some(text.trim()),
+        ChatBlock::Text { text, .. } => Some(text.trim()),
         _ => None,
     })?;
     let rest = text.strip_prefix("Switched from ")?;
@@ -110,7 +110,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
-                    ChatBlock::Text { text } => {
+                    ChatBlock::Text { text, .. } => {
                         let t = text.trim();
                         (!t.is_empty()).then_some(t)
                     }
@@ -124,7 +124,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
             let mut parts = Vec::new();
             for block in &msg.blocks {
                 match block {
-                    ChatBlock::Text { text } => {
+                    ChatBlock::Text { text, .. } => {
                         let t = text.trim();
                         if !t.is_empty() {
                             parts.push(t.to_string());
@@ -151,7 +151,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
             let mut parts = Vec::new();
             for block in &msg.blocks {
                 match block {
-                    ChatBlock::Text { text } => {
+                    ChatBlock::Text { text, .. } => {
                         let t = text.trim();
                         if !t.is_empty() {
                             parts.push(t.to_string());
@@ -298,6 +298,7 @@ mod tests {
             role: role.to_string(),
             blocks: vec![ChatBlock::Text {
                 text: text.to_string(),
+                citations: Vec::new(),
             }],
             created_at: "2026-12-14 12:00:00".to_string(),
         }
@@ -321,6 +322,7 @@ mod tests {
                 blocks: vec![
                     ChatBlock::Text {
                         text: "Check lib.rs".to_string(),
+                        citations: Vec::new(),
                     },
                     ChatBlock::Image {
                         attachment: ChatAttachmentRef {
@@ -368,6 +370,7 @@ mod tests {
                     },
                     ChatBlock::Text {
                         text: "Found a failing test.".to_string(),
+                        citations: Vec::new(),
                     },
                 ],
                 created_at: "t2".to_string(),

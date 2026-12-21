@@ -239,7 +239,10 @@ pub async fn run_claude_driver(
         let msg = ChatMessage {
             id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
             role: "user".to_string(),
-            blocks: vec![ChatBlock::Text { text: seed.clone() }],
+            blocks: vec![ChatBlock::Text {
+                text: seed.clone(),
+                citations: Vec::new(),
+            }],
             created_at: now_timestamp(),
         };
         emitter.push_user_message(msg).await;
@@ -272,7 +275,10 @@ pub async fn run_claude_driver(
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
                         }
                         if !text.trim().is_empty() {
-                            blocks.push(ChatBlock::Text { text: text.clone() });
+                            blocks.push(ChatBlock::Text {
+                                text: text.clone(),
+                                citations: Vec::new(),
+                            });
                         }
                         let msg = ChatMessage {
                             id: format!("user-{}", chrono::Local::now().timestamp_millis()),
@@ -472,7 +478,10 @@ pub async fn run_claude_driver(
                                     Some("text") => {
                                         if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                                             if !t.is_empty() {
-                                                blocks.push(ChatBlock::Text { text: t.to_string() });
+                                                blocks.push(ChatBlock::Text {
+                                                    text: t.to_string(),
+                                                    citations: Vec::new(),
+                                                });
                                             }
                                         }
                                     }

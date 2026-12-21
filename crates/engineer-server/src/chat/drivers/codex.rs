@@ -701,7 +701,10 @@ pub async fn run_codex_driver(
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
                         }
                         if !text.trim().is_empty() {
-                            blocks.push(ChatBlock::Text { text: text.clone() });
+                            blocks.push(ChatBlock::Text {
+                                text: text.clone(),
+                                citations: Vec::new(),
+                            });
                         }
                         emitter.push_user_message(ChatMessage {
                             id: format!("user-{}", chrono::Local::now().timestamp_millis()),
@@ -904,7 +907,10 @@ pub async fn run_codex_driver(
                                     emitter.push_user_message(ChatMessage {
                                         id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
                                         role: "user".to_string(),
-                                        blocks: vec![ChatBlock::Text { text: seed.clone() }],
+                                        blocks: vec![ChatBlock::Text {
+                                            text: seed.clone(),
+                                            citations: Vec::new(),
+                                        }],
                                         created_at: now_timestamp(),
                                     }).await;
                                     let req_id = next_id.fetch_add(1, Ordering::Relaxed);
@@ -1056,7 +1062,10 @@ pub async fn run_codex_driver(
                                         blocks.push(ChatBlock::Reasoning { text: thinking });
                                     }
                                     if !text.trim().is_empty() {
-                                        blocks.push(ChatBlock::Text { text });
+                                        blocks.push(ChatBlock::Text {
+                                            text,
+                                            citations: Vec::new(),
+                                        });
                                     }
                                     if !blocks.is_empty() {
                                         emitter
@@ -1119,7 +1128,10 @@ pub async fn run_codex_driver(
                                 blocks.push(ChatBlock::Reasoning { text: thinking });
                             }
                             if !text.trim().is_empty() {
-                                blocks.push(ChatBlock::Text { text });
+                                blocks.push(ChatBlock::Text {
+                                    text,
+                                    citations: Vec::new(),
+                                });
                             }
                             emitter
                                 .push_assistant_message(ChatMessage {

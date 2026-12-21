@@ -106,6 +106,7 @@ impl RunningChat {
             active_turn: st.active_turn,
             live_thinking: st.live_thinking.clone(),
             live_text: st.live_text.clone(),
+            live_citations: Vec::new(),
         }
     }
 
@@ -278,6 +279,7 @@ impl RunningChat {
                 role: "system".to_string(),
                 blocks: vec![ChatBlock::Text {
                     text: handoff::switch_divider_text(&from_runner, &new_runner),
+                    citations: Vec::new(),
                 }],
                 created_at: now_timestamp(),
             };
@@ -773,7 +775,10 @@ impl ChatEmitter {
             blocks.push(ChatBlock::Reasoning { text: thinking });
         }
         if !text.trim().is_empty() {
-            blocks.push(ChatBlock::Text { text });
+            blocks.push(ChatBlock::Text {
+                text,
+                citations: Vec::new(),
+            });
         }
         self.push_assistant_message(ChatMessage {
             id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
@@ -923,6 +928,7 @@ impl ChatEmitter {
             role: "system".to_string(),
             blocks: vec![ChatBlock::Text {
                 text: message.clone(),
+                citations: Vec::new(),
             }],
             created_at: now_timestamp(),
         };
@@ -1992,7 +1998,7 @@ mod tests {
             let st = running.state.lock().await;
             assert_eq!(st.messages.len(), 1);
             match &st.messages[0].blocks[..] {
-                [ChatBlock::Reasoning { text: thought }, ChatBlock::Text { text: answer }] => {
+                [ChatBlock::Reasoning { text: thought }, ChatBlock::Text { text: answer, .. }] => {
                     assert_eq!(thought, "first thought");
                     assert_eq!(answer, "first answer");
                 }
@@ -2017,7 +2023,7 @@ mod tests {
             let st = running.state.lock().await;
             assert_eq!(st.messages.len(), 2);
             match &st.messages[1].blocks[..] {
-                [ChatBlock::Text { text: answer }] => assert_eq!(answer, "second answer"),
+                [ChatBlock::Text { text: answer, .. }] => assert_eq!(answer, "second answer"),
                 other => panic!("unexpected blocks: {other:?}"),
             }
         }

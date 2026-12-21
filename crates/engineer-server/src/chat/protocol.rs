@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use engineer_core::rag::ResourceSourceKind;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,11 +114,71 @@ pub struct QueuedPrompt {
     pub order: usize,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatCitationKind {
+    Resource,
+    Code,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatCitation {
+    pub id: u32,
+    pub kind: ChatCitationKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<ResourceSourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
+    pub resolvable: bool,
+}
+
+impl ChatCitation {
+    pub fn normalize(&mut self) {
+        if self.start_line == Some(0) {
+            self.start_line = None;
+        }
+        if let (Some(start), Some(end)) = (self.start_line, self.end_line) {
+            if end < start {
+                self.end_line = Some(start);
+            }
+        }
+        if let Some(excerpt) = self.excerpt.as_deref() {
+            let trimmed = excerpt.trim();
+            let truncated: String = trimmed.chars().take(400).collect();
+            self.excerpt = (!truncated.is_empty()).then_some(truncated);
+        }
+        let non_empty = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        };
+        self.resolvable = non_empty(&self.resource_id) || non_empty(&self.path);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatBlock {
     Text {
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citations: Vec<ChatCitation>,
     },
     Reasoning {
         text: String,
@@ -203,6 +264,8 @@ pub enum ChatServerEvent {
         active_turn: bool,
         live_thinking: String,
         live_text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        live_citations: Vec<ChatCitation>,
     },
     QueueUpdated {
         session_id: String,
@@ -230,6 +293,9 @@ pub enum ChatServerEvent {
     },
     AssistantMessage {
         message: ChatMessage,
+    },
+    CitationsUpdated {
+        citations: Vec<ChatCitation>,
     },
     ToolCall {
         call_id: String,
@@ -410,6 +476,7 @@ mod tests {
             active_turn: true,
             live_thinking: String::new(),
             live_text: String::new(),
+            live_citations: Vec::new(),
         };
         let value: serde_json::Value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["type"], "snapshot");
@@ -418,6 +485,7 @@ mod tests {
         assert_eq!(prompts[0]["id"], "prompt-1");
         assert_eq!(prompts[0]["text"], "queued text");
         assert_eq!(prompts[0]["order"], 1);
+        assert!(value.get("live_citations").is_none());
         // Empty queued_prompts still serializes as an array.
         let empty = ChatServerEvent::Snapshot {
             session_id: "sess-1".to_string(),
@@ -434,9 +502,123 @@ mod tests {
             active_turn: false,
             live_thinking: String::new(),
             live_text: String::new(),
+            live_citations: Vec::new(),
         };
         let value = serde_json::to_value(&empty).unwrap();
         assert_eq!(value["queued_prompts"], serde_json::json!([]));
+    }
+
+    fn sample_citation() -> ChatCitation {
+        ChatCitation {
+            id: 1,
+            kind: ChatCitationKind::Resource,
+            title: "Guide".to_string(),
+            excerpt: None,
+            resource_id: Some("res-1".to_string()),
+            source_kind: Some(ResourceSourceKind::Uploaded),
+            target_id: None,
+            path: None,
+            start_line: None,
+            end_line: None,
+            symbol: None,
+            score: None,
+            resolvable: true,
+        }
+    }
+
+    #[test]
+    fn chat_citation_normalize_drops_zero_start_line_and_clamps_end_line() {
+        let mut zero_start = sample_citation();
+        zero_start.start_line = Some(0);
+        zero_start.end_line = Some(10);
+        zero_start.normalize();
+        assert_eq!(zero_start.start_line, None);
+        assert_eq!(zero_start.end_line, Some(10));
+
+        let mut reversed = sample_citation();
+        reversed.start_line = Some(12);
+        reversed.end_line = Some(8);
+        reversed.normalize();
+        assert_eq!(reversed.start_line, Some(12));
+        assert_eq!(reversed.end_line, Some(12));
+    }
+
+    #[test]
+    fn chat_citation_normalize_truncates_excerpt_and_computes_resolvable() {
+        let mut citation = sample_citation();
+        citation.excerpt = Some(format!("  {}  ", "é".repeat(450)));
+        citation.resource_id = None;
+        citation.path = Some("src/lib.rs".to_string());
+        citation.normalize();
+        let excerpt = citation.excerpt.as_deref().unwrap();
+        assert_eq!(excerpt.chars().count(), 400);
+        assert!(!excerpt.starts_with(' '));
+        assert!(citation.resolvable);
+
+        let mut empty_targets = sample_citation();
+        empty_targets.resource_id = Some("   ".to_string());
+        empty_targets.path = Some(String::new());
+        empty_targets.normalize();
+        assert!(!empty_targets.resolvable);
+
+        let mut resource_only = sample_citation();
+        resource_only.path = None;
+        resource_only.resource_id = Some("res_up1".to_string());
+        resource_only.normalize();
+        assert!(resource_only.resolvable);
+    }
+
+    #[test]
+    fn legacy_text_block_deserializes_without_citations_and_omits_empty() {
+        let raw = r#"{"id":"u1","role":"user","blocks":[{"type":"text","text":"hello"}],"created_at":"12:00:00"}"#;
+        let msg: ChatMessage = serde_json::from_str(raw).unwrap();
+        match &msg.blocks[0] {
+            ChatBlock::Text { text, citations } => {
+                assert_eq!(text, "hello");
+                assert!(citations.is_empty());
+            }
+            other => panic!("expected text block, got {other:?}"),
+        }
+        let value = serde_json::to_value(&msg).unwrap();
+        assert!(value["blocks"][0].get("citations").is_none());
+    }
+
+    #[test]
+    fn snapshot_and_citations_updated_serialize_live_citations() {
+        let snapshot = ChatServerEvent::Snapshot {
+            session_id: "sess-1".to_string(),
+            runner: "commandcode".to_string(),
+            branch: None,
+            status: "running".to_string(),
+            approval_level: ChatApprovalLevel::Ask,
+            current_model: None,
+            current_thinking_level: None,
+            available_models: Vec::new(),
+            messages: Vec::new(),
+            pending_approvals: Vec::new(),
+            queued_prompts: Vec::new(),
+            active_turn: true,
+            live_thinking: String::new(),
+            live_text: "See [1]".to_string(),
+            live_citations: vec![sample_citation()],
+        };
+        let value = serde_json::to_value(&snapshot).unwrap();
+        let live = value["live_citations"].as_array().unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["id"], 1);
+        assert_eq!(live[0]["kind"], "resource");
+        assert_eq!(live[0]["title"], "Guide");
+        assert_eq!(live[0]["source_kind"], "uploaded");
+        assert_eq!(live[0]["resolvable"], true);
+        assert!(live[0].get("excerpt").is_none());
+
+        let updated = ChatServerEvent::CitationsUpdated {
+            citations: vec![sample_citation()],
+        };
+        let value = serde_json::to_value(&updated).unwrap();
+        assert_eq!(value["type"], "citations_updated");
+        assert_eq!(value["citations"][0]["id"], 1);
+        assert_eq!(value["citations"][0]["kind"], "resource");
     }
 
     #[test]
