@@ -68,7 +68,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_context_resources",
-            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval. Requires an embedding model configured in Engineer Settings > Embeddings.",
+            "description": "Search synced workspace Context Resources using hybrid vector + BM25 RRF retrieval. Requires an embedding model configured in Engineer Settings > Embeddings. When you use information from a returned hit in your answer, cite it inline as [N], where N is the hit's 1-based position in the hits array; only cite hits you actually relied on.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
