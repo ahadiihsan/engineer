@@ -23,6 +23,7 @@ import {
   RiSparklingLine,
   RiStopFill,
   RiTableLine,
+  RiToolsLine,
   RiVideoLine,
 } from "@remixicon/react";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
@@ -333,30 +334,23 @@ function WorkStepsGroup({
   durationSeconds,
   toolCount,
   failedCount,
-  hasReasoning,
   isLive,
   toolResultsById,
   toolProgress,
-  theme,
-  onOpenLocalFile,
-  onOpenCitation,
   onPreviewImage,
 }: {
   items: WorkStepItem[];
   durationSeconds: number | null;
   toolCount: number;
   failedCount: number;
-  hasReasoning: boolean;
   isLive: boolean;
   toolResultsById: Map<string, Extract<ChatBlock, { type: "tool_result" }>>;
   toolProgress: Map<string, string>;
-  theme: "light" | "dark";
-  onOpenLocalFile?: (citation: LocalFileCitation) => void;
-  onOpenCitation?: (citation: ChatCitation) => void;
   onPreviewImage: (url: string, alt: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const label = formatWorkGroupLabel({ durationSeconds, toolCount, hasReasoning, isLive });
+  const Icon = toolCount > 0 ? RiToolsLine : RiSparklingLine;
+  const label = formatWorkGroupLabel({ durationSeconds, toolCount, isLive });
 
   return (
     <div className="min-w-0">
@@ -364,8 +358,9 @@ function WorkStepsGroup({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-1 text-start text-caption-1-medium text-text-secondary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
+        <Icon aria-hidden className="size-4 shrink-0" />
         {isLive ? (
           <AgentThinking
             variant="wave"
@@ -384,47 +379,31 @@ function WorkStepsGroup({
         {open ? (
           <RiArrowDownSLine
             aria-hidden
-            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+            className="size-4 shrink-0"
           />
         ) : (
           <RiArrowRightSLine
             aria-hidden
-            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+            className="size-4 shrink-0"
           />
         )}
       </button>
       {open && (
-        <div className="mt-1.5 ms-1.5 flex min-w-0 flex-col gap-1.5 border-s border-separator-border ps-3">
+        <div className="mt-1.5 ms-2 flex min-w-0 flex-col gap-1.5 border-s border-separator-border ps-3">
           {items.map((item) => {
             const { block } = item;
             if (block.type === "reasoning") {
               return <ReasoningBlock key={item.key} text={block.text} />;
             }
-            if (block.type === "activity") {
-              return <ChatActivity key={item.key} activity={block.activity} />;
-            }
-            if (block.type === "tool_call") {
-              return (
-                <ToolCallCard
-                  key={item.key}
-                  name={block.name}
-                  input={block.input}
-                  progress={toolProgress.get(block.call_id)}
-                  result={toolResultsById.get(block.call_id)}
-                  onPreviewImage={onPreviewImage}
-                />
-              );
-            }
             return (
-              <div key={item.key} className="chat-prose min-w-0 text-caption-1-regular text-text-secondary">
-                <RichMarkdown
-                  content={block.text}
-                  theme={theme}
-                  onOpenLocalFile={onOpenLocalFile}
-                  citations={block.citations}
-                  onOpenCitation={onOpenCitation}
-                />
-              </div>
+              <ToolCallCard
+                key={item.key}
+                name={block.name}
+                input={block.input}
+                progress={toolProgress.get(block.call_id)}
+                result={toolResultsById.get(block.call_id)}
+                onPreviewImage={onPreviewImage}
+              />
             );
           })}
         </div>
@@ -983,13 +962,9 @@ export function AgentChatView({
                       durationSeconds={entry.durationSeconds}
                       toolCount={entry.toolCount}
                       failedCount={entry.failedCount}
-                      hasReasoning={entry.hasReasoning}
                       isLive={entry.isLive}
                       toolResultsById={toolResultsById}
                       toolProgress={toolProgress}
-                      theme={theme}
-                      onOpenLocalFile={onOpenLocalFile}
-                      onOpenCitation={onOpenCitation}
                       onPreviewImage={(url, alt) => setLightbox({ url, alt })}
                     />
                   </div>
