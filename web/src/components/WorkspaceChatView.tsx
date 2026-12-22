@@ -1025,7 +1025,7 @@ export function WorkspaceChatView({
         id="workspace-chat-list"
         aria-label="Workspace chats"
         className={cx(
-          "min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default dark:bg-background-secondary-default @min-[42rem]/shell:flex @min-[42rem]/shell:w-64 @min-[42rem]/shell:flex-none @min-[42rem]/shell:border-e @min-[42rem]/shell:border-separator-border",
+          "min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default @min-[42rem]/shell:flex @min-[42rem]/shell:w-64 @min-[42rem]/shell:flex-none @min-[42rem]/shell:border-e @min-[42rem]/shell:border-separator-border",
           workspaceListOpen ? "flex" : "hidden",
         )}
       >
@@ -1229,7 +1229,7 @@ export function WorkspaceChatView({
                             className={cx(
                               "group/sess flex min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 transition-colors duration-150",
                               active
-                                ? "bg-background-secondary-default text-text-primary shadow-2xs dark:bg-background-primary-default"
+                                ? "bg-background-secondary-default text-text-primary shadow-2xs"
                                 : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
                             )}
                           >
