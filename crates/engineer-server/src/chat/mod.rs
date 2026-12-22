@@ -290,7 +290,9 @@ impl RunningChat {
             st.available_models.clear();
             st.pending_approvals.clear();
             st.queued_prompts.clear();
-            st.active_turn = false;
+            if std::mem::replace(&mut st.active_turn, false) {
+                let _ = self.turn_tx.send((false, "interrupted".to_string()));
+            }
             st.live_thinking.clear();
             st.live_text.clear();
             st.live_citations.clear();
@@ -512,22 +514,8 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
-    pub async fn send_prompt(&self, text: impl Into<String>) -> bool {
-        let text = text.into();
-        let wire_text = expand_wire_text(
-            &text,
-            &self.base_cfg.mention_targets,
-            &self.base_cfg.mention_issue_cache,
-            None,
-        )
-        .await;
-        let id = self.next_prompt_id();
-        self.send_driver_cmd(DriverCommand::SendPrompt {
-            id,
-            text,
-            wire_text,
-            attachments: Vec::new(),
-        })
+    pub async fn send_prompt(self: &Arc<Self>, text: impl Into<String>) -> bool {
+        self.send_user_prompt(text.into(), Vec::new()).await
     }
 }
 
@@ -757,6 +745,7 @@ impl ChatEmitter {
                 status: "running".to_string(),
             },
         );
+        let _ = self.running.turn_tx.send((true, "running".to_string()));
     }
 
     pub async fn push_delta(&self, kind: &str, delta: &str) {
@@ -1230,42 +1219,61 @@ pub(crate) fn should_auto_approve(level: ChatApprovalLevel, tool_name: &str) -> 
     }
 }
 
-/// Launches a structured Chat Mode session in the background without an attached WebSocket.
-pub fn launch_headless_chat(
-    cfg: ChatLaunchConfig,
-    hub: Arc<ChatHub>,
-    approval_level: ChatApprovalLevel,
-) -> Arc<RunningChat> {
-    launch_headless_chat_with_turns(cfg, hub, approval_level).0
-}
-
 /// Launches a headless Chat Mode session and returns a `turn_tx` receiver subscribed *before*
 /// spawning the driver task so callers never miss an immediate failure or fast completion.
 pub fn launch_headless_chat_with_turns(
+    cfg: ChatLaunchConfig,
+    hub: Arc<ChatHub>,
+    approval_level: ChatApprovalLevel,
+) -> (Arc<RunningChat>, broadcast::Receiver<(bool, String)>) {
+    launch_chat_with_turns(cfg, hub, approval_level, false)
+}
+
+/// Restore the visible transcript and replay its context when restarting an automated task.
+pub(crate) async fn relaunch_task_chat_with_turns(
+    cfg: ChatLaunchConfig,
+    hub: Arc<ChatHub>,
+    prompt: String,
+) -> (Arc<RunningChat>, broadcast::Receiver<(bool, String)>) {
+    let (running, turns) = launch_chat_with_turns(cfg, hub, ChatApprovalLevel::Auto, true);
+    if !running.send_prompt(prompt).await {
+        let _ = running.turn_tx.send((
+            false,
+            "error:Could not send task feedback to the agent.".into(),
+        ));
+    }
+    (running, turns)
+}
+
+fn launch_chat_with_turns(
     mut cfg: ChatLaunchConfig,
     hub: Arc<ChatHub>,
     approval_level: ChatApprovalLevel,
+    replay_task_history: bool,
 ) -> (Arc<RunningChat>, broadcast::Receiver<(bool, String)>) {
     let chat_path = session_chat_path(&cfg.item_dir, &cfg.session_id);
     let (tx, _rx) = broadcast::channel::<String>(256);
     let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(32);
     let key = ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
 
-    let initial_messages = if cfg.resume {
+    let initial_messages = if cfg.resume || replay_task_history {
         load_persisted_chat_messages(&cfg.item_dir, &cfg.session_id)
     } else {
         Vec::new()
     };
 
     let system_instruction = cfg.system_instruction.take();
-    let pending_system_instruction = if cfg.resume && !initial_messages.is_empty() {
-        None
-    } else {
-        system_instruction.clone()
-    };
+    let pending_system_instruction =
+        if cfg.seed_prompt.is_some() || (cfg.resume && !initial_messages.is_empty()) {
+            None
+        } else {
+            system_instruction.clone()
+        };
 
-    let cold_handoff_from = if cfg.resume {
-        handoff::should_handoff_on_cold_resume(&initial_messages)
+    let cold_handoff_from = if cfg.resume || replay_task_history {
+        handoff::should_handoff_on_cold_resume(&initial_messages).or_else(|| {
+            (replay_task_history && !initial_messages.is_empty()).then(|| cfg.runner.clone())
+        })
     } else {
         None
     };
@@ -1319,9 +1327,10 @@ pub fn launch_headless_chat_with_turns(
     hub.insert(key, Arc::clone(&running));
 
     if start_deferred {
-        // Session was switched before restart and hasn't sent a message to the new runner yet.
-        // Probe models now and defer spawning until the user's next message.
-        running.spawn_model_probe(cfg.runner.clone(), 1);
+        // The first prompt starts the driver with the saved transcript on its wire payload.
+        if !replay_task_history {
+            running.spawn_model_probe(cfg.runner.clone(), 1);
+        }
     } else {
         running.spawn_driver(cfg, 1);
     }
@@ -1329,15 +1338,14 @@ pub fn launch_headless_chat_with_turns(
     (running, turn_rx)
 }
 
-/// Starts a new structured Chat Mode session and connects the WebSocket.
-pub async fn handle_chat_socket(socket: WebSocket, cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
-    let workspace = cfg.workspace.clone();
-    let item_id = cfg.item_id.clone();
-    let running = start_chat(cfg, hub);
-    attach_chat_socket(socket, running, workspace, item_id).await;
+pub(crate) fn start_chat(cfg: ChatLaunchConfig, hub: Arc<ChatHub>) -> Arc<RunningChat> {
+    start_chat_with_turns(cfg, hub).0
 }
 
-pub(crate) fn start_chat(mut cfg: ChatLaunchConfig, hub: Arc<ChatHub>) -> Arc<RunningChat> {
+pub(crate) fn start_chat_with_turns(
+    mut cfg: ChatLaunchConfig,
+    hub: Arc<ChatHub>,
+) -> (Arc<RunningChat>, broadcast::Receiver<(bool, String)>) {
     let mut approval_level = ChatApprovalLevel::Ask;
     if cfg.resume {
         if let Some(rec) = get_session_record(&cfg.item_dir, &cfg.session_id) {
@@ -1362,7 +1370,7 @@ pub(crate) fn start_chat(mut cfg: ChatLaunchConfig, hub: Arc<ChatHub>) -> Arc<Ru
             cfg.thinking_level.as_deref(),
         );
     }
-    launch_headless_chat(cfg, hub, approval_level)
+    launch_headless_chat_with_turns(cfg, hub, approval_level)
 }
 
 /// Attaches a WebSocket to an existing `RunningChat` session.
@@ -1844,6 +1852,55 @@ read -r end
         );
         assert_eq!(state.messages.len(), messages.len());
     }
+    #[tokio::test]
+    async fn task_relaunch_restores_chat_and_saves_overflow_context() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "fixture", SessionMode::Chat).unwrap();
+        let previous = test_running_chat(tmp.path(), &rec.id, "fixture");
+        let message = ChatMessage {
+            id: "previous-progress".to_string(),
+            role: "assistant".to_string(),
+            blocks: vec![ChatBlock::Text {
+                text: format!(
+                    "Original task progress. {}",
+                    "x".repeat(handoff::DEFAULT_HANDOFF_MAX_CHARS)
+                ),
+                citations: Vec::new(),
+            }],
+            created_at: now_timestamp(),
+        };
+        let emitter = ChatEmitter {
+            running: Arc::clone(&previous),
+        };
+        emitter.persist_message(&message);
+        let hub = Arc::new(ChatHub::default());
+
+        let (restarted, _turns) = relaunch_task_chat_with_turns(
+            previous.base_cfg.clone(),
+            hub,
+            "Continue where the work stopped.".to_string(),
+        )
+        .await;
+
+        let ChatServerEvent::Snapshot {
+            messages,
+            session_id,
+            ..
+        } = restarted.build_snapshot(None).await
+        else {
+            panic!("expected chat snapshot");
+        };
+        assert_eq!(session_id, rec.id);
+        assert_eq!(messages.first().unwrap().id, message.id);
+        let overflow = std::fs::read_to_string(session_handoff_path(tmp.path(), &rec.id)).unwrap();
+        assert!(overflow.contains("Original task progress."));
+        assert_eq!(
+            load_persisted_chat_messages(tmp.path(), &rec.id)[0].id,
+            message.id
+        );
+    }
+
     #[tokio::test]
     async fn set_queued_prompts_updates_state_broadcasts_event_and_snapshots_in_order() {
         let tmp = TempDir::new().unwrap();

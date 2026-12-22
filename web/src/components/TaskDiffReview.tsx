@@ -5,6 +5,8 @@ import { Textarea } from "@/components/base/textarea/textarea";
 import { cx } from "@/utils/cx";
 import type { ExecState, TaskDiffResponse } from "../types";
 
+const COMMIT_FEEDBACK = "Review the worktree and commit only the changes for this ticket, including relevant changes from previous agents. Leave unrelated changes untouched and report anything that still blocks merging.";
+
 export function TaskDiffReview({
   workspace,
   itemId,
@@ -25,7 +27,7 @@ export function TaskDiffReview({
   const [diff, setDiff] = useState<TaskDiffResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"merging" | "requesting" | null>(null);
+  const [busy, setBusy] = useState<"merging" | "requesting" | "committing" | null>(null);
   const [feedback, setFeedback] = useState("");
   const [conflictFiles, setConflictFiles] = useState<string[]>([]);
 
@@ -86,15 +88,16 @@ export function TaskDiffReview({
       }
       await onUpdated();
     } catch (e) {
+      await loadDiff();
       setError(e instanceof Error ? e.message : "Failed to merge task");
     } finally {
       setBusy(null);
     }
   };
 
-  const handleRequestChanges = async () => {
-    if (!feedback.trim()) return;
-    setBusy("requesting");
+  const handleRequestChanges = async (message: string, action: "requesting" | "committing") => {
+    if (!message.trim()) return;
+    setBusy(action);
     setError("");
     try {
       const res = await fetch(
@@ -102,14 +105,14 @@ export function TaskDiffReview({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ feedback: feedback.trim() }),
+          body: JSON.stringify({ feedback: message.trim() }),
         }
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error ?? "Failed to send review feedback");
       }
-      setFeedback("");
+      if (action === "requesting") setFeedback("");
       await onUpdated();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to send review feedback");
@@ -117,6 +120,9 @@ export function TaskDiffReview({
       setBusy(null);
     }
   };
+
+  const needsCommit = diff?.uncommitted_changes ?? execState === "needs_commit";
+  const running = execState === "running";
 
   return (
     <section className="mb-4 flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5">
@@ -167,10 +173,20 @@ export function TaskDiffReview({
         </p>
       )}
 
-      {diff?.uncommitted_changes && (
-        <p className="text-caption-1-medium text-status-yellow-text">
-          Uncommitted changes remain in the worktree. Commit or clean them before merging.
-        </p>
+      {hasWorktree && needsCommit && !running && execState !== "conflict" && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-caption-1-medium text-status-yellow-text">
+            Commit the remaining worktree changes before merging. If you commit them locally, refresh the diff.
+          </p>
+          <Button
+            variant="secondary"
+            size="small"
+            disabled={busy !== null || loading}
+            onClick={() => void handleRequestChanges(COMMIT_FEEDBACK, "committing")}
+          >
+            {busy === "committing" ? "Sending…" : "Ask Agent to Commit"}
+          </Button>
+        </div>
       )}
 
       {diff && diff.commits.length > 0 && (
@@ -230,7 +246,7 @@ export function TaskDiffReview({
               variant="primary"
               size="small"
               leadingIcon={RiCheckLine}
-              disabled={busy !== null || execState === "running"}
+              disabled={busy !== null || running || loading || !diff || needsCommit}
               onClick={() => void handleApproveMerge()}
             >
               {busy === "merging" ? "Merging…" : "Approve & Merge"}
@@ -253,7 +269,7 @@ export function TaskDiffReview({
             size="small"
             leadingIcon={RiSendPlaneLine}
             disabled={busy !== null || !feedback.trim()}
-            onClick={() => void handleRequestChanges()}
+            onClick={() => void handleRequestChanges(feedback, "requesting")}
           >
             {busy === "requesting" ? "Sending…" : "Request Changes"}
           </Button>

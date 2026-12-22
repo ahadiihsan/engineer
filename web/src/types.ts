@@ -556,6 +556,7 @@ export type ExecState =
   | "queued"
   | "running"
   | "awaiting_review"
+  | "needs_commit"
   | "conflict"
   | "merged"
   | "failed"

@@ -253,6 +253,7 @@ pub async fn run_claude_driver(
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut agent_session_reported = false;
+    let mut interrupt_pending = false;
     let mut pending_permissions: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut selected_model: Option<String> = cfg.model.clone();
@@ -353,14 +354,14 @@ pub async fn run_claude_driver(
                     DriverCommand::RemoveQueuedPrompt { .. } => {}
                     DriverCommand::Interrupt => {
                         let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
-                        let _ = write_ndjson(
+                        interrupt_pending = write_ndjson(
                             &mut stdin,
                             &json!({
                                 "type": "control_request",
                                 "request_id": req_id,
                                 "request": { "subtype": "interrupt" }
                             }),
-                        ).await;
+                        ).await.is_ok();
                     }
                     DriverCommand::Shutdown => {
                         let _ = child.kill().await;
@@ -556,7 +557,12 @@ pub async fn run_claude_driver(
                                     .await;
                             }
                         }
-                        emitter.set_turn_active(false, "idle").await;
+                        let status = if std::mem::take(&mut interrupt_pending) {
+                            "interrupted"
+                        } else {
+                            "idle"
+                        };
+                        emitter.set_turn_active(false, status).await;
                     }
                     "control_request" => {
                         let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("").to_string();

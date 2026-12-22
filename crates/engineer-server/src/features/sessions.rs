@@ -960,6 +960,29 @@ async fn ws_chat(
             (target.name.clone(), path)
         })
         .collect();
+    let managed_task = if prep.stage == Some(Stage::Dev) {
+        load_execution_state(&prep.item_dir)?
+            .tickets
+            .into_iter()
+            .find_map(|(ticket, exec)| {
+                let branch = exec.work_branch?;
+                let path = Path::new(exec.worktree_path.as_deref()?);
+                (exec.session_id.as_deref() == Some(prep.session_id.as_str()) && path == prep.cwd)
+                    .then_some((ticket, branch))
+            })
+    } else {
+        None
+    };
+    let mut instruction = (!prep.resume).then_some(prep.seed_prompt);
+    if let Some((_, branch)) = &managed_task {
+        let commit_instruction = orchestrator::task_commit_instruction(branch);
+        if let Some(prompt) = &mut instruction {
+            prompt.push_str("\n\n");
+            prompt.push_str(&commit_instruction);
+        } else {
+            instruction = Some(commit_instruction);
+        }
+    }
     let cfg = chat::ChatLaunchConfig {
         workspace: prep.workspace_name,
         cwd: prep.cwd,
@@ -973,7 +996,7 @@ async fn ws_chat(
         mention_targets,
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: None,
-        system_instruction: (!prep.resume).then_some(prep.seed_prompt),
+        system_instruction: instruction,
         resume: prep.resume,
         model: prep.effective_model,
         thinking_level: prep.effective_thinking_level,
@@ -983,7 +1006,30 @@ async fn ws_chat(
     };
     let chat_hub = Arc::clone(&state.chat_hub);
 
-    Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, chat_hub)))
+    let orchestrator = Arc::clone(&state.orchestrator);
+    Ok(ws_upgrade.on_upgrade(move |socket| async move {
+        let workspace = cfg.workspace.clone();
+        let item_id = cfg.item_id.clone();
+        let session_id = cfg.session_id.clone();
+        let key = chat::ChatHub::key(&workspace, &item_id, &session_id);
+        let running = if let Some(running) = chat_hub.get(&key) {
+            running
+        } else {
+            let (running, turns) = chat::start_chat_with_turns(cfg, chat_hub);
+            if let Some((ticket, _)) = managed_task {
+                orchestrator.spawn_turn_watcher(
+                    workspace.clone(),
+                    item_id.clone(),
+                    ticket,
+                    session_id,
+                    false,
+                    turns,
+                );
+            }
+            running
+        };
+        chat::attach_chat_socket(socket, running, workspace, item_id).await;
+    }))
 }
 
 pub(crate) fn resolve_ticket_cwd(
