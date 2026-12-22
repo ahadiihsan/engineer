@@ -16,9 +16,52 @@ export interface ProposedBranchSwitch {
   reason?: string;
 }
 
+function unwrapBranchSwitchInput(input: unknown): Record<string, unknown> | null {
+  let current: unknown = input;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === "string") {
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (!current || typeof current !== "object" || Array.isArray(current)) return null;
+    const record = current as Record<string, unknown>;
+    if ("branch" in record || "worktree_path" in record) return record;
+    if ("arguments" in record && record.arguments != null) {
+      current = record.arguments;
+      continue;
+    }
+    if ("rawInput" in record && record.rawInput != null) {
+      current = record.rawInput;
+      continue;
+    }
+    if ("input" in record && record.input != null) {
+      current = record.input;
+      continue;
+    }
+    if (Array.isArray(record.content)) {
+      const textEntry = record.content.find(
+        (c): c is { text: string } =>
+          Boolean(c) && typeof c === "object" && typeof (c as Record<string, unknown>).text === "string",
+      );
+      if (textEntry) {
+        current = textEntry.text;
+        continue;
+      }
+    }
+    return record;
+  }
+  return current && typeof current === "object" && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
 export function parseProposedBranchSwitch(input: unknown): ProposedBranchSwitch | null {
-  if (!input || typeof input !== "object") return null;
-  const raw = input as Record<string, unknown>;
+  const raw = unwrapBranchSwitchInput(input);
+  if (!raw) return null;
   const branch = typeof raw.branch === "string" && raw.branch.trim() ? raw.branch.trim() : undefined;
   const worktreePath =
     typeof raw.worktree_path === "string" && raw.worktree_path.trim()

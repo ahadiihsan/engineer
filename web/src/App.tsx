@@ -58,16 +58,17 @@ import { AgentIcon, agentLabel } from "./components/AgentIcon";
 import { AgentChatView, type AgentChatSuggestion } from "./components/AgentChatView";
 import { AgentPickerModal } from "./components/AgentPickerModal";
 import { NewWorkItemModal, type PendingWorkItemFile } from "./components/NewWorkItemModal";
-import { ReviewBoardView } from "./components/ReviewBoardView";
+import { ReviewBoardView, type ReviewArtifactState } from "./components/ReviewBoardView";
 import { EngineerSettings, WorkspaceSettings, type SettingsTab } from "./components/WorkspaceSettings";
 import { TagChip, TagInput, normalizeTags } from "./components/TagInput";
 import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
 import { WorkspaceRightPanel, type RightPanelTab } from "./components/WorkspaceRightPanel";
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
+import { connectChat, type ChatConnectionState } from "./utils/chatConnection";
 import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
 import { GcloudAuthModal } from "./components/GcloudSettings";
 import { AgentLimitsMenu } from "./components/AgentLimitsMenu";
-import { StageGeneration } from "./components/StageGeneration";
+import { StageArtifactReveal } from "./components/StageGeneration";
 import { BriefView } from "./components/BriefView";
 import { DashboardView } from "./components/DashboardView";
 import { TaskList } from "./components/TaskList";
@@ -297,10 +298,17 @@ export function App() {
   const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>(getSavedWorkspaces);
   const [items, setItems] = useState<WorkItemSummary[]>([]);
   const [ticketCards, setTicketCards] = useState<TicketCard[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selectedItem = items.find((item) => item.id === selectedId) ?? null;
+  const [selectedRef, setSelectedRef] = useState<{ workspace: string; itemId: string } | null>(null);
+  const selectedId = selectedRef?.itemId ?? null;
+  const selectedItem = selectedRef
+    ? items.find(
+        (item) => item.id === selectedRef.itemId && (item.workspace ?? "") === selectedRef.workspace,
+      ) ?? null
+    : null;
   const primaryWs = selectedWorkspaces[0] ?? workspaces[0]?.id ?? "";
-  const activeWs = selectedItem?.workspace ?? primaryWs;
+  const activeWs =
+    selectedItem?.workspace ??
+    (selectedRef && selectedWorkspaces.includes(selectedRef.workspace) ? selectedRef.workspace : primaryWs);
   const selectedDraft = Boolean(selectedItem?.draft);
   const selectedDraftRef = useRef(selectedDraft);
   selectedDraftRef.current = selectedDraft;
@@ -371,7 +379,10 @@ export function App() {
   const panelHeadingRef = useRef<HTMLHeadingElement>(null);
   const panelTriggerRef = useRef<HTMLElement | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
-  const [reviewArtifact, setReviewArtifact] = useState<{ key: string; content: string | null } | null>(null);
+  const [artifactStatus, setArtifactStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
+  const [artifactError, setArtifactError] = useState<string>("");
+  const [reviewArtifact, setReviewArtifact] = useState<ReviewArtifactState | null>(null);
+  const [reviewRefreshVersion, setReviewRefreshVersion] = useState(0);
   const [activeFile, setActiveFile] = useState<string>("README.md");
   const [fileContent, setFileContent] = useState<string>("");
   const [readmeView, setReadmeView] = useState<ReadmeView | null>(null);
@@ -416,7 +427,8 @@ export function App() {
   const [preferredMode, setPreferredMode] = useState<SessionMode>("chat");
   const [sessionViewMode, setSessionViewMode] = useState<SessionMode>("terminal");
   const [ptyConnected, setPtyConnected] = useState(false);
-  const [chatConnected, setChatConnected] = useState(false);
+  const [chatConnectionState, setChatConnectionState] = useState<ChatConnectionState>("idle");
+  const chatConnected = chatConnectionState === "connected";
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
   const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
@@ -442,7 +454,34 @@ export function App() {
   const replayFitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const chatWsRef = useRef<WebSocket | null>(null);
+  const chatConnectionRef = useRef<ReturnType<typeof connectChat> | null>(null);
   const stageAutoOpenVisitRef = useRef<number | null>(null);
+  const selectedRefRef = useRef(selectedRef);
+  selectedRefRef.current = selectedRef;
+  const itemsRequestRef = useRef(0);
+  const itemsAbortRef = useRef<AbortController | null>(null);
+  const manifestRequestRef = useRef(0);
+  const manifestAbortRef = useRef<AbortController | null>(null);
+  const agentLookupRef = useRef(0);
+  const agentLookupAbortRef = useRef<AbortController | null>(null);
+  const sessionInspectRequestRef = useRef(0);
+  const sessionInspectAbortRef = useRef<AbortController | null>(null);
+  const selectedSessionIdRef = useRef(selectedSessionId);
+  selectedSessionIdRef.current = selectedSessionId;
+  const isCurrentItem = (wsId: string, itemId: string) =>
+    activeWsRef.current === wsId && selectedIdRef.current === itemId;
+
+  useEffect(() => {
+    setChatConnectionState("idle");
+    return () => {
+      chatConnectionRef.current?.close();
+      chatConnectionRef.current = null;
+      agentLookupAbortRef.current?.abort();
+      agentLookupAbortRef.current = null;
+      sessionInspectAbortRef.current?.abort();
+      sessionInspectAbortRef.current = null;
+    };
+  }, [activeWs, selectedId]);
 
   useEffect(() => {
     if (workspacesLoaded) {
@@ -460,7 +499,11 @@ export function App() {
     setItems((prev) => {
       const next = prev.filter((item) => !item.workspace || validIds.has(item.workspace));
       if (next.length !== prev.length) {
-        setSelectedId((sel) => (sel && !next.some((item) => item.id === sel) ? null : sel));
+        setSelectedRef((sel) =>
+          sel && !next.some((item) => item.id === sel.itemId && (item.workspace ?? "") === sel.workspace)
+            ? null
+            : sel,
+        );
         return next;
       }
       return prev;
@@ -503,6 +546,8 @@ export function App() {
   }, []);
 
   const fetchItems = useCallback(async (wsTarget?: string | string[]): Promise<WorkItemSummary[] | null> => {
+    itemsAbortRef.current?.abort();
+    const requestId = ++itemsRequestRef.current;
     const targetList = Array.isArray(wsTarget)
       ? wsTarget
       : selectedWorkspacesRef.current.length > 0
@@ -511,31 +556,39 @@ export function App() {
           ? [wsTarget]
           : [];
     if (targetList.length === 0) {
+      itemsAbortRef.current = null;
       setItems([]);
       setTicketCards([]);
       return [];
     }
-    const results = await Promise.all(
-      targetList.map(async (wsId) => {
-        const [itemsRes, ticketsRes] = await Promise.all([
-          fetch(`/api/work-items?workspace=${encodeURIComponent(wsId)}`),
-          fetch(`/api/tickets?workspace=${encodeURIComponent(wsId)}`),
-        ]);
-        const [nextItems, nextTickets] = await Promise.all([
-          itemsRes.ok ? (itemsRes.json() as Promise<WorkItemSummary[]>) : [],
-          ticketsRes.ok ? (ticketsRes.json() as Promise<TicketCard[]>) : [],
-        ]);
-        return {
-          items: nextItems.map((it) => ({ ...it, workspace: wsId })),
-          tickets: nextTickets.map((t) => ({ ...t, workspace: wsId })),
-        };
-      }),
-    );
-    const mergedItems = results.flatMap((r) => r.items);
-    const mergedTickets = results.flatMap((r) => r.tickets);
-    setItems(mergedItems);
-    setTicketCards(mergedTickets);
-    return mergedItems;
+    const controller = new AbortController();
+    itemsAbortRef.current = controller;
+    try {
+      const results = await Promise.all(
+        targetList.map(async (wsId) => {
+          const [itemsRes, ticketsRes] = await Promise.all([
+            fetch(`/api/work-items?workspace=${encodeURIComponent(wsId)}`, { signal: controller.signal }),
+            fetch(`/api/tickets?workspace=${encodeURIComponent(wsId)}`, { signal: controller.signal }),
+          ]);
+          const [nextItems, nextTickets] = await Promise.all([
+            itemsRes.ok ? (itemsRes.json() as Promise<WorkItemSummary[]>) : [],
+            ticketsRes.ok ? (ticketsRes.json() as Promise<TicketCard[]>) : [],
+          ]);
+          return {
+            items: nextItems.map((it) => ({ ...it, workspace: wsId })),
+            tickets: nextTickets.map((t) => ({ ...t, workspace: wsId })),
+          };
+        }),
+      );
+      if (controller.signal.aborted || requestId !== itemsRequestRef.current) return null;
+      const mergedItems = results.flatMap((r) => r.items);
+      const mergedTickets = results.flatMap((r) => r.tickets);
+      setItems(mergedItems);
+      setTicketCards(mergedTickets);
+      return mergedItems;
+    } catch {
+      return null;
+    }
   }, []);
 
   const refreshDrafts = async () => {
@@ -552,7 +605,7 @@ export function App() {
       if (!response.ok || !result) {
         throw new Error(result?.error ?? "Could not refresh drafts. Reload Engineer and try again.");
       }
-      await fetchItems(workspace);
+      await fetchItems();
       const changes = [];
       if (result.imported > 0) changes.push(result.imported === 1 ? "1 new draft." : `${result.imported} new drafts.`);
       if (result.updated > 0) changes.push(result.updated === 1 ? "1 work item updated." : `${result.updated} work items updated.`);
@@ -576,20 +629,39 @@ export function App() {
   const artifactRequest = useRef(0);
 
   const fetchManifest = useCallback(async (wsId: string, itemId: string) => {
-    const res = await fetch(
-      `/api/work-items/${encodeURIComponent(itemId)}/manifest?workspace=${encodeURIComponent(wsId)}`
-    );
-    if (res.ok) setManifest(await res.json());
-  }, []);
-
-  const fetchSessions = useCallback(async (wsId: string, itemId: string): Promise<SessionRecord[] | null> => {
+    manifestAbortRef.current?.abort();
+    const requestId = ++manifestRequestRef.current;
+    const controller = new AbortController();
+    manifestAbortRef.current = controller;
     try {
       const res = await fetch(
-        `/api/work-items/${encodeURIComponent(itemId)}/sessions?workspace=${encodeURIComponent(wsId)}`
+        `/api/work-items/${encodeURIComponent(itemId)}/manifest?workspace=${encodeURIComponent(wsId)}`,
+        { signal: controller.signal },
+      );
+      if (!res.ok) return;
+      const data: ContextManifest = await res.json();
+      if (
+        !controller.signal.aborted &&
+        requestId === manifestRequestRef.current &&
+        activeWsRef.current === wsId &&
+        selectedIdRef.current === itemId
+      ) {
+        setManifest(data);
+      }
+    } catch {
+      // Ignore aborted or transient manifest reads.
+    }
+  }, []);
+
+  const fetchSessions = useCallback(async (wsId: string, itemId: string, signal?: AbortSignal): Promise<SessionRecord[] | null> => {
+    try {
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(itemId)}/sessions?workspace=${encodeURIComponent(wsId)}`,
+        { signal },
       );
       if (!res.ok) return null;
       const records: SessionRecord[] = await res.json();
-      if (activeWsRef.current === wsId && selectedIdRef.current === itemId) setSessions(records);
+      if (!signal?.aborted && activeWsRef.current === wsId && selectedIdRef.current === itemId) setSessions(records);
       return records;
     } catch {
       return null;
@@ -600,15 +672,39 @@ export function App() {
     const target = JSON.stringify([wsId, itemId, file]);
     if (artifactTarget.current !== target) return;
     const request = ++artifactRequest.current;
-    const [content, readme] = await Promise.all([
+    const [artifactResult, readme] = await Promise.all([
       fetch(`/api/work-items/${encodeURIComponent(itemId)}/artifact?workspace=${encodeURIComponent(wsId)}&file=${encodeURIComponent(file)}`)
-        .then(async (res) => res.ok ? (await res.json()).content as string : ""),
+        .then(async (res) => {
+          if (res.ok) {
+            const payload = await res.json();
+            return { status: "loaded" as const, content: (payload.content ?? "") as string, error: "" };
+          }
+          if (res.status === 404) {
+            return { status: "missing" as const, content: "", error: "" };
+          }
+          const payload = await res.json().catch(() => null);
+          return {
+            status: "error" as const,
+            content: null,
+            error: (payload?.error as string) || `Could not load ${file} (HTTP ${res.status}).`,
+          };
+        })
+        .catch(() => ({
+          status: "error" as const,
+          content: null,
+          error: `Could not load ${file}.`,
+        })),
       fetch(`/api/work-items/${encodeURIComponent(itemId)}/readme?workspace=${encodeURIComponent(wsId)}`)
-        .then(async (res) => res.ok ? await res.json() as ReadmeView : null),
+        .then(async (res) => res.ok ? await res.json() as ReadmeView : null)
+        .catch(() => null),
     ]);
     if (request !== artifactRequest.current || target !== artifactTarget.current) return;
     setArtifactLoading(false);
-    if (!rawEditingRef.current) setFileContent(content);
+    setArtifactStatus(artifactResult.status);
+    setArtifactError(artifactResult.error);
+    if (!rawEditingRef.current && artifactResult.content !== null) {
+      setFileContent(artifactResult.content);
+    }
     if (readme) setReadmeView(readme);
   }, []);
 
@@ -618,6 +714,8 @@ export function App() {
       if (target !== artifactTarget.current) {
         setFileContent("");
         setArtifactLoading(true);
+        setArtifactStatus("loading");
+        setArtifactError("");
       }
       artifactTarget.current = target;
       setActiveFile(file);
@@ -628,7 +726,7 @@ export function App() {
     [refreshArtifact]
   );
 
-  const selectedIdRef = useRef<string>(selectedId);
+  const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
   const drawerOpenRef = useRef<boolean>(drawerOpen);
   drawerOpenRef.current = drawerOpen;
@@ -706,29 +804,44 @@ export function App() {
   const selectedWorkspacesKey = selectedWorkspaces.join("\0");
 
   useEffect(() => {
-    if (selectedWorkspaces.length === 0) return;
+    if (selectedWorkspaces.length === 0) {
+      void fetchItems([]);
+      return;
+    }
     void fetchItems(selectedWorkspaces);
 
     let timer: number | undefined;
+    const scheduleRefresh = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        void fetchItems(selectedWorkspacesRef.current);
+        void fetchDashboard();
+        setReviewRefreshVersion((v) => v + 1);
+        const id = selectedIdRef.current;
+        const itemWs = activeWsRef.current;
+        if (id && itemWs) {
+          if (!selectedDraftRef.current) {
+            void fetchManifest(itemWs, id);
+            void fetchSessions(itemWs, id);
+          }
+          if (drawerOpenRef.current && !rawEditingRef.current) {
+            void refreshArtifact(itemWs, id, activeFileRef.current);
+          }
+        }
+      }, 120);
+    };
     const sources = selectedWorkspaces.map((wsId) => {
       const events = new EventSource(`/api/events?workspace=${encodeURIComponent(wsId)}`);
-      events.onmessage = () => {
-        if (timer) window.clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          void fetchItems(selectedWorkspacesRef.current);
-          void fetchDashboard();
-          const id = selectedIdRef.current;
-          const itemWs = activeWsRef.current;
-          if (id && itemWs) {
-            if (!selectedDraftRef.current) {
-              fetchManifest(itemWs, id);
-              fetchSessions(itemWs, id);
-            }
-            if (drawerOpenRef.current && !rawEditingRef.current) {
-              refreshArtifact(itemWs, id, activeFileRef.current);
-            }
-          }
-        }, 120);
+      let hadError = false;
+      events.onmessage = scheduleRefresh;
+      events.onerror = () => {
+        hadError = true;
+      };
+      events.onopen = () => {
+        if (hadError) {
+          hadError = false;
+          scheduleRefresh();
+        }
       };
       return events;
     });
@@ -745,13 +858,15 @@ export function App() {
   }, [activeSection, fetchDashboard]);
 
   useEffect(() => {
+    setManifest(null);
+    setSessions([]);
     if (activeWs && selectedId && !selectedDraft) {
-      fetchManifest(activeWs, selectedId);
-      fetchSessions(activeWs, selectedId);
-    } else {
-      setManifest(null);
-      setSessions([]);
+      void fetchManifest(activeWs, selectedId);
+      void fetchSessions(activeWs, selectedId);
     }
+    return () => {
+      manifestAbortRef.current?.abort();
+    };
   }, [activeWs, selectedId, selectedDraft, fetchManifest, fetchSessions]);
 
   // Live PTY xterm.js lifecycle
@@ -893,21 +1008,24 @@ export function App() {
     wsRef.current = null;
     setPtyConnected(false);
     termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
-    chatWsRef.current?.close();
-    chatWsRef.current = null;
-    setChatConnected(false);
+    chatConnectionRef.current?.close();
+    chatConnectionRef.current = null;
+    setChatConnectionState("idle");
     setChatActiveTurn(false);
     setChatQueuedPrompts([]);
   };
 
   const stopPtySession = async () => {
+    const workspace = activeWs;
+    const itemId = selectedId;
+    const sessionId = liveSessionId;
     detachPtySocket();
-    if (activeWs && selectedId && liveSessionId) {
+    if (workspace && itemId && sessionId) {
       await fetch(
-        `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(liveSessionId)}/kill?workspace=${encodeURIComponent(activeWs)}`,
+        `/api/work-items/${encodeURIComponent(itemId)}/sessions/${encodeURIComponent(sessionId)}/kill?workspace=${encodeURIComponent(workspace)}`,
         { method: "POST" }
       );
-      await fetchSessions(activeWs, selectedId);
+      await fetchSessions(workspace, itemId);
     }
   };
 
@@ -974,10 +1092,12 @@ export function App() {
         } else {
           try {
             const { session_id } = JSON.parse(ev.data) as { session_id: string };
-            setLiveSessionId(session_id);
             const item = params.get("item");
             const workspace = params.get("workspace");
-            if (item && workspace) void fetchSessions(workspace, item);
+            if (item && workspace && isCurrentItem(workspace, item)) {
+              setLiveSessionId(session_id);
+              void fetchSessions(workspace, item);
+            }
           } catch {
             // ignore malformed control frame
           }
@@ -1001,14 +1121,17 @@ export function App() {
   };
 
   const connectChatSocket = (params: URLSearchParams) => {
+    const item = params.get("item");
+    const workspace = params.get("workspace");
+    const sessionId = params.get("attach") ?? params.get("resume_session");
+    const preserveTranscript = selectedSessionId === "live" && sessionId !== null && sessionId === liveSessionId;
     detachPtySocket();
     setSessionViewMode("chat");
-    setChatConnected(false);
     setChatCurrentRunner(params.get("runner") ?? "claude");
     setChatBranch(undefined);
     setChatApprovalLevel("ask");
     setChatThinkingLevel(null);
-    setChatMessages([]);
+    if (!preserveTranscript) setChatMessages([]);
     setChatPendingApprovals([]);
     setChatCurrentModel(null);
     setChatAvailableModels([]);
@@ -1017,28 +1140,19 @@ export function App() {
     setChatLiveCitations([]);
     setChatActiveTurn(false);
     setChatQueuedPrompts([]);
-    setLiveSessionId(params.get("attach"));
+    setLiveSessionId(sessionId);
     setVerificationVisible(false);
     setSelectedSessionId("live");
     setDetailPane("sessions");
 
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    let receivedSnapshot = false;
-    const sock = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
-    sock.onmessage = (ev) => {
-      if (chatWsRef.current !== sock) return;
-      let data: any;
-      try {
-        data = JSON.parse(ev.data as string);
-      } catch {
-        return;
-      }
+    const isTargetCurrent = () =>
+      workspace !== null && item !== null && isCurrentItem(workspace, item);
+    let wasActiveTurn = false;
+    const handleMessage = (data: any) => {
       switch (data.type) {
         case "snapshot":
-          receivedSnapshot = true;
           setChatBranch(typeof data.branch === "string" ? data.branch : undefined);
           setLiveSessionId(data.session_id);
-          setChatConnected(true);
           if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
           setChatApprovalLevel(data.approval_level ?? "ask");
           setChatCurrentModel(data.current_model ?? null);
@@ -1052,17 +1166,14 @@ export function App() {
           setChatMessages(data.messages ?? []);
           setChatPendingApprovals(data.pending_approvals ?? []);
           setChatQueuedPrompts(Array.isArray(data.queued_prompts) ? (data.queued_prompts as ChatQueuedPrompt[]) : []);
-          setChatActiveTurn(Boolean(data.active_turn));
+          wasActiveTurn = Boolean(data.active_turn);
+          setChatActiveTurn(wasActiveTurn);
           setChatLiveThinking(data.live_thinking ?? "");
           setChatLiveText(data.live_text ?? "");
           setChatLiveCitations(
             Array.isArray(data.live_citations) ? (data.live_citations as ChatCitation[]) : []
           );
-          {
-            const item = params.get("item");
-            const workspace = params.get("workspace");
-            if (item && workspace) void fetchSessions(workspace, item);
-          }
+          if (item && workspace) void fetchSessions(workspace, item);
           break;
         case "user_message":
           setChatMessages((prev) => [...prev, data.message]);
@@ -1129,20 +1240,27 @@ export function App() {
           setChatLiveThinking("");
           setChatLiveText("");
           setChatLiveCitations([]);
-          {
-            const item = params.get("item");
-            const workspace = params.get("workspace");
-            if (item && workspace) void fetchSessions(workspace, item);
-          }
+          if (item && workspace) void fetchSessions(workspace, item);
           break;
-        case "turn_state":
-          setChatActiveTurn(Boolean(data.active_turn));
-          if (!data.active_turn) {
+        case "turn_state": {
+          const nextActive = Boolean(data.active_turn);
+          const turnEnded = wasActiveTurn && !nextActive;
+          wasActiveTurn = nextActive;
+          setChatActiveTurn(nextActive);
+          if (!nextActive) {
             setChatLiveThinking("");
             setChatLiveText("");
             setChatLiveCitations([]);
           }
+          if (turnEnded && workspace && item) {
+            void fetchItems();
+            setReviewRefreshVersion((v) => v + 1);
+            if (isTargetCurrent() && drawerOpenRef.current && !rawEditingRef.current) {
+              void refreshArtifact(workspace, item, activeFileRef.current);
+            }
+          }
           break;
+        }
         case "error":
           setChatMessages((prev) => [
             ...prev,
@@ -1156,71 +1274,54 @@ export function App() {
           break;
       }
     };
-    sock.onclose = () => {
-      if (chatWsRef.current !== sock) return;
-      chatWsRef.current = null;
-      setChatConnected(false);
-      setChatActiveTurn(false);
-      setChatQueuedPrompts([]);
-      const item = params.get("item");
-      const workspace = params.get("workspace");
-      if (item && workspace === activeWsRef.current && item === selectedIdRef.current) {
-        void fetchSessions(workspace, item);
-      }
-    };
-    sock.onerror = () => {
-      if (chatWsRef.current !== sock) return;
-      const attachSid = params.get("attach");
-      const item = params.get("item");
-      const workspace = params.get("workspace");
-      if (!receivedSnapshot && attachSid && item && workspace) {
-        void fetch(
-          `/api/work-items/${encodeURIComponent(item)}/sessions/${encodeURIComponent(attachSid)}/chat?workspace=${encodeURIComponent(workspace)}`
-        )
-          .then(async (res) => {
-            if (!res.ok) throw new Error("not found");
-            const data = await res.json();
-            if (chatWsRef.current !== sock) return;
-            setSelectedSessionId(attachSid);
-            setChatMessages(data.messages ?? []);
-            setChatQueuedPrompts([]);
-            void fetchSessions(workspace, item);
-          })
-          .catch(() => {
-            if (chatWsRef.current !== sock) return;
-            setChatMessages((prev) => [
-              ...prev,
-              {
-                id: `err-${Date.now()}`,
-                role: "system",
-                blocks: [{ type: "text", text: "Could not connect to the agent chat session." }],
-                created_at: "",
-              },
-            ]);
-          });
-        return;
-      }
-      setChatMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          role: "system",
-          blocks: [{ type: "text", text: "Could not connect to the agent chat session." }],
-          created_at: "",
-        },
-      ]);
-    };
-    chatWsRef.current = sock;
+    chatConnectionRef.current = connectChat({
+      params,
+      socketRef: chatWsRef,
+      onMessage: handleMessage,
+      onStateChange: (state) => {
+        setChatConnectionState(state);
+        if (state !== "reconnecting" && state !== "disconnected") return;
+        setChatActiveTurn(false);
+        setChatPendingApprovals([]);
+        setChatQueuedPrompts([]);
+        setChatLiveThinking("");
+        setChatLiveText("");
+        setChatLiveCitations([]);
+      },
+      isSessionClosed: async (id, signal) => {
+        if (!workspace || !item) return false;
+        const sessions = await fetchSessions(workspace, item, signal);
+        return sessions?.some((session) => session.id === id && session.status === "closed") ?? false;
+      },
+      onSessionClosed: async (id, signal) => {
+        if (!workspace || !item) return;
+        const res = await fetch(
+          `/api/work-items/${encodeURIComponent(item)}/sessions/${encodeURIComponent(id)}/chat?workspace=${encodeURIComponent(workspace)}`,
+          { signal },
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!signal.aborted && isTargetCurrent()) setChatMessages(data.messages ?? []);
+      },
+    });
   };
 
-  const startPtySession = (scope: AgentScope, chosenRunner: string, previous?: SessionRecord, modeOverride?: SessionMode) => {
-    if (!activeWs || !selectedId) return;
+  const startPtySession = (
+    scope: AgentScope,
+    chosenRunner: string,
+    previous?: SessionRecord,
+    modeOverride?: SessionMode,
+    targetOverride?: { workspace: string; itemId: string },
+  ) => {
+    const workspace = targetOverride?.workspace ?? selectedItem?.workspace ?? activeWs;
+    const itemId = targetOverride?.itemId ?? selectedId;
+    if (!workspace || !itemId) return;
     setAgentScope(scope);
     const effectiveMode =
       modeOverride ??
       previous?.mode ??
       (supportsChatMode(chosenRunner) ? preferredMode : "terminal");
-    const params = new URLSearchParams({ workspace: activeWs, runner: chosenRunner, item: selectedId });
+    const params = new URLSearchParams({ workspace, runner: chosenRunner, item: itemId });
     if (scope.kind === "ticket") params.set("ticket", scope.file);
     if (scope.kind === "work") params.set("work_scope", "true");
     if (previous) params.set("resume_session", previous.id);
@@ -1236,7 +1337,7 @@ export function App() {
       connectChatSocket(params);
       return;
     }
-    connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${selectedId}…`);
+    connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${itemId}…`);
   };
 
   const resumeSession = (session: SessionRecord) => {
@@ -1248,7 +1349,9 @@ export function App() {
   };
 
   const attachPtySession = (sess: SessionRecord) => {
-    if (!activeWs || !selectedId) return;
+    const workspace = selectedItem?.workspace ?? activeWs;
+    const itemId = selectedId;
+    if (!workspace || !itemId) return;
     setRunner(sess.runner);
     setAgentScope(
       sess.ticket
@@ -1258,9 +1361,9 @@ export function App() {
           : { kind: "work" }
     );
     const params = new URLSearchParams({
-      workspace: activeWs,
+      workspace,
       runner: sess.runner,
-      item: selectedId,
+      item: itemId,
       attach: sess.id,
     });
     if (sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl")) {
@@ -1274,16 +1377,34 @@ export function App() {
     panelTriggerRef.current = document.activeElement as HTMLElement | null;
     setSessionReopenFilter("stage");
     setSessionSearchQuery("");
-    if (activeWs && selectedId && selectedItem) {
-      const fresh = await fetchSessions(activeWs, selectedId);
+    agentLookupAbortRef.current?.abort();
+    const lookupId = ++agentLookupRef.current;
+    const workspace = selectedItem?.workspace ?? activeWs;
+    const itemId = selectedId;
+    const item = selectedItem;
+    if (workspace && itemId && item) {
+      const controller = new AbortController();
+      agentLookupAbortRef.current = controller;
+      const fresh = await fetchSessions(workspace, itemId, controller.signal);
+      if (
+        controller.signal.aborted ||
+        lookupId !== agentLookupRef.current ||
+        !drawerOpenRef.current ||
+        !isCurrentItem(workspace, itemId)
+      ) {
+        return;
+      }
       const list = fresh ?? sessions;
       const matchesScope = (session: SessionRecord) => {
         if (scope.kind === "work") return !session.stage;
         if (scope.kind === "stage") {
-          return session.stage === selectedItem.stage && !session.ticket;
+          return session.stage === item.stage && !session.ticket;
         }
         const matchingTask = ticketCards.find(
-          (ticket) => ticket.parent_id === selectedItem.id && ticket.file === scope.file
+          (ticket) =>
+            (ticket.workspace ?? "") === workspace &&
+            ticket.parent_id === item.id &&
+            ticket.file === scope.file
         );
         return session.ticket === scope.file || (matchingTask ? session.ticket === matchingTask.id : false);
       };
@@ -1292,11 +1413,11 @@ export function App() {
         setPendingAgentScope(null);
         const latestMode: SessionMode =
           latest.mode ?? (latest.log_file.endsWith(".chat.jsonl") ? "chat" : "terminal");
-        if (selectedSessionId === "live" && liveSessionId === latest.id) {
+        if (selectedSessionIdRef.current === "live" && liveSessionId === latest.id) {
           setDetailPane("sessions");
         } else {
           setRunner(latest.runner);
-          startPtySession(scope, latest.runner, latest, latestMode);
+          startPtySession(scope, latest.runner, latest, latestMode, { workspace, itemId });
         }
         return;
       }
@@ -1305,37 +1426,60 @@ export function App() {
   };
 
   const inspectPastSession = async (sess: SessionRecord) => {
-    if (!selectedId) return;
+    const workspace = selectedItem?.workspace ?? activeWs;
+    const itemId = selectedId;
+    if (!workspace || !itemId) return;
+    sessionInspectAbortRef.current?.abort();
+    const requestId = ++sessionInspectRequestRef.current;
+    const controller = new AbortController();
+    sessionInspectAbortRef.current = controller;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      requestId === sessionInspectRequestRef.current &&
+      isCurrentItem(workspace, itemId) &&
+      selectedSessionIdRef.current === sess.id;
     detachPtySocket();
     setSessionLog("");
     setChatMessages([]);
     setChatPendingApprovals([]);
     setChatQueuedPrompts([]);
     setSelectedSessionId(sess.id);
+    selectedSessionIdRef.current = sess.id;
     setDetailPane("sessions");
     const isChat = sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl");
-    if (isChat) {
-      setSessionViewMode("chat");
-      const res = await fetch(
-        `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(sess.id)}/chat?workspace=${encodeURIComponent(activeWs)}`
-      );
-      if (res.ok) {
+    try {
+      if (isChat) {
+        setSessionViewMode("chat");
+        const res = await fetch(
+          `/api/work-items/${encodeURIComponent(itemId)}/sessions/${encodeURIComponent(sess.id)}/chat?workspace=${encodeURIComponent(workspace)}`,
+          { signal: controller.signal },
+        );
+        if (!res.ok) return;
         const data = await res.json();
-        setChatMessages(data.messages ?? []);
+        if (isCurrent()) setChatMessages(data.messages ?? []);
+        return;
       }
-      return;
-    }
-    setSessionViewMode("terminal");
-    const res = await fetch(
-      `/api/work-items/${encodeURIComponent(selectedId)}/sessions/${encodeURIComponent(sess.id)}/log?workspace=${encodeURIComponent(activeWs)}`
-    );
-    if (res.ok) {
+      setSessionViewMode("terminal");
+      const res = await fetch(
+        `/api/work-items/${encodeURIComponent(itemId)}/sessions/${encodeURIComponent(sess.id)}/log?workspace=${encodeURIComponent(workspace)}`,
+        { signal: controller.signal },
+      );
+      if (!res.ok) return;
       const data = await res.json();
-      setSessionLog(data.log || "(empty session log)");
+      if (isCurrent()) setSessionLog(data.log || "(empty session log)");
+    } catch {
+      // Ignore aborted or failed session history reads.
     }
   };
 
-  const workTickets = workTab === "tasks" ? ticketCards.filter((ticket) => ticket.parent_id === selectedId) : [];
+  const workTickets =
+    workTab === "tasks" && selectedRef
+      ? ticketCards.filter(
+          (ticket) =>
+            ticket.parent_id === selectedRef.itemId &&
+            (ticket.workspace ?? "") === selectedRef.workspace
+        )
+      : [];
   const selectedTask = workTickets.find((ticket) => ticket.file === selectedTicketFile);
   const taskAction = selectedTask && !selectedItem?.archived ? ({
     ready: { label: "Start Dev", status: "in_progress" },
@@ -1369,6 +1513,7 @@ export function App() {
   const selectWorkTab = (tab: WorkTab, itemOverride?: WorkItemSummary, ticketOverride?: string | null) => {
     const item = itemOverride ?? selectedItem;
     if (!item) return;
+    const targetWs = item.workspace ?? activeWs;
     setWorkTab(tab);
     setStageVisit((v) => v + 1);
     setArtifactMode("hybrid");
@@ -1378,11 +1523,11 @@ export function App() {
     if (tab === "tasks") {
       setSelectedTicketFile(ticketOverride ?? null);
       if (ticketOverride) {
-        loadArtifact(activeWs, item.id, `tickets/${ticketOverride}`);
+        void loadArtifact(targetWs, item.id, `tickets/${ticketOverride}`);
       }
     } else {
       setSelectedTicketFile(null);
-      loadArtifact(activeWs, item.id, fileForTab(tab, item, ticketOverride));
+      void loadArtifact(targetWs, item.id, fileForTab(tab, item, ticketOverride));
     }
   };
 
@@ -1437,23 +1582,39 @@ export function App() {
   const openEvidenceFile = useCallback(
     (file: string) => {
       if (!selectedItem) return;
+      const targetWs = selectedItem.workspace ?? activeWs;
       setWorkTab("brief");
       setStageVisit((v) => v + 1);
       setArtifactMode(/\.md$/i.test(file) ? "hybrid" : "raw");
       setRawEditing(false);
-      void loadArtifact(activeWs, selectedItem.id, file);
+      void loadArtifact(targetWs, selectedItem.id, file);
     },
     [activeWs, selectedItem, loadArtifact]
   );
 
   const openCard = (item: WorkItemSummary) => {
-    if (selectedId !== item.id || selectedTicketFile !== null) {
+    const targetWs = item.workspace ?? primaryWs;
+    if (
+      selectedRef?.workspace !== targetWs ||
+      selectedRef?.itemId !== item.id ||
+      selectedTicketFile !== null
+    ) {
+      agentLookupAbortRef.current?.abort();
+      sessionInspectAbortRef.current?.abort();
       detachPtySocket();
       setSessions([]);
+      setManifest(null);
     }
-    setSelectedId(item.id);
+    const nextRef = { workspace: targetWs, itemId: item.id };
+    selectedRefRef.current = nextRef;
+    selectedIdRef.current = item.id;
+    activeWsRef.current = targetWs;
+    drawerOpenRef.current = true;
+    selectedDraftRef.current = Boolean(item.draft);
+    setSelectedRef(nextRef);
     setSelectedTicketFile(null);
     setSelectedSessionId("home");
+    selectedSessionIdRef.current = "home";
     setSessionReopenFilter("stage");
     setSessionSearchQuery("");
     setPendingAgentScope(null);
@@ -1462,18 +1623,33 @@ export function App() {
     setDetailPane("document");
     setDrawerOpen(true);
     if (item.draft || item.github_linked) setStatusMsg("");
-    selectWorkTab(item.draft ? "inquiry" : tabForStage(item.stage), item, null);
-    if (!item.draft) fetchSessions(activeWs, item.id);
+    selectWorkTab(item.draft ? "inquiry" : tabForStage(item.stage), { ...item, workspace: targetWs }, null);
+    if (!item.draft) void fetchSessions(targetWs, item.id);
   };
 
   const openTicketCard = (ticket: TicketCard) => {
-    if (selectedId !== ticket.parent_id || selectedTicketFile !== ticket.file) {
+    const targetWs = ticket.workspace ?? primaryWs;
+    if (
+      selectedRef?.workspace !== targetWs ||
+      selectedRef?.itemId !== ticket.parent_id ||
+      selectedTicketFile !== ticket.file
+    ) {
+      agentLookupAbortRef.current?.abort();
+      sessionInspectAbortRef.current?.abort();
       detachPtySocket();
       setSessions([]);
+      setManifest(null);
     }
-    setSelectedId(ticket.parent_id);
+    const nextRef = { workspace: targetWs, itemId: ticket.parent_id };
+    selectedRefRef.current = nextRef;
+    selectedIdRef.current = ticket.parent_id;
+    activeWsRef.current = targetWs;
+    drawerOpenRef.current = true;
+    selectedDraftRef.current = false;
+    setSelectedRef(nextRef);
     setSelectedTicketFile(ticket.file);
     setSelectedSessionId("home");
+    selectedSessionIdRef.current = "home";
     setSessionReopenFilter("stage");
     setSessionSearchQuery("");
     setPendingAgentScope(null);
@@ -1481,21 +1657,25 @@ export function App() {
     setVerificationVisible(false);
     setDetailPane("document");
     setDrawerOpen(true);
-    const parent = items.find((i) => i.id === ticket.parent_id);
+    const parent = items.find(
+      (i) => i.id === ticket.parent_id && (i.workspace ?? "") === targetWs,
+    );
     if (parent) {
-      selectWorkTab("tasks", parent, ticket.file);
+      selectWorkTab("tasks", { ...parent, workspace: targetWs }, ticket.file);
     } else {
       setWorkTab("tasks");
       setStageVisit((v) => v + 1);
-      loadArtifact(activeWs, ticket.parent_id, `tickets/${ticket.file}`);
+      void loadArtifact(targetWs, ticket.parent_id, `tickets/${ticket.file}`);
     }
-    fetchSessions(activeWs, ticket.parent_id);
+    void fetchSessions(targetWs, ticket.parent_id);
   };
 
   const transitionTicketStatus = async (ticketFile: string, status: TicketStatus) => {
     if (!selectedItem) return;
+    const workspace = selectedItem.workspace ?? activeWs;
+    const itemId = selectedItem.id;
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(selectedItem.id)}/tickets/${encodeURIComponent(ticketFile)}/status?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/status?workspace=${encodeURIComponent(workspace)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1503,9 +1683,11 @@ export function App() {
       }
     );
     const data = await res.json().catch(() => ({}));
-    setStatusMsg(res.ok ? data.message ?? "Updated task" : data.error ?? "Failed");
-    await fetchItems(activeWs);
-    await refreshArtifact(activeWs, selectedItem.id, `tickets/${ticketFile}`);
+    if (isCurrentItem(workspace, itemId)) {
+      setStatusMsg(res.ok ? data.message ?? "Updated task" : data.error ?? "Failed");
+    }
+    await fetchItems();
+    await refreshArtifact(workspace, itemId, `tickets/${ticketFile}`);
   };
 
   const updateTicketMeta = async (
@@ -1520,8 +1702,10 @@ export function App() {
     }
   ) => {
     if (!selectedItem) return;
+    const workspace = selectedItem.workspace ?? activeWs;
+    const itemId = selectedItem.id;
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(selectedItem.id)}/tickets/${encodeURIComponent(ticketFile)}/meta?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/meta?workspace=${encodeURIComponent(workspace)}`,
       {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -1530,45 +1714,50 @@ export function App() {
     );
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      setStatusMsg(data.error ?? "Failed to update task metadata");
+      if (isCurrentItem(workspace, itemId)) {
+        setStatusMsg(data.error ?? "Failed to update task metadata");
+      }
       return;
     }
-    await fetchItems(activeWs);
+    await fetchItems();
   };
 
-  const toggleSequence = async (itemId: string, active: boolean) => {
+  const toggleSequence = async (itemId: string, active: boolean, workspaceOverride?: string) => {
+    const workspace = workspaceOverride ?? selectedItem?.workspace ?? activeWs;
     const action = active ? "pause" : "start";
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(itemId)}/execution/${action}?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/execution/${action}?workspace=${encodeURIComponent(workspace)}`,
       { method: "POST" }
     );
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      setStatusMsg(data.error ?? `Failed to ${action} sequence`);
-    } else {
+      if (isCurrentItem(workspace, itemId)) setStatusMsg(data.error ?? `Failed to ${action} sequence`);
+    } else if (isCurrentItem(workspace, itemId)) {
       setStatusMsg(active ? "Sequence paused" : "Sequence started");
     }
-    await fetchItems(activeWs);
+    await fetchItems();
   };
 
-  const resumeInterruptedTask = async (itemId: string, ticketFile: string) => {
+  const resumeInterruptedTask = async (itemId: string, ticketFile: string, workspaceOverride?: string) => {
+    const workspace = workspaceOverride ?? selectedItem?.workspace ?? activeWs;
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/resume?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/resume?workspace=${encodeURIComponent(workspace)}`,
       { method: "POST" }
     );
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
-      setStatusMsg(data.error ?? "Failed to resume task");
+      if (isCurrentItem(workspace, itemId)) setStatusMsg(data.error ?? "Failed to resume task");
     }
-    await fetchItems(activeWs);
+    await fetchItems();
   };
 
-  const submitFailVerification = async (itemId: string, ticketFile: string) => {
+  const submitFailVerification = async (itemId: string, ticketFile: string, workspaceOverride?: string) => {
     if (!verifyFailReason.trim() || verifyFailBusy) return;
+    const workspace = workspaceOverride ?? selectedItem?.workspace ?? activeWs;
     setVerifyFailBusy(true);
     try {
       const res = await fetch(
-        `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/fail-verification?workspace=${encodeURIComponent(activeWs)}`,
+        `/api/work-items/${encodeURIComponent(itemId)}/tickets/${encodeURIComponent(ticketFile)}/fail-verification?workspace=${encodeURIComponent(workspace)}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1576,25 +1765,28 @@ export function App() {
         }
       );
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatusMsg(data.error ?? "Failed to mark verification failed");
-      } else {
-        setStatusMsg("Verification failed — sent back to In Progress for re-implementation");
-        setVerifyFailOpen(false);
-        setVerifyFailReason("");
+      if (isCurrentItem(workspace, itemId)) {
+        if (!res.ok) {
+          setStatusMsg(data.error ?? "Failed to mark verification failed");
+        } else {
+          setStatusMsg("Verification failed — sent back to In Progress for re-implementation");
+          setVerifyFailOpen(false);
+          setVerifyFailReason("");
+        }
       }
-      await fetchItems(activeWs);
+      await fetchItems();
     } finally {
       setVerifyFailBusy(false);
     }
   };
 
-  const submitRewindRequest = async (itemId: string) => {
+  const submitRewindRequest = async (itemId: string, workspaceOverride?: string) => {
     if (!verifyFailReason.trim() || verifyFailBusy) return;
+    const workspace = workspaceOverride ?? selectedItem?.workspace ?? activeWs;
     setVerifyFailBusy(true);
     try {
       const res = await fetch(
-        `/api/work-items/${encodeURIComponent(itemId)}/rewind?workspace=${encodeURIComponent(activeWs)}`,
+        `/api/work-items/${encodeURIComponent(itemId)}/rewind?workspace=${encodeURIComponent(workspace)}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1602,14 +1794,16 @@ export function App() {
         }
       );
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatusMsg(data.error ?? "Failed to request rewind");
-      } else {
-        setStatusMsg(data.message ?? `Rewind requested -> ${verifyRewindStage}`);
-        setVerifyFailOpen(false);
-        setVerifyFailReason("");
+      if (isCurrentItem(workspace, itemId)) {
+        if (!res.ok) {
+          setStatusMsg(data.error ?? "Failed to request rewind");
+        } else {
+          setStatusMsg(data.message ?? `Rewind requested -> ${verifyRewindStage}`);
+          setVerifyFailOpen(false);
+          setVerifyFailReason("");
+        }
       }
-      await fetchItems(activeWs);
+      await fetchItems();
     } finally {
       setVerifyFailBusy(false);
     }
@@ -1617,6 +1811,8 @@ export function App() {
 
   const closeWorkspaceDrawer = () => {
     artifactTarget.current = "";
+    agentLookupAbortRef.current?.abort();
+    sessionInspectAbortRef.current?.abort();
     setPendingAgentScope(null);
     detachPtySocket();
     setLiveSessionId(null);
@@ -1629,23 +1825,29 @@ export function App() {
 
   const moveDraftToPlanning = async () => {
     if (!selectedItem?.draft || movingDraft) return;
+    const workspace = selectedItem.workspace ?? activeWs;
+    const itemId = selectedItem.id;
     setMovingDraft(true);
     setStatusMsg("");
     try {
       const response = await fetch(
-        `/api/work-items/${encodeURIComponent(selectedItem.id)}/plan?workspace=${encodeURIComponent(activeWs)}`,
+        `/api/work-items/${encodeURIComponent(itemId)}/plan?workspace=${encodeURIComponent(workspace)}`,
         { method: "POST" },
       );
       if (!response.ok) {
         const failure = await response.json().catch(() => null);
         throw new Error(failure?.error || "Could not move the draft to Planning.");
       }
-      closeWorkspaceDrawer();
-      setActiveIntakeCol("planning");
-      await fetchItems(activeWs);
-      requestAnimationFrame(() => document.getElementById("board-column-planning")?.focus());
+      if (isCurrentItem(workspace, itemId)) {
+        closeWorkspaceDrawer();
+        setActiveIntakeCol("planning");
+        requestAnimationFrame(() => document.getElementById("board-column-planning")?.focus());
+      }
+      await fetchItems();
     } catch (error) {
-      setStatusMsg(error instanceof Error ? error.message : "Could not reach Engineer.");
+      if (isCurrentItem(workspace, itemId)) {
+        setStatusMsg(error instanceof Error ? error.message : "Could not reach Engineer.");
+      }
     } finally {
       setMovingDraft(false);
     }
@@ -1667,7 +1869,7 @@ export function App() {
       if (!response.ok || !result) {
         throw new Error(result?.error ?? "Could not refresh this GitHub issue.");
       }
-      await fetchItems(workspace);
+      await fetchItems();
       if (isCurrent()) {
         await refreshArtifact(workspace, itemId, activeFileRef.current);
         if (isCurrent()) setStatusMsg(result.updated ? "Updated from GitHub." : "Already up to date.");
@@ -1687,29 +1889,54 @@ export function App() {
 
   const saveArtifact = async () => {
     if (!selectedItem || activeFile === "README.md") return;
+    const workspace = selectedItem.workspace ?? activeWs;
+    const itemId = selectedItem.id;
+    const file = activeFile;
+    const targetKey = JSON.stringify([workspace, itemId, file]);
+    const isSameTarget = () =>
+      artifactTarget.current === targetKey &&
+      isCurrentItem(workspace, itemId) &&
+      activeFileRef.current === file &&
+      drawerOpenRef.current;
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(selectedItem.id)}/artifact?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/artifact?workspace=${encodeURIComponent(workspace)}`,
       {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ file: activeFile, content: fileContent }),
+        body: JSON.stringify({ file, content: fileContent }),
       }
     );
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
-      setRawEditing(false);
-      setParityWarnings(Array.isArray(data.parity_warnings) ? data.parity_warnings : []);
-      flashSaved(`Saved ${activeFile}`);
-      await fetchItems(activeWs);
-      await loadArtifact(activeWs, selectedItem.id, activeFile);
-    } else {
-      flashSaved(`Failed to save ${activeFile}`);
+      const itemsRefresh = fetchItems();
+      setReviewRefreshVersion((v) => v + 1);
+      if (isSameTarget()) {
+        setRawEditing(false);
+        rawEditingRef.current = false;
+        setParityWarnings(Array.isArray(data.parity_warnings) ? data.parity_warnings : []);
+        flashSaved(`Saved ${file}`);
+        await itemsRefresh;
+        if (isSameTarget()) {
+          await loadArtifact(workspace, itemId, file);
+        }
+      } else {
+        await itemsRefresh;
+      }
+    } else if (isSameTarget()) {
+      flashSaved(`Failed to save ${file}`);
     }
   };
 
-  const runItemAction = async (itemId: string, endpoint: string, body?: object, reloadFile?: string) => {
+  const runItemAction = async (
+    itemId: string,
+    endpoint: string,
+    body?: object,
+    reloadFile?: string,
+    workspaceOverride?: string,
+  ) => {
+    const workspace = workspaceOverride ?? selectedItem?.workspace ?? activeWs;
     const res = await fetch(
-      `/api/work-items/${encodeURIComponent(itemId)}/${endpoint}?workspace=${encodeURIComponent(activeWs)}`,
+      `/api/work-items/${encodeURIComponent(itemId)}/${endpoint}?workspace=${encodeURIComponent(workspace)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1717,34 +1944,44 @@ export function App() {
       }
     );
     const data = await res.json().catch(() => ({}));
-    setStatusMsg(res.ok ? data.message ?? "Done" : data.error ?? "Action failed");
+    const sameItem = isCurrentItem(workspace, itemId);
+    if (sameItem || workspaceOverride) {
+      setStatusMsg(res.ok ? data.message ?? "Done" : data.error ?? "Action failed");
+    }
+    const targetItem = items.find(
+      (item) => item.id === itemId && (item.workspace ?? "") === workspace,
+    );
     const advanced = res.ok && (endpoint === "advance" || endpoint === "approve-advance" || endpoint === "bypass");
     if (advanced) {
-      const session = sessions.find((s) => s.id === liveSessionId);
-      if (session?.stage && !session.ticket && selectedId === itemId && session.stage === selectedItem?.stage) {
-        await stopPtySession();
-        closeAgentPanel();
+      if (sameItem) {
+        const session = sessions.find((s) => s.id === liveSessionId);
+        if (session?.stage && !session.ticket && session.stage === targetItem?.stage) {
+          await stopPtySession();
+          closeAgentPanel();
+        }
       }
-      if (items.some((item) => item.id === itemId && item.stage === "tickets") && endpoint === "approve-advance") {
+      if (targetItem?.stage === "tickets" && endpoint === "approve-advance") {
         await fetch(
-          `/api/work-items/${encodeURIComponent(itemId)}/execution/start?workspace=${encodeURIComponent(activeWs)}`,
+          `/api/work-items/${encodeURIComponent(itemId)}/execution/start?workspace=${encodeURIComponent(workspace)}`,
           { method: "POST" }
         );
       }
-      if (items.some((item) => item.id === itemId && item.stage === "verification")) setActiveExecCol("delivery");
+      if (targetItem?.stage === "verification") setActiveExecCol("delivery");
     }
-    const nextItems = await fetchItems(activeWs);
-    await fetchManifest(activeWs, itemId);
-    const updatedItem = advanced && selectedId === itemId
-      ? nextItems?.find((item) => item.id === itemId)
+    const nextItems = await fetchItems();
+    setReviewRefreshVersion((v) => v + 1);
+    if (!isCurrentItem(workspace, itemId)) return;
+    await fetchManifest(workspace, itemId);
+    const updatedItem = advanced
+      ? nextItems?.find((item) => item.id === itemId && (item.workspace ?? "") === workspace)
       : undefined;
-    if (updatedItem) {
+    if (updatedItem && isCurrentItem(workspace, itemId)) {
       selectWorkTab(tabForStage(updatedItem.stage), updatedItem, null);
       requestAnimationFrame(() => {
         document.querySelector<HTMLElement>('[aria-label="Work stages"] [role="tab"][aria-selected="true"]')?.focus();
       });
-    } else if (reloadFile) {
-      await loadArtifact(activeWs, itemId, reloadFile);
+    } else if (reloadFile && isCurrentItem(workspace, itemId)) {
+      await loadArtifact(workspace, itemId, reloadFile);
     }
   };
 
@@ -1757,7 +1994,7 @@ export function App() {
   const startVerification = async () => {
     if (!selectedItem || selectedItem.archived || verificationRunning.current) return;
     const itemId = selectedItem.id;
-    const workspace = activeWs;
+    const workspace = selectedItem.workspace ?? activeWs;
     verificationRunning.current = true;
     setVerificationRun({ workspace, itemId, output: "", status: "running", message: "Layer 1 running…" });
     showVerificationOutput();
@@ -1789,17 +2026,25 @@ export function App() {
 
   const triggerAction = async (endpoint: string, body?: object) => {
     if (!selectedItem) return;
-    await runItemAction(selectedItem.id, endpoint, body, activeFile);
+    await runItemAction(selectedItem.id, endpoint, body, activeFile, selectedItem.workspace ?? activeWs);
   };
 
   const reviewItems = items.filter(
     (i) => !i.draft && !i.archived && !isClosedGitHubIssue(i) && (i.gate === "awaiting_approval" || i.gate === "rewind_required")
   );
 
-  const activeReviewItem = reviewItems.find((item) => item.id === selectedId) ?? reviewItems[0] ?? null;
+  const activeReviewItem =
+    (selectedRef
+      ? reviewItems.find(
+          (item) => item.id === selectedRef.itemId && (item.workspace ?? "") === selectedRef.workspace,
+        )
+      : null) ??
+    reviewItems[0] ??
+    null;
   const reviewItemId = activeReviewItem?.id;
+  const reviewWs = activeReviewItem?.workspace ?? primaryWs;
   const reviewFile = activeReviewItem ? fileForTab(tabForStage(activeReviewItem.stage), activeReviewItem) : null;
-  const reviewKey = JSON.stringify([activeWs, reviewItemId, reviewFile]);
+  const reviewKey = JSON.stringify([reviewWs, reviewItemId, reviewFile]);
   const reviewPreview = reviewArtifact?.key === reviewKey ? reviewArtifact : null;
   const canApproveReview = activeReviewItem?.gate === "awaiting_approval" &&
     (activeReviewItem.stage === "tickets" || activeReviewItem.stage === "dev"
@@ -1807,19 +2052,43 @@ export function App() {
       : Boolean(reviewPreview?.content?.trim()));
 
   useEffect(() => {
-    if (activeSection !== "board" || activeView !== "review" || !reviewItemId || !reviewFile) return;
+    if (activeSection !== "board" || activeView !== "review" || !reviewItemId || !reviewFile || !reviewWs) return;
     const request = new AbortController();
-    const query = new URLSearchParams({ workspace: activeWs, file: reviewFile });
+    const query = new URLSearchParams({ workspace: reviewWs, file: reviewFile });
     void fetch(`/api/work-items/${encodeURIComponent(reviewItemId)}/artifact?${query}`, { signal: request.signal })
       .then(async (response) => {
-        const content = response.ok ? (await response.json()).content : null;
-        if (!request.signal.aborted) setReviewArtifact({ key: reviewKey, content });
+        if (request.signal.aborted) return;
+        if (response.ok) {
+          const payload = await response.json();
+          if (!request.signal.aborted) {
+            setReviewArtifact({ key: reviewKey, status: "loaded", content: (payload.content ?? "") as string });
+          }
+          return;
+        }
+        if (response.status === 404) {
+          setReviewArtifact({ key: reviewKey, status: "missing", content: null });
+          return;
+        }
+        const payload = await response.json().catch(() => null);
+        const error = (payload?.error as string) || `Could not load ${reviewFile} (HTTP ${response.status}).`;
+        setReviewArtifact((prev) => ({
+          key: reviewKey,
+          status: "error",
+          content: prev?.key === reviewKey ? prev.content : null,
+          error,
+        }));
       })
       .catch(() => {
-        if (!request.signal.aborted) setReviewArtifact({ key: reviewKey, content: null });
+        if (request.signal.aborted) return;
+        setReviewArtifact((prev) => ({
+          key: reviewKey,
+          status: "error",
+          content: prev?.key === reviewKey ? prev.content : null,
+          error: `Could not load ${reviewFile}.`,
+        }));
       });
     return () => request.abort();
-  }, [activeSection, activeView, activeWs, reviewFile, reviewItemId, reviewKey]);
+  }, [activeSection, activeView, reviewWs, reviewFile, reviewItemId, reviewKey, reviewRefreshVersion]);
 
   const currentStage = selectedItem?.stage;
   const runningStageSessions = sessions.filter(
@@ -1939,7 +2208,7 @@ export function App() {
       setActiveIntakeCol(newDraft ? "draft" : "planning");
       setNewDraft(false);
       setNewTags([]);
-      await fetchItems(targetWs);
+      await fetchItems();
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : "Could not reach Engineer. Try again.");
     } finally {
@@ -1999,10 +2268,19 @@ export function App() {
   const showStageSessionsInToolbar = canOpenStageSessions &&
     (currentStage === "tickets" ? workTickets.length > 0 : !artifactLoading && Boolean(fileContent.trim()));
 
+  const stageArtifactGenerating = Boolean(
+    canOpenStageSessions && generatingStage && (workTab === "tasks" || !artifactLoading),
+  );
+  const stageRevealKey = `${selectedItem?.workspace ?? activeWs}:${selectedItem?.id ?? ""}:${workTab}:${activeFile}`;
+
   const renderStageEmptyState = (title: string) => {
     if (artifactLoading) return <p role="status" className="text-body-regular text-text-secondary">Loading artifact…</p>;
-    if (canOpenStageSessions && generatingStage) {
-      return <StageGeneration stage={currentStage} theme={theme} />;
+    if (artifactStatus === "error" && !fileContent.trim()) {
+      return (
+        <p role="alert" className="px-4 py-8 text-center text-body-regular text-text-error-primary">
+          {artifactError || "Could not load stage artifact."}
+        </p>
+      );
     }
     return (
       <div className="stage-enter mx-auto flex max-w-xl flex-col items-center gap-4 px-4 py-12 text-center">
@@ -2973,16 +3251,17 @@ export function App() {
               onConsumeLaunch={() => setPendingChatLaunch(null)}
               onWorkspacesChanged={fetchWorkspaces}
               onWorkItemsCreated={() => {
-                if (activeWs) void fetchItems(activeWs);
+                void fetchItems();
               }}
               onAddWorkspace={() => setAddWorkspaceOpen(true)}
               onSelectWorkItem={(itemId, wsId) => {
-                if (wsId && !selectedWorkspaces.includes(wsId)) {
-                  setSelectedWorkspaces((prev) => [...prev, wsId]);
+                const targetWs = wsId || primaryWs;
+                if (targetWs && !selectedWorkspaces.includes(targetWs)) {
+                  setSelectedWorkspaces((prev) => [...prev, targetWs]);
                 }
                 setActiveSection("board");
                 setActiveView("board");
-                setSelectedId(itemId);
+                setSelectedRef({ workspace: targetWs, itemId });
               }}
               onOpenEmbeddingSettings={openEmbeddingSettings}
               theme={theme}
@@ -3003,12 +3282,13 @@ export function App() {
             agentSettings={agentSettings}
             dashboard={dashboard}
             onSelectWorkItem={(itemId, wsId) => {
-              if (wsId && !selectedWorkspaces.includes(wsId)) {
-                setSelectedWorkspaces((prev) => [...prev, wsId]);
+              const targetWs = wsId || primaryWs;
+              if (targetWs && !selectedWorkspaces.includes(targetWs)) {
+                setSelectedWorkspaces((prev) => [...prev, targetWs]);
               }
               setActiveSection("board");
               setActiveView("board");
-              setSelectedId(itemId);
+              setSelectedRef({ workspace: targetWs, itemId });
             }}
             onToggleWorkspace={toggleWorkspace}
           />
@@ -3142,7 +3422,7 @@ export function App() {
                               role="button"
                               tabIndex={0}
                               aria-haspopup="dialog"
-                              key={item.id}
+                              key={`${item.workspace ?? ""}\0${item.id}`}
                               onClick={() => openCard(item)}
                               onKeyDown={(e) => {
                                 if (e.target !== e.currentTarget) return;
@@ -3220,18 +3500,23 @@ export function App() {
                       ) : (
                         <>
                           {(() => {
-                            const grouped = new Map<string, TicketCard[]>();
+                            const grouped = new Map<string, { workspace: string; parentId: string; tickets: TicketCard[] }>();
                             for (const tc of colTickets) {
-                              const arr = grouped.get(tc.parent_id) ?? [];
-                              arr.push(tc);
-                              grouped.set(tc.parent_id, arr);
+                              const ws = tc.workspace ?? "";
+                              const groupKey = `${ws}\0${tc.parent_id}`;
+                              const existing = grouped.get(groupKey);
+                              if (existing) {
+                                existing.tickets.push(tc);
+                              } else {
+                                grouped.set(groupKey, { workspace: ws, parentId: tc.parent_id, tickets: [tc] });
+                              }
                             }
-                            return Array.from(grouped.entries()).map(([parentId, childTickets]) => {
-                              const parent = items.find((i) => i.id === parentId);
+                            return Array.from(grouped.entries()).map(([groupKey, { workspace: groupWs, parentId, tickets: childTickets }]) => {
+                              const parent = items.find((i) => i.id === parentId && (i.workspace ?? "") === groupWs);
                               const totalTickets = parent?.tickets.length ?? childTickets.length;
                               return (
                                 <div
-                                  key={parentId}
+                                  key={groupKey}
                                   className="flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-tertiary-default/45 p-1.5"
                                 >
                                   <div
@@ -3269,11 +3554,13 @@ export function App() {
                                   </div>
                                   <div className="flex flex-col gap-1.5">
                                     {childTickets.map((t) => {
-                                      const parentSiblings = ticketCards.filter((c) => c.parent_id === t.parent_id);
+                                      const parentSiblings = ticketCards.filter(
+                                        (c) => c.parent_id === t.parent_id && (c.workspace ?? "") === (t.workspace ?? ""),
+                                      );
                                       const stateBadge = renderTicketStateBadge(t, parentSiblings, { compact: true });
                                       return (
                                         <button type="button" aria-haspopup="dialog"
-                                          key={`${t.parent_id}/${t.file}`}
+                                          key={`${t.workspace ?? ""}\0${t.parent_id}/${t.file}`}
                                           onClick={() => openTicketCard(t)}
                                           className={cx(
                                             "flex flex-col gap-2 rounded-lg border border-separator-border bg-background-primary-default p-3 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover text-start",
@@ -3304,7 +3591,7 @@ export function App() {
                               role="button"
                               tabIndex={0}
                               aria-haspopup="dialog"
-                              key={item.id}
+                              key={`${item.workspace ?? ""}\0${item.id}`}
                               onClick={() => openCard(item)}
                               onKeyDown={(e) => {
                                 if (e.target !== e.currentTarget) return;
@@ -3386,9 +3673,13 @@ export function App() {
               setActiveView("board");
               requestAnimationFrame(() => reviewBoardTriggerRef.current?.focus());
             }}
-            onSelectItem={setSelectedId}
+            onSelectItem={(item) =>
+              setSelectedRef({ workspace: item.workspace ?? primaryWs, itemId: item.id })
+            }
             onOpenWorkspace={openCard}
-            onRunItemAction={runItemAction}
+            onRunItemAction={(workspace, id, action, body) =>
+              void runItemAction(id, action, body, undefined, workspace)
+            }
           />
         )}
         </main>
@@ -3455,12 +3746,14 @@ export function App() {
                 {!selectedDraft &&
                   ticketCards.some(
                     (t) =>
+                      (t.workspace ?? "") === (selectedItem.workspace ?? "") &&
                       t.parent_id === selectedItem.id &&
                       (t.status === "ready" || t.status === "in_progress")
                   ) &&
                   (selectedItem.stage === "dev" || selectedItem.sequence_active) && (() => {
                     const hasPausedProgress = ticketCards.some(
                       (t) =>
+                        (t.workspace ?? "") === (selectedItem.workspace ?? "") &&
                         t.parent_id === selectedItem.id &&
                         t.exec_state &&
                         t.exec_state !== "idle"
@@ -3469,7 +3762,7 @@ export function App() {
                       <Button
                         variant={selectedItem.sequence_active ? "secondary" : "primary"}
                         size="small"
-                        onClick={() => void toggleSequence(selectedItem.id, Boolean(selectedItem.sequence_active))}
+                        onClick={() => void toggleSequence(selectedItem.id, Boolean(selectedItem.sequence_active), selectedItem.workspace ?? activeWs)}
                       >
                         {selectedItem.sequence_active
                           ? "Pause Sequence"
@@ -3760,6 +4053,11 @@ export function App() {
                     <strong>Parity Check:</strong> {parityWarnings.join(" · ")}
                   </div>
                 )}
+                {artifactStatus === "error" && workTab !== "overview" && (Boolean(fileContent.trim()) || (workTab !== "brief" && workTab !== "spec" && workTab !== "design" && workTab !== "verify")) && (
+                  <div role="alert" className="border-b border-notification-error-background bg-notification-error-background/15 px-4 py-2 text-caption-1-medium text-text-error-primary">
+                    {artifactError || "Could not refresh artifact. Showing last loaded content."}
+                  </div>
+                )}
 
                 {/* Main Scrollable Content */}
                 {workTab === "overview" && readmeView ? (
@@ -3918,7 +4216,7 @@ export function App() {
                 ) : workTab === "tasks" && artifactMode === "hybrid" ? (
                   selectedTask ? (
                     <section
-                      key={selectedTask.file}
+                      key={`${selectedTask.workspace ?? ""}\0${selectedTask.parent_id}/${selectedTask.file}`}
                       aria-label="Task content"
                       tabIndex={0}
                       className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
@@ -3956,7 +4254,7 @@ export function App() {
                                         setSelectedTicketFile(depTask.file);
                                         setArtifactMode("hybrid");
                                         setRawEditing(false);
-                                        void loadArtifact(activeWs, depTask.parent_id, `tickets/${depTask.file}`);
+                                        void loadArtifact(depTask.workspace ?? selectedItem.workspace ?? activeWs, depTask.parent_id, `tickets/${depTask.file}`);
                                       }}
                                       disabled={!depTask}
                                       className={cx(
@@ -3991,7 +4289,7 @@ export function App() {
                                     }
                                   } else {
                                     connectChatSocket(new URLSearchParams({
-                                      workspace: activeWs,
+                                      workspace: selectedItem.workspace ?? activeWs,
                                       item: selectedItem.id,
                                       attach: sid,
                                     }));
@@ -4267,32 +4565,43 @@ export function App() {
                         )}
                         {!selectedItem.archived && selectedTask.status === "in_progress" && (
                           <TaskDiffReview
-                            workspace={activeWs}
+                            workspace={selectedItem.workspace ?? activeWs}
                             itemId={selectedItem.id}
                             ticketFile={selectedTask.file}
                             execState={selectedTask.exec_state}
                             hasWorktree={selectedTask.has_worktree}
                             lastError={selectedTask.last_error}
-                            onUpdated={() => fetchItems(activeWs).then(() => undefined)}
+                            onUpdated={() => fetchItems().then(() => undefined)}
                           />
                         )}
                         <RichMarkdown content={fileContent} theme={theme} emptyMessage="This task has no written content." />
                       </article>
                     </section>
-                  ) : workTickets.length ? (
-                    <TaskList
-                      tickets={workTickets}
-                      theme={theme}
-                      renderState={(task) => renderTicketStateBadge(task, workTickets)}
-                      onOpen={(task) => {
-                        setSelectedTicketFile(task.file);
-                        setArtifactMode("hybrid");
-                        setRawEditing(false);
-                        void loadArtifact(activeWs, task.parent_id, `tickets/${task.file}`);
-                      }}
-                    />
                   ) : (
-                    renderStageEmptyState("No tasks have been created yet.")
+                    <StageArtifactReveal
+                      stage="tickets"
+                      theme={theme}
+                      visitKey={stageRevealKey}
+                      generating={stageArtifactGenerating}
+                      hasContent={workTickets.length > 0}
+                      targetText={workTickets
+                        .map((task) => `${task.id}  ${task.title}\n    ${task.target_repo}`)
+                        .join("\n\n")}
+                      emptyFallback={renderStageEmptyState("No tasks have been created yet.")}
+                      contentClassName="flex flex-col overflow-hidden"
+                    >
+                      <TaskList
+                        tickets={workTickets}
+                        theme={theme}
+                        renderState={(task) => renderTicketStateBadge(task, workTickets)}
+                        onOpen={(task) => {
+                          setSelectedTicketFile(task.file);
+                          setArtifactMode("hybrid");
+                          setRawEditing(false);
+                          void loadArtifact(task.workspace ?? selectedItem.workspace ?? activeWs, task.parent_id, `tickets/${task.file}`);
+                        }}
+                      />
+                    </StageArtifactReveal>
                   )
                 ) : artifactMode === "raw" ? (
                   rawEditing ? (
@@ -4337,8 +4646,8 @@ export function App() {
                     </div>
                   )
                 ) : workTab === "brief" ? (
-                  <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5">
-                    {activeFile.startsWith("evidence/") || extraArtifactFiles.includes(activeFile) ? (
+                  activeFile.startsWith("evidence/") || extraArtifactFiles.includes(activeFile) ? (
+                    <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5">
                       <RichMarkdown
                         content={fileContent}
                         theme={theme}
@@ -4346,64 +4655,103 @@ export function App() {
                         emptyMessage="File is empty."
                         onSelectArtifact={openEvidenceFile}
                       />
-                    ) : fileContent.trim() || evidenceFiles.length > 0 ? (
+                    </div>
+                  ) : (
+                    <StageArtifactReveal
+                      stage={currentStage === "triage" ? "triage" : "brief"}
+                      theme={theme}
+                      visitKey={stageRevealKey}
+                      generating={stageArtifactGenerating}
+                      hasContent={Boolean(fileContent.trim()) || evidenceFiles.length > 0}
+                      targetText={fileContent}
+                      emptyFallback={renderStageEmptyState("No brief has been created yet.")}
+                      contentClassName="p-5 pb-5"
+                    >
                       <BriefView
                         content={fileContent}
                         theme={theme}
                         evidenceFiles={evidenceFiles}
                         onSelectArtifact={openEvidenceFile}
                       />
-                    ) : (
-                      renderStageEmptyState("No brief has been created yet.")
-                    )}
-                  </div>
+                    </StageArtifactReveal>
+                  )
                 ) : workTab === "verify" ? (
-                  <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
-                    <div className="flex items-center justify-between gap-4 rounded-2xl border border-separator-border bg-background-secondary-default p-4">
-                      <div>
-                        <div className="text-body-medium text-text-primary">Layer 1 Verification</div>
-                        <div className="text-caption-1-regular text-text-secondary">
-                          {selectedItem.archived
-                            ? "Verification report captured before delivery."
-                            : "Runs the workspace verification command and captures git diff into the report."}
+                  <div className="stage-pane flex-1 min-h-0 flex flex-col">
+                    <div className="shrink-0 p-5 pb-0 flex flex-col gap-4">
+                      <div className="flex items-center justify-between gap-4 rounded-2xl border border-separator-border bg-background-secondary-default p-4">
+                        <div>
+                          <div className="text-body-medium text-text-primary">Layer 1 Verification</div>
+                          <div className="text-caption-1-regular text-text-secondary">
+                            {selectedItem.archived
+                              ? "Verification report captured before delivery."
+                              : "Runs the workspace verification command and captures git diff into the report."}
+                          </div>
                         </div>
-                      </div>
-                      {!selectedItem.archived && (
-                        <div className="flex flex-wrap items-center gap-2">
-                          {itemVerification && (
-                            <Button variant="secondary" size="small" onClick={showVerificationOutput}>
-                              View output
+                        {!selectedItem.archived && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {itemVerification && (
+                              <Button variant="secondary" size="small" onClick={showVerificationOutput}>
+                                View output
+                              </Button>
+                            )}
+                            <Button
+                              variant="primary"
+                              size="small"
+                              disabled={verificationRun?.status === "running"}
+                              onClick={startVerification}
+                            >
+                              {itemVerification?.status === "running" ? "Layer 1 running…" : "Run Layer 1 Verify"}
                             </Button>
-                          )}
-                          <Button
-                            variant="primary"
-                            size="small"
-                            disabled={verificationRun?.status === "running"}
-                            onClick={startVerification}
-                          >
-                            {itemVerification?.status === "running" ? "Layer 1 running…" : "Run Layer 1 Verify"}
-                          </Button>
-                        </div>
+                          </div>
+                        )}
+                      </div>
+                      {itemVerification?.status === "running" && fileContent.trim() && (
+                        <p className="text-caption-1-semibold text-text-secondary">Previous verification report</p>
                       )}
                     </div>
-                    {itemVerification?.status === "running" && fileContent.trim() && (
-                      <p className="text-caption-1-semibold text-text-secondary">Previous verification report</p>
-                    )}
-                    {fileContent.trim() ? <RichMarkdown content={fileContent} theme={theme} />
-                      : renderStageEmptyState("No verification report yet.")}
+                    <StageArtifactReveal
+                      stage="verification"
+                      theme={theme}
+                      visitKey={stageRevealKey}
+                      generating={stageArtifactGenerating}
+                      hasContent={Boolean(fileContent.trim())}
+                      targetText={fileContent}
+                      emptyFallback={renderStageEmptyState("No verification report yet.")}
+                      contentClassName="p-5 pb-5"
+                    >
+                      <RichMarkdown content={fileContent} theme={theme} />
+                    </StageArtifactReveal>
                   </div>
+                ) : workTab === "spec" || workTab === "design" ? (
+                  <StageArtifactReveal
+                    stage={workTab}
+                    theme={theme}
+                    visitKey={stageRevealKey}
+                    generating={stageArtifactGenerating}
+                    hasContent={Boolean(fileContent.trim())}
+                    targetText={fileContent}
+                    emptyFallback={renderStageEmptyState(
+                      workTab === "spec" ? "No specification has been created yet." : "No design has been created yet.",
+                    )}
+                    contentClassName="p-5 pb-5"
+                  >
+                    <RichMarkdown
+                      content={fileContent}
+                      theme={theme}
+                      idPrefix="md-heading"
+                      searchQuery={docSearchQuery}
+                      emptyMessage="No inquiry description recorded yet."
+                      onSelectArtifact={openEvidenceFile}
+                    />
+                  </StageArtifactReveal>
                 ) : (
                   <div className="stage-pane flex-1 min-h-0 overflow-y-auto p-5 pb-5">
-                    {!fileContent.trim() && (workTab === "spec" || workTab === "design")
-                      ? renderStageEmptyState(workTab === "spec" ? "No specification has been created yet." : "No design has been created yet.")
-                      : <RichMarkdown
-                          content={fileContent}
-                          theme={theme}
-                          idPrefix={workTab === "spec" || workTab === "design" ? "md-heading" : undefined}
-                          searchQuery={workTab === "spec" || workTab === "design" ? docSearchQuery : ""}
-                          emptyMessage="No inquiry description recorded yet."
-                          onSelectArtifact={openEvidenceFile}
-                        />}
+                    <RichMarkdown
+                      content={fileContent}
+                      theme={theme}
+                      emptyMessage="No inquiry description recorded yet."
+                      onSelectArtifact={openEvidenceFile}
+                    />
                   </div>
                 )}
 
@@ -4460,7 +4808,7 @@ export function App() {
                             size="small"
                             onClick={() => {
                               setRawEditing(false);
-                              loadArtifact(activeWs, selectedItem.id, activeFile);
+                              loadArtifact(selectedItem.workspace ?? activeWs, selectedItem.id, activeFile);
                             }}
                           >
                             Cancel
@@ -4545,7 +4893,10 @@ export function App() {
                     if (agentScope.kind === "work") return !s.stage;
                     if (agentScope.kind === "ticket") {
                       const matchingTask = ticketCards.find(
-                        (t) => t.parent_id === selectedItem.id && t.file === agentScope.file
+                        (t) =>
+                          (t.workspace ?? "") === (selectedItem.workspace ?? "") &&
+                          t.parent_id === selectedItem.id &&
+                          t.file === agentScope.file
                       );
                       return s.ticket === agentScope.file || (matchingTask ? s.ticket === matchingTask.id : false);
                     }
@@ -4553,7 +4904,7 @@ export function App() {
                   });
                   const scopeLabel = agentScope.kind === "work" ? "Whole Work" : agentScope.kind === "ticket" ? "This Task" : "This Stage";
                   const canStartAgent = agentScope.kind !== "ticket" ||
-                    (!selectedItem.archived && ticketCards.some((ticket) => ticket.parent_id === selectedItem.id && ticket.file === agentScope.file && ticket.status !== "done"));
+                    (!selectedItem.archived && ticketCards.some((ticket) => (ticket.workspace ?? "") === (selectedItem.workspace ?? "") && ticket.parent_id === selectedItem.id && ticket.file === agentScope.file && ticket.status !== "done"));
                   const canOpenSession = (session: SessionRecord) =>
                     !selectedItem.archived || (!session.stage && !session.ticket);
                   const canReattachSession = (session: SessionRecord) =>
@@ -4577,6 +4928,7 @@ export function App() {
                   const canResumeSession = (session: SessionRecord) =>
                     session.status === "closed" && canOpenSession(session) &&
                     (!session.ticket || ticketCards.some((ticket) =>
+                      (ticket.workspace ?? "") === (selectedItem.workspace ?? "") &&
                       ticket.parent_id === selectedItem.id &&
                       (ticket.file === session.ticket || ticket.id === session.ticket) &&
                       (ticket.status === "in_progress" || ticket.status === "verification")
@@ -4587,6 +4939,10 @@ export function App() {
                       : selectedSessionId !== "home"
                         ? sessions.find((s) => s.id === selectedSessionId)
                         : undefined;
+                  const chatConnecting = chatConnectionState === "connecting" || chatConnectionState === "reconnecting";
+                  const chatStatus = chatConnectionState === "idle"
+                    ? inspectedSess?.status === "closed" ? "closed" : "disconnected"
+                    : chatConnectionState;
                   const chatSuggestions: AgentChatSuggestion[] = (() => {
                     const isTicketSession = inspectedSess
                       ? Boolean(inspectedSess.ticket)
@@ -4920,7 +5276,7 @@ export function App() {
                       </div>
 
                       {inspectedSess && canResumeSession(inspectedSess) &&
-                        (selectedSessionId !== "live" || (!chatConnected && !ptyConnected)) && (
+                        (selectedSessionId !== "live" || (!chatConnected && !ptyConnected && !chatConnecting)) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-medium text-status-yellow-text">
                           <span>
                             Closed session (<code>{inspectedSess.id}</code>).
@@ -4964,8 +5320,13 @@ export function App() {
                                       : "bg-background-tertiary-default text-text-tertiary"
                                   )}
                                 >
-                                  {chatConnected ? "connected" : inspectedSess?.status === "closed" ? "closed" : "connecting"}
+                                  {chatStatus}
                                 </span>
+                                {selectedSessionId === "live" && chatConnectionState === "disconnected" && chatStatus !== "closed" && (
+                                  <Button variant="secondary" size="small" onClick={() => chatConnectionRef.current?.retry()}>
+                                    Reconnect
+                                  </Button>
+                                )}
                                 <button
                                   type="button"
                                   aria-label={chatRightPanelOpen ? "Collapse file panel" : "Open file panel"}
@@ -4985,11 +5346,11 @@ export function App() {
                               </div>
                             </div>
                             <AgentChatView
-                              key={JSON.stringify([activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
+                              key={JSON.stringify([selectedItem.workspace ?? activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
                               sessionId={selectedSessionId === "live" ? liveSessionId : inspectedSess?.id ?? null}
-                              workspace={activeWs}
+                              workspace={selectedItem.workspace ?? activeWs}
                               sessionUsageUrl={liveSessionId
-                                ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(activeWs)}`
+                                ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(selectedItem.workspace ?? activeWs)}`
                                 : undefined}
                               branch={selectedSessionId === "live" ? chatBranch : undefined}
                               itemId={selectedItem.id}
@@ -5006,6 +5367,11 @@ export function App() {
                               liveText={chatLiveText}
                               liveCitations={chatLiveCitations}
                               connected={chatConnected}
+                              disconnectedPlaceholder={
+                                chatStatus === "reconnecting" ? "Reconnecting to agent…"
+                                  : chatStatus === "disconnected" ? "Agent disconnected"
+                                  : undefined
+                              }
                               queuedPrompts={chatQueuedPrompts}
                               onRemoveQueuedPrompt={(id) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {
@@ -5014,7 +5380,7 @@ export function App() {
                                   );
                                 }
                               }}
-                              readOnly={selectedSessionId !== "live" || (!chatConnected && inspectedSess?.status === "closed")}
+                              readOnly={selectedSessionId !== "live" || chatStatus === "closed"}
                               suggestions={chatSuggestions}
                               onOpenLocalFile={activeWs ? openChatFilePreviewTab : undefined}
                               onOpenCitation={activeWs ? openChatCitationTab : undefined}
@@ -5025,12 +5391,11 @@ export function App() {
                                   );
                                 }
                               }}
-                              onSendMessage={(text, attachments) => {
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "send_message", text, attachments })
-                                  );
-                                }
+                              onSendMessage={(text, attachments, mode) => {
+                                const socket = chatWsRef.current;
+                                if (socket?.readyState !== WebSocket.OPEN) return false;
+                                socket.send(JSON.stringify({ type: "send_message", text, attachments, mode }));
+                                return true;
                               }}
                               onAnswerApproval={(requestId, decision, answers) => {
                                 if (chatWsRef.current?.readyState === WebSocket.OPEN) {

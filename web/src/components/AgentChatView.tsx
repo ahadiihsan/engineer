@@ -26,6 +26,7 @@ import {
 } from "@remixicon/react";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
 import { ComposerLoader } from "@/components/application/composer-loader/composer-loader";
+import { Chip } from "@/components/base/badges/chip";
 import { Button } from "@/components/base/buttons/button";
 import { Select, SelectItem } from "@/components/base/select/select";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
@@ -42,6 +43,7 @@ import type {
   ChatCitation,
   ChatMessage,
   ChatModelOption,
+  ChatPromptMode,
   ChatQueuedPrompt,
   PendingApproval,
 } from "../types";
@@ -90,10 +92,11 @@ interface AgentChatViewProps {
   liveText: string;
   liveCitations?: ChatCitation[];
   connected: boolean;
+  disconnectedPlaceholder?: string;
   readOnly?: boolean;
   queuedPrompts: ChatQueuedPrompt[];
   onRemoveQueuedPrompt?: (id: string) => void;
-  onSendMessage: (text: string, attachmentFilenames: string[]) => void;
+  onSendMessage: (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => boolean;
   onAnswerApproval: (requestId: string, decision: string, answers?: Record<string, string>) => void;
   onChangeApprovalLevel: (level: ChatApprovalLevel) => void;
   onChangeModel: (model: string) => void;
@@ -109,7 +112,10 @@ interface AgentChatViewProps {
   onOpenLocalFile?: (citation: LocalFileCitation) => void;
   onOpenCitation?: (citation: ChatCitation) => void;
   onReviewChanges?: (focusKey?: string) => void;
-  renderToolCall?: (call: { call_id: string; name: string; input: unknown }) => ReactNode;
+  renderToolCall?: (
+    call: { call_id: string; name: string; input: unknown },
+    result?: { output: string; is_error: boolean },
+  ) => ReactNode;
 }
 
 function summarizeToolInput(name: string, input: unknown): string {
@@ -537,6 +543,7 @@ export function AgentChatView({
   liveText,
   liveCitations,
   connected,
+  disconnectedPlaceholder = "Connecting to agent…",
   readOnly = false,
   queuedPrompts,
   onRemoveQueuedPrompt,
@@ -738,11 +745,14 @@ export function AgentChatView({
     () => [...queuedPrompts].sort((a, b) => a.order - b.order),
     [queuedPrompts],
   );
+  const supportsDeliveryModes = ["agy", "opencode", "commandcode"].includes(currentRunner ?? "");
+  const canChooseDelivery = activeTurn && supportsDeliveryModes;
+  const defaultDelivery: ChatPromptMode | undefined = supportsDeliveryModes ? "queue" : undefined;
   const canSend =
     Boolean(sessionId) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
-  const dispatchMessage = (text: string, attachmentFilenames: string[]) => {
-    onSendMessage(text, attachmentFilenames);
+  const dispatchMessage = (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => {
+    if (!onSendMessage(text, attachmentFilenames, mode)) return;
     mentionEditorRef.current?.clear();
     setMentionQuery(null);
     for (const a of attachments) {
@@ -751,14 +761,14 @@ export function AgentChatView({
     setAttachments([]);
   };
 
-  const submitMessage = () => {
+  const submitMessage = (mode: ChatPromptMode | undefined = defaultDelivery) => {
     if (!canSend) return;
-    dispatchMessage(draftText.trim(), readyAttachments.map((a) => a.filename));
+    dispatchMessage(draftText.trim(), readyAttachments.map((a) => a.filename), mode);
   };
 
   const sendSuggestion = (prompt: string) => {
     if (!connected || readOnly || uploadingAny) return;
-    dispatchMessage(prompt, readyAttachments.map((a) => a.filename));
+    dispatchMessage(prompt, readyAttachments.map((a) => a.filename), defaultDelivery);
   };
 
   const handleEditorChange = (segments: Segment[]) => {
@@ -884,6 +894,7 @@ export function AgentChatView({
               }
 
               if (msg.role === "user") {
+                const delivery = msg.blocks.find((block) => block.type === "prompt_delivery");
                 const images = msg.blocks.filter(
                   (b): b is Extract<ChatBlock, { type: "image" }> => b.type === "image"
                 );
@@ -892,6 +903,11 @@ export function AgentChatView({
                 );
                 return (
                   <div key={msg.id} className={cx(spacingClass, "flex flex-col items-end gap-1.5")}>
+                    {delivery && (
+                      <Chip variant="caption" color={delivery.mode === "steer" ? "blue" : "gray"}>
+                        {delivery.mode === "steer" ? "Steering prompt" : "Queued follow-up"}
+                      </Chip>
+                    )}
                     {images.length > 0 && (
                       <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
                         {images.map(({ attachment }) =>
@@ -951,7 +967,8 @@ export function AgentChatView({
                     }
                     if (block.type === "activity") return <ChatActivity key={msg.id} activity={block.activity} />;
                     if (block.type === "tool_call") {
-                      const custom = renderToolCall?.(block);
+                      const result = toolResultsById.get(block.call_id);
+                      const custom = renderToolCall?.(block, result);
                       if (custom) {
                         return <div key={block.call_id || idx}>{custom}</div>;
                       }
@@ -961,7 +978,7 @@ export function AgentChatView({
                           name={block.name}
                           input={block.input}
                           progress={toolProgress.get(block.call_id)}
-                          result={toolResultsById.get(block.call_id)}
+                          result={result}
                           onPreviewImage={(url, alt) => setLightbox({ url, alt })}
                         />
                       );
@@ -1087,6 +1104,11 @@ export function AgentChatView({
                       {item.order}
                     </span>
                     <div className="min-w-0 flex-1">
+                      {item.mode && (
+                        <span className="text-caption-2-medium text-text-secondary">
+                          {item.mode === "steer" ? "After next tool step" : "After current turn"}
+                        </span>
+                      )}
                       <p className="line-clamp-2 text-caption-1-medium text-text-primary">
                         {item.text}
                       </p>
@@ -1300,12 +1322,12 @@ export function AgentChatView({
                   disabled={!sessionId}
                   onChange={handleEditorChange}
                   onMentionQuery={setMentionQuery}
-                  onSubmit={submitMessage}
+                  onSubmit={() => submitMessage()}
                   onPasteFiles={handlePasteFiles}
                   placeholder={
                     connected
-                      ? "Hi, what do you need today?"
-                      : "Connecting to agent…"
+                      ? canChooseDelivery ? "Queue a follow-up or steer…" : "Hi, what do you need today?"
+                      : disconnectedPlaceholder
                   }
                 />
                 <MentionPopup
@@ -1421,16 +1443,39 @@ export function AgentChatView({
                       )}
                       onClick={toggleVoiceInput}
                     />
-                    <Button
-                      variant="primary"
-                      size="small"
-                      iconOnly
-                      leadingIcon={RiArrowUpLine}
-                      aria-label="Send message"
-                      className="size-8 rounded-full"
-                      disabled={!canSend}
-                      onClick={submitMessage}
-                    />
+                    {canChooseDelivery ? (
+                      <>
+                        <Button
+                          variant="secondary"
+                          size="small"
+                          title="Redirect after the next tool step"
+                          disabled={!canSend}
+                          onClick={() => submitMessage("steer")}
+                        >
+                          Steer
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="small"
+                          title="Send after the current turn finishes (Enter)"
+                          disabled={!canSend}
+                          onClick={() => submitMessage()}
+                        >
+                          Queue
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        size="small"
+                        iconOnly
+                        leadingIcon={RiArrowUpLine}
+                        aria-label="Send message"
+                        className="size-8 rounded-full"
+                        disabled={!canSend}
+                        onClick={() => submitMessage()}
+                      />
+                    )}
                   </div>
                 </div>
               </div>

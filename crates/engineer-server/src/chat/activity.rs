@@ -74,6 +74,12 @@ pub(super) fn replay(records: impl Iterator<Item = ChatMessage>) -> Vec<ChatMess
                 continue;
             }
             positions.insert(message.id.clone(), messages.len());
+        } else if matches!(message.blocks.as_slice(), [ChatBlock::ToolCall { .. }]) {
+            if let Some(&pos) = positions.get(&message.id) {
+                messages[pos] = message;
+                continue;
+            }
+            positions.insert(message.id.clone(), messages.len());
         }
         messages.push(message);
     }

@@ -447,11 +447,14 @@ export interface ChatAttachmentRef {
   path?: string;
 }
 
+export type ChatPromptMode = "queue" | "steer";
+
 export interface ChatQueuedPrompt {
   id: string;
   text: string;
   attachments: ChatAttachmentRef[];
   order: number;
+  mode?: ChatPromptMode;
 }
 
 export type ChatCitationKind = "resource" | "code";
@@ -479,6 +482,7 @@ export interface ChatQuestion {
 }
 
 export type ChatBlock =
+  | { type: "prompt_delivery"; mode: ChatPromptMode }
   | { type: "questions"; questions: ChatQuestion[]; text: string }
   | { type: "activity"; activity: import("./utils/chatActivity").Activity }
   | { type: "text"; text: string; citations?: ChatCitation[] }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiArrowDownSLine,
   RiArrowRightSLine,
@@ -64,48 +64,72 @@ export function DirectoryBrowserPane({
 
   const treeFade = useScrollFade();
   const previewFade = useScrollFade();
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const previewRequestRef = useRef(0);
 
   const loadFolder = useCallback(
     async (targetId: string, path: string) => {
+      const wsId = workspaceId;
       const k = keyFor(targetId, path);
       setLoadingKeys((prev) => new Set(prev).add(k));
       setError("");
       try {
         const params = new URLSearchParams({ target_id: targetId, path });
         const res = await fetch(
-          `/api/workspaces/${encodeURIComponent(workspaceId)}/directory?${params.toString()}`,
+          `/api/workspaces/${encodeURIComponent(wsId)}/directory?${params.toString()}`,
         );
         if (!res.ok) {
           const err = await res.json().catch(() => null);
           throw new Error(err?.error || "Could not list directory.");
         }
         const json: DirectoryListResponse = await res.json();
+        if (workspaceIdRef.current !== wsId) return;
         setRoots(json.roots);
         setChildrenMap((prev) => ({ ...prev, [k]: json.entries }));
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not list directory.");
+        if (workspaceIdRef.current === wsId) {
+          setError(err instanceof Error ? err.message : "Could not list directory.");
+        }
       } finally {
-        setLoadingKeys((prev) => {
-          const next = new Set(prev);
-          next.delete(k);
-          return next;
-        });
+        if (workspaceIdRef.current === wsId) {
+          setLoadingKeys((prev) => {
+            const next = new Set(prev);
+            next.delete(k);
+            return next;
+          });
+        }
       }
     },
     [workspaceId],
   );
 
   useEffect(() => {
+    setRoots([]);
     setExpandedKeys(new Set());
     setChildrenMap({});
+    setLoadingKeys(new Set());
     setSelected(null);
     setPreview(null);
+    setPreviewLoading(false);
     setError("");
     if (!workspaceId) return;
-    fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/directory`)
+    const controller = new AbortController();
+    fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/directory`, {
+      signal: controller.signal,
+    })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error("Could not load targets."))))
-      .then((json: DirectoryListResponse) => setRoots(json.roots))
-      .catch((err) => setError(err instanceof Error ? err.message : "Could not load targets."));
+      .then((json: DirectoryListResponse) => {
+        if (!controller.signal.aborted && workspaceIdRef.current === workspaceId) {
+          setRoots(json.roots);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && workspaceIdRef.current === workspaceId) {
+          setError(err instanceof Error ? err.message : "Could not load targets.");
+        }
+      });
+    return () => controller.abort();
   }, [workspaceId]);
 
   const toggleFolder = (targetId: string, path: string) => {
@@ -125,6 +149,8 @@ export function DirectoryBrowserPane({
   };
 
   const openFile = async (targetId: string, path: string, line?: number) => {
+    const wsId = workspaceId;
+    const requestId = ++previewRequestRef.current;
     setSelected({ targetId, path });
     setHighlightLine(line ?? null);
     setPreviewLoading(true);
@@ -132,18 +158,24 @@ export function DirectoryBrowserPane({
     try {
       const params = new URLSearchParams({ target_id: targetId, path });
       const res = await fetch(
-        `/api/workspaces/${encodeURIComponent(workspaceId)}/directory/file?${params.toString()}`,
+        `/api/workspaces/${encodeURIComponent(wsId)}/directory/file?${params.toString()}`,
       );
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         throw new Error(err?.error || "Could not open file preview.");
       }
       const json: DirectoryFilePreview = await res.json();
-      setPreview(json);
+      if (workspaceIdRef.current === wsId && requestId === previewRequestRef.current) {
+        setPreview(json);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not open file preview.");
+      if (workspaceIdRef.current === wsId && requestId === previewRequestRef.current) {
+        setError(err instanceof Error ? err.message : "Could not open file preview.");
+      }
     } finally {
-      setPreviewLoading(false);
+      if (workspaceIdRef.current === wsId && requestId === previewRequestRef.current) {
+        setPreviewLoading(false);
+      }
     }
   };
 

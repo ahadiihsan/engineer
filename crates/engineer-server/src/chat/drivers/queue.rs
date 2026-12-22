@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::chat::{ChatAttachmentRef, QueuedPrompt};
+use crate::chat::{ChatAttachmentRef, PromptMode, QueuedPrompt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingPrompt {
@@ -10,6 +10,7 @@ pub(crate) struct PendingPrompt {
     pub text: String,
     pub wire_text: Option<String>,
     pub attachments: Vec<ChatAttachmentRef>,
+    pub mode: Option<PromptMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +75,11 @@ pub(crate) fn decide_turn_boundary(
 }
 
 pub(crate) fn should_cancel_at_step(
-    queue_is_empty: bool,
+    steering_pending: bool,
     turn_active: bool,
     cancel_sent: bool,
 ) -> bool {
-    !queue_is_empty && turn_active && !cancel_sent
+    steering_pending && turn_active && !cancel_sent
 }
 
 #[derive(Debug, Default)]
@@ -88,7 +89,23 @@ pub(crate) struct PromptQueue {
 
 impl PromptQueue {
     pub(crate) fn push(&mut self, prompt: PendingPrompt) {
-        self.items.push_back(prompt);
+        if prompt.mode == Some(PromptMode::Steer) {
+            let index = self
+                .items
+                .iter()
+                .position(|item| item.mode != Some(PromptMode::Steer))
+                .unwrap_or(self.items.len());
+            self.items.insert(index, prompt);
+        } else {
+            self.items.push_back(prompt);
+        }
+    }
+
+    pub(crate) fn should_steer_next(&self) -> bool {
+        // Older clients omitted the delivery mode and used implicit steering.
+        self.items
+            .front()
+            .is_some_and(|prompt| prompt.mode != Some(PromptMode::Queue))
     }
 
     pub(crate) fn pop_front(&mut self) -> Option<PendingPrompt> {
@@ -121,6 +138,7 @@ impl PromptQueue {
                 text: prompt.text.clone(),
                 attachments: prompt.attachments.clone(),
                 order: idx + 1,
+                mode: prompt.mode,
             })
             .collect()
     }
@@ -147,6 +165,7 @@ mod tests {
             text: text.to_string(),
             wire_text: Some(format!("wire-{text}")),
             attachments: vec![attachment(id)],
+            mode: None,
         }
     }
 
@@ -231,12 +250,14 @@ mod tests {
                     text: "first".to_string(),
                     attachments: vec![attachment("a1")],
                     order: 1,
+                    mode: None,
                 },
                 QueuedPrompt {
                     id: "prompt-2".to_string(),
                     text: "second".to_string(),
                     attachments: Vec::new(),
                     order: 2,
+                    mode: None,
                 },
             ]
         );
@@ -270,10 +291,10 @@ mod tests {
 
     #[test]
     fn step_cancel_requires_queue_active_turn_and_no_prior_cancel() {
-        assert!(should_cancel_at_step(false, true, false));
-        assert!(!should_cancel_at_step(true, true, false));
-        assert!(!should_cancel_at_step(false, false, false));
-        assert!(!should_cancel_at_step(false, true, true));
+        assert!(should_cancel_at_step(true, true, false));
+        assert!(!should_cancel_at_step(false, true, false));
+        assert!(!should_cancel_at_step(true, false, false));
+        assert!(!should_cancel_at_step(true, true, true));
     }
 
     #[test]

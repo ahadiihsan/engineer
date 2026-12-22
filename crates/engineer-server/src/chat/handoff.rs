@@ -180,6 +180,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                     ChatBlock::ToolResult { .. }
                     | ChatBlock::Image { .. }
                     | ChatBlock::Activity { .. }
+                    | ChatBlock::PromptDelivery { .. }
                     | ChatBlock::FileChanges { .. } => {}
                 }
             }

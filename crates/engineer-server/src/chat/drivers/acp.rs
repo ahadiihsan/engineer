@@ -16,7 +16,7 @@ use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
     apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve,
     ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
-    EffortOption, ModelOption, PendingApproval,
+    EffortOption, ModelOption, PendingApproval, PromptMode,
 };
 
 async fn write_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
@@ -78,6 +78,9 @@ fn prompt_user_message(prompt: &PendingPrompt) -> ChatMessage {
             citations: Vec::new(),
         });
     }
+    if let Some(mode) = prompt.mode {
+        blocks.push(ChatBlock::PromptDelivery { mode });
+    }
     ChatMessage {
         id: format!("user-{}", chrono::Local::now().timestamp_millis()),
         role: "user".to_string(),
@@ -92,6 +95,28 @@ struct AcpTurnState {
     step_cancel_sent: bool,
     buffered_text: String,
     buffered_thinking: String,
+    tool_titles: std::collections::HashMap<String, String>,
+}
+
+fn acp_tool_call_input(update: &Value) -> Option<Value> {
+    let raw = update
+        .get("rawInput")
+        .or_else(|| update.get("arguments"))
+        .or_else(|| update.get("input"))
+        .filter(|v| !v.is_null())?;
+    let parsed = if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        serde_json::from_str::<Value>(trimmed).unwrap_or_else(|_| raw.clone())
+    } else {
+        raw.clone()
+    };
+    if parsed.as_object().is_some_and(|obj| obj.is_empty()) {
+        return None;
+    }
+    Some(parsed)
 }
 
 async fn write_session_prompt<W: AsyncWrite + Unpin>(
@@ -504,17 +529,22 @@ where
                         text,
                         wire_text,
                         attachments,
+                        mode,
                     } => {
-                        let prompt = PendingPrompt {
+                        let mut prompt = PendingPrompt {
                             id,
                             text,
                             wire_text,
                             attachments,
+                            mode,
                         };
                         let session_ready =
                             acp_session_id.is_some() && startup_config_request.is_none();
                         match decide_intake(session_ready, turn.active_prompt_req_id.is_some()) {
                             IntakeDecision::DispatchImmediately => {
+                                if prompt.mode == Some(PromptMode::Queue) {
+                                    prompt.mode = None;
+                                }
                                 if let Some(sid) = acp_session_id.as_deref() {
                                     dispatch_acp_prompt(
                                         &mut stdin,
@@ -809,6 +839,7 @@ where
                                             text: seed.to_string(),
                                             wire_text: None,
                                             attachments: Vec::new(),
+                                            mode: None,
                                         };
                                         write_session_prompt(
                                             &mut stdin,
@@ -824,7 +855,10 @@ where
                                 }
                                 StartupDispatch::Queued => {
                                     if let Some(sid) = acp_session_id.as_deref() {
-                                        if let Some(next) = prompt_queue.pop_front() {
+                                        if let Some(mut next) = prompt_queue.pop_front() {
+                                            if next.mode == Some(PromptMode::Queue) {
+                                                next.mode = None;
+                                            }
                                             dispatch_acp_prompt(
                                                 &mut stdin,
                                                 &next_id,
@@ -980,18 +1014,32 @@ where
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("tool")
                                 .to_string();
-                            let input = update.get("rawInput").cloned().unwrap_or_else(|| update.clone());
+                            if !call_id.is_empty() {
+                                turn.tool_titles.insert(call_id.clone(), title.clone());
+                            }
+                            let input = acp_tool_call_input(update).unwrap_or(Value::Null);
                             emitter.push_tool_call(call_id, title, input).await;
                         }
                         "tool_call_update" => {
+                            let call_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let title = update
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .inspect(|t| {
+                                    if !call_id.is_empty() {
+                                        turn.tool_titles.insert(call_id.clone(), t.clone());
+                                    }
+                                })
+                                .or_else(|| turn.tool_titles.get(&call_id).cloned())
+                                .unwrap_or_else(|| "tool".to_string());
+                            if let Some(input) = acp_tool_call_input(update) {
+                                emitter.push_tool_call(call_id.clone(), title.clone(), input).await;
+                            }
                             let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             if matches!(status, "completed" | "failed") {
-                                let call_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let title = update
-                                    .get("title")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("tool")
-                                    .to_string();
                                 let output = update
                                     .get("content")
                                     .and_then(|v| v.as_array())
@@ -1003,10 +1051,10 @@ where
                                     })
                                     .unwrap_or_default();
                                 emitter.push_tool_result(call_id, title, output, status == "failed", Vec::new()).await;
-                                // ACP allows one active prompt per session, so deliver the next queued
-                                // prompt between steps by cancelling the active turn after a tool result.
+                                // ACP accepts one active prompt, so steering waits for a tool
+                                // result before cancelling the turn and delivering the next prompt.
                                 if should_cancel_at_step(
-                                    prompt_queue.is_empty(),
+                                    prompt_queue.should_steer_next(),
                                     turn.active_prompt_req_id.is_some(),
                                     turn.step_cancel_sent,
                                 ) {
@@ -1474,12 +1522,24 @@ mod tests {
             wire_text: Option<&str>,
             attachments: Vec<ChatAttachmentRef>,
         ) {
+            self.send_prompt_with_mode(id, text, wire_text, attachments, None);
+        }
+
+        fn send_prompt_with_mode(
+            &self,
+            id: &str,
+            text: &str,
+            wire_text: Option<&str>,
+            attachments: Vec<ChatAttachmentRef>,
+            mode: Option<PromptMode>,
+        ) {
             self.cmd_tx
                 .send(DriverCommand::SendPrompt {
                     id: id.to_string(),
                     text: text.to_string(),
                     wire_text: wire_text.map(str::to_string),
                     attachments,
+                    mode,
                 })
                 .expect("driver command channel closed");
         }
@@ -1582,7 +1642,9 @@ mod tests {
                 ChatBlock::ToolCall { name, .. } => parts.push(format!("tool:{name}")),
                 ChatBlock::ToolResult { output, .. } => parts.push(output.clone()),
                 ChatBlock::Image { .. } => parts.push("[image]".to_string()),
-                ChatBlock::Activity { .. } | ChatBlock::FileChanges { .. } => {}
+                ChatBlock::Activity { .. }
+                | ChatBlock::FileChanges { .. }
+                | ChatBlock::PromptDelivery { .. } => {}
             }
         }
         parts.join("\n")
@@ -2242,6 +2304,72 @@ mod tests {
             event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"
         }));
         assert!(harness.queued_prompts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_queue_waits_and_explicit_steer_redirects_at_the_tool_boundary() {
+        let mut harness = AcpHarness::new(None, None, None);
+        harness.become_ready().await;
+        harness.send_prompt("active", "initial turn");
+        let original = harness.next_request().await;
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == true
+            })
+            .await;
+
+        harness.send_prompt_with_mode(
+            "later",
+            "queued follow-up",
+            None,
+            Vec::new(),
+            Some(PromptMode::Queue),
+        );
+        let event = harness.next_event().await;
+        assert_eq!(event["queued_prompts"][0]["mode"], "queue");
+        harness.send_tool_result("tool-1", "completed").await;
+        assert_eq!(harness.next_event().await["type"], "tool_result");
+        harness.expect_no_request().await;
+
+        harness.send_prompt_with_mode(
+            "steer",
+            "new direction",
+            None,
+            Vec::new(),
+            Some(PromptMode::Steer),
+        );
+        let event = harness.next_event().await;
+        assert_eq!(queued_ids(&event), vec!["steer", "later"]);
+        assert_eq!(event["queued_prompts"][0]["mode"], "steer");
+
+        harness.send_tool_result("tool-2", "completed").await;
+        assert_eq!(harness.next_request().await["method"], "session/cancel");
+        harness
+            .respond_prompt_cancelled(original["id"].clone())
+            .await;
+
+        let steering = harness.next_request().await;
+        assert_eq!(steering["params"]["prompt"][0]["text"], "new direction");
+        let messages = harness.state_messages().await;
+        assert!(matches!(
+            messages.last().and_then(|message| message.blocks.last()),
+            Some(ChatBlock::PromptDelivery {
+                mode: PromptMode::Steer
+            })
+        ));
+
+        harness
+            .respond_prompt_result(steering["id"].clone(), None)
+            .await;
+        let next = harness.next_request().await;
+        assert_eq!(next["params"]["prompt"][0]["text"], "queued follow-up");
+        let messages = harness.state_messages().await;
+        assert!(matches!(
+            messages.last().and_then(|message| message.blocks.last()),
+            Some(ChatBlock::PromptDelivery {
+                mode: PromptMode::Queue
+            })
+        ));
     }
 
     #[tokio::test]
