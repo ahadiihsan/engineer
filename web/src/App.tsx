@@ -455,7 +455,7 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const chatWsRef = useRef<WebSocket | null>(null);
   const chatConnectionRef = useRef<ReturnType<typeof connectChat> | null>(null);
-  const stageAutoOpenVisitRef = useRef<number | null>(null);
+  const stageAutoOpenKeyRef = useRef<string | null>(null);
   const selectedRefRef = useRef(selectedRef);
   selectedRefRef.current = selectedRef;
   const itemsRequestRef = useRef(0);
@@ -2100,43 +2100,40 @@ export function App() {
   );
 
   const activeStageSession = runningStageSessions[0];
+  const runningTicketSessions = selectedTicketFile
+    ? sessions.filter(
+        (session) =>
+          !session.archived &&
+          session.status === "running" &&
+          (session.ticket === selectedTicketFile ||
+            (selectedTask ? session.ticket === selectedTask.id : false) ||
+            (selectedTask?.session_id ? session.id === selectedTask.session_id : false))
+      )
+    : [];
+  const activeTicketSession = runningTicketSessions[0];
   // A connected session can be idle while the user decides whether to generate.
   const generatingStage = chatActiveTurn && runningStageSessions.some((session) => session.id === liveSessionId);
 
   useEffect(() => {
     if (!drawerOpen || !selectedItem || selectedDraft || selectedItem.archived) return;
-    if (tabForStage(selectedItem.stage) !== workTab) return;
-    if (stageAutoOpenVisitRef.current === stageVisit) return;
-    if (selectedItem.stage === "tickets" || selectedItem.stage === "dev") {
-      if (selectedItem.tickets.length > 0) return;
-    } else if (
-      selectedItem.stage === "triage" ||
-      selectedItem.stage === "brief" ||
-      selectedItem.stage === "spec" ||
-      selectedItem.stage === "design" ||
-      selectedItem.stage === "verification"
-    ) {
-      if (artifactLoading || fileContent.trim().length > 0) return;
-    } else {
+    const isTicketView = Boolean(selectedTicketFile);
+    if (!isTicketView && tabForStage(selectedItem.stage) !== workTab) return;
+    const visitKey = `${stageVisit}:${selectedTicketFile ?? ""}`;
+    if (stageAutoOpenKeyRef.current === visitKey) return;
+    const activeSession = isTicketView ? activeTicketSession : activeStageSession;
+    if (!activeSession) return;
+    stageAutoOpenKeyRef.current = visitKey;
+    if (selectedSessionId === "live" && (!liveSessionId || liveSessionId === activeSession.id)) {
       return;
     }
-    if (!activeStageSession) return;
-    stageAutoOpenVisitRef.current = stageVisit;
-    if (selectedSessionId === "live" && (!liveSessionId || liveSessionId === activeStageSession.id)) {
-      return;
-    }
-    const activeMode: SessionMode =
-      activeStageSession.mode ??
-      (activeStageSession.log_file.endsWith(".chat.jsonl") ? "chat" : "terminal");
-    setRunner(activeStageSession.runner);
-    startPtySession({ kind: "stage" }, activeStageSession.runner, activeStageSession, activeMode);
+    attachPtySession(activeSession);
   }, [
     drawerOpen,
     selectedItem,
     selectedDraft,
     workTab,
-    artifactLoading,
-    fileContent,
+    selectedTicketFile,
+    activeTicketSession,
     activeStageSession,
     stageVisit,
     selectedSessionId,
@@ -3900,6 +3897,7 @@ export function App() {
                             aria-label="Back to task list"
                             onClick={() => {
                               setSelectedTicketFile(null);
+                              setStageVisit((v) => v + 1);
                               setArtifactMode("hybrid");
                               setRawEditing(false);
                             }}
@@ -4252,6 +4250,7 @@ export function App() {
                                       onClick={() => {
                                         if (!depTask) return;
                                         setSelectedTicketFile(depTask.file);
+                                        setStageVisit((v) => v + 1);
                                         setArtifactMode("hybrid");
                                         setRawEditing(false);
                                         void loadArtifact(depTask.workspace ?? selectedItem.workspace ?? activeWs, depTask.parent_id, `tickets/${depTask.file}`);
@@ -4596,6 +4595,7 @@ export function App() {
                         renderState={(task) => renderTicketStateBadge(task, workTickets)}
                         onOpen={(task) => {
                           setSelectedTicketFile(task.file);
+                          setStageVisit((v) => v + 1);
                           setArtifactMode("hybrid");
                           setRawEditing(false);
                           void loadArtifact(task.workspace ?? selectedItem.workspace ?? activeWs, task.parent_id, `tickets/${task.file}`);
