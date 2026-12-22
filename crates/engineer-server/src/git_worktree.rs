@@ -184,13 +184,20 @@ pub fn remove_task_worktree(
     Ok(())
 }
 
+fn has_uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
+    let status = run_git(
+        worktree_path,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )?;
+    Ok(!status.trim().is_empty())
+}
+
 pub fn compute_task_diff(
     worktree_path: &Path,
     trunk_branch: &str,
     task_branch: &str,
 ) -> Result<TaskDiffResponse, String> {
-    let status_out = run_git(worktree_path, &["status", "--porcelain"])?;
-    let uncommitted_changes = !status_out.trim().is_empty();
+    let uncommitted_changes = has_uncommitted_changes(worktree_path)?;
 
     let range = format!("{}..{}", trunk_branch, task_branch);
     let log_out = run_git(worktree_path, &["log", "--oneline", &range]).unwrap_or_default();
@@ -572,8 +579,7 @@ pub fn merge_task_to_trunk(
     strategy: MergeStrategy,
     commit_msg: &str,
 ) -> Result<MergeOutcome, String> {
-    let status_out = run_git(worktree_path, &["status", "--porcelain"])?;
-    if !status_out.trim().is_empty() {
+    if has_uncommitted_changes(worktree_path)? {
         return Err(
             "Worktree has uncommitted changes. Please commit or discard them before merging."
                 .to_string(),

@@ -247,11 +247,13 @@ async fn get_dashboard(
                                             item_id: item.readme.meta.id.clone(),
                                         });
                                     }
-                                    ExecState::Failed
+                                    ExecState::NeedsCommit
+                                    | ExecState::Failed
                                     | ExecState::Conflict
                                     | ExecState::Interrupted => {
                                         tickets_blocked += 1;
                                         let badge = match t_exec.exec_state {
+                                            ExecState::NeedsCommit => "Needs commit",
                                             ExecState::Conflict => "Conflict",
                                             ExecState::Failed => "Failed",
                                             _ => "Interrupted",

@@ -17,6 +17,7 @@ pub enum ExecState {
     Queued,
     Running,
     AwaitingReview,
+    NeedsCommit,
     Conflict,
     Merged,
     Failed,

@@ -6,7 +6,9 @@ use engineer_core::execution::{
     is_dependency_satisfied, load_execution_state, save_execution_state, DiffStats, ExecState,
     SchedulableTicket, TicketExecutionState, WorkItemExecutionState,
 };
-use engineer_core::sessions::{create_session_with_mode, SessionMode};
+use engineer_core::sessions::{
+    create_session_with_mode, get_session_record, reopen_session, SessionMode,
+};
 use engineer_core::state::{
     list_work_items, load_work_item, transition_ticket, Stage, TaskAgentMode, TicketMeta,
     TicketStatus, WorkItem,
@@ -19,6 +21,10 @@ use crate::git_worktree::{
     compute_task_diff, create_task_worktree, ensure_work_trunk, merge_task_to_trunk,
     remove_task_worktree, MergeOutcome,
 };
+
+pub(crate) fn task_commit_instruction(branch: &str) -> String {
+    format!("When finished, review the worktree and commit the changes for this ticket to branch `{branch}`. Include relevant changes from earlier turns and leave unrelated files alone.")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
@@ -403,9 +409,10 @@ impl Orchestrator {
         )
         .map_err(|e| e.to_string())?;
 
+        let instruction = task_commit_instruction(&task_br);
         let mut prompt = format!(
-            "Implement ticket {} ({}) in this worktree.\n\nTarget repo: {}\n\nTicket details:\n{}\n\nRules:\n- Do NOT edit `tickets/*.md` YAML frontmatter (`status`) or `execution_state.yaml` directly.\n- When finished, commit all your changes to branch `{}`.",
-            doc.meta.id, file, doc.meta.target_repo, doc.body, task_br
+            "Implement ticket {} ({}) in this worktree.\n\nTarget repo: {}\n\nTicket details:\n{}\n\nRules:\n- Do NOT edit `tickets/*.md` YAML frontmatter (`status`) or `execution_state.yaml` directly.\n- {instruction}",
+            doc.meta.id, file, doc.meta.target_repo, doc.body
         );
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
 
@@ -447,7 +454,7 @@ impl Orchestrator {
                 .collect(),
             mention_issue_cache: Arc::clone(&self.issue_cache),
             seed_prompt: Some(prompt),
-            system_instruction: None,
+            system_instruction: Some(instruction),
             resume: false,
             model,
             thinking_level,
@@ -465,99 +472,60 @@ impl Orchestrator {
             workspace.to_string(),
             item_id.to_string(),
             doc.meta.id,
+            session.id,
+            true,
             turn_rx,
         );
         Ok(())
     }
 
-    fn spawn_turn_watcher(
+    pub(crate) fn spawn_turn_watcher(
         self: &Arc<Self>,
         workspace: String,
         item_id: String,
         ticket_id: String,
+        session_id: String,
+        mut in_turn: bool,
         mut rx: broadcast::Receiver<(bool, String)>,
     ) {
         let orch = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok((active, status)) => {
-                        if !active {
-                            if let Some(err_msg) = status.strip_prefix("error:") {
-                                orch.on_agent_turn_finished(
-                                    &workspace,
-                                    &item_id,
-                                    &ticket_id,
-                                    Some(err_msg.to_string()),
-                                )
-                                .await;
-                            } else if status == "closed" || status == "killed" {
-                                orch.on_agent_interrupted(
-                                    &workspace,
-                                    &item_id,
-                                    &ticket_id,
-                                    "Agent session ended before completing turn",
-                                )
-                                .await;
-                            } else {
-                                orch.on_agent_turn_finished(&workspace, &item_id, &ticket_id, None)
-                                    .await;
-                            }
-                            break;
-                        }
-                    }
+                let (active, status) = match rx.recv().await {
+                    Ok(event) => event,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        orch.on_agent_interrupted(
-                            &workspace,
-                            &item_id,
-                            &ticket_id,
-                            "Agent turn channel closed unexpectedly",
-                        )
-                        .await;
-                        break;
-                    }
+                    Err(broadcast::error::RecvError::Closed) => (false, "closed".to_string()),
+                };
+                let terminal =
+                    matches!(status.as_str(), "closed" | "killed") || status.starts_with("error:");
+                // Some drivers emit an idle event on startup, before processing any prompt.
+                if active || in_turn || terminal {
+                    orch.record_task_turn(
+                        &workspace,
+                        &item_id,
+                        &ticket_id,
+                        Some(&session_id),
+                        active,
+                        &status,
+                    )
+                    .await;
                 }
+                if terminal {
+                    break;
+                }
+                in_turn = active;
             }
         });
     }
 
-    pub async fn on_agent_interrupted(
+    async fn record_task_turn(
         self: &Arc<Self>,
         workspace: &str,
         item_id: &str,
         ticket_id: &str,
-        reason: &str,
-    ) {
-        let _guard = self.lock.lock().await;
-        let Ok((_, ws)) = self.load_ws(workspace) else {
-            return;
-        };
-        let Ok(item) = load_work_item(&ws, item_id) else {
-            return;
-        };
-        let Ok(mut st) = load_execution_state(&item.dir) else {
-            return;
-        };
-        let entry = st.tickets.entry(ticket_id.to_string()).or_default();
-        if matches!(
-            entry.exec_state,
-            ExecState::Merged | ExecState::AwaitingReview | ExecState::Failed
-        ) {
-            return;
-        }
-        entry.exec_state = ExecState::Interrupted;
-        entry.last_error = Some(reason.to_string());
-        let _ = save_execution_state(&item.dir, &st);
-        self.emit(workspace, item_id);
-    }
-
-    pub async fn on_agent_turn_finished(
-        self: &Arc<Self>,
-        workspace: &str,
-        item_id: &str,
-        ticket_id: &str,
-        error: Option<String>,
+        session_id: Option<&str>,
+        active: bool,
+        status: &str,
     ) {
         let should_tick = {
             let _guard = self.lock.lock().await;
@@ -570,39 +538,69 @@ impl Orchestrator {
             let Ok(mut st) = load_execution_state(&item.dir) else {
                 return;
             };
-            let entry = st.tickets.entry(ticket_id.to_string()).or_default();
-            if entry.exec_state == ExecState::Merged {
+            let Some(entry) = st.tickets.get_mut(ticket_id) else {
+                return;
+            };
+            if entry.exec_state == ExecState::Merged
+                || session_id.is_some_and(|sid| entry.session_id.as_deref() != Some(sid))
+            {
                 return;
             }
-            if entry.exec_state == ExecState::Conflict {
-                let still_conflicted = entry
-                    .worktree_path
-                    .as_deref()
-                    .is_some_and(|wt| crate::git_worktree::has_unresolved_conflicts(Path::new(wt)));
-                if still_conflicted {
+            if active {
+                if matches!(entry.exec_state, ExecState::Running | ExecState::Conflict) {
                     return;
                 }
-            }
-            if let Some(err) = error {
+                entry.exec_state = ExecState::Running;
+                entry.last_error = None;
+            } else if matches!(status, "interrupted" | "closed" | "killed") {
+                if entry.exec_state != ExecState::Running {
+                    return;
+                }
+                entry.exec_state = ExecState::Interrupted;
+                entry.last_error =
+                    Some("Agent session ended before completing the turn.".to_string());
+            } else if let Some(err) = status
+                .strip_prefix("error:")
+                .or((status == "failed").then_some("Agent turn failed."))
+            {
+                if entry.exec_state != ExecState::Running {
+                    return;
+                }
                 entry.exec_state = ExecState::Failed;
-                entry.last_error = Some(err);
+                entry.last_error = Some(err.to_string());
             } else {
-                if let (Some(wt), Some(br)) = (&entry.worktree_path, &entry.work_branch) {
-                    let trunk = Self::trunk_branch(item_id);
-                    if let Ok(diff) = compute_task_diff(Path::new(wt), &trunk, br) {
-                        entry.diff_stats = Some(DiffStats {
-                            files_changed: diff.files_changed,
-                            additions: diff.total_additions,
-                            deletions: diff.total_deletions,
-                        });
-                    }
+                if entry.exec_state == ExecState::Conflict
+                    && entry.worktree_path.as_deref().is_some_and(|wt| {
+                        crate::git_worktree::has_unresolved_conflicts(Path::new(wt))
+                    })
+                {
+                    return;
                 }
                 entry.exec_state = ExecState::AwaitingReview;
                 entry.last_error = None;
+                if let (Some(wt), Some(br)) = (&entry.worktree_path, &entry.work_branch) {
+                    let trunk = Self::trunk_branch(item_id);
+                    match compute_task_diff(Path::new(wt), &trunk, br) {
+                        Ok(diff) => {
+                            entry.diff_stats = Some(DiffStats {
+                                files_changed: diff.files_changed,
+                                additions: diff.total_additions,
+                                deletions: diff.total_deletions,
+                            });
+                            if diff.uncommitted_changes {
+                                entry.exec_state = ExecState::NeedsCommit;
+                            }
+                        }
+                        Err(err) => {
+                            entry.exec_state = ExecState::Failed;
+                            entry.last_error = Some(err);
+                        }
+                    }
+                }
             }
             let _ = save_execution_state(&item.dir, &st);
             self.emit(workspace, item_id);
-            st.sequence_active
+            !active && st.sequence_active
         };
 
         if should_tick {
@@ -628,6 +626,15 @@ impl Orchestrator {
                 .get(&doc.meta.id)
                 .cloned()
                 .ok_or_else(|| format!("No execution state for `{}`", doc.meta.id))?;
+
+            if let Some(sid) = &ticket_st.session_id {
+                let key = ChatHub::key(workspace, item_id, sid);
+                if let Some(running) = self.chat_hub.get(&key) {
+                    if running.active_turn().await || ticket_st.exec_state == ExecState::Running {
+                        return Err("Wait for the agent to finish before merging.".to_string());
+                    }
+                }
+            }
 
             let trunk = Self::trunk_branch(item_id);
             let task_br = ticket_st
@@ -685,12 +692,6 @@ impl Orchestrator {
                                 conflicted_files.join(", ")
                             );
                             running.send_prompt(conflict_prompt).await;
-                            self.spawn_turn_watcher(
-                                workspace.to_string(),
-                                item_id.to_string(),
-                                doc.meta.id.clone(),
-                                running.subscribe_turns(),
-                            );
                         }
                     }
                     return Ok((outcome, st));
@@ -732,64 +733,84 @@ impl Orchestrator {
         let trunk = Self::trunk_branch(item_id);
         let task_br = Self::task_branch(item_id, &doc.meta.id);
 
-        let (sid, wt_path) = {
+        let instruction = task_commit_instruction(&task_br);
+        let (default_runner, default_model, default_thinking) =
+            resolve_agent_settings(&ws, &global, &doc.meta);
+        let (session_id, wt_path) = {
             let _guard = self.lock.lock().await;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
-            let prev_entry = st.tickets.get(&doc.meta.id).cloned().unwrap_or_default();
-            let wt = prev_entry
+            let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
+            let wt = entry
                 .worktree_path
-                .clone()
+                .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Self::worktree_path(&ws, item_id, &doc.meta.id));
             if !wt.exists() {
                 ensure_work_trunk(&target.path, &target.base_branch, &trunk)?;
                 create_task_worktree(&target.path, &trunk, &task_br, &wt)?;
             }
-            let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
+            let sid = match &entry.session_id {
+                Some(sid) => {
+                    reopen_session(&item.dir, sid).map_err(|e| e.to_string())?;
+                    sid.clone()
+                }
+                None => {
+                    create_session_with_mode(
+                        &item.dir,
+                        Some(Stage::Dev),
+                        Some(file.clone()),
+                        &default_runner,
+                        SessionMode::Chat,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .id
+                }
+            };
             entry.exec_state = ExecState::Running;
             entry.work_branch = Some(task_br);
             entry.worktree_path = Some(wt.to_string_lossy().into_owned());
+            entry.session_id = Some(sid.clone());
             entry.last_error = None;
-            let sid = entry.session_id.clone();
             save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
             self.emit(workspace, item_id);
             (sid, wt)
         };
 
         let mut prompt = format!(
-            "Review feedback on ticket {}:\n\n{}\n\nPlease address these changes in the worktree and commit your updates.",
+            "Review feedback on ticket {}:\n\n{}\n\n{instruction}",
             doc.meta.id, feedback
         );
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
 
-        if let Some(existing_sid) = &sid {
-            let key = ChatHub::key(workspace, item_id, existing_sid);
-            if let Some(running) = self.chat_hub.get(&key) {
-                running.send_prompt(prompt).await;
-                self.spawn_turn_watcher(
-                    workspace.to_string(),
-                    item_id.to_string(),
-                    doc.meta.id,
-                    running.subscribe_turns(),
-                );
-                return load_execution_state(&item.dir).map_err(|e| e.to_string());
+        let key = ChatHub::key(workspace, item_id, &session_id);
+        if let Some(running) = self.chat_hub.get(&key) {
+            if !running.send_prompt(prompt).await {
+                let message = "Could not send review feedback to the agent.";
+                self.record_task_turn(
+                    workspace,
+                    item_id,
+                    &doc.meta.id,
+                    Some(&session_id),
+                    false,
+                    &format!("error:{message}"),
+                )
+                .await;
+                return Err(message.to_string());
             }
+            return load_execution_state(&item.dir).map_err(|e| e.to_string());
         }
 
-        let (runner, model, thinking_level) = resolve_agent_settings(&ws, &global, &doc.meta);
-        let session_id = match sid {
-            Some(s) => s,
-            None => {
-                create_session_with_mode(
-                    &item.dir,
-                    Some(Stage::Dev),
-                    Some(file.clone()),
-                    &runner,
-                    SessionMode::Chat,
-                )
-                .map_err(|e| e.to_string())?
-                .id
+        let record = get_session_record(&item.dir, &session_id);
+        let (runner, model, thinking_level) = match record {
+            Some(rec) if rec.runner != default_runner => {
+                (rec.runner, rec.model, rec.thinking_level)
             }
+            Some(rec) => (
+                rec.runner,
+                rec.model.or(default_model),
+                rec.thinking_level.or(default_thinking),
+            ),
+            None => (default_runner, default_model, default_thinking),
         };
         let cfg = ChatLaunchConfig {
             workspace: workspace.to_string(),
@@ -807,8 +828,8 @@ impl Orchestrator {
                 .map(|t| (t.name.clone(), t.path.clone()))
                 .collect(),
             mention_issue_cache: Arc::clone(&self.issue_cache),
-            seed_prompt: Some(prompt),
-            system_instruction: None,
+            seed_prompt: None,
+            system_instruction: Some(instruction),
             resume: false,
             model,
             thinking_level,
@@ -816,15 +837,14 @@ impl Orchestrator {
             sql_mcp_internal: global.sql_mcp.mcp_internal,
             agent_session_id: None,
         };
-        let (_running, turn_rx) = chat::launch_headless_chat_with_turns(
-            cfg,
-            Arc::clone(&self.chat_hub),
-            ChatApprovalLevel::Auto,
-        );
+        let (_running, turn_rx) =
+            chat::relaunch_task_chat_with_turns(cfg, Arc::clone(&self.chat_hub), prompt).await;
         self.spawn_turn_watcher(
             workspace.to_string(),
             item_id.to_string(),
             doc.meta.id,
+            session_id,
+            false,
             turn_rx,
         );
         load_execution_state(&item.dir).map_err(|e| e.to_string())
@@ -867,6 +887,7 @@ impl Orchestrator {
         }
 
         let (runner, model, thinking_level) = resolve_agent_settings(&ws, &global, &doc.meta);
+        let instruction = task_commit_instruction(&task_br);
         let existing_sid = {
             let _guard = self.lock.lock().await;
             transition_ticket(&mut item, &file, TicketStatus::InProgress)
@@ -895,7 +916,10 @@ impl Orchestrator {
             }
 
             let sid = match prev_sid {
-                Some(s) => s,
+                Some(s) => {
+                    reopen_session(&item.dir, &s).map_err(|e| e.to_string())?;
+                    s
+                }
                 None => {
                     create_session_with_mode(
                         &item.dir,
@@ -926,28 +950,19 @@ impl Orchestrator {
         };
 
         let mut prompt = format!(
-            "Verification failed for ticket {} ({}):\n\n{}\n\nPlease fix the issues in this worktree and commit your changes.",
+            "Verification failed for ticket {} ({}):\n\n{}\n\nPlease fix the issues in this worktree. {instruction}",
             doc.meta.id, file, reason
         );
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
         let key = ChatHub::key(workspace, item_id, &existing_sid);
         if let Some(running) = self.chat_hub.get(&key) {
             running.send_prompt(prompt).await;
-            self.spawn_turn_watcher(
-                workspace.to_string(),
-                item_id.to_string(),
-                doc.meta.id,
-                running.subscribe_turns(),
-            );
         } else {
-            let existing_agent_id =
-                engineer_core::sessions::get_session_record(&item.dir, &existing_sid)
-                    .and_then(|r| r.agent_session_id);
             let cfg = ChatLaunchConfig {
                 workspace: workspace.to_string(),
                 cwd: wt_path,
                 runner,
-                session_id: existing_sid,
+                session_id: existing_sid.clone(),
                 item_id: item_id.to_string(),
                 stage: Some("dev".to_string()),
                 item_dir: item.dir.clone(),
@@ -959,24 +974,23 @@ impl Orchestrator {
                     .map(|t| (t.name.clone(), t.path.clone()))
                     .collect(),
                 mention_issue_cache: Arc::clone(&self.issue_cache),
-                seed_prompt: Some(prompt),
-                system_instruction: None,
+                seed_prompt: None,
+                system_instruction: Some(instruction),
                 resume: false,
                 model,
                 thinking_level,
                 sql_mcp_enabled: global.sql_mcp.enabled,
                 sql_mcp_internal: global.sql_mcp.mcp_internal,
-                agent_session_id: existing_agent_id,
+                agent_session_id: None,
             };
-            let (_running, turn_rx) = chat::launch_headless_chat_with_turns(
-                cfg,
-                Arc::clone(&self.chat_hub),
-                ChatApprovalLevel::Auto,
-            );
+            let (_running, turn_rx) =
+                chat::relaunch_task_chat_with_turns(cfg, Arc::clone(&self.chat_hub), prompt).await;
             self.spawn_turn_watcher(
                 workspace.to_string(),
                 item_id.to_string(),
                 doc.meta.id,
+                existing_sid,
+                false,
                 turn_rx,
             );
         }
@@ -1131,13 +1145,99 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+        orch.record_task_turn("demo", "FEAT-1", "T1", None, false, "idle")
             .await;
 
         let updated = load_execution_state(&item.dir).unwrap();
         assert_eq!(updated.tickets["T1"].exec_state, ExecState::AwaitingReview);
         let tickets = item.load_tickets().unwrap();
         assert_eq!(tickets[0].1.meta.status, TicketStatus::InProgress);
+    }
+
+    #[tokio::test]
+    async fn task_handoff_waits_for_commit_before_review_and_merge() {
+        let (_tmp, global_cfg, ws, mut item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        transition_ticket(&mut item, "T1.md", TicketStatus::InProgress).unwrap();
+
+        let repo = &ws.targets[0].path;
+        let trunk = Orchestrator::trunk_branch("FEAT-1");
+        let branch = Orchestrator::task_branch("FEAT-1", "T1");
+        let wt = Orchestrator::worktree_path(&ws, "FEAT-1", "T1");
+        ensure_work_trunk(repo, "main", &trunk).unwrap();
+        create_task_worktree(repo, &trunk, &branch, &wt).unwrap();
+        git(&wt, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(wt.join("partial.txt"), "work from the interrupted agent").unwrap();
+
+        let mut st = WorkItemExecutionState::default();
+        st.tickets.insert(
+            "T1".to_string(),
+            TicketExecutionState {
+                exec_state: ExecState::Running,
+                work_branch: Some(branch),
+                worktree_path: Some(wt.to_string_lossy().into_owned()),
+                session_id: Some("session-1".to_string()),
+                ..Default::default()
+            },
+        );
+        save_execution_state(&item.dir, &st).unwrap();
+
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+        let mut updates = orch.events_tx.subscribe();
+        let (turns, rx) = broadcast::channel(8);
+        orch.spawn_turn_watcher(
+            "demo".to_string(),
+            "FEAT-1".to_string(),
+            "T1".to_string(),
+            "session-1".to_string(),
+            true,
+            rx,
+        );
+        let expect_state = |expected| {
+            let state = load_execution_state(&item.dir).unwrap();
+            assert_eq!(state.tickets["T1"].exec_state, expected);
+        };
+
+        turns.send((false, "interrupted".to_string())).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        expect_state(ExecState::Interrupted);
+
+        turns.send((true, "running".to_string())).unwrap();
+        turns.send((false, "idle".to_string())).unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        expect_state(ExecState::NeedsCommit);
+        let err = orch
+            .approve_and_merge("demo", "FEAT-1", "T1")
+            .await
+            .unwrap_err();
+        assert!(err.contains("uncommitted changes"));
+        assert!(wt.join("partial.txt").exists());
+
+        git(&wt, &["add", "partial.txt"]);
+        git(&wt, &["commit", "-m", "Finish task"]);
+        turns.send((true, "running".to_string())).unwrap();
+        turns.send((false, "idle".to_string())).unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        expect_state(ExecState::AwaitingReview);
+        let (outcome, _) = orch
+            .approve_and_merge("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Merged);
+        expect_state(ExecState::Merged);
     }
 
     #[tokio::test]
@@ -1255,7 +1355,7 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+        orch.record_task_turn("demo", "FEAT-1", "T1", None, false, "idle")
             .await;
 
         let updated = load_execution_state(&item.dir).unwrap();
@@ -1319,7 +1419,7 @@ mod tests {
 
         let hub = Arc::new(ChatHub::default());
         let orch = Arc::new(Orchestrator::new(global_cfg, hub));
-        orch.on_agent_turn_finished("demo", "FEAT-1", "T1", None)
+        orch.record_task_turn("demo", "FEAT-1", "T1", None, false, "idle")
             .await;
 
         let updated = load_execution_state(&item.dir).unwrap();

@@ -2166,10 +2166,11 @@ export function App() {
         </span>
       );
     }
-    if (t.exec_state === "awaiting_review") {
+    if (t.exec_state === "awaiting_review" || t.exec_state === "needs_commit") {
       return (
         <span className="rounded-full bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
-          Ready for Review{t.diff_stats ? ` (+${t.diff_stats.additions} -${t.diff_stats.deletions})` : ""}
+          {t.exec_state === "needs_commit" ? "Needs Commit" : "Ready for Review"}
+          {t.diff_stats ? ` (+${t.diff_stats.additions} -${t.diff_stats.deletions})` : ""}
         </span>
       );
     }
@@ -2569,7 +2570,7 @@ export function App() {
                 className={cx(
                   "peer/sidebar-toggle absolute hidden bg-transparent p-0 text-foreground-icon-secondary active:bg-transparent focus-visible:ring-offset-0 lg:inline-flex",
                   sidebarCollapsed
-                    ? "inset-0 size-auto cursor-ew-resize rounded-none hover:bg-transparent focus-visible:ring-0 [&>span]:hidden"
+                    ? "inset-y-0 start-0 h-auto w-13 cursor-ew-resize rounded-none hover:bg-transparent focus-visible:ring-0 [&>span]:hidden"
                     : "end-3 top-8 z-10 size-7 -translate-y-1/2 rounded-md hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:ring-inset [&>span]:p-0",
                 )}
               >
@@ -2584,23 +2585,34 @@ export function App() {
         {usesSidebar ? (
           <div className={cx(
             "pointer-events-none relative my-2 h-12 shrink-0",
-            sidebarCollapsed && "lg:peer-hover/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0 lg:peer-hover/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:ring-2",
+            sidebarCollapsed && [
+              "lg:peer-hover/sidebar-toggle:[&_.sidebar-brand-mark]:invisible lg:peer-hover/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0",
+              "lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-brand-mark]:invisible lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-brand-mark]:opacity-0",
+              "lg:peer-hover/sidebar-toggle:[&_.sidebar-expand-icon]:visible lg:peer-hover/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100",
+              "lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:visible lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:opacity-100 lg:peer-focus-visible/sidebar-toggle:[&_.sidebar-expand-icon]:ring-2",
+            ],
           )}>
-            <div className="absolute start-1.25 top-1/2 h-9 w-27 -translate-y-1/2" role="img" aria-label="ecplane">
-              {/* The logo mark and wordmark share a single coordinate system. */}
-              <img src={brandLogo} alt="" width={4096} height={1403} className="sidebar-brand-mark block h-9 w-auto [clip-path:inset(0_58%_0_0)] motion-safe:transition-opacity motion-safe:duration-150" />
+            <div className="absolute inset-0" role="img" aria-label="ecplane">
+              {/* The circle is centered 17.1% across the source image. Align it with the menu icons. */}
+              <img
+                src={brandLogo}
+                alt=""
+                width={4096}
+                height={1403}
+                className="sidebar-brand-mark absolute start-6.5 top-1/2 h-8.5 w-auto max-w-none -translate-x-[17.1%] -translate-y-1/2 [clip-path:inset(0_58%_0_0)] motion-safe:transition-opacity motion-safe:duration-100 rtl:translate-x-[82.9%]"
+              />
               <img
                 src={brandLogo}
                 alt=""
                 width={4096}
                 height={1403}
                 className={cx(
-                  "absolute inset-0 block h-9 w-auto opacity-0 [clip-path:inset(0_0_0_42%)] motion-safe:transition-opacity motion-safe:duration-200 motion-safe:ease-out",
-                  expandSidebarOnDesktop && "lg:opacity-100 lg:delay-75",
+                  "absolute start-1.25 top-1/2 block h-9 w-auto max-w-none -translate-y-1/2 opacity-0 [clip-path:inset(0_0_0_42%)] motion-safe:transition-opacity motion-safe:duration-50 motion-safe:ease-in",
+                  expandSidebarOnDesktop && "lg:opacity-100 motion-safe:lg:delay-75 motion-safe:lg:duration-150 motion-safe:lg:ease-out",
                 )}
               />
             </div>
-            <div ref={sidebarExpandIconRef} aria-hidden className="sidebar-expand-icon absolute start-2.5 top-1/2 hidden size-8 -translate-y-1/2 items-center justify-center rounded-lg bg-background-secondary-hover text-foreground-icon-secondary opacity-0 ring-inset ring-border-focus-ring motion-safe:transition-opacity motion-safe:duration-150 lg:flex">
+            <div ref={sidebarExpandIconRef} aria-hidden className="sidebar-expand-icon invisible absolute start-2.5 top-1/2 hidden size-8 -translate-y-1/2 items-center justify-center rounded-lg bg-background-secondary-hover text-foreground-icon-secondary opacity-0 ring-inset ring-border-focus-ring motion-safe:transition-opacity motion-safe:duration-100 lg:flex">
               <SidebarOutlineIcon path={sidebarTogglePath} className="size-4.5 rtl:scale-x-[-1]" />
             </div>
           </div>
