@@ -1883,11 +1883,12 @@ read -r end
         )
         .await;
 
+        let (snapshot, _) = restarted.subscribe_snapshot(None).await;
         let ChatServerEvent::Snapshot {
             messages,
             session_id,
             ..
-        } = restarted.build_snapshot(None).await
+        } = snapshot
         else {
             panic!("expected chat snapshot");
         };
