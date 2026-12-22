@@ -1622,7 +1622,10 @@ mod tests {
             "id": "call-5",
             "command": "ls -la"
         });
-        assert_eq!(codex_tool_call_input(&cmd_item, "commandExecution"), cmd_item);
+        assert_eq!(
+            codex_tool_call_input(&cmd_item, "commandExecution"),
+            cmd_item
+        );
     }
 
     #[test]

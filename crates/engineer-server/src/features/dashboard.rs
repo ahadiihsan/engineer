@@ -515,8 +515,7 @@ async fn sse_events(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if tx_exec.receiver_count() == 0
-                        || tx_exec.send("change".to_string()).is_err()
+                    if tx_exec.receiver_count() == 0 || tx_exec.send("change".to_string()).is_err()
                     {
                         break;
                     }

@@ -1353,13 +1353,7 @@ pull_requests:
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let ws = engineer_core::config::init_workspace(
-            "demo",
-            &artifacts,
-            "app",
-            &repo,
-            "main",
-            None,
-            &cfg,
+            "demo", &artifacts, "app", &repo, "main", None, &cfg,
         )
         .unwrap();
         create_work_item(&ws, "ITEM-1", "Missing artifact", WorkType::Feature).unwrap();
