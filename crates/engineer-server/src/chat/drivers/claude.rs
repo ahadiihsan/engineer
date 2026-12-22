@@ -270,6 +270,7 @@ pub async fn run_claude_driver(
                         text,
                         wire_text,
                         attachments,
+                        ..
                     } => {
                         let mut blocks = Vec::new();
                         for att in &attachments {
@@ -489,7 +490,12 @@ pub async fn run_claude_driver(
                                     Some("tool_use") => {
                                         let call_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
-                                        let input = item.get("input").cloned().unwrap_or(Value::Null);
+                                        let input = match item.get("input") {
+                                            Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                                .unwrap_or_else(|_| Value::String(s.clone())),
+                                            Some(v) => v.clone(),
+                                            None => Value::Null,
+                                        };
                                         if !call_id.is_empty() {
                                             tool_names.insert(call_id.clone(), name.clone());
                                         }

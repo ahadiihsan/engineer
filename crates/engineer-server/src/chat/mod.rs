@@ -351,6 +351,16 @@ impl RunningChat {
         text: String,
         attachments: Vec<ChatAttachmentRef>,
     ) -> bool {
+        self.send_user_prompt_with_mode(text, attachments, None)
+            .await
+    }
+
+    async fn send_user_prompt_with_mode(
+        self: &Arc<Self>,
+        text: String,
+        attachments: Vec<ChatAttachmentRef>,
+        mode: Option<PromptMode>,
+    ) -> bool {
         let existing_tx = self
             .driver
             .lock()
@@ -373,6 +383,7 @@ impl RunningChat {
                     text,
                     wire_text,
                     attachments,
+                    mode,
                 })
                 .is_ok();
             if !sent {
@@ -472,6 +483,7 @@ impl RunningChat {
                 text,
                 wire_text,
                 attachments,
+                mode,
             })
             .is_ok();
         if !sent {
@@ -844,7 +856,11 @@ impl ChatEmitter {
             created_at: now_timestamp(),
         };
         let mut st = self.running.state.lock().await;
-        st.messages.push(msg.clone());
+        if let Some(existing) = st.messages.iter_mut().find(|m| m.id == msg.id) {
+            *existing = msg.clone();
+        } else {
+            st.messages.push(msg.clone());
+        }
         self.persist_message(&msg);
         self.running.publish(
             &st,
@@ -1395,24 +1411,41 @@ pub async fn attach_chat_socket(
 
     let snapshot_source = running.clone();
     let send_task = tokio::spawn(async move {
+        let heartbeat_period = std::time::Duration::from_secs(20);
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat_period,
+            heartbeat_period,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match rx.recv().await {
-                Ok(json) => {
-                    if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (snapshot, fresh) =
-                        snapshot_source.subscribe_snapshot(branch.clone()).await;
-                    rx = fresh;
-                    if let Ok(json) = serde_json::to_string(&snapshot) {
+            tokio::select! {
+                result = rx.recv() => match result {
+                    Ok(json) => {
                         if ws_tx.send(Message::Text(json.into())).await.is_err() {
                             break;
                         }
                     }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let (snapshot, fresh) =
+                            snapshot_source.subscribe_snapshot(branch.clone()).await;
+                        rx = fresh;
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = heartbeat.tick() => {
+                    if !snapshot_source.alive.load(Ordering::SeqCst) {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                    if ws_tx.send(Message::Text(r#"{"type":"heartbeat"}"#.into())).await.is_err() {
+                        break;
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -1427,7 +1460,11 @@ pub async fn attach_chat_socket(
                 continue;
             };
             match parsed {
-                ChatClientMsg::SendMessage { text, attachments } => {
+                ChatClientMsg::SendMessage {
+                    text,
+                    attachments,
+                    mode,
+                } => {
                     let mut resolved = Vec::new();
                     for filename in attachments {
                         if let Ok(path) = resolve_attachment_path(&running_recv.item_dir, &filename)
@@ -1450,7 +1487,9 @@ pub async fn attach_chat_socket(
                             });
                         }
                     }
-                    running_recv.send_user_prompt(text, resolved).await;
+                    running_recv
+                        .send_user_prompt_with_mode(text, resolved, mode)
+                        .await;
                 }
                 ChatClientMsg::AnswerApproval {
                     request_id,
@@ -1527,6 +1566,7 @@ mod tests {
             text: text.to_string(),
             attachments: Vec::new(),
             order,
+            mode: None,
         }
     }
 

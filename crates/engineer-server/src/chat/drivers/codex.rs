@@ -97,6 +97,24 @@ fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value
     input
 }
 
+fn codex_tool_call_input(item: &Value, kind: &str) -> Value {
+    if kind == "mcpToolCall" {
+        if let Some(raw) = item
+            .get("arguments")
+            .or_else(|| item.get("input"))
+            .filter(|v| !v.is_null())
+        {
+            if let Some(s) = raw.as_str() {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    return parsed;
+                }
+            }
+            return raw.clone();
+        }
+    }
+    item.clone()
+}
+
 fn codex_tool_call_details(item: &Value, kind: &str) -> (String, String) {
     let name = if kind == "mcpToolCall" {
         item.get("tool")
@@ -739,6 +757,7 @@ pub(in crate::chat) async fn run_app_server(
                         text,
                         wire_text,
                         attachments,
+                        ..
                     } => {
                         let mut blocks = Vec::new();
                         for att in &attachments {
@@ -1153,8 +1172,9 @@ pub(in crate::chat) async fn run_app_server(
                                     && activities.started.insert(call_id.clone())
                                 {
                                     let (name, _) = codex_tool_call_details(item, kind);
+                                    let input = codex_tool_call_input(item, kind);
                                     emitter
-                                        .push_tool_call(activities.call_id(&call_id), name, item.clone())
+                                        .push_tool_call(activities.call_id(&call_id), name, input)
                                         .await;
                                 }
                             }
@@ -1228,9 +1248,15 @@ pub(in crate::chat) async fn run_app_server(
                                         Some("failed" | "declined" | "interrupted")
                                     ) || item["exitCode"].as_i64().is_some_and(|c| c != 0);
                                     let key = activities.call_id(&call_id);
-                                    if !activities.started.contains(&call_id) {
+                                    let has_mcp_args = kind == "mcpToolCall"
+                                        && item
+                                            .get("arguments")
+                                            .or_else(|| item.get("input"))
+                                            .is_some_and(|v| !v.is_null());
+                                    if !activities.started.contains(&call_id) || has_mcp_args {
+                                        let input = codex_tool_call_input(item, kind);
                                         emitter
-                                            .push_tool_call(key.clone(), name.clone(), Value::Null)
+                                            .push_tool_call(key.clone(), name.clone(), input)
                                             .await;
                                     }
                                     emitter
@@ -1559,6 +1585,44 @@ mod tests {
         });
         let (name, _) = codex_tool_call_details(&fallback_name, "mcpToolCall");
         assert_eq!(name, "mcpToolCall");
+    }
+
+    #[test]
+    fn mcp_tool_call_input_unwraps_arguments_object_and_json_string() {
+        let obj_item = json!({
+            "type": "mcpToolCall",
+            "id": "call-3",
+            "server": "engineer",
+            "tool": "propose_work_items",
+            "arguments": {
+                "source_summary": "UI test",
+                "items": [{
+                    "id": "BUG-002",
+                    "kind": "ISSUE",
+                    "title": "Dummy work item",
+                    "description": "Test description"
+                }]
+            }
+        });
+        let input = codex_tool_call_input(&obj_item, "mcpToolCall");
+        assert_eq!(input["source_summary"], "UI test");
+        assert_eq!(input["items"][0]["id"], "BUG-002");
+
+        let str_item = json!({
+            "type": "mcpToolCall",
+            "id": "call-4",
+            "tool": "propose_work_items",
+            "arguments": "{\"items\":[{\"id\":\"FEAT-001\"}]}"
+        });
+        let parsed = codex_tool_call_input(&str_item, "mcpToolCall");
+        assert_eq!(parsed["items"][0]["id"], "FEAT-001");
+
+        let cmd_item = json!({
+            "type": "commandExecution",
+            "id": "call-5",
+            "command": "ls -la"
+        });
+        assert_eq!(codex_tool_call_input(&cmd_item, "commandExecution"), cmd_item);
     }
 
     #[test]

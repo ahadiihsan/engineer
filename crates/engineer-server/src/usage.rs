@@ -351,6 +351,7 @@ fn session_usage_with_pricing(
                             }
                             crate::chat::ChatBlock::Image { .. }
                             | crate::chat::ChatBlock::Activity { .. }
+                            | crate::chat::ChatBlock::PromptDelivery { .. }
                             | crate::chat::ChatBlock::FileChanges { .. } => {}
                         }
                     }

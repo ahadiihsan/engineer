@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiAttachmentLine,
   RiBookmarkFill,
@@ -92,57 +92,116 @@ export function WorkspaceFilesView({
     error: string;
   } | null>(null);
   const fade = useScrollFade();
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const filesRequestRef = useRef(0);
+  const filesAbortRef = useRef<AbortController | null>(null);
+  const contextRequestRef = useRef(0);
+  const contextAbortRef = useRef<AbortController | null>(null);
+  const previewRequestRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
 
   const fetchContextResources = useCallback(async (wsId: string) => {
+    contextAbortRef.current?.abort();
+    const requestId = ++contextRequestRef.current;
     if (!wsId) {
+      contextAbortRef.current = null;
       setContextData(null);
+      setContextLoading(false);
       return;
     }
+    const controller = new AbortController();
+    contextAbortRef.current = controller;
     setContextLoading(true);
     try {
       const res = await fetch(
         `/api/workspaces/${encodeURIComponent(wsId)}/context-resources`,
+        { signal: controller.signal },
       );
-      if (res.ok) {
-        const json: ContextResourcesResponse = await res.json();
+      if (!res.ok) return;
+      const json: ContextResourcesResponse = await res.json();
+      if (
+        !controller.signal.aborted &&
+        requestId === contextRequestRef.current &&
+        workspaceIdRef.current === wsId
+      ) {
         setContextData(json);
       }
+    } catch {
+      // Ignore aborted or transient context resource reads.
     } finally {
-      setContextLoading(false);
+      if (requestId === contextRequestRef.current && workspaceIdRef.current === wsId) {
+        setContextLoading(false);
+      }
     }
   }, []);
 
   const fetchFiles = useCallback(async (wsId: string) => {
+    filesAbortRef.current?.abort();
+    const requestId = ++filesRequestRef.current;
     if (!wsId) {
+      filesAbortRef.current = null;
       setData(null);
+      setError("");
+      setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    filesAbortRef.current = controller;
     setLoading(true);
     setError("");
     try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/files`);
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/files`, {
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         throw new Error(err?.error || "Could not load workspace files.");
       }
       const json: WorkspaceFilesResponse = await res.json();
-      setData(json);
+      if (
+        !controller.signal.aborted &&
+        requestId === filesRequestRef.current &&
+        workspaceIdRef.current === wsId
+      ) {
+        setData(json);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load workspace files.");
+      if (
+        !controller.signal.aborted &&
+        requestId === filesRequestRef.current &&
+        workspaceIdRef.current === wsId
+      ) {
+        setError(err instanceof Error ? err.message : "Could not load workspace files.");
+      }
     } finally {
-      setLoading(false);
+      if (requestId === filesRequestRef.current && workspaceIdRef.current === wsId) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
+    setData(null);
+    setContextData(null);
+    setError("");
     setConfirmKey(null);
     setQuery("");
+    setLightbox(null);
+    setDocPreview(null);
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     void fetchFiles(workspaceId);
     void fetchContextResources(workspaceId);
+    return () => {
+      filesAbortRef.current?.abort();
+      contextAbortRef.current?.abort();
+      previewAbortRef.current?.abort();
+    };
   }, [workspaceId, fetchFiles, fetchContextResources]);
 
   const linkedByPath = useMemo(() => {
@@ -156,6 +215,7 @@ export function WorkspaceFilesView({
   }, [contextData]);
 
   const toggleFileInContext = async (file: WorkspaceFileItem) => {
+    const wsId = workspaceId;
     const key = `${file.work_item_id}:${file.filename}`;
     setTogglingContextKey(key);
     setError("");
@@ -163,7 +223,7 @@ export function WorkspaceFilesView({
       const existing = linkedByPath.get(file.relative_path);
       if (existing) {
         const res = await fetch(
-          `/api/workspaces/${encodeURIComponent(workspaceId)}/context-resources/${encodeURIComponent(existing.id)}`,
+          `/api/workspaces/${encodeURIComponent(wsId)}/context-resources/${encodeURIComponent(existing.id)}`,
           { method: "DELETE" },
         );
         if (!res.ok && res.status !== 204) {
@@ -173,7 +233,7 @@ export function WorkspaceFilesView({
       } else {
         const sourceKind = isAttachmentFile(file) ? "attachment" : "workspace_file";
         const res = await fetch(
-          `/api/workspaces/${encodeURIComponent(workspaceId)}/context-resources/link`,
+          `/api/workspaces/${encodeURIComponent(wsId)}/context-resources/link`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -188,11 +248,13 @@ export function WorkspaceFilesView({
           throw new Error(err?.error || "Could not include file in Context Resources.");
         }
       }
-      await fetchContextResources(workspaceId);
+      if (workspaceIdRef.current === wsId) await fetchContextResources(wsId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Context resource update failed.");
+      if (workspaceIdRef.current === wsId) {
+        setError(err instanceof Error ? err.message : "Context resource update failed.");
+      }
     } finally {
-      setTogglingContextKey(null);
+      if (workspaceIdRef.current === wsId) setTogglingContextKey(null);
     }
   };
 
@@ -209,22 +271,33 @@ export function WorkspaceFilesView({
   }, [lightbox, docPreview]);
 
   const openDocPreview = async (file: WorkspaceFileItem) => {
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    const requestId = ++previewRequestRef.current;
+    const wsId = workspaceId;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      requestId === previewRequestRef.current &&
+      workspaceIdRef.current === wsId;
     setDocPreview({ file, content: "", loading: true, error: "" });
     try {
-      const res = await fetch(file.url);
+      const res = await fetch(file.url, { signal: controller.signal });
       if (!res.ok) {
         const err = await res.json().catch(() => null);
         throw new Error(err?.error || "Could not load file preview.");
       }
       const text = await res.text();
-      setDocPreview({ file, content: text, loading: false, error: "" });
+      if (isCurrent()) setDocPreview({ file, content: text, loading: false, error: "" });
     } catch (err) {
-      setDocPreview({
-        file,
-        content: "",
-        loading: false,
-        error: err instanceof Error ? err.message : "Could not load file preview.",
-      });
+      if (isCurrent()) {
+        setDocPreview({
+          file,
+          content: "",
+          loading: false,
+          error: err instanceof Error ? err.message : "Could not load file preview.",
+        });
+      }
     }
   };
 
@@ -250,6 +323,7 @@ export function WorkspaceFilesView({
   };
 
   const deleteFile = async (file: WorkspaceFileItem) => {
+    const wsId = workspaceId;
     const key = `${file.work_item_id}:${file.filename}`;
     setDeletingKey(key);
     setError("");
@@ -259,12 +333,16 @@ export function WorkspaceFilesView({
         const err = await res.json().catch(() => null);
         throw new Error(err?.error || "Could not delete file.");
       }
-      setConfirmKey(null);
-      await Promise.all([fetchFiles(workspaceId), fetchContextResources(workspaceId)]);
+      if (workspaceIdRef.current === wsId) {
+        setConfirmKey(null);
+        await Promise.all([fetchFiles(wsId), fetchContextResources(wsId)]);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not delete file.");
+      if (workspaceIdRef.current === wsId) {
+        setError(err instanceof Error ? err.message : "Could not delete file.");
+      }
     } finally {
-      setDeletingKey(null);
+      if (workspaceIdRef.current === wsId) setDeletingKey(null);
     }
   };
 

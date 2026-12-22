@@ -25,6 +25,7 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
+import { connectChat, type ChatConnectionState } from "../utils/chatConnection";
 import { AgentChatView } from "./AgentChatView";
 import { AgentIcon, agentLabel } from "./AgentIcon";
 import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
@@ -41,6 +42,7 @@ import type {
   ChatCitation,
   ChatMessage,
   ChatModelOption,
+  ChatPromptMode,
   ChatQueuedPrompt,
   PendingApproval,
   SessionRecord,
@@ -181,11 +183,12 @@ export function WorkspaceChatView({
   const [liveThinking, setLiveThinking] = useState("");
   const [liveText, setLiveText] = useState("");
   const [liveCitations, setLiveCitations] = useState<ChatCitation[]>([]);
-  const [connected, setConnected] = useState(false);
+  const [connectionState, setConnectionState] = useState<ChatConnectionState>("idle");
+  const connected = connectionState === "connected";
   const [wsError, setWsError] = useState("");
 
   const socketRef = useRef<WebSocket | null>(null);
-  const initialPayloadRef = useRef<{ text: string; attachments: string[] } | null>(null);
+  const chatConnectionRef = useRef<ReturnType<typeof connectChat> | null>(null);
   const consumedNonceRef = useRef<number | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const terminalSeqRef = useRef<number>(1);
@@ -457,7 +460,7 @@ export function WorkspaceChatView({
   }, [activeWorkspace, workspaces, selectedWs]);
 
   const sessionRequests = useRef(new Map<string, AbortController>());
-  const fetchSessions = useCallback(async (wsId: string, background = false) => {
+  const fetchSessions = useCallback(async (wsId: string, background = false, signal?: AbortSignal) => {
     if (!wsId) return;
     const previous = sessionRequests.current.get(wsId);
     if (background && previous) return;
@@ -467,11 +470,13 @@ export function WorkspaceChatView({
     if (!background) setLoadingWs((prev) => ({ ...prev, [wsId]: true }));
     try {
       const res = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/sessions`, {
-        signal: request.signal,
+        signal: signal ? AbortSignal.any([signal, request.signal]) : request.signal,
       });
       if (!res.ok) return;
       const data = (await res.json()) as SessionRecord[];
-      if (!request.signal.aborted) setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
+      if (request.signal.aborted || signal?.aborted) return;
+      setSessionsByWs((prev) => ({ ...prev, [wsId]: data }));
+      return data;
     } catch {
       // ignore transient network errors
     } finally {
@@ -506,15 +511,9 @@ export function WorkspaceChatView({
   const chatSelection = useRef(0);
   const closeSocket = useCallback(() => {
     chatSelection.current += 1;
-    if (socketRef.current) {
-      try {
-        socketRef.current.close();
-      } catch {
-        // ignore
-      }
-      socketRef.current = null;
-    }
-    setConnected(false);
+    chatConnectionRef.current?.close();
+    chatConnectionRef.current = null;
+    setConnectionState("idle");
     setActiveTurn(false);
     setQueuedPrompts([]);
   }, []);
@@ -539,6 +538,7 @@ export function WorkspaceChatView({
       model?: string | null;
       thinkingLevel?: string | null;
       title?: string;
+      initialPayload?: { text: string; attachments: string[] };
     }) => {
       closeSocket();
       setWorkspaceListOpen(false);
@@ -549,7 +549,8 @@ export function WorkspaceChatView({
       setActiveRunner(opts.runner);
       setActivePurpose(opts.purpose);
 
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      let pendingPayload = opts.initialPayload;
+      let sessionId = opts.resumeSession ?? null;
       const params = new URLSearchParams({
         scope: "workspace",
         workspace: opts.wsId,
@@ -561,18 +562,15 @@ export function WorkspaceChatView({
       if (opts.thinkingLevel) params.set("thinking_level", opts.thinkingLevel);
       if (opts.title) params.set("title", opts.title);
 
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/chat?${params.toString()}`);
-      socketRef.current = ws;
-
-      ws.onmessage = (event) => {
-        if (socketRef.current !== ws) return;
+      const handleMessage = (msg: Record<string, unknown>, ws: WebSocket) => {
         try {
-          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
           switch (msg.type) {
             case "snapshot": {
-              const sid = typeof msg.session_id === "string" ? msg.session_id : null;
-              if (sid) setActiveSessionId(sid);
-              setConnected(true);
+              if (typeof msg.session_id === "string") {
+                sessionId = msg.session_id;
+                setActiveSessionId(sessionId);
+              }
+              setWsError("");
               if (typeof msg.runner === "string") setActiveRunner(msg.runner);
               setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
               setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
@@ -587,18 +585,13 @@ export function WorkspaceChatView({
               setLiveCitations(Array.isArray(msg.live_citations) ? (msg.live_citations as ChatCitation[]) : []);
               void fetchSessions(opts.wsId);
 
-              if (initialPayloadRef.current && ws.readyState === WebSocket.OPEN) {
-                const payload = initialPayloadRef.current;
-                initialPayloadRef.current = null;
-                if (payload.text.trim() || payload.attachments.length > 0) {
-                  ws.send(
-                    JSON.stringify({
-                      type: "send_message",
-                      text: payload.text,
-                      attachments: payload.attachments,
-                    }),
-                  );
-                }
+              if (pendingPayload && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                  type: "send_message",
+                  text: pendingPayload.text,
+                  attachments: pendingPayload.attachments,
+                }));
+                pendingPayload = undefined;
               }
               break;
             }
@@ -614,7 +607,7 @@ export function WorkspaceChatView({
                 typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : null;
               if (title) {
                 const sid =
-                  typeof msg.session_id === "string" ? msg.session_id : activeSessionId;
+                  typeof msg.session_id === "string" ? msg.session_id : sessionId;
                 if (sid) {
                   setSessionsByWs((prev) => ({
                     ...prev,
@@ -711,22 +704,38 @@ export function WorkspaceChatView({
               break;
           }
         } catch {
-          // ignore malformed frames
+          // Ignore an invalid chat event.
         }
       };
 
-      ws.onclose = () => {
-        if (socketRef.current !== ws) return;
-        setConnected(false);
-        setActiveTurn(false);
-        setQueuedPrompts([]);
-        void fetchSessions(opts.wsId);
-      };
-
-      ws.onerror = () => {
-        if (socketRef.current !== ws) return;
-        setWsError("Could not connect to workspace chat session.");
-      };
+      chatConnectionRef.current = connectChat({
+        params,
+        socketRef,
+        onMessage: handleMessage,
+        onStateChange: (state) => {
+          setConnectionState(state);
+          if (state === "connecting" || state === "connected") return;
+          setActiveTurn(false);
+          setPendingApprovals([]);
+          setQueuedPrompts([]);
+          setLiveThinking("");
+          setLiveText("");
+          setLiveCitations([]);
+        },
+        isSessionClosed: async (id, signal) => {
+          const sessions = await fetchSessions(opts.wsId, false, signal);
+          return sessions?.some((session) => session.id === id && session.status === "closed") ?? false;
+        },
+        onSessionClosed: async (id, signal) => {
+          const res = await fetch(
+            `/api/workspaces/${encodeURIComponent(opts.wsId)}/sessions/${encodeURIComponent(id)}/chat`,
+            { signal },
+          );
+          if (!res.ok) return;
+          const data = (await res.json()) as { messages?: ChatMessage[] };
+          if (!signal.aborted) setMessages(data.messages ?? []);
+        },
+      });
     },
     [closeSocket, fetchSessions],
   );
@@ -784,12 +793,8 @@ export function WorkspaceChatView({
       pendingLaunch.title ||
       (text ? text.slice(0, 48) : pendingLaunch.purpose === "intake" ? "PRD intake" : "New chat");
 
-    if (text || (pendingLaunch.attachmentFilenames?.length ?? 0) > 0) {
-      initialPayloadRef.current = {
-        text,
-        attachments: pendingLaunch.attachmentFilenames ?? [],
-      };
-    }
+    const attachments = pendingLaunch.attachmentFilenames ?? [];
+    const initialPayload = text || attachments.length > 0 ? { text, attachments } : undefined;
 
     setMessages([]);
     setPendingApprovals([]);
@@ -802,27 +807,15 @@ export function WorkspaceChatView({
       model: pendingLaunch.model,
       thinkingLevel: pendingLaunch.thinkingLevel,
       title,
+      initialPayload,
     });
     onConsumeLaunch?.();
   }, [pendingLaunch, connectWorkspaceSocket, onConsumeLaunch]);
 
   const sendMessage = useCallback(
-    (text: string, attachmentFilenames: string[]) => {
+    (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => {
       const ws = socketRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        if (!selectedWs) return;
-        initialPayloadRef.current = { text, attachments: attachmentFilenames };
-        connectWorkspaceSocket({
-          wsId: selectedWs,
-          runner: activeRunner,
-          purpose: activePurpose,
-          resumeSession: activeSessionId,
-          model: currentModel,
-          thinkingLevel,
-          title: text.trim().slice(0, 48) || undefined,
-        });
-        return;
-      }
+      if (ws?.readyState !== WebSocket.OPEN) return false;
 
       if (activeSessionId && text.trim()) {
         const current = (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId);
@@ -844,20 +837,12 @@ export function WorkspaceChatView({
           type: "send_message",
           text,
           attachments: attachmentFilenames,
+          mode,
         }),
       );
+      return true;
     },
-    [
-      selectedWs,
-      activeRunner,
-      activePurpose,
-      activeSessionId,
-      currentModel,
-      thinkingLevel,
-      sessionsByWs,
-      connectWorkspaceSocket,
-      fetchSessions,
-    ],
+    [selectedWs, activeSessionId, sessionsByWs, fetchSessions],
   );
 
   const startFreshChat = (purpose: "general" | "intake", wsId: string) => {
@@ -1454,6 +1439,33 @@ export function WorkspaceChatView({
                 </div>
               </div>
 
+            {connectionState === "reconnecting" && (
+              <div role="status" className="shrink-0 border-b border-separator-border px-4 py-2 text-caption-1-regular text-text-secondary">
+                Reconnecting to agent…
+              </div>
+            )}
+            {(connectionState === "disconnected" || connectionState === "closed") && (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border px-4 py-2 text-caption-1-regular text-text-secondary">
+                <span role="status">{connectionState === "closed" ? "Agent session ended." : "Agent disconnected."}</span>
+                {connectionState === "closed" ? (
+                  activeSession && !activeSession.archived && (
+                    <Button variant="secondary" size="small" onClick={() => connectWorkspaceSocket({
+                      wsId: selectedWs,
+                      runner: activeSession.runner,
+                      purpose: activeSession.purpose === "intake" ? "intake" : "general",
+                      resumeSession: activeSession.id,
+                    })}>
+                      Resume Session
+                    </Button>
+                  )
+                ) : (
+                  <Button variant="secondary" size="small" onClick={() => chatConnectionRef.current?.retry()}>
+                    Reconnect
+                  </Button>
+                )}
+              </div>
+            )}
+
             {activePurpose === "intake" && (activeSessionId || connected) && (
               <div className="flex shrink-0 items-center gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2 text-caption-1-regular text-text-secondary">
                 <RiSparklingLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />
@@ -1562,6 +1574,11 @@ export function WorkspaceChatView({
                 liveCitations={liveCitations}
                 readOnly={Boolean(activeSession?.archived)}
                 connected={connected}
+                disconnectedPlaceholder={
+                  connectionState === "reconnecting" ? "Reconnecting to agent…"
+                    : connectionState === "closed" || connectionState === "disconnected" ? "Agent disconnected"
+                    : undefined
+                }
                 queuedPrompts={queuedPrompts}
                 onRemoveQueuedPrompt={(id) => {
                   const ws = socketRef.current;
@@ -1605,11 +1622,18 @@ export function WorkspaceChatView({
                 onInterrupt={() => {
                   socketRef.current?.send(JSON.stringify({ type: "interrupt" }));
                 }}
-                renderToolCall={(call) => {
+                renderToolCall={(call, result) => {
                   const isTool = (name: string) =>
-                    call.name === name || call.name.endsWith(`__${name}`);
+                    call.name === name ||
+                    call.name.endsWith(`__${name}`) ||
+                    call.name.endsWith(`_${name}`) ||
+                    call.name.endsWith(`/${name}`) ||
+                    call.name.endsWith(`:${name}`) ||
+                    call.name.endsWith(`.${name}`);
                   if (isTool("propose_branch_switch")) {
-                    const proposal = parseProposedBranchSwitch(call.input);
+                    const proposal =
+                      parseProposedBranchSwitch(call.input) ??
+                      (result && !result.is_error ? parseProposedBranchSwitch(result.output) : null);
                     if (!proposal) return null;
                     const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
                     return (
@@ -1622,7 +1646,9 @@ export function WorkspaceChatView({
                     );
                   }
                   if (!isTool("propose_work_items")) return null;
-                  const parsed = parseProposedWorkItems(call.input);
+                  const parsed =
+                    parseProposedWorkItems(call.input) ??
+                    (result && !result.is_error ? parseProposedWorkItems(result.output) : null);
                   if (!parsed) return null;
                   return (
                     <ProposedWorkItemsCard

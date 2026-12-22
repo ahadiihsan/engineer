@@ -757,8 +757,13 @@ async fn get_artifact(
     let item = load_work_item_for_review(&ws, &id)?;
     let rel = sanitize_relative_path(&q.file)?;
     let full = item.dir.join(rel);
-    let content = std::fs::read_to_string(&full)
-        .map_err(|source| EngineerError::Io { path: full, source })?;
+    let content = std::fs::read_to_string(&full).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            ApiError::not_found(format!("Artifact not found: {}", q.file))
+        } else {
+            EngineerError::Io { path: full, source }.into()
+        }
+    })?;
     Ok(Json(
         serde_json::json!({ "file": q.file, "content": content }),
     ))
@@ -1338,5 +1343,38 @@ pull_requests:
         assert_eq!(detail_prs[1]["head_branch"], "feat/17");
         assert!(detail_prs[1].get("check_status").is_none());
         assert!(detail_prs[1]["conflict"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn get_artifact_returns_not_found_when_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = tmp.path().join("config.yaml");
+        let artifacts = tmp.path().join("artifacts");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ws = engineer_core::config::init_workspace(
+            "demo",
+            &artifacts,
+            "app",
+            &repo,
+            "main",
+            None,
+            &cfg,
+        )
+        .unwrap();
+        create_work_item(&ws, "ITEM-1", "Missing artifact", WorkType::Feature).unwrap();
+
+        let state = crate::app_state(cfg);
+        let err = get_artifact(
+            State(state),
+            AxumPath("ITEM-1".to_string()),
+            Query(ArtifactQuery {
+                workspace: "demo".to_string(),
+                file: "brief.md".to_string(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), axum::http::StatusCode::NOT_FOUND);
     }
 }

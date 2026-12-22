@@ -106,12 +106,21 @@ pub struct ChatAttachmentRef {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    Queue,
+    Steer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueuedPrompt {
     pub id: String,
     pub text: String,
     pub attachments: Vec<ChatAttachmentRef>,
     pub order: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PromptMode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,6 +186,9 @@ impl ChatCitation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatBlock {
+    PromptDelivery {
+        mode: PromptMode,
+    },
     Questions {
         text: String,
         questions: Vec<ChatQuestion>,
@@ -350,6 +362,8 @@ pub(crate) enum ChatClientMsg {
         text: String,
         #[serde(default)]
         attachments: Vec<String>,
+        #[serde(default)]
+        mode: Option<PromptMode>,
     },
     AnswerApproval {
         request_id: String,
@@ -386,6 +400,7 @@ pub enum DriverCommand {
         text: String,
         wire_text: Option<String>,
         attachments: Vec<ChatAttachmentRef>,
+        mode: Option<PromptMode>,
     },
     RemoveQueuedPrompt {
         #[allow(dead_code)]
@@ -452,6 +467,7 @@ mod tests {
                 path: "/tmp/shot.png".to_string(),
             }],
             order,
+            mode: None,
         }
     }
 
