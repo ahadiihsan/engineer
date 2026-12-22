@@ -1,5 +1,6 @@
 import { ChatQuestions } from "./ChatQuestions";
-import { transcriptActivity } from "../utils/chatActivity";
+import { buildChatEntries, formatWorkGroupLabel, transcriptActivity } from "../utils/chatActivity";
+import type { WorkStepItem } from "../utils/chatActivity";
 import { ActivityOutput, ChatActivity } from "./ChatActivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent, ReactNode } from "react";
@@ -321,6 +322,111 @@ function ReasoningBlock({ text }: { text: string }) {
       {open && (
         <div className="mt-1.5 border-s-2 border-separator-border ps-3 text-caption-1-regular text-text-secondary whitespace-pre-wrap wrap-anywhere">
           {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkStepsGroup({
+  items,
+  durationSeconds,
+  toolCount,
+  failedCount,
+  hasReasoning,
+  isLive,
+  toolResultsById,
+  toolProgress,
+  theme,
+  onOpenLocalFile,
+  onOpenCitation,
+  onPreviewImage,
+}: {
+  items: WorkStepItem[];
+  durationSeconds: number | null;
+  toolCount: number;
+  failedCount: number;
+  hasReasoning: boolean;
+  isLive: boolean;
+  toolResultsById: Map<string, Extract<ChatBlock, { type: "tool_result" }>>;
+  toolProgress: Map<string, string>;
+  theme: "light" | "dark";
+  onOpenLocalFile?: (citation: LocalFileCitation) => void;
+  onOpenCitation?: (citation: ChatCitation) => void;
+  onPreviewImage: (url: string, alt: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const label = formatWorkGroupLabel({ durationSeconds, toolCount, hasReasoning, isLive });
+
+  return (
+    <div className="min-w-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      >
+        {isLive ? (
+          <AgentThinking
+            variant="wave"
+            label={label}
+            showTimer
+            className="min-w-0 text-caption-1-medium"
+          />
+        ) : (
+          <span>{label}</span>
+        )}
+        {failedCount > 0 && (
+          <span className="shrink-0 text-caption-2-semibold text-text-error-primary">
+            · {failedCount} failed
+          </span>
+        )}
+        {open ? (
+          <RiArrowDownSLine
+            aria-hidden
+            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+          />
+        ) : (
+          <RiArrowRightSLine
+            aria-hidden
+            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+          />
+        )}
+      </button>
+      {open && (
+        <div className="mt-1.5 ms-1.5 flex min-w-0 flex-col gap-1.5 border-s border-separator-border ps-3">
+          {items.map((item) => {
+            const { block } = item;
+            if (block.type === "reasoning") {
+              return <ReasoningBlock key={item.key} text={block.text} />;
+            }
+            if (block.type === "activity") {
+              return <ChatActivity key={item.key} activity={block.activity} />;
+            }
+            if (block.type === "tool_call") {
+              return (
+                <ToolCallCard
+                  key={item.key}
+                  name={block.name}
+                  input={block.input}
+                  progress={toolProgress.get(block.call_id)}
+                  result={toolResultsById.get(block.call_id)}
+                  onPreviewImage={onPreviewImage}
+                />
+              );
+            }
+            return (
+              <div key={item.key} className="chat-prose min-w-0 text-caption-1-regular text-text-secondary">
+                <RichMarkdown
+                  content={block.text}
+                  theme={theme}
+                  onOpenLocalFile={onOpenLocalFile}
+                  citations={block.citations}
+                  onOpenCitation={onOpenCitation}
+                />
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -668,6 +774,20 @@ export function AgentChatView({
     () => transcriptActivity(messages),
     [messages]
   );
+  const chatEntries = useMemo(
+    () =>
+      buildChatEntries(visibleMessages, toolResultsById, {
+        activeTurn,
+        hasCustomToolCall: renderToolCall
+          ? (block, result) => Boolean(renderToolCall(block, result))
+          : undefined,
+      }),
+    [visibleMessages, toolResultsById, activeTurn, renderToolCall]
+  );
+  const hasLiveWorkGroup = useMemo(
+    () => activeTurn && chatEntries.some((entry) => entry.kind === "work_group" && entry.isLive),
+    [activeTurn, chatEntries]
+  );
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -835,33 +955,51 @@ export function AgentChatView({
               </div>
             )}
 
-            {visibleMessages.map((msg, msgIdx) => {
-              const prevMsg = msgIdx > 0 ? visibleMessages[msgIdx - 1] : null;
-              const isSameAssistantTurn =
-                msg.role === "assistant" && prevMsg?.role === "assistant";
-              const prevWasMetaOnly =
-                prevMsg?.role === "assistant" &&
-                prevMsg.blocks.every(
-                  (b) => b.type === "activity" || b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
-                );
-              const currIsMetaOnly =
-                msg.role === "assistant" &&
-                msg.blocks.every(
-                  (b) => b.type === "activity" || b.type === "tool_call" || b.type === "tool_result" || b.type === "reasoning"
-                );
+            {chatEntries.map((entry, entryIdx) => {
+              const prevEntry = entryIdx > 0 ? chatEntries[entryIdx - 1] : null;
+              const prevRole = prevEntry
+                ? prevEntry.kind === "work_group"
+                  ? "assistant"
+                  : prevEntry.msg.role
+                : null;
+              const currRole = entry.kind === "work_group" ? "assistant" : entry.msg.role;
+              const isSameAssistantTurn = currRole === "assistant" && prevRole === "assistant";
+              const prevWasWorkGroup = prevEntry?.kind === "work_group";
 
               const spacingClass =
-                msgIdx === 0
+                entryIdx === 0
                   ? ""
                   : isSameAssistantTurn
-                    ? prevWasMetaOnly && currIsMetaOnly
-                      ? "mt-1"
-                      : prevWasMetaOnly
-                        ? "mt-3"
-                        : "mt-2"
+                    ? prevWasWorkGroup
+                      ? "mt-2.5"
+                      : "mt-2"
                     : "mt-5";
 
+              if (entry.kind === "work_group") {
+                return (
+                  <div key={entry.key} className={cx(spacingClass, "flex flex-col gap-1.5")}>
+                    <WorkStepsGroup
+                      items={entry.items}
+                      durationSeconds={entry.durationSeconds}
+                      toolCount={entry.toolCount}
+                      failedCount={entry.failedCount}
+                      hasReasoning={entry.hasReasoning}
+                      isLive={entry.isLive}
+                      toolResultsById={toolResultsById}
+                      toolProgress={toolProgress}
+                      theme={theme}
+                      onOpenLocalFile={onOpenLocalFile}
+                      onOpenCitation={onOpenCitation}
+                      onPreviewImage={(url, alt) => setLightbox({ url, alt })}
+                    />
+                  </div>
+                );
+              }
+
+              const { msg, block, blockIndex: idx } = entry;
+
               if (msg.role === "system") {
+                if (idx > 0) return null;
                 const systemText = msg.blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
                 if (msg.id.startsWith("switch-")) {
                   return (
@@ -894,7 +1032,8 @@ export function AgentChatView({
               }
 
               if (msg.role === "user") {
-                const delivery = msg.blocks.find((block) => block.type === "prompt_delivery");
+                if (idx > 0) return null;
+                const delivery = msg.blocks.find((b) => b.type === "prompt_delivery");
                 const images = msg.blocks.filter(
                   (b): b is Extract<ChatBlock, { type: "image" }> => b.type === "image"
                 );
@@ -947,34 +1086,32 @@ export function AgentChatView({
               }
 
               return (
-                <div key={msg.id} className={cx(spacingClass, "flex flex-col gap-1.5")}>
-                  {msg.blocks.map((block, idx) => {
+                <div key={entry.key} className={cx(spacingClass, "flex flex-col gap-1.5")}>
+                  {(() => {
                     if (block.type === "reasoning") {
-                      return <ReasoningBlock key={idx} text={block.text} />;
+                      return <ReasoningBlock text={block.text} />;
                     }
                     if (block.type === "questions") {
                       if (readOnly || !pendingQuestions.has(msg.id)) {
-                        return <div key={idx} className="whitespace-pre-wrap wrap-anywhere text-body-regular text-text-secondary">{block.text}</div>;
+                        return <div className="whitespace-pre-wrap wrap-anywhere text-body-regular text-text-secondary">{block.text}</div>;
                       }
                       return (
                         <ChatQuestions
-                          key={msg.id}
                           questions={block.questions}
                           disabled={!connected || !sessionId || activeTurn}
                           onReply={(text) => onSendMessage(text, [])}
                         />
                       );
                     }
-                    if (block.type === "activity") return <ChatActivity key={msg.id} activity={block.activity} />;
+                    if (block.type === "activity") return <ChatActivity activity={block.activity} />;
                     if (block.type === "tool_call") {
                       const result = toolResultsById.get(block.call_id);
                       const custom = renderToolCall?.(block, result);
                       if (custom) {
-                        return <div key={block.call_id || idx}>{custom}</div>;
+                        return <div>{custom}</div>;
                       }
                       return (
                         <ToolCallCard
-                          key={block.call_id || idx}
                           name={block.name}
                           input={block.input}
                           progress={toolProgress.get(block.call_id)}
@@ -984,16 +1121,8 @@ export function AgentChatView({
                       );
                     }
                     if (block.type === "text") {
-                      const prevBlock = idx > 0 ? msg.blocks[idx - 1] : null;
-                      const afterMeta = prevBlock && prevBlock.type !== "text";
                       return (
-                        <div
-                          key={idx}
-                          className={cx(
-                            "chat-prose min-w-0 text-text-primary",
-                            afterMeta && "mt-1.5"
-                          )}
-                        >
+                        <div className="chat-prose min-w-0 text-text-primary">
                           <RichMarkdown
                             content={block.text}
                             theme={theme}
@@ -1007,7 +1136,6 @@ export function AgentChatView({
                     if (block.type === "file_changes") {
                       return (
                         <ChangedFilesCard
-                          key={idx}
                           diff={block}
                           patch={patches.get(msg.id)}
                           onReview={(focusKey) => onReviewChanges?.(focusKey)}
@@ -1020,7 +1148,6 @@ export function AgentChatView({
                     if (block.type === "image") {
                       return (
                         <button
-                          key={idx}
                           type="button"
                           onClick={() =>
                             setLightbox({ url: block.attachment.url, alt: block.attachment.filename })
@@ -1036,13 +1163,13 @@ export function AgentChatView({
                       );
                     }
                     return null;
-                  })}
+                  })()}
                 </div>
               );
             })}
 
             {/* Live streaming turn */}
-            {activeTurn && (
+            {activeTurn && (liveThinking || liveText || !hasLiveWorkGroup) && (
               <div className={cx(visibleMessages.length > 0 && "mt-3", "flex flex-col gap-1.5")}>
                 {liveThinking && <ReasoningBlock text={liveThinking} />}
                 {liveText ? (
@@ -1055,9 +1182,9 @@ export function AgentChatView({
                       onOpenCitation={onOpenCitation}
                     />
                   </div>
-                ) : (
+                ) : !hasLiveWorkGroup ? (
                   <AgentThinking variant="wave" label="Working" showTimer />
-                )}
+                ) : null}
               </div>
             )}
 
