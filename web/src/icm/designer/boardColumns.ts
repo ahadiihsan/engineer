@@ -1,5 +1,7 @@
 import type { EdgeDef, NodeDef } from "../types";
 
+import { estimateNodeHeight, VERTICAL_CARD_WIDTH } from "./edgeRouting";
+
 export const DEFAULT_COLUMN_NAME = "No group";
 export const UNGROUPED_COLUMN = DEFAULT_COLUMN_NAME;
 export const BOARD_COLUMN_HEADER_HEIGHT = 48;
@@ -7,9 +9,10 @@ export const BOARD_COLUMN_HEADER_HEIGHT = 48;
 export function isUngroupedColumn(name: string): boolean {
   return name === UNGROUPED_COLUMN;
 }
-export const VERTICAL_NODE_WIDTH = 176;
+export const VERTICAL_NODE_WIDTH = VERTICAL_CARD_WIDTH;
 export const VERTICAL_NODE_GAP_X = 64;
-export const VERTICAL_ROW_GAP = 128;
+export const VERTICAL_ROW_GAP = 148;
+export const VERTICAL_INTER_ROW_SPACE = 68;
 export const VERTICAL_TOP_PADDING = 44;
 
 export const MIN_COLUMN_WIDTH = 360;
@@ -160,13 +163,28 @@ export function computeVerticalColumnLayout(
     buckets.set(key, bucket);
   }
 
+  // Compute height-aware Y coordinate per topological depth so chipped cards have clean edge-label room
+  const maxDepth = nodes.reduce((acc, node) => Math.max(acc, depths.get(node.id) ?? 0), 0);
+  const rowMaxHeight = new Map<number, number>();
+  for (const node of nodes) {
+    const d = depths.get(node.id) ?? 0;
+    const h = estimateNodeHeight(node, true);
+    rowMaxHeight.set(d, Math.max(rowMaxHeight.get(d) ?? 56, h));
+  }
+  const rowTopY = new Map<number, number>();
+  let cursorY = BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING;
+  for (let d = 0; d <= maxDepth; d++) {
+    rowTopY.set(d, cursorY);
+    cursorY += (rowMaxHeight.get(d) ?? 64) + VERTICAL_INTER_ROW_SPACE;
+  }
+
   for (const [key, bucket] of buckets) {
     const [colRaw, depthRaw] = key.split(":");
     const colIdx = Number(colRaw);
     const d = Number(depthRaw);
     const ordered = [...bucket].sort((a, b) => a.position_y - b.position_y || a.position_x - b.position_x);
     const colLeft = colIdx * colWidth;
-    const baseY = BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING + d * VERTICAL_ROW_GAP;
+    const baseY = rowTopY.get(d) ?? (BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING + d * VERTICAL_ROW_GAP);
 
     const neededWidth = ordered.length * VERTICAL_NODE_WIDTH + Math.max(0, ordered.length - 1) * VERTICAL_NODE_GAP_X;
     const fitsSideBySide = neededWidth <= colWidth - 24;
@@ -182,11 +200,13 @@ export function computeVerticalColumnLayout(
     } else {
       // Fall back to clean centered vertical stacking when the column is narrow
       const centerX = colLeft + (colWidth - VERTICAL_NODE_WIDTH) / 2;
-      ordered.forEach((node, index) => {
+      let stackY = baseY;
+      ordered.forEach((node) => {
         positions.set(node.id, {
           x: centerX,
-          y: baseY + index * 96,
+          y: stackY,
         });
+        stackY += estimateNodeHeight(node, true) + 44;
       });
     }
   }

@@ -21,9 +21,9 @@ use engineer_icm::engine::runtime::{
 };
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, EnforcementLevel,
-    GovernanceState, IcmWorkItem, ManagedTask, ManagedTaskMeta, ManagedTaskPriority,
-    ManagedTaskStatus, NodeExecStatus, NodeKind, PolicyScope, RunExecutionState, RunStatus,
-    TargetAccessMode, TrunkState, WorkflowDef, WorkflowRun,
+    GovernanceState, IcmWorkItem, InputResolutionStatus, ManagedTask, ManagedTaskMeta,
+    ManagedTaskPriority, ManagedTaskStatus, NodeExecStatus, NodeKind, PolicyScope,
+    RunExecutionState, RunStatus, TargetAccessMode, TrunkState, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::templates::{get_template, list_template_ids, WorkflowTemplateBundle};
 use engineer_icm::{has_errors, validate_workflow_with_policies, IcmError, IcmStore};
@@ -475,10 +475,9 @@ fn builtin_parity_feature_happy_path_and_design_to_spec_rewind() {
     let mut item = env.create_work_item("WI-FEAT-1", "feature");
     let mut run = env.start_workflow_run("run-1", &mut item, &wf);
 
-    // Feature bypasses triage and enters brief directly via brief_join.
+    // Feature bypasses triage and enters brief directly.
     assert_eq!(run.epoch, 1);
     assert_eq!(latest_status(&run, "triage"), NodeExecStatus::Skipped);
-    assert_eq!(latest_status(&run, "brief_join"), NodeExecStatus::Completed);
     assert_eq!(latest_status(&run, "brief"), NodeExecStatus::Ready);
 
     // Brief (approval required; also confirms approval preserves NodeResult).
@@ -711,6 +710,89 @@ fn builtin_parity_feature_happy_path_and_design_to_spec_rewind() {
     assert_eq!(reloaded.epoch, 2);
 }
 
+#[test]
+fn builtin_parity_issue_triage_plan_skips_brief_and_feeds_spec() {
+    let env = TestEnv::new();
+    let (wf, _) = env.publish_bundle("builtin_parity");
+    let mut item = env.create_work_item("WI-ISS-PLAN", "issue");
+    let mut run = env.start_workflow_run("run-iss-plan", &mut item, &wf);
+    assert_eq!(latest_status(&run, "triage"), NodeExecStatus::Ready);
+
+    env.start_node_with_snapshot(&mut run, &wf, "triage", 1, ts(10));
+    env.write_artifact(&run, "triage", 1, "brief.md", "# Triage Brief\nRoot cause and scope.");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "triage", attempt: 1, outcome: "plan", data: BTreeMap::new(), now: ts(11) })
+        .expect("triage plan completes");
+
+    assert_eq!(latest_status(&run, "brief"), NodeExecStatus::Skipped);
+    assert_eq!(latest_status(&run, "spec_join"), NodeExecStatus::Completed);
+    assert_eq!(latest_status(&run, "spec"), NodeExecStatus::Ready);
+
+    // Spec resolves triage/brief.md while brief/brief.md is skipped cleanly.
+    let spec_snap = env.start_node_with_snapshot(&mut run, &wf, "spec", 1, ts(20));
+    assert!(spec_snap.inputs.iter().any(|ri| ri.node_id == "triage" && ri.path == "brief.md" && ri.status == InputResolutionStatus::Resolved));
+    assert!(spec_snap.inputs.iter().any(|ri| ri.node_id == "brief" && ri.path == "brief.md" && ri.status == InputResolutionStatus::ProducerNotActivated));
+}
+
+#[test]
+fn builtin_parity_spec_and_design_can_revise_brief() {
+    let env = TestEnv::new();
+    let (wf, _) = env.publish_bundle("builtin_parity");
+    let mut item = env.create_work_item("WI-FEAT-REV", "feature");
+    let mut run = env.start_workflow_run("run-feat-rev", &mut item, &wf);
+    let exec_state = RunExecutionState {
+        active: true,
+        trunks: BTreeMap::new(),
+        tasks: BTreeMap::new(),
+    };
+
+    env.start_node_with_snapshot(&mut run, &wf, "brief", 1, ts(10));
+    env.write_artifact(&run, "brief", 1, "brief.md", "# Brief v1");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "brief", attempt: 1, outcome: "brief_ready", data: BTreeMap::new(), now: ts(11) }).unwrap();
+    let brief1 = latest_digest(&run, "brief");
+    env.approve_node_from_disk(&mut run, &wf, &item, &[], ApproveStep { node_id: "brief", attempt: 1, expected_digest: &brief1, decision: ApprovalDecision::Approved, now: ts(12) }).unwrap();
+
+    env.start_node_with_snapshot(&mut run, &wf, "spec", 1, ts(20));
+    env.write_artifact(&run, "spec", 1, "spec.md", "# Spec v1");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "spec", attempt: 1, outcome: "spec_ready", data: BTreeMap::new(), now: ts(21) }).unwrap();
+
+    // spec -> brief rewind
+    let mut tasks = Vec::new();
+    let brief_attempt = request_revision(
+        &mut run, &wf, &mut tasks, &exec_state, "spec", 1, "brief",
+        "Scope unclear".to_owned(), "alice".to_owned(), ts(25),
+    ).expect("spec -> brief revision allowed");
+    assert_eq!(brief_attempt, 2);
+    assert_eq!(latest_status(&run, "spec_join"), NodeExecStatus::Superseded);
+    assert_eq!(latest_status(&run, "spec"), NodeExecStatus::Superseded);
+
+    // Re-run brief -> spec -> design, then test design -> brief rewind.
+    env.start_node_with_snapshot(&mut run, &wf, "brief", 2, ts(30));
+    env.write_artifact(&run, "brief", 2, "brief.md", "# Brief v2");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "brief", attempt: 2, outcome: "brief_ready", data: BTreeMap::new(), now: ts(31) }).unwrap();
+    let brief2 = latest_digest(&run, "brief");
+    env.approve_node_from_disk(&mut run, &wf, &item, &[], ApproveStep { node_id: "brief", attempt: 2, expected_digest: &brief2, decision: ApprovalDecision::Approved, now: ts(32) }).unwrap();
+
+    env.start_node_with_snapshot(&mut run, &wf, "spec", 2, ts(40));
+    env.write_artifact(&run, "spec", 2, "spec.md", "# Spec v2");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "spec", attempt: 2, outcome: "spec_ready", data: BTreeMap::new(), now: ts(41) }).unwrap();
+    let spec2 = latest_digest(&run, "spec");
+    env.approve_node_from_disk(&mut run, &wf, &item, &[], ApproveStep { node_id: "spec", attempt: 2, expected_digest: &spec2, decision: ApprovalDecision::Approved, now: ts(42) }).unwrap();
+
+    let design_attempt = latest_attempt(&run, "design");
+    env.start_node_with_snapshot(&mut run, &wf, "design", design_attempt, ts(50));
+    env.write_artifact(&run, "design", design_attempt, "design.md", "# Design v1");
+    env.complete_node_from_disk(&mut run, &wf, &item, &[], CompleteStep { node_id: "design", attempt: design_attempt, outcome: "design_ready", data: BTreeMap::new(), now: ts(51) }).unwrap();
+
+    let brief_attempt_3 = request_revision(
+        &mut run, &wf, &mut tasks, &exec_state, "design", design_attempt, "brief",
+        "Architecture conflicts with brief goal".to_owned(), "alice".to_owned(), ts(55),
+    ).expect("design -> brief revision allowed");
+    assert_eq!(brief_attempt_3, 3);
+    assert_eq!(latest_status(&run, "spec_join"), NodeExecStatus::Superseded);
+    assert_eq!(latest_status(&run, "spec"), NodeExecStatus::Superseded);
+    assert_eq!(latest_status(&run, "design"), NodeExecStatus::Superseded);
+}
+
 // ============================================================================
 // 3. builtin_parity issue triage bypass (with 0 tasks and with existing tasks)
 // ============================================================================
@@ -728,7 +810,7 @@ fn builtin_parity_issue_triage_bypass_without_and_with_existing_tasks() {
     env.start_node_with_snapshot(&mut run_a, &wf, "triage", 1, ts(10));
     env.complete_node_from_disk(&mut run_a, &wf, &item_a, &[], CompleteStep { node_id: "triage", attempt: 1, outcome: "bypass", data: BTreeMap::new(), now: ts(11) })
         .expect("triage bypass no tasks");
-    for skipped in ["brief_join", "brief", "spec", "design"] {
+    for skipped in ["brief", "spec_join", "spec", "design"] {
         assert_eq!(latest_status(&run_a, skipped), NodeExecStatus::Skipped, "expected {skipped} skipped");
     }
     assert_eq!(latest_status(&run_a, "tickets_join"), NodeExecStatus::Completed);
@@ -782,7 +864,7 @@ fn builtin_parity_issue_triage_bypass_without_and_with_existing_tasks() {
     env.start_node_with_snapshot(&mut run_b, &wf, "triage", 1, ts(10));
     env.complete_node_from_disk(&mut run_b, &wf, &item_b, &[tb.clone()], CompleteStep { node_id: "triage", attempt: 1, outcome: "bypass", data: BTreeMap::new(), now: ts(11) })
         .expect("triage bypass with tasks");
-    for skipped in ["brief_join", "brief", "spec", "design", "tickets_join", "tickets"] {
+    for skipped in ["brief", "spec_join", "spec", "design", "tickets_join", "tickets"] {
         assert_eq!(latest_status(&run_b, skipped), NodeExecStatus::Skipped, "expected {skipped} skipped");
     }
     assert_eq!(latest_status(&run_b, "dev_join"), NodeExecStatus::Completed);

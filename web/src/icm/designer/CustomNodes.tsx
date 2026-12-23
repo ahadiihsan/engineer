@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Handle, MarkerType, Position, type Edge, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
+import { Handle, Position, type EdgeTypes, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 import {
   RiAddLine,
   RiBrainLine,
@@ -18,8 +18,9 @@ import {
 } from "@remixicon/react";
 import { Chip } from "@/components/base/badges/chip";
 import { cx } from "@/utils/cx";
-import { readable } from "../fields";
 import type { EdgeDef, EdgeState, ExecutionProfile, NodeDef, NodeKind, ParticipantSpec } from "../types";
+import type { ComputedEdgeRoute } from "./edgeRouting";
+import { WorkflowEdge, type WorkflowFlowEdge } from "./WorkflowEdge";
 
 export const nodeLabels: Record<NodeKind["type"], string> = {
   start: "Start",
@@ -172,7 +173,7 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
           type="target"
           position={vertical ? Position.Top : Position.Left}
           isConnectable={isConnectable}
-          className="!size-2 !border !border-background-primary-default !bg-text-tertiary"
+          className="!z-30 !size-2.5 !border-[1.5px] !border-background-primary-default !bg-text-tertiary transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-text-primary"
         />
       )}
 
@@ -303,7 +304,7 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
           type="source"
           position={vertical ? Position.Bottom : Position.Right}
           isConnectable={isConnectable}
-          className="!size-2 !border !border-background-primary-default !bg-text-tertiary"
+          className="!z-30 !size-2.5 !border-[1.5px] !border-background-primary-default !bg-text-tertiary transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-text-primary"
         />
       )}
 
@@ -311,19 +312,20 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
         <button
           type="button"
           data-palette-trigger="true"
+          title="Add next step"
           aria-label={`Add step after ${definition.name}`}
           onClick={(event) => {
             event.stopPropagation();
             onQuickAdd(definition.id, event.currentTarget);
           }}
           className={cx(
-            "nodrag nopan absolute -bottom-7 left-1/2 z-20 grid size-5 -translate-x-1/2 cursor-pointer place-items-center rounded-full border shadow-xs transition-[opacity,background-color,border-color,color,transform] duration-150",
-            "outline-none focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+            "nodrag nopan absolute end-2.5 -bottom-2.5 z-20 grid size-5 cursor-pointer place-items-center rounded-full border shadow-xs transition-[opacity,background-color,border-color,color,transform] duration-150",
+            "outline-none focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
             quickAddOpen
-              ? "border-text-primary bg-text-primary text-background-primary-default opacity-100"
+              ? "pointer-events-auto border-text-primary bg-text-primary text-background-primary-default opacity-100"
               : selected
-                ? "border-border-button-hover bg-background-primary-default text-text-primary opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default"
-                : "border-border-button-default bg-background-primary-default text-foreground-icon-secondary opacity-0 group-hover:opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default",
+                ? "pointer-events-auto border-border-button-hover bg-background-primary-default text-text-primary opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default"
+                : "pointer-events-none border-border-button-default bg-background-primary-default text-foreground-icon-secondary opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default",
           )}
         >
           <RiAddLine aria-hidden className="size-3.5" />
@@ -343,6 +345,10 @@ export const nodeTypes: NodeTypes = {
   end: NodeCard,
 };
 
+export const edgeTypes: EdgeTypes = {
+  workflow: WorkflowEdge,
+};
+
 export function flowNode(definition: NodeDef, data: Omit<FlowNode["data"], "definition"> = {}): FlowNode {
   return {
     id: definition.id,
@@ -353,40 +359,29 @@ export function flowNode(definition: NodeDef, data: Omit<FlowNode["data"], "defi
   };
 }
 
-export function flowEdge(definition: EdgeDef, state?: EdgeState, selected = false, invalid = false): Edge {
+export function flowEdge(
+  definition: EdgeDef,
+  state?: EdgeState,
+  selected = false,
+  invalid = false,
+  route?: ComputedEdgeRoute,
+  onSelect?: (edge: EdgeDef) => void,
+): WorkflowFlowEdge {
   const revision = definition.kind === "revision";
-  const stroke = invalid
-    ? "var(--color-border-error-default)"
-    : selected
-      ? "var(--color-text-primary)"
-      : state === "activated"
-        ? "var(--color-status-blue-text)"
-        : "var(--color-border-button-hover)";
   return {
     id: definition.id,
+    type: "workflow",
     source: definition.from,
     target: definition.to,
     selected,
     interactionWidth: 20,
-    animated: state === "activated" && !revision,
-    label: definition.label || (revision ? "Revision" : definition.is_default ? "Default" : undefined),
-    labelStyle: { fill: "var(--color-text-secondary)", fontSize: 11, fontWeight: 500 },
-    labelBgStyle: {
-      fill: "var(--color-background-primary-default)",
-      fillOpacity: 0.96,
-      stroke: "var(--color-separator-border)",
-      strokeWidth: 1,
+    zIndex: selected ? 100 : invalid ? 40 : revision ? 20 : state === "activated" ? 15 : 5,
+    data: {
+      definition,
+      state,
+      invalid,
+      route,
+      onSelect,
     },
-    labelBgPadding: [8, 4],
-    labelBgBorderRadius: 999,
-    style: {
-      stroke,
-      strokeWidth: selected || state === "activated" ? 2 : 1.5,
-      strokeDasharray: revision || state === "not_taken" ? "5 4" : undefined,
-      opacity: state === "not_taken" && !revision ? 0.55 : 1,
-    },
-    markerEnd: revision && !selected && !invalid
-      ? undefined
-      : { type: MarkerType.ArrowClosed, width: 12, height: 12, color: stroke },
   };
 }

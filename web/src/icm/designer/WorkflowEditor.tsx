@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import {
   Background,
   BackgroundVariant,
+  ConnectionLineType,
   MiniMap,
   Panel,
   ReactFlow,
@@ -61,8 +62,9 @@ import {
   VERTICAL_TOP_PADDING,
 } from "./boardColumns";
 import { ContextPreviewModal } from "./ContextPreviewModal";
-import { flowEdge, flowNode, nodeLabels, nodeTypes, type FlowNode } from "./CustomNodes";
+import { edgeTypes, flowEdge, flowNode, nodeLabels, nodeTypes, type FlowNode } from "./CustomNodes";
 import { EdgeConditionModal } from "./EdgeConditionModal";
+import { computeVerticalEdgeRoutes, estimateNodeHeight } from "./edgeRouting";
 import { NodeInspector } from "./NodeInspector";
 import { NodePaletteMenu } from "./NodePaletteMenu";
 import { EditWorkflowDetailsDialog } from "./WorkflowDetailsDialog";
@@ -525,6 +527,7 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [useAutoVertical, setUseAutoVertical] = useState(() => looksHorizontal(initialWorkflow.nodes));
+  const [measuredSizes, setMeasuredSizes] = useState<Record<string, { width: number; height: number }>>({});
   const flow = useRef<ReactFlowInstance<FlowNode> | null>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const issueFade = useScrollFade();
@@ -763,6 +766,10 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
     return visualPositions?.get(node.id) ?? { x: node.position_x, y: node.position_y };
   }
 
+  function getNodeSize(node: NodeDef) {
+    return measuredSizes[node.id] ?? { width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) };
+  }
+
   function addNode(type: NodeKind["type"], explicitTarget?: PaletteTarget) {
     const target = explicitTarget ?? paletteTarget ?? { kind: "column", column: columns[0] ?? DEFAULT_COLUMN_NAME };
     const targetColumn = target.column;
@@ -776,12 +783,12 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
       if (source) {
         const sp = getNodeDisplayPosition(source);
         x = sp.x;
-        y = sp.y + 124;
+        y = sp.y + getNodeSize(source).height + 64;
       }
     } else {
       const inCol = draft.nodes.filter((node) => nodeGroupMap.get(node.id) === targetColumn);
       if (inCol.length > 0) {
-        y = Math.max(...inCol.map((node) => getNodeDisplayPosition(node).y)) + 124;
+        y = Math.max(...inCol.map((node) => getNodeDisplayPosition(node).y + getNodeSize(node).height)) + 64;
       }
     }
 
@@ -817,6 +824,20 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
   }
 
   const onNodesChange: OnNodesChange<FlowNode> = (changes) => {
+    let nextSizes: Record<string, { width: number; height: number }> | null = null;
+    for (const change of changes) {
+      if (change.type === "dimensions" && change.dimensions && change.dimensions.width > 0 && change.dimensions.height > 0) {
+        const prev = measuredSizes[change.id];
+        const w = Math.round(change.dimensions.width);
+        const h = Math.round(change.dimensions.height);
+        if (!prev || Math.abs(prev.width - w) > 1 || Math.abs(prev.height - h) > 1) {
+          if (!nextSizes) nextSizes = { ...measuredSizes };
+          nextSizes[change.id] = { width: w, height: h };
+        }
+      }
+    }
+    if (nextSizes) setMeasuredSizes(nextSizes);
+
     if (busy) return;
     const positions = new Map(
       [...changes].flatMap((change) => (
@@ -901,6 +922,16 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
   }, [draft.edges]);
 
   const hasStart = draft.nodes.some((node) => node.kind.type === "start");
+
+  const edgeRoutes = useMemo(
+    () => computeVerticalEdgeRoutes(
+      visibleNodeList,
+      visibleEdgeList,
+      (node) => visualPositions?.get(node.id) ?? { x: node.position_x, y: node.position_y },
+      (node) => measuredSizes[node.id] ?? { width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) },
+    ),
+    [visibleNodeList, visibleEdgeList, visualPositions, measuredSizes],
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background-full text-text-primary">
@@ -1054,6 +1085,8 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
             <ReactFlow<FlowNode>
               className="!bg-background-secondary-default [&_.react-flow__attribution]:!bg-transparent [&_.react-flow__attribution]:!text-text-tertiary [&_.react-flow__attribution]:!opacity-55 [&_.react-flow__attribution_a]:!text-text-tertiary"
               nodeTypes={nodeTypes}
+              edgeTypes={edgeTypes}
+              connectionLineType={ConnectionLineType.SmoothStep}
               defaultViewport={{ x: 0, y: 0, zoom: 1 }}
               minZoom={minZoomByColumns}
               maxZoom={maxZoomByColumn}
@@ -1084,7 +1117,14 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                   selected: node.id === nodeId,
                 }
               })}
-              edges={visibleEdgeList.map((edge) => flowEdge(edge, undefined, edgeEdit?.id === edge.id, issues.some((issue) => issue.severity === "error" && issue.edge_id === edge.id)))}
+              edges={visibleEdgeList.map((edge) => flowEdge(
+                edge,
+                undefined,
+                edgeEdit?.id === edge.id,
+                issues.some((issue) => issue.severity === "error" && issue.edge_id === edge.id),
+                edgeRoutes.get(edge.id),
+                (selected) => { if (!busy) setEdgeEdit(selected); },
+              ))}
               onNodesChange={onNodesChange}
               onNodeDragStop={handleNodeDragStop}
               onNodeClick={(_, node) => {

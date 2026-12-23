@@ -1,6 +1,6 @@
 import { Background, Controls, ReactFlow } from "@xyflow/react";
 import { Chip, type ChipColor } from "@/components/base/badges/chip";
-import { flowEdge, flowNode, nodeTypes, type FlowNode } from "../designer/CustomNodes";
+import { edgeTypes, flowEdge, flowNode, nodeTypes, type FlowNode } from "../designer/CustomNodes";
 import { readable } from "../fields";
 import type { NodeExecution, NodeExecStatus, RunDetailDto } from "../types";
 
@@ -37,6 +37,7 @@ export function RunGraphCanvas({ run, selectedId, executions, onSelect }: {
       <div className="min-h-0 flex-1">
         <ReactFlow<FlowNode>
           nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
           nodes={run.workflow.nodes.map((node) => {
             const execution = executions.get(node.id);
             return {
