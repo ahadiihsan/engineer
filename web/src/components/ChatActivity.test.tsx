@@ -90,7 +90,7 @@ it("keeps a live patch until the matching Git summary arrives", () => {
 });
 
 describe("buildChatEntries", () => {
-  it("groups tool calls, reasoning, and intermediate narration into one collapsible work_group before final text", () => {
+  it("keeps narration visible between independent runs of tools and reasoning", () => {
     const messages: ChatMessage[] = [
       {
         id: "u1",
@@ -134,29 +134,57 @@ describe("buildChatEntries", () => {
     ]);
 
     const entries = buildChatEntries(messages, results);
-    expect(entries).toHaveLength(3);
-    expect(entries[0].kind).toBe("message");
-    expect(entries[1]).toMatchObject({
-      kind: "work_group",
-      toolCount: 2,
-      failedCount: 1,
-      hasReasoning: true,
-      durationSeconds: 30,
-      isLive: false,
-    });
-    if (entries[1].kind === "work_group") {
-      expect(entries[1].items.map((item) => item.block.type)).toEqual([
-        "tool_call",
-        "text",
-        "reasoning",
-        "tool_call",
-      ]);
-      expect(formatWorkGroupLabel(entries[1])).toBe("Worked for 30s");
-    }
-    expect(entries[2]).toMatchObject({
-      kind: "message",
-      block: { type: "text", text: "Here is the final specification." },
-    });
+    expect(entries).toMatchObject([
+      { kind: "message", msg: messages[0] },
+      { kind: "work_group", toolCount: 1, failedCount: 0, durationSeconds: 12, isLive: false },
+      { kind: "message", msg: messages[2] },
+      {
+        kind: "work_group", toolCount: 1, failedCount: 1, durationSeconds: 18, isLive: false,
+        items: [{ block: { type: "reasoning" } }, { block: { type: "tool_call" } }],
+      },
+      { kind: "message", msg: messages[5] },
+    ]);
+  });
+
+  it("keeps the whole reply visible when Codex appends a diagnostic", () => {
+    const notice: Activity = {
+      kind: "notice", title: "Codex diagnostic", status: "warning", detail: "Log", rows: [], revision: 1,
+    };
+    const blocks: ChatBlock[] = [
+      { type: "text", text: "Checking the brief." },
+      { type: "tool_call", call_id: "submit", name: "submit_stage_artifact", input: {} },
+      { type: "text", text: "Generated spec.md." },
+      { type: "activity", activity: { ...notice, kind: "turn", status: "completed" } },
+      { type: "text", text: "Awaiting approval." },
+      { type: "activity", activity: notice },
+    ];
+    const messages: ChatMessage[] = blocks.map((block, i) => ({
+      id: String(i), role: "assistant", created_at: "", blocks: [block],
+    }));
+    const entries = buildChatEntries(messages, new Map());
+    expect(entries).toMatchObject([
+      { kind: "message", block: blocks[0] },
+      { kind: "work_group", toolCount: 1, items: [{ block: blocks[1] }] },
+      { kind: "message", block: blocks[2] },
+      { kind: "message", block: blocks[3] },
+      { kind: "message", block: blocks[4] },
+      { kind: "message", block: blocks[5] },
+    ]);
+  });
+
+  it("keeps batched narration visible and folds only the live tool run", () => {
+    const entries = buildChatEntries([{
+      id: "one", role: "assistant", created_at: "",
+      blocks: [
+        { type: "text", text: "Reading the file." },
+        { type: "tool_call", call_id: "read", name: "Read", input: {} },
+        { type: "tool_call", call_id: "search", name: "Search", input: {} },
+      ],
+    }], new Map(), { activeTurn: true });
+    expect(entries).toMatchObject([
+      { kind: "message", block: { type: "text", text: "Reading the file." } },
+      { kind: "work_group", isLive: true, toolCount: 2 },
+    ]);
   });
 
   it("keeps plain text replies, questions, file_changes, and custom tool cards outside work_group", () => {
@@ -204,8 +232,9 @@ describe("buildChatEntries", () => {
     expect(formatWorkDuration(214)).toBe("3m 34s");
     expect(formatWorkDuration(120)).toBe("2m");
     expect(formatWorkDuration(3900)).toBe("1h 5m");
-    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 5, hasReasoning: false, isLive: false })).toBe("5 steps");
-    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 3, hasReasoning: true, isLive: true })).toBe("Working · 3 steps");
-    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 0, hasReasoning: true, isLive: false })).toBe("Thought process");
+    expect(formatWorkGroupLabel({ durationSeconds: 12, toolCount: 1, isLive: false })).toBe("1 tool call · 12s");
+    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 5, isLive: false })).toBe("5 tool calls");
+    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 3, isLive: true })).toBe("Working · 3 tool calls");
+    expect(formatWorkGroupLabel({ durationSeconds: null, toolCount: 0, isLive: false })).toBe("Thought process");
   });
 });

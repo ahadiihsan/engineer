@@ -109,20 +109,11 @@ export function transcriptActivity(messages: ChatMessage[]) {
   return { progress, patches, visible, pendingQuestions };
 }
 
-export const FAILED_ACTIVITY_STATUSES = [
-  "failed",
-  "denied",
-  "errored",
-  "notFound",
-  "system error",
-  "timedOut",
-];
-
 export interface WorkStepItem {
   key: string;
   msg: ChatMessage;
   blockIndex: number;
-  block: Extract<ChatBlock, { type: "reasoning" | "tool_call" | "activity" | "text" }>;
+  block: Extract<ChatBlock, { type: "reasoning" | "tool_call" }>;
 }
 
 export type ChatEntry =
@@ -140,7 +131,6 @@ export type ChatEntry =
       durationSeconds: number | null;
       toolCount: number;
       failedCount: number;
-      hasReasoning: boolean;
       isLive: boolean;
     };
 
@@ -169,60 +159,14 @@ export function formatWorkDuration(seconds: number): string {
 export function formatWorkGroupLabel(group: {
   durationSeconds: number | null;
   toolCount: number;
-  hasReasoning: boolean;
   isLive: boolean;
 }): string {
-  if (group.isLive) {
-    if (group.toolCount > 0) {
-      return `Working · ${group.toolCount} step${group.toolCount === 1 ? "" : "s"}`;
-    }
-    return "Working";
-  }
-  if (group.durationSeconds !== null && group.durationSeconds >= 1) {
-    return `Worked for ${formatWorkDuration(group.durationSeconds)}`;
-  }
-  if (group.toolCount > 0) {
-    return `${group.toolCount} step${group.toolCount === 1 ? "" : "s"}`;
-  }
-  if (group.hasReasoning) {
-    return "Thought process";
-  }
-  return "Worked";
-}
-
-interface FlatAssistantBlock {
-  key: string;
-  msg: ChatMessage;
-  blockIndex: number;
-  block: ChatBlock;
-  category: "meta" | "text" | "break";
-}
-
-function segmentTimestampRange(
-  items: { msg: ChatMessage; block: ChatBlock }[],
-  fallbackStartMs: number | null,
-  fallbackEndMs: number | null,
-): number | null {
-  let minMs: number | null = fallbackStartMs;
-  let maxMs: number | null = fallbackEndMs;
-  const note = (ms: number | null) => {
-    if (ms === null) return;
-    if (minMs === null || ms < minMs) minMs = ms;
-    if (maxMs === null || ms > maxMs) maxMs = ms;
-  };
-  for (const { msg, block } of items) {
-    const msgMs = parseTimestampMs(msg.created_at);
-    note(msgMs);
-    if (block.type === "activity") {
-      for (const row of block.activity.rows) {
-        note(row.started_at ?? null);
-        note(row.completed_at ?? null);
-      }
-    }
-  }
-  if (minMs === null || maxMs === null || maxMs < minMs) return null;
-  const seconds = Math.round((maxMs - minMs) / 1000);
-  return seconds >= 1 ? seconds : null;
+  const calls = group.toolCount > 0
+    ? `${group.toolCount} tool call${group.toolCount === 1 ? "" : "s"}`
+    : null;
+  if (group.isLive) return calls ? `Working · ${calls}` : "Working";
+  const label = calls ?? "Thought process";
+  return group.durationSeconds ? `${label} · ${formatWorkDuration(group.durationSeconds)}` : label;
 }
 
 export function buildChatEntries(
@@ -240,161 +184,57 @@ export function buildChatEntries(
   const hasCustomToolCall = options?.hasCustomToolCall;
   const entries: ChatEntry[] = [];
 
-  let i = 0;
-  let lastUserMs: number | null = null;
+  let items: WorkStepItem[] = [];
+  let startMs: number | null = null;
+  let endMs: number | null = null;
 
-  while (i < visibleMessages.length) {
-    const msg = visibleMessages[i];
-    if (msg.role !== "assistant") {
-      if (msg.role === "user") {
-        lastUserMs = parseTimestampMs(msg.created_at);
-      } else {
-        lastUserMs = null;
-      }
-      msg.blocks.forEach((block, blockIndex) => {
-        entries.push({
-          kind: "message",
-          key: `${msg.id}:${blockIndex}`,
-          msg,
-          blockIndex,
-          block,
-        });
-      });
-      i += 1;
-      continue;
+  function flushWork(isLive: boolean, nextMs: number | null) {
+    if (!items.length) return;
+    let toolCount = 0;
+    let failedCount = 0;
+    for (const { block } of items) {
+      if (block.type !== "tool_call") continue;
+      toolCount++;
+      if (toolResultsById.get(block.call_id)?.is_error) failedCount++;
     }
-
-    // Collect contiguous assistant messages into a single turn.
-    const turnStartIndex = i;
-    const flat: FlatAssistantBlock[] = [];
-    while (i < visibleMessages.length && visibleMessages[i].role === "assistant") {
-      const m = visibleMessages[i];
-      m.blocks.forEach((block, blockIndex) => {
-        if (block.type === "tool_result") return;
-        const key =
-          block.type === "tool_call"
-            ? `tool:${block.call_id || `${m.id}:${blockIndex}`}`
-            : block.type === "activity"
-              ? `act:${m.id}`
-              : `${m.id}:${blockIndex}`;
-        let category: FlatAssistantBlock["category"];
-        if (block.type === "reasoning" || block.type === "activity") {
-          category = "meta";
-        } else if (block.type === "tool_call") {
-          const res = toolResultsById.get(block.call_id);
-          category = hasCustomToolCall?.(block, res) ? "break" : "meta";
-        } else if (block.type === "text") {
-          category = "text";
-        } else {
-          category = "break";
-        }
-        flat.push({ key, msg: m, blockIndex, block, category });
-      });
-      i += 1;
-    }
-
-    const isLastTurn = i === visibleMessages.length;
-    const turnUserMs = turnStartIndex > 0 ? lastUserMs : null;
-    lastUserMs = null;
-
-    // Split the turn on break items (questions, file_changes, images, custom tool cards).
-    let segStart = 0;
-    let firstSegment = true;
-    const flushSegment = (segEnd: number) => {
-      if (segEnd <= segStart) return;
-      const seg = flat.slice(segStart, segEnd);
-      let lastMetaIdx = -1;
-      for (let k = seg.length - 1; k >= 0; k -= 1) {
-        if (seg[k].category === "meta") {
-          lastMetaIdx = k;
-          break;
-        }
-      }
-      if (lastMetaIdx === -1) {
-        for (const item of seg) {
-          entries.push({
-            kind: "message",
-            key: item.key,
-            msg: item.msg,
-            blockIndex: item.blockIndex,
-            block: item.block,
-          });
-        }
-      } else {
-        const workItems = seg.slice(0, lastMetaIdx + 1) as Array<
-          FlatAssistantBlock & {
-            block: Extract<ChatBlock, { type: "reasoning" | "tool_call" | "activity" | "text" }>;
-          }
-        >;
-        const trailing = seg.slice(lastMetaIdx + 1);
-        let toolCount = 0;
-        let failedCount = 0;
-        let hasReasoning = false;
-        for (const item of workItems) {
-          if (item.block.type === "tool_call") {
-            toolCount += 1;
-            const res = toolResultsById.get(item.block.call_id);
-            if (res?.is_error) failedCount += 1;
-          } else if (item.block.type === "reasoning") {
-            hasReasoning = true;
-          } else if (item.block.type === "activity") {
-            if (FAILED_ACTIVITY_STATUSES.includes(item.block.activity.status)) {
-              failedCount += 1;
-            }
-          }
-        }
-        const trailingFirstMs =
-          trailing.length > 0 ? parseTimestampMs(trailing[0].msg.created_at) : null;
-        const durationSeconds = segmentTimestampRange(
-          workItems,
-          firstSegment ? turnUserMs : null,
-          trailingFirstMs,
-        );
-        const isLive = isLastTurn && activeTurn && segEnd === flat.length && trailing.length === 0;
-        entries.push({
-          kind: "work_group",
-          key: `work:${workItems[0].key}`,
-          items: workItems.map((item) => ({
-            key: item.key,
-            msg: item.msg,
-            blockIndex: item.blockIndex,
-            block: item.block,
-          })),
-          durationSeconds,
-          toolCount,
-          failedCount,
-          hasReasoning,
-          isLive,
-        });
-        for (const item of trailing) {
-          entries.push({
-            kind: "message",
-            key: item.key,
-            msg: item.msg,
-            blockIndex: item.blockIndex,
-            block: item.block,
-          });
-        }
-      }
-      firstSegment = false;
-    };
-
-    for (let k = 0; k < flat.length; k += 1) {
-      if (flat[k].category === "break") {
-        flushSegment(k);
-        const brk = flat[k];
-        entries.push({
-          kind: "message",
-          key: brk.key,
-          msg: brk.msg,
-          blockIndex: brk.blockIndex,
-          block: brk.block,
-        });
-        segStart = k + 1;
-      }
-    }
-    flushSegment(flat.length);
+    const stopMs = nextMs ?? endMs;
+    const seconds = startMs !== null && stopMs !== null ? Math.round((stopMs - startMs) / 1000) : 0;
+    entries.push({
+      kind: "work_group",
+      key: `work:${items[0].key}`,
+      items,
+      durationSeconds: seconds > 0 ? seconds : null,
+      toolCount,
+      failedCount,
+      isLive,
+    });
+    items = [];
+    startMs = endMs = null;
   }
 
+  // Drivers may batch blocks or send one message per event. Only fold adjacent
+  // tool calls and reasoning. Activities have their own disclosure controls.
+  for (const msg of visibleMessages) {
+    const ms = parseTimestampMs(msg.created_at);
+    msg.blocks.forEach((block, blockIndex) => {
+      if (block.type === "tool_result") return;
+      const key = block.type === "tool_call" && block.call_id
+        ? `tool:${block.call_id}`
+        : `${msg.id}:${blockIndex}`;
+      if (msg.role === "assistant" && (
+        block.type === "reasoning" ||
+        (block.type === "tool_call" && !hasCustomToolCall?.(block, toolResultsById.get(block.call_id)))
+      )) {
+        startMs ??= ms;
+        endMs = ms ?? endMs;
+        items.push({ key, msg, blockIndex, block });
+        return;
+      }
+      flushWork(false, msg.role === "assistant" ? ms : null);
+      entries.push({ kind: "message", key, msg, blockIndex, block });
+      startMs = msg.role === "user" || msg.role === "assistant" ? ms : null;
+    });
+  }
+  flushWork(activeTurn, null);
   return entries;
 }
