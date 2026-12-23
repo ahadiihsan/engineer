@@ -375,7 +375,7 @@ impl RunningChat {
                 None,
             )
             .await;
-            let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
+            let wire_text = self.prepare_turn_prompt(wire_text, &text, instruction.as_deref());
             let id = self.next_prompt_id();
             let sent = tx
                 .send(DriverCommand::SendPrompt {
@@ -458,7 +458,7 @@ impl RunningChat {
                 None
             }
         });
-        let wire_text = prepend_system_instruction(wire_text, &text, instruction.clone());
+        let wire_text = self.prepare_turn_prompt(wire_text, &text, instruction.as_deref());
 
         let _lifecycle = self.driver_lifecycle.lock().await;
         if !self.alive.load(Ordering::SeqCst)
@@ -526,6 +526,30 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
+    fn prepare_turn_prompt(
+        &self,
+        wire_text: Option<String>,
+        text: &str,
+        instruction: Option<&str>,
+    ) -> Option<String> {
+        let cfg = &self.base_cfg;
+        let mut instruction = instruction.unwrap_or_default().trim().to_owned();
+        if cfg.item_id != "__workspace__" {
+            if !instruction.is_empty() {
+                instruction.push_str("\n\n");
+            }
+            instruction.push_str(&format!(
+                "This Engineer chat is bound to work item `{}` in workspace `{}`. \
+                 Its artifacts are in {}. Use this binding for the current turn and all workflow tool calls. \
+                 If the user wants to work on another item, ask them to open that item's chat.",
+                cfg.item_id,
+                cfg.workspace,
+                cfg.item_dir.display()
+            ));
+        }
+        prepend_system_instruction(wire_text, text, &instruction)
+    }
+
     pub async fn send_prompt(self: &Arc<Self>, text: impl Into<String>) -> bool {
         self.send_user_prompt(text.into(), Vec::new()).await
     }
@@ -561,11 +585,13 @@ fn wrap_system_instruction(instruction: &str, body: &str) -> String {
 fn prepend_system_instruction(
     wire_text: Option<String>,
     raw_text: &str,
-    instruction: Option<String>,
+    instruction: &str,
 ) -> Option<String> {
-    let instruction = instruction.filter(|value| !value.trim().is_empty())?;
+    if instruction.trim().is_empty() {
+        return wire_text;
+    }
     let body = wire_text.as_deref().unwrap_or(raw_text);
-    Some(wrap_system_instruction(&instruction, body))
+    Some(wrap_system_instruction(instruction, body))
 }
 
 #[derive(Default)]
@@ -1279,16 +1305,20 @@ fn launch_chat_with_turns(
     };
 
     let system_instruction = cfg.system_instruction.take();
-    let pending_system_instruction =
-        if cfg.seed_prompt.is_some() || (cfg.resume && !initial_messages.is_empty()) {
-            None
-        } else {
-            system_instruction.clone()
-        };
+    let pending_system_instruction = if cfg.seed_prompt.is_some()
+        || (cfg.resume && cfg.runner != "claude" && !initial_messages.is_empty())
+    {
+        None
+    } else {
+        system_instruction.clone()
+    };
 
     let cold_handoff_from = if cfg.resume || replay_task_history {
         handoff::should_handoff_on_cold_resume(&initial_messages).or_else(|| {
-            (replay_task_history && !initial_messages.is_empty()).then(|| cfg.runner.clone())
+            let claude_without_session_id =
+                cfg.runner == "claude" && cfg.agent_session_id.as_deref().is_none_or(str::is_empty);
+            ((replay_task_history || claude_without_session_id) && !initial_messages.is_empty())
+                .then(|| cfg.runner.clone())
         })
     } else {
         None
@@ -2207,19 +2237,19 @@ read -r end
         let issue_cache = crate::github::IssueCache::default();
         let wire =
             expand_wire_text("hello", &[], &issue_cache, Some("PREAMBLE\n\n".to_string())).await;
-        let wrapped = prepend_system_instruction(wire, "hello", Some("RULES".to_string()));
+        let wrapped = prepend_system_instruction(wire.clone(), "hello", "RULES");
         assert_eq!(
             wrapped.as_deref(),
             Some("<system_instruction>\nRULES\n</system_instruction>\nPREAMBLE\n\nhello")
         );
         assert_eq!(
-            prepend_system_instruction(None, "hello", Some("   ".to_string())),
-            None
+            prepend_system_instruction(wire.clone(), "hello", "   "),
+            wire
         );
     }
 
     #[tokio::test]
-    async fn send_user_prompt_prepends_system_instruction_only_on_first_message() {
+    async fn sends_work_item_binding_on_every_turn_and_stage_instructions_once() {
         let tmp = TempDir::new().unwrap();
         let rec =
             create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
@@ -2246,12 +2276,10 @@ read -r end
             } => {
                 assert_eq!(id, "prompt-1");
                 assert_eq!(text, "first question");
-                assert_eq!(
-                    wire_text.as_deref(),
-                    Some(
-                        "<system_instruction>\nWorkspace Context Resources:\n- use tools\n</system_instruction>\nfirst question"
-                    )
-                );
+                let wire_text = wire_text.unwrap();
+                assert!(wire_text.starts_with("<system_instruction>\nWorkspace Context Resources:"));
+                assert!(wire_text.contains("bound to work item `item` in workspace `ws`"));
+                assert!(wire_text.ends_with("</system_instruction>\nfirst question"));
             }
             _ => panic!("expected SendPrompt"),
         }
@@ -2270,7 +2298,10 @@ read -r end
             } => {
                 assert_eq!(id, "prompt-2");
                 assert_eq!(text, "second question");
-                assert_eq!(wire_text, None);
+                let wire_text = wire_text.unwrap();
+                assert!(wire_text.starts_with("<system_instruction>\nThis Engineer chat is bound"));
+                assert!(wire_text.contains("bound to work item `item` in workspace `ws`"));
+                assert!(wire_text.ends_with("</system_instruction>\nsecond question"));
             }
             _ => panic!("expected SendPrompt"),
         }
