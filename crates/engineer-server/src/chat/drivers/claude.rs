@@ -159,6 +159,12 @@ fn parse_ask_questions(input: &Value) -> Vec<ApprovalQuestion> {
         .collect()
 }
 
+fn configure_resume(cmd: &mut Command, resume: bool, agent_session_id: Option<&str>) {
+    if let (true, Some(session_id)) = (resume, agent_session_id.filter(|id| !id.is_empty())) {
+        cmd.args(["--resume", session_id]);
+    }
+}
+
 pub async fn run_claude_driver(
     cfg: ChatLaunchConfig,
     emitter: ChatEmitter,
@@ -174,9 +180,7 @@ pub async fn run_claude_driver(
         "--include-partial-messages",
         "--verbose",
     ]);
-    if cfg.resume {
-        cmd.arg("--continue");
-    }
+    configure_resume(&mut cmd, cfg.resume, cfg.agent_session_id.as_deref());
     if let Some(model) = &cfg.model {
         cmd.args(["--model", model]);
     }
@@ -194,7 +198,11 @@ pub async fn run_claude_driver(
             "mcpServers": {
                 "engineer": {
                     "command": exe.to_string_lossy(),
-                    "args": ["mcp"]
+                    "args": ["mcp"],
+                    "env": {
+                        "ENGINEER_WORKSPACE": cfg.workspace,
+                        "ENGINEER_ITEM": cfg.item_id
+                    }
                 }
             }
         });
@@ -628,6 +636,18 @@ pub async fn run_claude_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumes_only_the_saved_claude_session() {
+        let session_id = "e283926e-e475-4eae-8e61-ab467730aeeb";
+        let mut cmd = Command::new("claude");
+        configure_resume(&mut cmd, true, None);
+        configure_resume(&mut cmd, false, Some(session_id));
+        assert_eq!(cmd.as_std().get_args().count(), 0);
+
+        configure_resume(&mut cmd, true, Some(session_id));
+        assert!(cmd.as_std().get_args().eq(["--resume", session_id]));
+    }
 
     #[test]
     fn parse_claude_models_carries_supported_effort_levels() {

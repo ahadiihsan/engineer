@@ -680,6 +680,8 @@ pub async fn run_codex_driver(
             &format!("mcp_servers.engineer.command=\"{exe_str}\""),
             "-c",
             "mcp_servers.engineer.args=[\"mcp\"]",
+            "-c",
+            "mcp_servers.engineer.env_vars=[\"ENGINEER_WORKSPACE\",\"ENGINEER_ITEM\"]",
         ]);
     }
     apply_common_env(&mut cmd, &cfg);

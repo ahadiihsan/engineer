@@ -76,6 +76,30 @@ pub async fn serve_stdio(global_config_path: PathBuf, cwd: PathBuf) -> std::io::
 
 /// Processes a single JSON-RPC request line, returning `None` for notifications.
 pub fn handle_line(raw: &str, global_config_path: &Path, cwd: &Path) -> Option<JsonRpcResponse> {
+    let item = std::env::var("ENGINEER_ITEM").ok();
+    let workspace = std::env::var("ENGINEER_WORKSPACE").ok();
+    let scope = item
+        .as_deref()
+        .filter(|item| !item.is_empty() && *item != "__workspace__")
+        .map(|item| WorkItemScope {
+            item,
+            workspace: workspace.as_deref(),
+        });
+    handle_line_in_scope(raw, global_config_path, cwd, scope)
+}
+
+#[derive(Clone, Copy)]
+struct WorkItemScope<'a> {
+    item: &'a str,
+    workspace: Option<&'a str>,
+}
+
+fn handle_line_in_scope(
+    raw: &str,
+    global_config_path: &Path,
+    cwd: &Path,
+    scope: Option<WorkItemScope<'_>>,
+) -> Option<JsonRpcResponse> {
     let req: JsonRpcRequest = match serde_json::from_str(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -116,7 +140,7 @@ pub fn handle_line(raw: &str, global_config_path: &Path, cwd: &Path) -> Option<J
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(name, &args, global_config_path, cwd))
+            Ok(call_tool(name, &args, global_config_path, cwd, scope))
         }
         other => Err(JsonRpcError {
             code: -32601,
@@ -349,9 +373,16 @@ fn tool_definitions(global_config_path: &Path) -> Value {
     tools
 }
 
-fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) -> Value {
+fn call_tool(
+    name: &str,
+    args: &Value,
+    global_config_path: &Path,
+    cwd: &Path,
+    scope: Option<WorkItemScope<'_>>,
+) -> Value {
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
-    let result = match name {
+    let scope_check = scope.map_or(Ok(()), |scope| scope.validate(name, args, ws_override));
+    let result = scope_check.and_then(|()| match name {
         "list_work_items" => handle_list(ws_override, global_config_path, cwd),
         "get_stage_context" => handle_get_context(args, ws_override, global_config_path, cwd),
         "submit_stage_artifact" => {
@@ -378,7 +409,7 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
             sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
         }
         unknown => Err(format!("Unknown tool: {unknown}")),
-    };
+    });
 
     match result {
         Ok(payload) => json!({
@@ -389,6 +420,38 @@ fn call_tool(name: &str, args: &Value, global_config_path: &Path, cwd: &Path) ->
             "content": [{ "type": "text", "text": err }],
             "isError": true
         }),
+    }
+}
+
+impl WorkItemScope<'_> {
+    fn validate(self, name: &str, args: &Value, ws_override: Option<&str>) -> Result<(), String> {
+        if !matches!(
+            name,
+            "get_stage_context"
+                | "submit_stage_artifact"
+                | "request_human_approval"
+                | "request_rewind"
+                | "run_verification"
+                | "advance_stage"
+                | "fail_ticket_verification"
+        ) {
+            return Ok(());
+        }
+        let id = req_str(args, "id")?;
+        if id != self.item {
+            return Err(format!(
+                "This session belongs to work item `{}`. Open a session for `{id}` to use its workflow tools.",
+                self.item
+            ));
+        }
+        if let Some(workspace) = ws_override {
+            if self.workspace != Some(workspace) {
+                return Err(format!(
+                    "This work-item session cannot override its workspace with `{workspace}`."
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -547,6 +610,7 @@ fn handle_submit_artifact(
     };
 
     Ok(json!({
+        "id": id,
         "saved": file,
         "stage": item.readme.meta.stage,
         "gate": item.readme.meta.gate,
@@ -847,6 +911,7 @@ mod tests {
             &json!({"path":"src/lib.rs","start_line":7,"end_line":10,"symbol":"run","excerpt":"fn run() {}"}),
             Path::new("config.toml"),
             cwd,
+            None,
         );
         assert_eq!(response["isError"], false);
         let payload: Value =
@@ -1091,6 +1156,86 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("strictly read-only"));
+    }
+
+    #[test]
+    fn work_item_session_rejects_cross_item_and_cross_workspace_submissions() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            &repo,
+            "main",
+            None,
+            &global_cfg,
+        )
+        .unwrap();
+        let current = create_work_item(&ws, "FEAT-9", "Current item", WorkType::Feature).unwrap();
+        let other = create_work_item(&ws, "FEAT-10", "Other item", WorkType::Feature).unwrap();
+        let other_design = other.dir.join("design.md");
+        std::fs::write(&other_design, "Existing design").unwrap();
+        let other_readme = other.dir.join("README.md");
+        let original_readme = std::fs::read(&other_readme).unwrap();
+        let scope = Some(WorkItemScope {
+            item: "FEAT-9",
+            workspace: Some("demo"),
+        });
+        let submit = |id: &str, workspace: &str| {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_stage_artifact",
+                    "arguments": {
+                        "id": id,
+                        "workspace": workspace,
+                        "file": "design.md",
+                        "content": "Current design",
+                        "await_approval": true
+                    }
+                }
+            });
+            handle_line_in_scope(&req.to_string(), &global_cfg, &repo, scope)
+                .unwrap()
+                .result
+                .unwrap()
+        };
+
+        let rejected_item = submit("FEAT-10", "demo");
+        assert_eq!(rejected_item["isError"], true);
+        assert!(rejected_item["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("FEAT-9"));
+        assert_eq!(
+            std::fs::read_to_string(other_design).unwrap(),
+            "Existing design"
+        );
+        assert_eq!(std::fs::read(other_readme).unwrap(), original_readme);
+
+        let rejected_workspace = submit("FEAT-9", "another-workspace");
+        assert_eq!(rejected_workspace["isError"], true);
+        assert!(rejected_workspace["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cannot override its workspace"));
+        assert!(!current.dir.join("design.md").exists());
+
+        let accepted = submit("FEAT-9", "demo");
+        assert_eq!(accepted["isError"], false);
+        let payload: Value =
+            serde_json::from_str(accepted["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["id"], "FEAT-9");
+        assert_eq!(payload["gate"], "awaiting_approval");
+        assert_eq!(
+            std::fs::read_to_string(current.dir.join("design.md")).unwrap(),
+            "Current design"
+        );
     }
 
     #[test]

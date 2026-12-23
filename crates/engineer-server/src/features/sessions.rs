@@ -973,7 +973,7 @@ async fn ws_chat(
     } else {
         None
     };
-    let mut instruction = (!prep.resume).then_some(prep.seed_prompt);
+    let mut instruction = (!prep.resume || prep.runner == "claude").then_some(prep.seed_prompt);
     if let Some((_, branch)) = &managed_task {
         let commit_instruction = orchestrator::task_commit_instruction(branch);
         if let Some(prompt) = &mut instruction {
