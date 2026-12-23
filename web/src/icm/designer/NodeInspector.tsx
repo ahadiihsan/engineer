@@ -1327,6 +1327,218 @@ function BoardColumnField({
   );
 }
 
+const NEW_ROLE_VALUE = "__new_role__";
+const DEFAULT_ROLE_SUGGESTIONS = ["pm", "tech_lead", "qa_lead"] as const;
+
+function ApproverRolesField({
+  value,
+  actors,
+  nodes,
+  onChange,
+}: {
+  value: string[];
+  actors: ActorProfile[];
+  nodes: NodeDef[];
+  onChange: (next: string[]) => void;
+}) {
+  const [creating, setCreating] = useState(false);
+  const [newRole, setNewRole] = useState("");
+  const [error, setError] = useState("");
+
+  const roleCatalog = useMemo(() => {
+    const map = new Map<string, { actorCount: number; source: string }>();
+    const ensure = (role: string, source: string) => {
+      const trimmed = role.trim();
+      if (!trimmed) return;
+      if (!map.has(trimmed)) {
+        map.set(trimmed, { actorCount: 0, source });
+      }
+    };
+
+    for (const actor of actors) {
+      for (const role of actor.roles) {
+        const trimmed = role.trim();
+        if (!trimmed) continue;
+        const entry = map.get(trimmed) ?? { actorCount: 0, source: "Actor directory" };
+        entry.actorCount += 1;
+        map.set(trimmed, entry);
+      }
+    }
+    for (const node of nodes) {
+      for (const role of node.governance.approver_roles) {
+        ensure(role, "Used in workflow");
+      }
+    }
+    for (const role of DEFAULT_ROLE_SUGGESTIONS) {
+      ensure(role, "Common role");
+    }
+    return map;
+  }, [actors, nodes]);
+
+  const selectedSet = new Set(value.map((r) => r.trim()).filter(Boolean));
+  const availableRoles = Array.from(roleCatalog.entries())
+    .filter(([role]) => !selectedSet.has(role))
+    .sort(([a, ma], [b, mb]) => {
+      if ((ma.actorCount > 0) !== (mb.actorCount > 0)) return ma.actorCount > 0 ? -1 : 1;
+      return a.localeCompare(b);
+    });
+
+  function addRole(role: string) {
+    const trimmed = role.trim();
+    if (!trimmed) return;
+    if (selectedSet.has(trimmed)) return;
+    onChange([...value, trimmed]);
+  }
+
+  function removeRole(role: string) {
+    onChange(value.filter((item) => item !== role));
+  }
+
+  function cancelCreate() {
+    setCreating(false);
+    setNewRole("");
+    setError("");
+  }
+
+  function commitCreate() {
+    const trimmed = newRole.trim();
+    if (!trimmed) {
+      setError("Enter a role name.");
+      return;
+    }
+    if (selectedSet.has(trimmed)) {
+      cancelCreate();
+      return;
+    }
+    addRole(trimmed);
+    cancelCreate();
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <TipLabel
+          text="Who can approve"
+          tip="Only actors holding one of these roles can approve or reject this gate. Leave empty to allow any reviewer."
+        />
+        {value.length > 0 && (
+          <span className="text-caption-2-medium text-text-tertiary tabular-nums">
+            {value.length} {value.length === 1 ? "role" : "roles"}
+          </span>
+        )}
+      </div>
+
+      {value.length > 0 ? (
+        <ul className="flex flex-col gap-1.5">
+          {value.map((role) => {
+            const meta = roleCatalog.get(role.trim());
+            const actorCount = meta?.actorCount ?? 0;
+            return (
+              <li
+                key={role}
+                className="flex items-center justify-between gap-2 rounded-xl border border-separator-border bg-background-primary-default px-3 py-2"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate text-body-2-medium text-text-primary">{role}</span>
+                  <span className="shrink-0 text-caption-2-regular text-text-tertiary">
+                    {actorCount > 0
+                      ? `${actorCount} ${actorCount === 1 ? "actor" : "actors"}`
+                      : meta?.source ?? "Custom role"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  aria-label={`Remove role ${role}`}
+                  onClick={() => removeRole(role)}
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary transition-colors duration-150 hover:bg-notification-error-background hover:text-text-error-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                >
+                  <RiDeleteBinLine aria-hidden className="size-3.5" />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+          No role restriction yet. Any authorized reviewer can approve this step.
+        </p>
+      )}
+
+      <Select
+        aria-label="Add approver role"
+        placeholder="Add role from list…"
+        size="sm"
+        className="min-w-0"
+        triggerClassName="w-full"
+        selectedKey={null}
+        onSelectionChange={(key) => {
+          if (key === NEW_ROLE_VALUE) {
+            setCreating(true);
+            setNewRole("");
+            setError("");
+            return;
+          }
+          addRole(String(key));
+        }}
+      >
+        {availableRoles.map(([role, meta]) => (
+          <SelectItem key={role} id={role} textValue={role}>
+            <div className="flex w-full items-center justify-between gap-3">
+              <span className="truncate">{role}</span>
+              <span className="shrink-0 text-caption-2-regular text-text-tertiary">
+                {meta.actorCount > 0
+                  ? `${meta.actorCount} ${meta.actorCount === 1 ? "actor" : "actors"}`
+                  : meta.source}
+              </span>
+            </div>
+          </SelectItem>
+        ))}
+        <SelectItem id={NEW_ROLE_VALUE} textValue="New role" className="text-accent-600">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <RiAddLine aria-hidden className="size-3.5 shrink-0" />
+            New role…
+          </span>
+        </SelectItem>
+      </Select>
+
+      {creating && (
+        <div className="flex items-start gap-2 rounded-xl border border-separator-border bg-background-secondary-default/65 p-2.5">
+          <Input
+            autoFocus
+            size="small"
+            className="min-w-0 flex-1"
+            fieldClassName={fieldClass}
+            aria-label="New approver role name"
+            placeholder="e.g., security_lead"
+            value={newRole}
+            isInvalid={Boolean(error)}
+            errorMessage={error || undefined}
+            onChange={(next) => {
+              setNewRole(next);
+              if (error) setError("");
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                commitCreate();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                cancelCreate();
+              }
+            }}
+          />
+          <Button size="small" onClick={commitCreate}>
+            Add
+          </Button>
+          <Button size="small" variant="ghost" onClick={cancelCreate}>
+            Cancel
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentAndModelField({
   participant,
   catalog,
@@ -2253,28 +2465,94 @@ export function NodeInspector({
 
       <Section
         title="Governance"
-        description="Enforces human sign-off and controls which earlier steps can be sent back for revisions."
+        description="Control whether this step pauses for human sign-off and where reviewers can send work back for revisions."
         icon={RiShieldCheckLine}
         badge={governance.approval_required ? "Gate" : null}
       >
-        <SwitchWithTip
-          isSelected={governance.approval_required}
-          onChange={(approval_required) => setGovernance({ approval_required })}
-          label="Requires approval"
-          tip="Marks this step as an approval gate. Downstream steps requiring approved inputs wait until it is approved."
-        />
-        <Lines
-          label={<TipLabel text="Approver roles" tip="Optional role names allowed to approve this step (one per line)." />}
-          fieldClassName={textareaFieldClass}
-          value={governance.approver_roles}
-          onChange={(approver_roles) => setGovernance({ approver_roles })}
-        />
-        <SwitchWithTip
-          isSelected={governance.allow_unlisted_ancestor_revision}
-          onChange={(allow_unlisted_ancestor_revision) => setGovernance({ allow_unlisted_ancestor_revision })}
-          label="Allow unlisted ancestor revision"
-          tip="When enabled, this step can request revisions back to any earlier ancestor step even if no explicit revision edge is drawn."
-        />
+        <div className="flex flex-col gap-2">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <SwitchWithTip
+                isSelected={governance.approval_required}
+                onChange={(approval_required) => setGovernance({ approval_required })}
+                label="Requires approval"
+                tip="Turns this step into an approval gate. The run pauses here until a reviewer approves, requests revisions, or rejects."
+              />
+              <p className="mt-1 ps-11 text-caption-1-regular text-text-tertiary">
+                {governance.approval_required
+                  ? "Paused until approved. Downstream steps requiring approved inputs wait at this gate."
+                  : "Continues automatically when this step finishes. Turn on to pause for human sign-off."}
+              </p>
+            </div>
+            {governance.approval_required && (
+              <Chip variant="caption" color="yellow" className="shrink-0 rounded-full px-2 py-0.5">
+                Gate active
+              </Chip>
+            )}
+          </div>
+        </div>
+
+        {(governance.approval_required || governance.approver_roles.length > 0) && (
+          <div className="border-t border-separator-border pt-4">
+            <ApproverRolesField
+              value={governance.approver_roles}
+              actors={actors}
+              nodes={nodes}
+              onChange={(approver_roles) => setGovernance({ approver_roles })}
+            />
+          </div>
+        )}
+
+        <div className="flex flex-col gap-3 border-t border-separator-border pt-4">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-body-2-semibold text-text-primary">Revision & rewind rules</span>
+            <p className="text-caption-1-regular text-text-tertiary">
+              Choose which earlier steps a reviewer can send work back to when requesting changes.
+            </p>
+          </div>
+
+          {(() => {
+            const revisionEdges = edges.filter((edge) => edge.from === node.id && edge.kind === "revision");
+            if (revisionEdges.length === 0) {
+              return (
+                <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+                  No explicit Revision connections drawn from this step yet.
+                </p>
+              );
+            }
+            return (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-caption-1-medium text-text-secondary">
+                  Explicit rewind targets ({revisionEdges.length})
+                </span>
+                {revisionEdges.map((edge) => (
+                  <EdgeRow
+                    key={edge.id}
+                    edge={edge}
+                    outgoing
+                    nodes={nodes}
+                    showCondition
+                    onClick={() => onEditEdge(edge)}
+                  />
+                ))}
+              </div>
+            );
+          })()}
+
+          <div>
+            <SwitchWithTip
+              isSelected={governance.allow_unlisted_ancestor_revision}
+              onChange={(allow_unlisted_ancestor_revision) => setGovernance({ allow_unlisted_ancestor_revision })}
+              label="Allow sending back to any earlier step"
+              tip="Technical flag: allow_unlisted_ancestor_revision. When on, reviewers can request revisions to any earlier forward ancestor even if no dashed Revision edge is drawn."
+            />
+            <p className="mt-1 ps-11 text-caption-1-regular text-text-tertiary">
+              {governance.allow_unlisted_ancestor_revision
+                ? "Reviewers can rewind to any earlier step in the flow, with or without a Revision line."
+                : "Reviewers can only rewind along Revision connections drawn on the canvas."}
+            </p>
+          </div>
+        </div>
       </Section>
     </>
   );
