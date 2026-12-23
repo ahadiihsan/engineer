@@ -351,6 +351,13 @@ async fn ws_node_chat(
     let thinking_level = q
         .thinking_level
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| match &node.participant {
+            engineer_icm::model::ParticipantSpec::Agent { thinking_level, .. }
+            | engineer_icm::model::ParticipantSpec::HumanAgent { thinking_level, .. } => {
+                thinking_level.clone()
+            }
+            _ => None,
+        })
         .or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
 
     let item_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;

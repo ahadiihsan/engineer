@@ -95,6 +95,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::Agent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
             },
             profile: ExecutionProfile::Cognitive,
             requires_repo: false,
@@ -139,6 +140,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::Agent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
             },
             profile: ExecutionProfile::Execution,
             requires_repo: true,
@@ -186,6 +188,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::Agent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
             },
             profile: ExecutionProfile::Execution,
             requires_repo: true,
@@ -242,6 +245,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::HumanAgent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
                 human_role: Some("qa_lead".to_owned()),
             },
             profile: ExecutionProfile::Cognitive,

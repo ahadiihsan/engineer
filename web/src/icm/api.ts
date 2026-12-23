@@ -153,9 +153,9 @@ function jsonInit(method: string, body?: unknown): RequestInit {
 // Workflow Definitions, Templates, Policies, Preview & Actors
 // ============================================================================
 
-export function listWorkflows(workspace: string): Promise<WorkflowSummary[]> {
+export function listWorkflows(workspace: string, includeUsage = false): Promise<WorkflowSummary[]> {
   return requestJson<WorkflowSummary[]>(
-    `/api/icm/workflows${buildQuery({ workspace })}`,
+    `/api/icm/workflows${buildQuery({ workspace, include_usage: includeUsage ? "true" : undefined })}`,
   );
 }
 

@@ -2139,6 +2139,7 @@ mod tests {
             NodeKind::Task => ParticipantSpec::Agent {
                 runner: "claude".into(),
                 model: None,
+                thinking_level: None,
             },
             _ => ParticipantSpec::System,
         };

@@ -81,10 +81,12 @@ mod tests {
             ParticipantSpec::Agent {
                 runner: "claude".into(),
                 model: Some("sonnet".into()),
+                thinking_level: Some("high".into()),
             },
             ParticipantSpec::HumanAgent {
                 runner: "codex".into(),
                 model: None,
+                thinking_level: None,
                 human_role: Some("tech_lead".into()),
             },
             ParticipantSpec::System,
@@ -314,6 +316,7 @@ mod tests {
                     participant: ParticipantSpec::Agent {
                         runner: "claude".into(),
                         model: None,
+                        thinking_level: None,
                     },
                     profile: ExecutionProfile::Automation,
                     requires_repo: true,

@@ -528,8 +528,16 @@ pub(crate) fn launch_task_execution(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| ws.dev_execution.default_agent.agent.clone());
     let model = model_override.or_else(|| ws.dev_execution.default_agent.model.clone());
-    let thinking_level =
-        thinking_override.or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
+    let thinking_level = thinking_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| match &node.participant {
+            engineer_icm::model::ParticipantSpec::Agent { thinking_level, .. }
+            | engineer_icm::model::ParticipantSpec::HumanAgent { thinking_level, .. } => {
+                thinking_level.clone()
+            }
+            _ => None,
+        })
+        .or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
     let session_id = format!(
         "{}:{}:{}:exec-{next_exec_attempt}",
         run.id, node.id, task.meta.id

@@ -40,6 +40,7 @@ import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-g
 import { CloseButton } from "@/components/base/buttons/close-button";
 import { Input } from "@/components/base/input/input";
 import {
+  AlertDialog,
   Modal,
   ModalBody,
   ModalFooter,
@@ -137,6 +138,25 @@ type MainSection = (typeof MAIN_NAVIGATION)[number]["id"];
 
 const NAVIGATION_LAYOUT_KEY = "engineer.navigationLayout";
 const SIDEBAR_COLLAPSED_KEY = "engineer.sidebarCollapsed";
+const ACTIVE_SECTION_KEY = "engineer.activeSection";
+const BOARD_VIEW_KEY = "engineer.boardView";
+
+function readActiveSection(): MainSection {
+  try {
+    const saved = window.sessionStorage.getItem(ACTIVE_SECTION_KEY);
+    return MAIN_NAVIGATION.some((item) => item.id === saved) ? (saved as MainSection) : "board";
+  } catch {
+    return "board";
+  }
+}
+
+function readBoardView(): "board" | "review" {
+  try {
+    return window.sessionStorage.getItem(BOARD_VIEW_KEY) === "review" ? "review" : "board";
+  } catch {
+    return "board";
+  }
+}
 
 function readNavigationLayout(): NavigationLayout {
   try {
@@ -318,14 +338,32 @@ export function App() {
   const [selectedTicketFile, setSelectedTicketFile] = useState<string | null>(null);
   const [manifest, setManifest] = useState<ContextManifest | null>(null);
 
-  const [activeSection, setActiveSection] = useState<MainSection>("board");
+  const [activeSection, setActiveSection] = useState<MainSection>(readActiveSection);
+  const [icmDirty, setIcmDirty] = useState(false);
+  const [pendingSection, setPendingSection] = useState<MainSection | null>(null);
   const pagePanelRef = useRef<HTMLDivElement>(null);
   const [navigationLayout, setNavigationLayout] = useState(readNavigationLayout);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const sidebarExpandIconRef = useRef<HTMLDivElement>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
-  const [activeView, setActiveView] = useState<"board" | "review">("board");
+  const [activeView, setActiveView] = useState<"board" | "review">(readBoardView);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(ACTIVE_SECTION_KEY, activeSection);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(BOARD_VIEW_KEY, activeView);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeView]);
   const [boardFilter, setBoardFilter] = useState<"all" | "FEATURE" | "ISSUE" | "gate">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [agentSettings, setAgentSettings] = useState<AgentSetting[] | null>(null);
@@ -2646,9 +2684,17 @@ export function App() {
   };
 
   const selectMainSection = useCallback((section: MainSection) => {
+    if (section === activeSection) {
+      if (section === "board") setActiveView("board");
+      return;
+    }
+    if (activeSection === "icm" && icmDirty) {
+      setPendingSection(section);
+      return;
+    }
     setActiveSection(section);
     if (section === "board") setActiveView("board");
-  }, []);
+  }, [activeSection, icmDirty]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3273,7 +3319,7 @@ export function App() {
         )}
         {activeSection === "icm" ? (
           <Suspense fallback={<p role="status" className="p-4 text-body-regular text-text-secondary">Loading ICM…</p>}>
-            <IcmWorkspaceView workspaceId={activeWorkspaceId} />
+            <IcmWorkspaceView workspaceId={activeWorkspaceId} workspaces={workspaces} onDirtyChange={setIcmDirty} />
           </Suspense>
         ) : activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
@@ -5583,6 +5629,25 @@ export function App() {
         onProceed={() => setGcloudModalOpen(false)}
         onDisableGcloud={disableGcloud}
       />
+
+      {pendingSection && (
+        <AlertDialog
+          isOpen
+          variant="danger"
+          title="Discard unsaved changes?"
+          description="Your unsaved edits to this workflow draft will be lost."
+          confirmLabel="Discard changes"
+          cancelLabel="Keep editing"
+          onConfirm={() => {
+            const next = pendingSection;
+            setPendingSection(null);
+            setIcmDirty(false);
+            setActiveSection(next);
+            if (next === "board") setActiveView("board");
+          }}
+          onOpenChange={(open) => { if (!open) setPendingSection(null); }}
+        />
+      )}
     </div>
   );
 }

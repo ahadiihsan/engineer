@@ -1267,6 +1267,7 @@ mod tests {
                     participant: ParticipantSpec::Agent {
                         runner: "claude".to_owned(),
                         model: None,
+                        thinking_level: None,
                     },
                     profile: ExecutionProfile::Execution,
                     requires_repo: true,

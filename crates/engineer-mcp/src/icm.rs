@@ -1524,6 +1524,7 @@ mod tests {
                     participant: ParticipantSpec::HumanAgent {
                         runner: "codex".into(),
                         model: None,
+                        thinking_level: None,
                         human_role: Some("lead".into()),
                     },
                     profile: ExecutionProfile::Cognitive,

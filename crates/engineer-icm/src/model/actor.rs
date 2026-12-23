@@ -49,11 +49,15 @@ pub enum ParticipantSpec {
         runner: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
     },
     HumanAgent {
         runner: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         human_role: Option<String>,
     },

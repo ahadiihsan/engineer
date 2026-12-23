@@ -79,6 +79,7 @@ pub fn product_prd_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::Agent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
             },
             profile: ExecutionProfile::Cognitive,
             requires_repo: false,
@@ -159,6 +160,7 @@ pub fn product_prd_template() -> WorkflowTemplateBundle {
             participant: ParticipantSpec::HumanAgent {
                 runner: "claude".to_owned(),
                 model: None,
+                thinking_level: None,
                 human_role: Some("tech_lead".to_owned()),
             },
             profile: ExecutionProfile::Cognitive,

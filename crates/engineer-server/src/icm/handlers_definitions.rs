@@ -32,6 +32,21 @@ use crate::AppState;
 
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(serde::Deserialize)]
+struct WorkflowListQuery {
+    workspace: String,
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(serde::Serialize)]
+struct WorkflowListEntry {
+    #[serde(flatten)]
+    summary: WorkflowSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_count: Option<usize>,
+}
+
 /// Sub-router registering all workflow, template, policy, preview, and actor routes.
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -77,11 +92,36 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 async fn list_workflows(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<WorkspaceQuery>,
-) -> Result<Json<Vec<WorkflowSummary>>, ApiError> {
+    Query(query): Query<WorkflowListQuery>,
+) -> Result<Json<Vec<WorkflowListEntry>>, ApiError> {
     let ws = load_ws(&state, &query.workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
-    Ok(Json(store.list_workflows().map_err(icm_err_to_api)?))
+    let summaries = store.list_workflows().map_err(icm_err_to_api)?;
+    let mut run_counts = BTreeMap::new();
+    if query.include_usage {
+        for item in store.list_work_items().map_err(icm_err_to_api)? {
+            for run in store.list_runs(&item.id).map_err(icm_err_to_api)? {
+                *run_counts
+                    .entry((run.workflow_scope, run.workflow_id))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    Ok(Json(
+        summaries
+            .into_iter()
+            .map(|summary| WorkflowListEntry {
+                run_count: query.include_usage.then(|| {
+                    run_counts
+                        .get(&(summary.scope, summary.id.clone()))
+                        .copied()
+                        .unwrap_or_default()
+                }),
+                summary,
+            })
+            .collect(),
+    ))
 }
 
 async fn create_workflow(
@@ -145,6 +185,9 @@ async fn install_workflow_from_template(
         if !trimmed.is_empty() {
             workflow.name = trimmed.to_owned();
         }
+    }
+    if let Some(description) = body.description {
+        workflow.description = description.trim().to_owned();
     }
     workflow.updated_at = Some(Utc::now());
 
@@ -763,6 +806,7 @@ mod tests {
         assert_eq!(list_status, StatusCode::OK);
         assert_eq!(list_body.as_array().expect("array").len(), 1);
         assert_eq!(list_body[0]["latest_version"], 1);
+        assert!(list_body[0].get("run_count").is_none());
 
         let (ver_status, ver_body) = send_json(
             &env.router,
@@ -793,7 +837,8 @@ mod tests {
                 "template_id": "product_prd",
                 "scope": "workspace",
                 "workflow_id": "prd_custom",
-                "name": "Custom PRD Flow"
+                "name": "Custom PRD Flow",
+                "description": "Our workspace PRD process."
             })),
         )
         .await;
@@ -801,6 +846,10 @@ mod tests {
         assert_eq!(installed2["workflow"]["scope"], "workspace");
         assert_eq!(installed2["workflow"]["id"], "prd_custom");
         assert_eq!(installed2["workflow"]["name"], "Custom PRD Flow");
+        assert_eq!(
+            installed2["workflow"]["description"],
+            "Our workspace PRD process."
+        );
         assert_eq!(installed2["workflow"]["version"], 1);
         assert_eq!(installed2["installed_policies"], json!([]));
         assert_eq!(
@@ -820,6 +869,58 @@ mod tests {
         )
         .await;
         assert_eq!(missing_status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn workflow_usage_counts_runs_only_in_the_requested_workspace() {
+        let env = setup_env();
+        init_workspace(
+            "other",
+            &env._tmp.path().join("other-artifacts"),
+            "app",
+            &env.repo,
+            "main",
+            None,
+            &env.global_cfg,
+        )
+        .expect("other workspace");
+        let (installed, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workflows/from-template",
+            Some(json!({"workspace": "demo", "template_id": "product_prd"})),
+        )
+        .await;
+        assert_eq!(installed, StatusCode::CREATED);
+        let (created, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/work-items",
+            Some(json!({"id": "audit", "title": "Audit the PRD workflow"})),
+        )
+        .await;
+        assert_eq!(created, StatusCode::CREATED);
+        let (started, _) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/work-items/audit/runs",
+            Some(json!({"workflow_id": "product_prd", "workflow_scope": "global"})),
+        )
+        .await;
+        assert_eq!(started, StatusCode::CREATED);
+
+        for (workspace, expected) in [("demo", 1), ("other", 0)] {
+            let (status, list) = send_json(
+                &env.router,
+                "GET",
+                &format!("/api/icm/workflows?workspace={workspace}&include_usage=true"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(list[0]["id"], "product_prd");
+            assert_eq!(list[0]["run_count"], expected);
+        }
     }
 
     #[tokio::test]

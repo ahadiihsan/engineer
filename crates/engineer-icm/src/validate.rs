@@ -771,6 +771,7 @@ mod tests {
             NodeKind::Task => ParticipantSpec::Agent {
                 runner: "claude".into(),
                 model: None,
+                thinking_level: None,
             },
             _ => ParticipantSpec::System,
         };
@@ -1553,6 +1554,7 @@ mod tests {
         approval.participant = ParticipantSpec::Agent {
             runner: "claude".into(),
             model: None,
+            thinking_level: None,
         };
         let mut decision = node("d", NodeKind::Decision);
         decision.participant = ParticipantSpec::Human { role: None };

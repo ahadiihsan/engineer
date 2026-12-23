@@ -35,6 +35,8 @@ pub(crate) struct InstallTemplateBody {
     pub(crate) workflow_id: Option<String>,
     #[serde(default)]
     pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) description: Option<String>,
 }
 
 /// Response body for `POST /api/icm/workflows/from-template`.

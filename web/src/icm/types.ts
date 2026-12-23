@@ -22,11 +22,12 @@ export interface ActorDirectory {
 
 export type ParticipantSpec =
   | { kind: "human"; role?: string | null }
-  | { kind: "agent"; runner: string; model?: string | null }
+  | { kind: "agent"; runner: string; model?: string | null; thinking_level?: string | null }
   | {
       kind: "human_agent";
       runner: string;
       model?: string | null;
+      thinking_level?: string | null;
       human_role?: string | null;
     }
   | { kind: "system" };
@@ -339,6 +340,7 @@ export interface WorkflowSummary {
   has_draft: boolean;
   latest_version: number | null;
   versions: number[];
+  run_count?: number;
   updated_at?: string | null;
 }
 
@@ -636,6 +638,7 @@ export interface InstallTemplateBody {
   scope?: PolicyScope | null;
   workflow_id?: string | null;
   name?: string | null;
+  description?: string | null;
 }
 
 export interface InstallTemplateResponse {
