@@ -1,6 +1,6 @@
 //! Attempt-aware generic MCP tools (`icm_*`) for custom ICM workflows.
 //!
-//! Exposes 9 workflow-agnostic tools over stdio JSON-RPC 2.0:
+//! Exposes 11 workflow-agnostic tools over stdio JSON-RPC 2.0:
 //! 1. `icm_list_runs`
 //! 2. `icm_get_node_context`
 //! 3. `icm_read_reference`
@@ -10,6 +10,8 @@
 //! 7. `icm_request_human_input`
 //! 8. `icm_complete_node`
 //! 9. `icm_request_revision`
+//! 10. `icm_run_verification`
+//! 11. `icm_fail_managed_task`
 //!
 //! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
 //! and enforces `expected_attempt`. External MCP client session and filesystem
@@ -18,6 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
@@ -32,19 +35,22 @@ use engineer_icm::engine::runtime::{
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ContextPolicyDef, ContextSnapshot, EnforcementLevel, ExecutionProfile, InternalTaskStatus,
-    ManagedTask, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus, NodeDef, NodeExecStatus,
-    PinnedPolicyRef, WorkflowDef, WorkflowRun,
+    ContextPolicyDef, ContextSnapshot, EdgeKind, EnforcementLevel, ExecutionProfile,
+    InternalTaskStatus, ManagedTask, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus,
+    NodeDef, NodeExecStatus, PinnedPolicyRef, TaskExecRecord, TaskExecStatus, WorkflowDef,
+    WorkflowRun,
 };
+use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore};
 use serde_json::{json, Value};
 
 const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
+const VERIFY_OUTPUT_MAX_CHARS: usize = 8_000;
 const EXTERNAL_CLIENT_NOTE: &str = "External MCP client session isolation is Advisory; v1 cannot enforce fresh-session or OS-level filesystem isolation for external MCP clients.";
 
 static TASK_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns JSON schemas for all 9 generic `icm_*` MCP tools.
+/// Returns JSON schemas for all 11 generic `icm_*` MCP tools.
 pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -220,10 +226,44 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "icm_run_verification",
+            "description": "Run the target repository's configured verify_cmd and collect git diff --stat for the specified node attempt, writing the report inside attempts/<node_id>/attempt-<expected_attempt>/artifacts/ (default: verification-report.md).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string", "description": "Optional workspace target repository name. Required when multiple repositories are authorized." },
+                    "report_path": { "type": "string", "description": "Optional relative artifact path for the verification report (defaults to verification-report.md)." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_fail_managed_task",
+            "description": "Mark a managed task as failing verification, append the failure reason to the task body, reopen the task for re-implementation, and record execution_state status=failed with last_error.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "task_id", "reason"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "expected_attempt": { "type": "integer", "minimum": 1 },
+                    "task_id": { "type": "string", "description": "Managed task ID to fail and reopen." },
+                    "reason": { "type": "string", "description": "Verification failure details and what must be fixed." },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
     ]
 }
 
-/// Dispatches `name` if it is one of the 9 `icm_*` tools, returning `None` otherwise.
+/// Dispatches `name` if it is one of the 11 `icm_*` tools, returning `None` otherwise.
 pub(crate) fn try_call_tool(
     name: &str,
     args: &Value,
@@ -250,6 +290,12 @@ pub(crate) fn try_call_tool(
         "icm_complete_node" => handle_complete_node(args, ws_override, global_config_path, cwd),
         "icm_request_revision" => {
             handle_request_revision(args, ws_override, global_config_path, cwd)
+        }
+        "icm_run_verification" => {
+            handle_run_verification(args, ws_override, global_config_path, cwd)
+        }
+        "icm_fail_managed_task" => {
+            handle_fail_managed_task(args, ws_override, global_config_path, cwd)
         }
         _ => return None,
     };
@@ -729,6 +775,35 @@ fn handle_get_node_context(
         })
         .collect();
 
+    let mut authorized_revisions: Vec<Value> = Vec::new();
+    let mut seen_rev_targets = BTreeSet::new();
+    let mut declared_rev_edges: Vec<_> = wf
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Revision && e.from == node.id)
+        .collect();
+    declared_rev_edges.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.to.cmp(&b.to)));
+    for edge in declared_rev_edges {
+        if seen_rev_targets.insert(edge.to.clone()) {
+            authorized_revisions.push(json!({
+                "target_node_id": edge.to,
+                "label": edge.label,
+                "source": "edge",
+            }));
+        }
+    }
+    if node.governance.allow_unlisted_ancestor_revision {
+        for ancestor_id in forward_ancestors(&wf, &node.id) {
+            if seen_rev_targets.insert(ancestor_id.clone()) {
+                authorized_revisions.push(json!({
+                    "target_node_id": ancestor_id,
+                    "label": Value::Null,
+                    "source": "unlisted_ancestor",
+                }));
+            }
+        }
+    }
+
     Ok(json!({
         "work_item_id": work_item_id,
         "run_id": run_id,
@@ -748,6 +823,8 @@ fn handle_get_node_context(
         "managed_tasks": managed_tasks,
         "artifacts": artifacts,
         "decisions": decisions,
+        "allow_unlisted_ancestor_revision": node.governance.allow_unlisted_ancestor_revision,
+        "authorized_revisions": authorized_revisions,
         "session_boundary": {
             "enforcement": "Advisory",
             "snapshot_session_isolation": snapshot.session_isolation,
@@ -1367,6 +1444,274 @@ fn handle_request_revision(
     }))
 }
 
+fn truncate_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let keep: String = text.chars().skip(total - max_chars).collect();
+    format!("...[truncated {} chars]\n{keep}", total - max_chars)
+}
+
+fn handle_run_verification(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let requested_repo = opt_non_empty_str(args, "repo");
+    let report_path = opt_non_empty_str(args, "report_path")
+        .unwrap_or_else(|| "verification-report.md".to_owned());
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let idx = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+    let status = run.executions[idx].status;
+    if status.is_terminal() {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot run verification on terminal node '{node_id}' ({status:?})"
+        ))
+        .to_string());
+    }
+
+    let snapshot = store
+        .load_context_snapshot(work_item_id, run_id, node_id, expected_attempt)
+        .ok();
+
+    let target = if let Some(ref repo_name) = requested_repo {
+        ws.targets
+            .iter()
+            .find(|t| t.name == *repo_name)
+            .ok_or_else(|| format!("Target repository '{repo_name}' not found in workspace '{}'", ws.id))?
+    } else if let Some(ref snap) = snapshot {
+        let non_wildcard: Vec<&str> = snap
+            .targets
+            .iter()
+            .map(|t| t.repo.as_str())
+            .filter(|r| *r != "*")
+            .collect();
+        if non_wildcard.len() == 1 {
+            let repo_name = non_wildcard[0];
+            ws.targets
+                .iter()
+                .find(|t| t.name == repo_name)
+                .ok_or_else(|| format!("Authorized target repository '{repo_name}' not found in workspace '{}'", ws.id))?
+        } else if ws.targets.len() == 1 {
+            &ws.targets[0]
+        } else {
+            let available: Vec<&str> = ws.targets.iter().map(|t| t.name.as_str()).collect();
+            return Err(format!(
+                "Specify `repo` when multiple workspace targets exist (available: {})",
+                available.join(", ")
+            ));
+        }
+    } else if ws.targets.len() == 1 {
+        &ws.targets[0]
+    } else {
+        let available: Vec<&str> = ws.targets.iter().map(|t| t.name.as_str()).collect();
+        return Err(format!(
+            "Specify `repo` when multiple workspace targets exist (available: {})",
+            available.join(", ")
+        ));
+    };
+
+    let cmd = target
+        .verify_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Target repository '{}' has no `verify_cmd` configured in workspace settings",
+                target.name
+            )
+        })?;
+
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&target.path)
+        .output()
+        .map_err(|e| format!("Failed to execute verify_cmd '{cmd}': {e}"))?;
+    let exit_code = output.status.code().unwrap_or(-1);
+    let passed = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = if stderr.trim().is_empty() {
+        stdout.into_owned()
+    } else if stdout.trim().is_empty() {
+        stderr.into_owned()
+    } else {
+        format!("{stdout}\n--- stderr ---\n{stderr}")
+    };
+    let output_excerpt = truncate_tail(combined.trim(), VERIFY_OUTPUT_MAX_CHARS);
+
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .unwrap_or_default();
+    let diff_base = exec_state
+        .trunks
+        .get(&target.name)
+        .map(|t| t.base_branch.as_str())
+        .unwrap_or("HEAD");
+    let diff_stat = Command::new("git")
+        .args(["diff", "--stat", diff_base])
+        .current_dir(&target.path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+
+    let report_md = format!(
+        "# Verification Report\n\n\
+         - Node: `{node_id}` (attempt {expected_attempt}, epoch {})\n\
+         - Repository: `{}`\n\
+         - Command: `{cmd}`\n\
+         - Result: **{}** (exit code `{exit_code}`)\n\n\
+         ## Diff Summary (`git diff --stat {diff_base}`)\n```\n{}\n```\n\n\
+         ## Command Output\n```\n{}\n```\n",
+        run.epoch,
+        target.name,
+        if passed { "PASSED" } else { "FAILED" },
+        if diff_stat.is_empty() { "(no diff)" } else { &diff_stat },
+        if output_excerpt.is_empty() { "(no output)" } else { &output_excerpt },
+    );
+
+    let bytes = report_md.as_bytes();
+    store
+        .write_artifact(
+            work_item_id,
+            run_id,
+            node_id,
+            expected_attempt,
+            &report_path,
+            bytes,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "repo": target.name,
+        "command": cmd,
+        "passed": passed,
+        "exit_code": exit_code,
+        "report_path": report_path,
+        "sha256": sha256_digest(bytes),
+        "diff_stat": diff_stat,
+        "output_excerpt": output_excerpt,
+    }))
+}
+
+fn handle_fail_managed_task(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let node_id = req_str(args, "node_id")?;
+    let expected_attempt = req_u32(args, "expected_attempt")?;
+    let task_id = req_str(args, "task_id")?;
+    let reason = req_str(args, "reason")?.trim();
+    if reason.is_empty() {
+        return Err("`reason` must not be empty".to_string());
+    }
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let idx = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
+    let exec_status = run.executions[idx].status;
+    if exec_status.is_terminal() {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot fail managed task '{task_id}' from terminal node '{node_id}' ({exec_status:?})"
+        ))
+        .to_string());
+    }
+
+    let mut task = store
+        .load_managed_task(work_item_id, run_id, task_id)
+        .map_err(|e| e.to_string())?;
+    let now = Utc::now();
+    task.meta.status = ManagedTaskStatus::Open;
+    task.meta.updated_at = now;
+    if !task.body.is_empty() && !task.body.ends_with('\n') {
+        task.body.push('\n');
+    }
+    if !task.body.is_empty() {
+        task.body.push('\n');
+    }
+    task.body.push_str(&format!(
+        "### Verification Failed ({node_id} attempt {expected_attempt} at {})\n\n{reason}\n",
+        now.to_rfc3339()
+    ));
+    store
+        .save_managed_task(work_item_id, run_id, &task)
+        .map_err(|e| e.to_string())?;
+
+    let mut exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .unwrap_or_default();
+    let rec = exec_state
+        .tasks
+        .entry(task_id.to_owned())
+        .or_insert_with(|| TaskExecRecord {
+            task_id: task_id.to_owned(),
+            status: TaskExecStatus::Failed,
+            task_exec_attempt: 1,
+            executor_attempt: expected_attempt,
+            executor_node_id: task.meta.executor_node_id.clone(),
+            repo: task.meta.target_repo.clone(),
+            branch: None,
+            worktree_path: None,
+            dirty_worktree: false,
+            existing_commits: Vec::new(),
+            scope_violations: Vec::new(),
+            last_error: None,
+            updated_at: Some(now),
+        });
+    rec.status = TaskExecStatus::Failed;
+    rec.last_error = Some(reason.to_owned());
+    rec.updated_at = Some(now);
+    let exec_status_out = rec.status;
+    store
+        .save_execution_state(work_item_id, run_id, &exec_state)
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "attempt": expected_attempt,
+        "task_id": task_id,
+        "status": task.meta.status,
+        "exec_status": exec_status_out,
+        "reason": reason,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,6 +1735,8 @@ mod tests {
         "icm_request_human_input",
         "icm_complete_node",
         "icm_request_revision",
+        "icm_run_verification",
+        "icm_fail_managed_task",
     ];
 
     fn call_rpc(
@@ -1709,7 +2056,7 @@ mod tests {
         }
         assert!(names.contains("list_work_items"));
         assert!(names.contains("get_stage_context"));
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 24);
     }
 
     #[test]
@@ -2035,6 +2382,28 @@ mod tests {
                     "path": ref_source
                 }),
             ),
+            (
+                18,
+                "icm_run_verification",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1
+                }),
+            ),
+            (
+                19,
+                "icm_fail_managed_task",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "task_id": "t-1",
+                    "reason": "stale"
+                }),
+            ),
         ] {
             let (is_err, _payload, err_text) = call_rpc(&global_cfg, &repo, id, tool, args);
             assert!(is_err, "expected stale attempt error for {tool}");
@@ -2043,5 +2412,166 @@ mod tests {
                 "unexpected error for {tool}: {err_text}"
             );
         }
+    }
+
+    #[test]
+    fn node_context_lists_authorized_revisions_and_new_tools_work() {
+        let (_tmp, global_cfg, repo, mut ws, store) = setup_icm_env();
+
+        // Configure a passing verify_cmd on the target repo for icm_run_verification.
+        ws.targets[0].verify_cmd = Some("echo verify-ok".to_owned());
+        ws.save().expect("save ws config");
+
+        // 1. icm_get_node_context returns authorized_revisions on `review` after advancing `draft`.
+        let (is_err, ctx_draft, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            1,
+            "icm_get_node_context",
+            json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "draft" }),
+        );
+        assert!(!is_err, "get draft context failed: {err_text}");
+        assert_eq!(ctx_draft["authorized_revisions"], json!([]));
+
+        // Create managed task t-verify and run verification (passing).
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            2,
+            "icm_create_managed_tasks",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "tasks": [{ "id": "t-verify", "title": "Fix bug", "executor_node_id": "draft" }]
+            }),
+        );
+        assert!(!is_err, "create task failed: {err_text}");
+
+        let (is_err, verify_ok, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            3,
+            "icm_run_verification",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1
+            }),
+        );
+        assert!(!is_err, "run verification failed: {err_text}");
+        assert_eq!(verify_ok["passed"], true);
+        assert_eq!(verify_ok["exit_code"], 0);
+        assert_eq!(verify_ok["report_path"], "verification-report.md");
+        assert!(verify_ok["output_excerpt"]
+            .as_str()
+            .unwrap_or("")
+            .contains("verify-ok"));
+
+        // Failing verify_cmd still writes report and returns passed: false with isError: false.
+        ws.targets[0].verify_cmd = Some("echo boom >&2; exit 2".to_owned());
+        ws.save().expect("save ws config");
+        let (is_err, verify_fail, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            4,
+            "icm_run_verification",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "report_path": "fail-report.md"
+            }),
+        );
+        assert!(!is_err, "failing verify_cmd should return payload: {err_text}");
+        assert_eq!(verify_fail["passed"], false);
+        assert_eq!(verify_fail["exit_code"], 2);
+        assert_eq!(verify_fail["report_path"], "fail-report.md");
+
+        // icm_fail_managed_task reopens task, appends note, and records exec_status=failed.
+        let (is_err, fail_payload, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            5,
+            "icm_fail_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "task_id": "t-verify",
+                "reason": "Integration test failed"
+            }),
+        );
+        assert!(!is_err, "fail managed task failed: {err_text}");
+        assert_eq!(fail_payload["status"], "open");
+        assert_eq!(fail_payload["exec_status"], "failed");
+        let task = store.load_managed_task("wi-1", "run-1", "t-verify").expect("load task");
+        assert_eq!(task.meta.status, ManagedTaskStatus::Open);
+        assert!(task.body.contains("Integration test failed"));
+        let exec_state = store.load_execution_state("wi-1", "run-1").expect("load exec state");
+        assert_eq!(exec_state.tasks["t-verify"].status, TaskExecStatus::Failed);
+        assert_eq!(
+            exec_state.tasks["t-verify"].last_error.as_deref(),
+            Some("Integration test failed")
+        );
+
+        // Complete draft to enter review and verify authorized_revisions includes `draft`.
+        let _ = call_rpc(
+            &global_cfg,
+            &repo,
+            6,
+            "icm_submit_artifact",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "path": "draft.md",
+                "content": "# Draft"
+            }),
+        );
+        let _ = call_rpc(
+            &global_cfg,
+            &repo,
+            7,
+            "icm_update_internal_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "task_id": "check",
+                "status": "done"
+            }),
+        );
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            8,
+            "icm_complete_node",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "outcome": "done"
+            }),
+        );
+        assert!(!is_err, "complete draft failed: {err_text}");
+
+        let (is_err, ctx_review, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            9,
+            "icm_get_node_context",
+            json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "review" }),
+        );
+        assert!(!is_err, "get review context failed: {err_text}");
+        let revs = ctx_review["authorized_revisions"].as_array().expect("revisions array");
+        assert!(revs.iter().any(|r| r["target_node_id"] == "draft" && r["source"] == "edge"));
     }
 }

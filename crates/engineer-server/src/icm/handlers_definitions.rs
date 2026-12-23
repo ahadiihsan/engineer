@@ -9,13 +9,16 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
+use engineer_core::config::{GlobalConfig, WorkflowBinding, WorkspaceConfig};
 use engineer_icm::context::{resolve_context_snapshot, ResolveContextInput};
 use engineer_icm::model::{
     ActorDirectory, AuthorityEnforcement, ContextPolicyDef, ContextSource, EnforcementLevel,
-    PolicyRef, PolicyScope, RunStatus, WorkflowDef, WorkflowRun,
+    IcmWorkItem, ManagedTask, NodeExecStatus, NodeExecution, NodeKind, PolicyRef, PolicyScope,
+    RunExecutionState, RunStatus, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::store::{PolicySummary, WorkflowSummary};
 use engineer_icm::templates::get_template;
@@ -87,6 +90,22 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/icm/workspaces/{workspace}/actors",
             get(get_actors).put(put_actors),
+        )
+        .route(
+            "/api/icm/workflow-assignments",
+            get(get_workflow_assignments),
+        )
+        .route(
+            "/api/icm/workflow-assignments/global",
+            put(put_global_workflow_assignment),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/workflow-assignment",
+            put(put_workspace_workflow_assignment),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/board",
+            get(get_workspace_board),
         )
 }
 
@@ -675,6 +694,485 @@ async fn put_actors(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     store.save_actors(&directory).map_err(icm_err_to_api)?;
     Ok(Json(directory))
+}
+
+// ============================================================================
+// Global & workspace workflow assignments + board projection endpoint
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkflowRefInfo {
+    scope: PolicyScope,
+    id: String,
+    name: String,
+    latest_version: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct BlockingRunItem {
+    workspace_id: String,
+    work_item_id: String,
+    title: String,
+    run_id: String,
+    run_status: RunStatus,
+    active_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkspaceAssignmentDto {
+    workspace_id: String,
+    uses_global: bool,
+    workflow_override: Option<WorkflowBinding>,
+    effective_workflow: Option<WorkflowRefInfo>,
+    active_run_count: usize,
+    blocking_items: Vec<BlockingRunItem>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkflowAssignmentsResponse {
+    global_workflow: Option<WorkflowRefInfo>,
+    workspaces: Vec<WorkspaceAssignmentDto>,
+    global_options: Vec<WorkflowRefInfo>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SetGlobalWorkflowBody {
+    workflow: Option<WorkflowBinding>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SetWorkspaceWorkflowBody {
+    workflow: Option<WorkflowBinding>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct BoardWorkItemEntry {
+    work_item: IcmWorkItem,
+    run: Option<WorkflowRun>,
+    workflow: Option<WorkflowDef>,
+    execution_state: RunExecutionState,
+    tasks: Vec<ManagedTask>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct WorkspaceBoardResponse {
+    workspace_id: String,
+    effective_workflow: Option<WorkflowRefInfo>,
+    workflow_def: Option<WorkflowDef>,
+    items: Vec<BoardWorkItemEntry>,
+}
+
+fn binding_to_scope(raw: &str) -> Result<PolicyScope, ApiError> {
+    parse_scope(raw)
+}
+
+fn resolve_workflow_info(
+    store: &engineer_icm::IcmStore,
+    binding: &WorkflowBinding,
+) -> Option<WorkflowRefInfo> {
+    let scope = parse_scope(&binding.scope).ok()?;
+    let summaries = store.list_workflows().ok()?;
+    summaries
+        .into_iter()
+        .find(|s| s.scope == scope && s.id == binding.id)
+        .map(|s| WorkflowRefInfo {
+            scope: s.scope,
+            id: s.id,
+            name: s.name,
+            latest_version: s.latest_version.unwrap_or(0),
+        })
+}
+
+fn load_latest_workflow_def(
+    store: &engineer_icm::IcmStore,
+    info: &WorkflowRefInfo,
+) -> Option<WorkflowDef> {
+    if info.latest_version > 0 {
+        store
+            .load_workflow_version(info.scope, &info.id, info.latest_version)
+            .ok()
+    } else {
+        store.load_workflow_draft(info.scope, &info.id).ok()
+    }
+}
+
+fn latest_exec_by_node(run: &WorkflowRun) -> BTreeMap<String, &NodeExecution> {
+    let mut map: BTreeMap<String, &NodeExecution> = BTreeMap::new();
+    for exec in &run.executions {
+        let replace = map
+            .get(&exec.node_id)
+            .is_none_or(|prev| exec.attempt >= prev.attempt);
+        if replace {
+            map.insert(exec.node_id.clone(), exec);
+        }
+    }
+    map
+}
+
+fn find_blocking_items_for_ws(
+    state: &AppState,
+    ws: &WorkspaceConfig,
+) -> (usize, Vec<BlockingRunItem>) {
+    let store = state.icm.store_for(&state.global_config_path, ws);
+    let Ok(items) = store.list_work_items() else {
+        return (0, Vec::new());
+    };
+    let mut active_run_count = 0usize;
+    let mut blocking = Vec::new();
+    for item in items {
+        let Some(ref run_id) = item.active_run_id else {
+            continue;
+        };
+        let Ok(run) = store.load_run(&item.id, run_id) else {
+            continue;
+        };
+        if matches!(run.status, RunStatus::Completed | RunStatus::Cancelled) {
+            continue;
+        }
+        active_run_count += 1;
+        let wf = store
+            .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+            .ok();
+        let latest = latest_exec_by_node(&run);
+        let active_nodes: Vec<String> = latest
+            .values()
+            .filter(|exec| {
+                !matches!(
+                    exec.status,
+                    NodeExecStatus::Pending
+                        | NodeExecStatus::Completed
+                        | NodeExecStatus::Skipped
+                        | NodeExecStatus::Superseded
+                        | NodeExecStatus::Cancelled
+                )
+            })
+            .filter(|exec| {
+                let kind = wf
+                    .as_ref()
+                    .and_then(|w| w.node(&exec.node_id))
+                    .map(|n| &n.kind);
+                !matches!(kind, Some(NodeKind::Start) | Some(NodeKind::End))
+            })
+            .map(|exec| {
+                wf.as_ref()
+                    .and_then(|w| w.node(&exec.node_id))
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| exec.node_id.clone())
+            })
+            .collect();
+
+        if !active_nodes.is_empty() {
+            blocking.push(BlockingRunItem {
+                workspace_id: ws.id.clone(),
+                work_item_id: item.id,
+                title: item.title,
+                run_id: run.id,
+                run_status: run.status,
+                active_nodes,
+            });
+        }
+    }
+    (active_run_count, blocking)
+}
+
+fn build_assignments_response(state: &AppState) -> Result<WorkflowAssignmentsResponse, ApiError> {
+    let global = GlobalConfig::load(&state.global_config_path)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let global_icm_root = state.icm.global_icm_root(&state.global_config_path);
+    let mut global_workflow = None;
+    let mut global_options = Vec::new();
+    let mut workspaces = Vec::new();
+
+    // Collect global workflow options from the first reachable workspace (or global store directly).
+    if let Some((_first_id, first_path)) = global.workspaces.iter().next() {
+        if let Ok(first_ws) = WorkspaceConfig::load_from_dir(first_path) {
+            let store = state.icm.store_for(&state.global_config_path, &first_ws);
+            if let Ok(summaries) = store.list_workflows() {
+                for s in summaries {
+                    if let Some(latest_version) = s.latest_version.filter(|&v| v > 0) {
+                        if s.scope == PolicyScope::Global {
+                            global_options.push(WorkflowRefInfo {
+                                scope: s.scope,
+                                id: s.id,
+                                name: s.name,
+                                latest_version,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ref binding) = global.icm_default_workflow {
+                global_workflow = resolve_workflow_info(&store, binding);
+            }
+        }
+    } else if let Some(ref binding) = global.icm_default_workflow {
+        let store = engineer_icm::IcmStore::new(&global_icm_root, &global_icm_root);
+        global_workflow = resolve_workflow_info(&store, binding);
+    }
+
+    for (ws_id, ws_path) in &global.workspaces {
+        let Ok(ws) = WorkspaceConfig::load_from_dir(ws_path) else {
+            continue;
+        };
+        let store = state.icm.store_for(&state.global_config_path, &ws);
+        let uses_global = ws.icm_workflow.is_none();
+        let effective_binding = ws
+            .icm_workflow
+            .as_ref()
+            .or(global.icm_default_workflow.as_ref());
+        let effective_workflow =
+            effective_binding.and_then(|binding| resolve_workflow_info(&store, binding));
+        let (active_run_count, blocking_items) = find_blocking_items_for_ws(state, &ws);
+        workspaces.push(WorkspaceAssignmentDto {
+            workspace_id: ws_id.clone(),
+            uses_global,
+            workflow_override: ws.icm_workflow.clone(),
+            effective_workflow,
+            active_run_count,
+            blocking_items,
+        });
+    }
+
+    Ok(WorkflowAssignmentsResponse {
+        global_workflow,
+        workspaces,
+        global_options,
+    })
+}
+
+fn conflict_with_blockers(message: String, blocking_items: Vec<BlockingRunItem>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": message,
+            "blocking_items": blocking_items,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_workflow_assignments(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<WorkflowAssignmentsResponse>, ApiError> {
+    Ok(Json(build_assignments_response(&state)?))
+}
+
+async fn put_global_workflow_assignment(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SetGlobalWorkflowBody>,
+) -> Response {
+    let mut global = match GlobalConfig::load(&state.global_config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => return ApiError::internal(err.to_string()).into_response(),
+    };
+
+    if let Some(ref binding) = body.workflow {
+        let scope = match binding_to_scope(&binding.scope) {
+            Ok(s) => s,
+            Err(err) => return err.into_response(),
+        };
+        if scope != PolicyScope::Global {
+            return ApiError::bad_request("Global default workflow must have scope 'global'")
+                .into_response();
+        }
+        if let Err(err) = validate_slug(&binding.id).map_err(icm_err_to_api) {
+            return err.into_response();
+        }
+        if let Some((_, first_path)) = global.workspaces.iter().next() {
+            if let Ok(first_ws) = WorkspaceConfig::load_from_dir(first_path) {
+                let store = state.icm.store_for(&state.global_config_path, &first_ws);
+                match resolve_workflow_info(&store, binding) {
+                    Some(info) if info.latest_version > 0 => {}
+                    Some(_) => {
+                        return ApiError::bad_request(format!(
+                            "Global workflow '{}' must be published before setting it as default",
+                            binding.id
+                        ))
+                        .into_response();
+                    }
+                    None => {
+                        return ApiError::not_found(format!(
+                            "Global workflow '{}' not found",
+                            binding.id
+                        ))
+                        .into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    if global.icm_default_workflow == body.workflow {
+        return match build_assignments_response(&state) {
+            Ok(resp) => Json(resp).into_response(),
+            Err(err) => err.into_response(),
+        };
+    }
+
+    // Block changing the global default if any workspace inheriting global has in-flight items not at Start/End.
+    let mut all_blockers = Vec::new();
+    for (_ws_id, ws_path) in &global.workspaces {
+        if let Ok(ws) = WorkspaceConfig::load_from_dir(ws_path) {
+            if ws.icm_workflow.is_none() {
+                let (_, blockers) = find_blocking_items_for_ws(&state, &ws);
+                all_blockers.extend(blockers);
+            }
+        }
+    }
+    if !all_blockers.is_empty() {
+        return conflict_with_blockers(
+            format!(
+                "Cannot change global workflow while {} work item(s) across global-inheriting workspaces are not in Start or End state.",
+                all_blockers.len()
+            ),
+            all_blockers,
+        );
+    }
+
+    global.icm_default_workflow = body.workflow;
+    if let Err(err) = global.save(&state.global_config_path) {
+        return ApiError::internal(err.to_string()).into_response();
+    }
+    match build_assignments_response(&state) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn put_workspace_workflow_assignment(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+    Json(body): Json<SetWorkspaceWorkflowBody>,
+) -> Response {
+    let global = match GlobalConfig::load(&state.global_config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => return ApiError::internal(err.to_string()).into_response(),
+    };
+    let mut ws = match load_ws(&state, &workspace) {
+        Ok(cfg) => cfg,
+        Err(err) => return err.into_response(),
+    };
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+
+    if let Some(ref binding) = body.workflow {
+        if let Err(err) = binding_to_scope(&binding.scope) {
+            return err.into_response();
+        }
+        if let Err(err) = validate_slug(&binding.id).map_err(icm_err_to_api) {
+            return err.into_response();
+        }
+        match resolve_workflow_info(&store, binding) {
+            Some(info) if info.latest_version > 0 => {}
+            Some(_) => {
+                return ApiError::bad_request(format!(
+                    "Workflow '{}' must be published before assigning it to a workspace",
+                    binding.id
+                ))
+                .into_response();
+            }
+            None => {
+                return ApiError::not_found(format!(
+                    "Workflow '{}:{}' not found",
+                    binding.scope, binding.id
+                ))
+                .into_response();
+            }
+        }
+    }
+
+    let prev_effective = ws
+        .icm_workflow
+        .as_ref()
+        .or(global.icm_default_workflow.as_ref());
+    let next_effective = body
+        .workflow
+        .as_ref()
+        .or(global.icm_default_workflow.as_ref());
+
+    if prev_effective != next_effective {
+        let (_, blockers) = find_blocking_items_for_ws(&state, &ws);
+        if !blockers.is_empty() {
+            return conflict_with_blockers(
+                format!(
+                    "Cannot change workflow for '{}' while {} work item(s) are not in Start or End state.",
+                    ws.id,
+                    blockers.len()
+                ),
+                blockers,
+            );
+        }
+    }
+
+    ws.icm_workflow = body.workflow;
+    if let Err(err) = ws.save() {
+        return ApiError::internal(err.to_string()).into_response();
+    }
+    match build_assignments_response(&state) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn get_workspace_board(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+) -> Result<Json<WorkspaceBoardResponse>, ApiError> {
+    let global = GlobalConfig::load(&state.global_config_path)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+
+    let effective_binding = ws
+        .icm_workflow
+        .as_ref()
+        .or(global.icm_default_workflow.as_ref());
+    let effective_workflow =
+        effective_binding.and_then(|binding| resolve_workflow_info(&store, binding));
+    let workflow_def = effective_workflow
+        .as_ref()
+        .and_then(|info| load_latest_workflow_def(&store, info));
+
+    let work_items = store.list_work_items().map_err(icm_err_to_api)?;
+    let mut items = Vec::with_capacity(work_items.len());
+    for work_item in work_items {
+        let (run, workflow, execution_state, tasks) = if let Some(ref run_id) = work_item.active_run_id {
+            match store.load_run(&work_item.id, run_id) {
+                Ok(run) => {
+                    let wf = store
+                        .load_workflow_version(
+                            run.workflow_scope,
+                            &run.workflow_id,
+                            run.workflow_version,
+                        )
+                        .ok();
+                    let exec_state = store
+                        .load_execution_state(&work_item.id, run_id)
+                        .unwrap_or_default();
+                    let tasks = store
+                        .list_managed_tasks(&work_item.id, run_id)
+                        .unwrap_or_default();
+                    (Some(run), wf, exec_state, tasks)
+                }
+                Err(_) => (None, None, RunExecutionState::default(), Vec::new()),
+            }
+        } else {
+            (None, None, RunExecutionState::default(), Vec::new())
+        };
+        items.push(BoardWorkItemEntry {
+            work_item,
+            run,
+            workflow,
+            execution_state,
+            tasks,
+        });
+    }
+
+    Ok(Json(WorkspaceBoardResponse {
+        workspace_id: ws.id,
+        effective_workflow,
+        workflow_def,
+        items,
+    }))
 }
 
 #[cfg(test)]

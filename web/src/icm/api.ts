@@ -58,13 +58,15 @@ export class IcmApiError extends Error {
   readonly status: number;
   readonly isConflict: boolean;
   readonly isForbidden: boolean;
+  readonly blockingItems?: import("./types").BlockingRunItem[];
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, blockingItems?: import("./types").BlockingRunItem[]) {
     super(message);
     this.name = "IcmApiError";
     this.status = status;
     this.isConflict = status === 409;
     this.isForbidden = status === 403;
+    this.blockingItems = blockingItems;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -107,17 +109,25 @@ function runLookupQs(query?: RunLookupQuery): string {
 
 async function toIcmApiError(res: Response): Promise<IcmApiError> {
   let message = `${res.status} ${res.statusText || "Request failed"}`;
+  let blockingItems: import("./types").BlockingRunItem[] | undefined;
   try {
     const text = await res.text();
     if (text) {
       try {
-        const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+        const parsed = JSON.parse(text) as {
+          error?: unknown;
+          message?: unknown;
+          blocking_items?: import("./types").BlockingRunItem[];
+        };
         if (typeof parsed.error === "string" && parsed.error.trim()) {
           message = parsed.error;
         } else if (typeof parsed.message === "string" && parsed.message.trim()) {
           message = parsed.message;
         } else {
           message = text;
+        }
+        if (Array.isArray(parsed.blocking_items)) {
+          blockingItems = parsed.blocking_items;
         }
       } catch {
         message = text;
@@ -126,7 +136,7 @@ async function toIcmApiError(res: Response): Promise<IcmApiError> {
   } catch {
     // Keep fallback status text when reading response body fails.
   }
-  return new IcmApiError(res.status, message);
+  return new IcmApiError(res.status, message, blockingItems);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -702,4 +712,35 @@ export function taskChatWsUrl(
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const qs = buildQuery({ work_item_id: workItemId });
   return `${proto}//${window.location.host}/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/tasks/${enc(taskId)}/chat${qs}`;
+}
+
+export function getWorkflowAssignments(): Promise<import("./types").WorkflowAssignmentsResponse> {
+  return requestJson<import("./types").WorkflowAssignmentsResponse>("/api/icm/workflow-assignments");
+}
+
+export function setGlobalWorkflow(
+  workflow: import("./types").WorkflowBinding | null,
+): Promise<import("./types").WorkflowAssignmentsResponse> {
+  return requestJson<import("./types").WorkflowAssignmentsResponse>(
+    "/api/icm/workflow-assignments/global",
+    jsonInit("PUT", { workflow }),
+  );
+}
+
+export function setWorkspaceWorkflow(
+  workspace: string,
+  workflow: import("./types").WorkflowBinding | null,
+): Promise<import("./types").WorkflowAssignmentsResponse> {
+  return requestJson<import("./types").WorkflowAssignmentsResponse>(
+    `/api/icm/workspaces/${enc(workspace)}/workflow-assignment`,
+    jsonInit("PUT", { workflow }),
+  );
+}
+
+export function getWorkspaceBoard(
+  workspace: string,
+): Promise<import("./types").WorkspaceBoardResponse> {
+  return requestJson<import("./types").WorkspaceBoardResponse>(
+    `/api/icm/workspaces/${enc(workspace)}/board`,
+  );
 }

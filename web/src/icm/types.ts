@@ -966,3 +966,54 @@ export interface RunAutomationResponse {
   output_preview: string;
   run: RunDetailDto;
 }
+
+export interface WorkflowBinding {
+  scope: PolicyScope;
+  id: string;
+}
+
+export interface WorkflowRefInfo {
+  scope: PolicyScope;
+  id: string;
+  name: string;
+  latest_version: number;
+}
+
+export interface BlockingRunItem {
+  workspace_id: string;
+  work_item_id: string;
+  title: string;
+  run_id: string;
+  run_status: RunStatus;
+  active_nodes: string[];
+}
+
+export interface WorkspaceAssignmentDto {
+  workspace_id: string;
+  uses_global: boolean;
+  workflow_override?: WorkflowBinding | null;
+  effective_workflow?: WorkflowRefInfo | null;
+  active_run_count: number;
+  blocking_items: BlockingRunItem[];
+}
+
+export interface WorkflowAssignmentsResponse {
+  global_workflow?: WorkflowRefInfo | null;
+  workspaces: WorkspaceAssignmentDto[];
+  global_options: WorkflowRefInfo[];
+}
+
+export interface BoardWorkItemEntry {
+  work_item: IcmWorkItem;
+  run?: WorkflowRun | null;
+  workflow?: WorkflowDef | null;
+  execution_state: RunExecutionState;
+  tasks: ManagedTask[];
+}
+
+export interface WorkspaceBoardResponse {
+  workspace_id: string;
+  effective_workflow?: WorkflowRefInfo | null;
+  workflow_def?: WorkflowDef | null;
+  items: BoardWorkItemEntry[];
+}

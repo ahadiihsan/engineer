@@ -85,6 +85,8 @@ export default function IcmWorkspaceView({ workspaceId, workspaces, onDirtyChang
                 onDirtyChange={handleDirtyChange}
                 discardSignal={discardSignal}
               />
+            ) : id === "runs" ? (
+              <RunBoardView workspaceId={workspaceId} workspaces={workspaces} />
             ) : <Component key={workspaceId} workspaceId={workspaceId} />}
           </TabPanel>
         ))}

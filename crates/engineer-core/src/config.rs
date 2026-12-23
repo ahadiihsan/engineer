@@ -348,6 +348,13 @@ pub enum IcmMode {
     Custom,
 }
 
+/// Identifies a reusable global or workspace-scoped ICM workflow binding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowBinding {
+    pub scope: String,
+    pub id: String,
+}
+
 /// Global registry stored at `~/.engineer/config.yaml` (or `$ENGINEER_CONFIG`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobalConfig {
@@ -366,6 +373,8 @@ pub struct GlobalConfig {
     pub embeddings: EmbeddingConfig,
     #[serde(default)]
     pub icm_mode: IcmMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icm_default_workflow: Option<WorkflowBinding>,
 }
 
 /// Target codebase bound to a workspace.
@@ -487,6 +496,8 @@ pub struct WorkspaceConfig {
     legacy_github_project: Option<GitHubProject>,
     #[serde(default)]
     pub dev_execution: DevExecutionConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icm_workflow: Option<WorkflowBinding>,
 }
 
 impl GlobalConfig {
@@ -619,6 +630,7 @@ pub fn init_workspace(
             legacy_github_repository: None,
             legacy_github_project: None,
             dev_execution: DevExecutionConfig::default(),
+            icm_workflow: None,
         }
     };
 
@@ -675,6 +687,7 @@ pub fn init_standalone_workspace(
             legacy_github_repository: None,
             legacy_github_project: None,
             dev_execution: DevExecutionConfig::default(),
+            icm_workflow: None,
         }
     };
 

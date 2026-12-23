@@ -36,6 +36,7 @@ export function RunGraphCanvas({ run, selectedId, executions, onSelect }: {
       </div>
       <div className="min-h-0 flex-1">
         <ReactFlow<FlowNode>
+          className="!bg-background-secondary-default"
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           nodes={run.workflow.nodes.map((node) => {
@@ -56,7 +57,11 @@ export function RunGraphCanvas({ run, selectedId, executions, onSelect }: {
           nodesDraggable={false} nodesConnectable={false} edgesReconnectable={false}
           edgesFocusable={false} deleteKeyCode={null} fitView minZoom={0.1}
         >
-          <Background gap={20} color="var(--color-separator-border)" />
+          <Background
+            gap={20}
+            bgColor="var(--color-background-secondary-default)"
+            color="var(--color-separator-border-strong)"
+          />
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>
