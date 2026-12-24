@@ -19,8 +19,10 @@ use engineer_icm::context::validate_task_target_subset;
 use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ContextSnapshot, ManagedTask, ManagedTaskCompletionRule, ManagedTaskMeta, ManagedTaskStatus,
-    NodeExecStatus, ScopeExceptionRecord, TaskExecRecord, TaskExecStatus, TrunkState,
+    is_task_settings_locked, normalize_task_depends_on, unsatisfied_task_dependencies,
+    validate_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskCompletionRule,
+    ManagedTaskMeta, ManagedTaskStatus, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
+    TaskExecRecord, TaskExecStatus, TrunkState,
 };
 use engineer_icm::validate_slug;
 
@@ -263,6 +265,12 @@ async fn create_task_handler(
         None => generate_slug("task"),
     };
 
+    let agent_config = body
+        .agent_config
+        .normalized()
+        .map_err(ApiError::bad_request)?;
+    let depends_on = normalize_task_depends_on(body.depends_on);
+
     let now = Utc::now();
     let task = ManagedTask {
         meta: ManagedTaskMeta {
@@ -270,6 +278,10 @@ async fn create_task_handler(
             title,
             status: ManagedTaskStatus::Open,
             priority: body.priority,
+            severity: body.severity,
+            order: body.order,
+            auto_work: body.auto_work,
+            agent_config,
             origin_node_id: origin_node.id.clone(),
             origin_attempt,
             origin_epoch: run.epoch,
@@ -277,7 +289,7 @@ async fn create_task_handler(
             task_group: body.task_group,
             target_repo: body.target_repo,
             target_paths: body.target_paths,
-            depends_on: body.depends_on,
+            depends_on,
             retained_in_epoch: None,
             scope_exceptions: Vec::new(),
             created_at: now,
@@ -285,6 +297,12 @@ async fn create_task_handler(
         },
         body: body.body,
     };
+
+    let mut all_tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    all_tasks.push(task.clone());
+    validate_task_dependencies(&all_tasks).map_err(ApiError::conflict)?;
 
     // Validate task target scope against owning execution node whenever targets are declared.
     if task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty() {
@@ -329,9 +347,48 @@ async fn update_task_handler(
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
+    let exec_state = store
+        .load_execution_state(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let exec_record = exec_state.tasks.get(&task_id);
 
     let prev_executor_node_id = task.meta.executor_node_id.clone();
     let prev_task_group = task.meta.task_group.clone();
+
+    let mutates_locked_fields = body.title.is_some()
+        || body.body.is_some()
+        || body.priority.is_some()
+        || body.severity.is_some()
+        || body.order.is_some()
+        || body.auto_work.is_some()
+        || body.agent_config.is_some()
+        || body.executor_node_id.is_some()
+        || body.task_group.is_some()
+        || body.depends_on.is_some();
+
+    if mutates_locked_fields && is_task_settings_locked(&task, exec_record) {
+        let reason = match exec_record {
+            Some(rec)
+                if matches!(
+                    rec.status,
+                    TaskExecStatus::Running
+                        | TaskExecStatus::AwaitingReview
+                        | TaskExecStatus::Conflict
+                        | TaskExecStatus::Merged
+                ) =>
+            {
+                format!(
+                    "cannot modify task '{task_id}' settings while execution status is {:?}",
+                    rec.status
+                )
+            }
+            _ => format!(
+                "cannot modify task '{task_id}' settings while status is {:?}; settings are editable only while Open or Assigned",
+                task.meta.status
+            ),
+        };
+        return Err(icm_err_to_api(IcmError::InvalidTransition(reason)));
+    }
 
     if let Some(title) = body.title {
         task.meta.title = validate_non_empty(&title, "title")?.to_owned();
@@ -357,6 +414,18 @@ async fn update_task_handler(
     if let Some(priority) = body.priority {
         task.meta.priority = priority;
     }
+    if let Some(severity) = body.severity {
+        task.meta.severity = severity;
+    }
+    if let Some(order) = body.order {
+        task.meta.order = order;
+    }
+    if let Some(auto_work) = body.auto_work {
+        task.meta.auto_work = auto_work;
+    }
+    if let Some(agent_config) = body.agent_config {
+        task.meta.agent_config = agent_config.normalized().map_err(ApiError::bad_request)?;
+    }
     if let Some(executor_node_id) = body.executor_node_id {
         let trimmed = executor_node_id.trim();
         task.meta.executor_node_id = if trimmed.is_empty() {
@@ -375,11 +444,20 @@ async fn update_task_handler(
         task.meta.task_group = if task_group.trim().is_empty() {
             None
         } else {
-            Some(task_group)
+            Some(task_group.trim().to_owned())
         };
     }
     if let Some(depends_on) = body.depends_on {
-        task.meta.depends_on = depends_on;
+        task.meta.depends_on = normalize_task_depends_on(depends_on);
+        let mut all_tasks = store
+            .list_managed_tasks(&work_item_id, &run_id)
+            .map_err(icm_err_to_api)?;
+        if let Some(slot) = all_tasks.iter_mut().find(|t| t.meta.id == task.meta.id) {
+            *slot = task.clone();
+        } else {
+            all_tasks.push(task.clone());
+        }
+        validate_task_dependencies(&all_tasks).map_err(ApiError::conflict)?;
     }
 
     let owner_changed = task.meta.executor_node_id != prev_executor_node_id
@@ -513,6 +591,17 @@ async fn revise_scope_handler(
 
     let owner = find_owning_node(&wf, &task)?;
     let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+
+    let all_tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let blocking = unsatisfied_task_dependencies(&task, &all_tasks);
+    if !blocking.is_empty() {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot execute task '{task_id}': waiting on dependencies: {}",
+            blocking.join(", ")
+        ))));
+    }
     let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, body.expected_attempt)?;
     let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
 
@@ -574,6 +663,11 @@ async fn revise_scope_handler(
                 Ok(d) => {
                     if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
                         rec.scope_violations = d.scope_violations.clone();
+                        rec.diff_stats = Some(TaskDiffStats {
+                            files_changed: d.files_changed,
+                            additions: d.additions,
+                            deletions: d.deletions,
+                        });
                         rec.updated_at = Some(now);
                         let _ = store.save_execution_state(&work_item_id, &run_id, &exec_state);
                     }
@@ -664,6 +758,17 @@ async fn execute_task_handler(
 
     let owner = find_owning_node(&wf, &task)?;
     let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+
+    let all_tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let blocking = unsatisfied_task_dependencies(&task, &all_tasks);
+    if !blocking.is_empty() {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot execute task '{task_id}': waiting on dependencies: {}",
+            blocking.join(", ")
+        ))));
+    }
 
     let record = launch_task_execution(
         Arc::clone(&state),
@@ -899,6 +1004,11 @@ async fn merge_task_handler(
         rec.worktree_path = None;
         rec.dirty_worktree = false;
         rec.scope_violations.clear();
+        rec.diff_stats = Some(TaskDiffStats {
+            files_changed: diff.files_changed,
+            additions: diff.additions,
+            deletions: diff.deletions,
+        });
         rec.last_error = None;
         rec.updated_at = Some(now);
         rec.clone()
@@ -1446,6 +1556,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: Vec::new(),
+                diff_stats: None,
                 last_error: None,
                 updated_at: Some(Utc::now()),
             },
@@ -1732,6 +1843,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: vec!["bad.rs".to_owned()],
+                diff_stats: None,
                 last_error: Some("boom".to_owned()),
                 updated_at: Some(Utc::now()),
             },
@@ -1879,5 +1991,195 @@ mod tests {
                 "merge should reject {blocked_status:?}: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn task_settings_lock_agent_config_order_and_dependency_integrity() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        let base = format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id);
+
+        // Create task A with new settings fields.
+        let (st, a) = send_json(
+            &env.router,
+            "POST",
+            &base,
+            Some(json!({
+                "id": "t-a",
+                "title": "Task A",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "priority": "high",
+                "severity": "major",
+                "order": 2,
+                "auto_work": false,
+                "agent_config": {
+                    "mode": "custom",
+                    "agent": "codex",
+                    "model": "gpt-5",
+                    "thinking_level": "high"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create t-a: {a}");
+        assert_eq!(a["meta"]["severity"], "major");
+        assert_eq!(a["meta"]["order"], 2);
+        assert_eq!(a["meta"]["auto_work"], false);
+        assert_eq!(a["meta"]["agent_config"]["mode"], "custom");
+        assert_eq!(a["meta"]["agent_config"]["agent"], "codex");
+
+        // Reject custom agent_config missing agent.
+        let (st, err) = send_json(
+            &env.router,
+            "POST",
+            &base,
+            Some(json!({
+                "id": "t-bad-agent",
+                "title": "Bad Agent",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "agent_config": { "mode": "custom" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "empty custom agent: {err}");
+
+        // Reject unknown dependency and self-dependency on create.
+        let (st, err) = send_json(
+            &env.router,
+            "POST",
+            &base,
+            Some(json!({
+                "id": "t-bad-dep",
+                "title": "Bad Dep",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "depends_on": ["missing"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "unknown dep: {err}");
+
+        let (st, err) = send_json(
+            &env.router,
+            "POST",
+            &base,
+            Some(json!({
+                "id": "t-self",
+                "title": "Self Dep",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "depends_on": ["t-self"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "self dep: {err}");
+
+        // Create task B depending on A.
+        let (st, b) = send_json(
+            &env.router,
+            "POST",
+            &base,
+            Some(json!({
+                "id": "t-b",
+                "title": "Task B",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "depends_on": ["t-a", "t-a", " "]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create t-b: {b}");
+        assert_eq!(b["meta"]["depends_on"], json!(["t-a"]));
+
+        // Reject cycle when patching A to depend on B.
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("{base}/t-a"),
+            Some(json!({ "depends_on": ["t-b"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "cycle rejected: {err}");
+
+        // Clear order with null and reset agent_config to default while Open.
+        let (st, patched) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("{base}/t-a"),
+            Some(json!({
+                "order": null,
+                "severity": "critical",
+                "auto_work": true,
+                "agent_config": { "mode": "default" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "patch t-a: {patched}");
+        assert!(patched["meta"].get("order").is_none());
+        assert_eq!(patched["meta"]["severity"], "critical");
+        assert_eq!(patched["meta"]["auto_work"], true);
+        assert_eq!(patched["meta"]["agent_config"]["mode"], "default");
+
+        // Manual execute on B is blocked while A is not Done.
+        let (st, err) = send_json(
+            &env.router,
+            "POST",
+            &format!("{base}/t-b/execute"),
+            Some(json!({ "expected_attempt": 1 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "execute blocked by dep: {err}");
+
+        // Lock settings once task A moves to InProgress.
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut task_a = store.load_managed_task(&wi_id, &run_id, "t-a").expect("load");
+        task_a.meta.status = ManagedTaskStatus::InProgress;
+        store.save_managed_task(&wi_id, &run_id, &task_a).expect("save");
+
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("{base}/t-a"),
+            Some(json!({ "priority": "low" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "locked settings rejected: {err}");
+
+        // Even while status is Open, active/awaiting_review exec record locks settings.
+        let mut exec_state = store.load_execution_state(&wi_id, &run_id).expect("exec");
+        exec_state.tasks.insert(
+            "t-b".to_owned(),
+            TaskExecRecord {
+                task_id: "t-b".to_owned(),
+                status: TaskExecStatus::AwaitingReview,
+                task_exec_attempt: 1,
+                executor_attempt: 1,
+                executor_node_id: Some("build".to_owned()),
+                repo: None,
+                branch: None,
+                worktree_path: None,
+                dirty_worktree: false,
+                existing_commits: Vec::new(),
+                scope_violations: Vec::new(),
+                diff_stats: None,
+                last_error: None,
+                updated_at: Some(Utc::now()),
+            },
+        );
+        store.save_execution_state(&wi_id, &run_id, &exec_state).expect("save exec");
+
+        let (st, err) = send_json(
+            &env.router,
+            "PATCH",
+            &format!("{base}/t-b"),
+            Some(json!({ "severity": "trivial" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "locked by exec record: {err}");
     }
 }

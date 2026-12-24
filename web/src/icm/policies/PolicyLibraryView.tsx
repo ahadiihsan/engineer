@@ -731,6 +731,8 @@ function validateActorProfiles(actors: ActorProfile[]): string | null {
 }
 
 export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
+  const hasWorkspace = Boolean(workspaceId);
+  const apiWorkspace = workspaceId || "__global__";
   const [activeTab, setActiveTab] = useState<ViewTab>("policies");
 
   // Policy library state
@@ -743,7 +745,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
 
   // Create policy form state
   const [isCreating, setIsCreating] = useState(false);
-  const [newScope, setNewScope] = useState<PolicyScope>("workspace");
+  const [newScope, setNewScope] = useState<PolicyScope>(hasWorkspace ? "workspace" : "global");
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [newDescription, setNewDescription] = useState("");
@@ -827,7 +829,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
       setPolicyFeedback(null);
       try {
         const loaded = normalizePolicy(
-          await getPolicyDraft(workspaceId, target.scope, target.id),
+          await getPolicyDraft(apiWorkspace, target.scope, target.id),
         );
         if (loadDraftSeqRef.current !== seq) return;
         setDraft(loaded);
@@ -845,7 +847,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
         }
       }
     },
-    [workspaceId],
+    [apiWorkspace],
   );
 
   const refreshPolicies = useCallback(
@@ -853,7 +855,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
       setLoadingPolicies(true);
       setPoliciesError(null);
       try {
-        const list = await listPolicies(workspaceId);
+        const list = await listPolicies(apiWorkspace);
         setPolicies(list);
         const target =
           preferredSelection !== undefined ? preferredSelection : selectedKey;
@@ -873,10 +875,17 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
         setLoadingPolicies(false);
       }
     },
-    [workspaceId, selectedKey, loadPolicyDraftFor],
+    [apiWorkspace, selectedKey, loadPolicyDraftFor],
   );
 
   const refreshActors = useCallback(async () => {
+    if (!hasWorkspace) {
+      setActors([]);
+      setActorsBaseline([]);
+      setActorsError(null);
+      setLoadingActors(false);
+      return;
+    }
     setLoadingActors(true);
     setActorsError(null);
     try {
@@ -906,14 +915,15 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
     setDraftError(null);
     setPolicyFeedback(null);
     setActorsFeedback(null);
-    setDefaultActorId(readStoredDefaultActor(workspaceId));
+    setDefaultActorId(hasWorkspace ? readStoredDefaultActor(workspaceId) : null);
+    setNewScope(hasWorkspace ? "workspace" : "global");
     setIsCreating(false);
     setCreateError(null);
 
     let cancelled = false;
     setLoadingPolicies(true);
     setPoliciesError(null);
-    listPolicies(workspaceId)
+    listPolicies(apiWorkspace)
       .then((list) => {
         if (cancelled) return;
         setPolicies(list);
@@ -983,7 +993,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
         instruction_constraints: [],
       };
       const created = normalizePolicy(
-        await createPolicy({ workspace: workspaceId, policy: payload }),
+        await createPolicy({ workspace: apiWorkspace, policy: payload }),
       );
       const nextKey: PolicyKey = { scope: created.scope, id: created.id };
       setIsCreating(false);
@@ -1022,7 +1032,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
     try {
       const saved = normalizePolicy(
         await savePolicyDraft(
-          workspaceId,
+          apiWorkspace,
           effectiveDraft.scope,
           effectiveDraft.id,
           effectiveDraft,
@@ -1060,7 +1070,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
       if (isPolicyDirty) {
         const saved = normalizePolicy(
           await savePolicyDraft(
-            workspaceId,
+            apiWorkspace,
             effectiveDraft.scope,
             effectiveDraft.id,
             effectiveDraft,
@@ -1073,7 +1083,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
         savedBeforePublish = true;
       }
       const published = await publishPolicy(
-        workspaceId,
+        apiWorkspace,
         current.scope,
         current.id,
       );
@@ -1263,7 +1273,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
             <p className="text-body-2-regular text-text-secondary">
               Reusable context policy definitions, immutable hard exclusions, and local actor provenance for{" "}
               <span dir="ltr" className="font-mono text-caption-1-medium text-text-primary">
-                {workspaceId}
+                {workspaceId || "Global library"}
               </span>
               .
             </p>
@@ -1283,8 +1293,8 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
           <Tab id="policies" icon={RiShieldLine} count={policies.length}>
             Context Policies
           </Tab>
-          <Tab id="actors" icon={RiTeamLine} count={actors.length}>
-            Participants &amp; Roles (actors.yaml)
+          <Tab id="actors" icon={RiTeamLine} count={actors.length} isDisabled={!hasWorkspace}>
+            Participants &amp; Roles{hasWorkspace ? " (actors.yaml)" : " (requires workspace)"}
           </Tab>
         </TabList>
       </header>
@@ -1337,7 +1347,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
                     if (key === "global" || key === "workspace") setNewScope(key);
                   }}
                 >
-                  <SelectItem id="workspace">Workspace</SelectItem>
+                  <SelectItem id="workspace" isDisabled={!hasWorkspace}>Workspace</SelectItem>
                   <SelectItem id="global">Global</SelectItem>
                 </Select>
 

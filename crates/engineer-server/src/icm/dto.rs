@@ -20,6 +20,7 @@ use crate::icm::git::IcmDiffSummary;
 /// Request body for `POST /api/icm/workflows`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SaveWorkflowBody {
+    #[serde(default)]
     pub(crate) workspace: String,
     pub(crate) workflow: WorkflowDef,
 }
@@ -27,6 +28,7 @@ pub(crate) struct SaveWorkflowBody {
 /// Request body for `POST /api/icm/workflows/from-template`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct InstallTemplateBody {
+    #[serde(default)]
     pub(crate) workspace: String,
     pub(crate) template_id: String,
     #[serde(default)]
@@ -57,6 +59,7 @@ pub(crate) struct ValidationResponse {
 /// Request body for `POST /api/icm/policies`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SavePolicyBody {
+    #[serde(default)]
     pub(crate) workspace: String,
     pub(crate) policy: ContextPolicyDef,
 }
@@ -64,6 +67,7 @@ pub(crate) struct SavePolicyBody {
 /// Request body for `POST /api/icm/policies/preview`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PolicyPreviewRequest {
+    #[serde(default)]
     pub(crate) workspace: String,
     pub(crate) node: NodeDef,
     #[serde(default)]
@@ -285,6 +289,18 @@ pub(crate) struct ResolveReconciliationRequest {
 // Managed tasks, execution runner, scope exceptions, merge & trunk integration
 // ============================================================================
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Request body for `POST /api/icm/workspaces/{workspace}/runs/{run_id}/tasks`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CreateManagedTaskRequest {
@@ -295,6 +311,14 @@ pub(crate) struct CreateManagedTaskRequest {
     pub(crate) body: String,
     #[serde(default)]
     pub(crate) priority: ManagedTaskPriority,
+    #[serde(default)]
+    pub(crate) severity: engineer_icm::model::ManagedTaskSeverity,
+    #[serde(default)]
+    pub(crate) order: Option<u32>,
+    #[serde(default = "default_true")]
+    pub(crate) auto_work: bool,
+    #[serde(default)]
+    pub(crate) agent_config: engineer_icm::model::ManagedTaskAgentConfig,
     pub(crate) origin_node_id: String,
     #[serde(default)]
     pub(crate) expected_attempt: Option<u32>,
@@ -321,6 +345,14 @@ pub(crate) struct UpdateManagedTaskRequest {
     pub(crate) status: Option<ManagedTaskStatus>,
     #[serde(default)]
     pub(crate) priority: Option<ManagedTaskPriority>,
+    #[serde(default)]
+    pub(crate) severity: Option<engineer_icm::model::ManagedTaskSeverity>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) order: Option<Option<u32>>,
+    #[serde(default)]
+    pub(crate) auto_work: Option<bool>,
+    #[serde(default)]
+    pub(crate) agent_config: Option<engineer_icm::model::ManagedTaskAgentConfig>,
     #[serde(default)]
     pub(crate) executor_node_id: Option<String>,
     #[serde(default)]

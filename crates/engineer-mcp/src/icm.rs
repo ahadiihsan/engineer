@@ -7,11 +7,13 @@
 //! 4. `icm_submit_artifact`
 //! 5. `icm_update_internal_task`
 //! 6. `icm_create_managed_tasks`
-//! 7. `icm_request_human_input`
-//! 8. `icm_complete_node`
-//! 9. `icm_request_revision`
-//! 10. `icm_run_verification`
-//! 11. `icm_fail_managed_task`
+//! 7. `icm_update_managed_task`
+//! 8. `icm_request_human_input`
+//! 9. `icm_complete_node`
+//! 10. `icm_request_revision`
+//! 11. `icm_run_verification`
+//! 12. `icm_fail_managed_task`
+//! 13. `icm_propose_work_items`
 //! 12. `icm_propose_work_items`
 //!
 //! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
@@ -36,10 +38,11 @@ use engineer_icm::engine::runtime::{
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
+    is_task_settings_locked, normalize_task_depends_on, validate_task_dependencies,
     ContextPolicyDef, ContextSnapshot, EdgeKind, EnforcementLevel, ExecutionProfile,
-    InternalTaskStatus, ManagedTask, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus,
-    NodeDef, NodeExecStatus, PinnedPolicyRef, TaskExecRecord, TaskExecStatus, WorkflowDef,
-    WorkflowRun,
+    InternalTaskStatus, ManagedTask, ManagedTaskAgentConfig, ManagedTaskMeta, ManagedTaskPriority,
+    ManagedTaskSeverity, ManagedTaskStatus, NodeDef, NodeExecStatus, PinnedPolicyRef,
+    TaskExecRecord, TaskExecStatus, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore};
@@ -144,7 +147,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "icm_create_managed_tasks",
-            "description": "Create one or more run-scoped managed tasks stamped with origin_node_id, origin_attempt, origin_epoch, and task_group.",
+            "description": "Create one or more run-scoped managed tasks stamped with origin_node_id, origin_attempt, origin_epoch, and task_group. Set priority, severity, order, auto_work, target scope, and depends_on carefully so the execution runner schedules them accurately.",
             "inputSchema": {
                 "type": "object",
                 "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "tasks"],
@@ -160,18 +163,65 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                             "type": "object",
                             "required": ["title"],
                             "properties": {
-                                "id": { "type": "string" },
-                                "title": { "type": "string" },
-                                "body": { "type": "string" },
-                                "priority": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
-                                "executor_node_id": { "type": "string" },
-                                "task_group": { "type": "string" },
-                                "target_repo": { "type": "string" },
-                                "target_paths": { "type": "array", "items": { "type": "string" } },
-                                "depends_on": { "type": "array", "items": { "type": "string" } }
+                                "id": { "type": "string", "description": "Optional stable slug ID (e.g. 't-auth-api'). Use explicit IDs when setting depends_on across tasks in the same batch." },
+                                "title": { "type": "string", "description": "Concise imperative task title." },
+                                "body": { "type": "string", "description": "Markdown specification with acceptance criteria, implementation notes, and verification steps." },
+                                "priority": { "type": "string", "enum": ["critical", "high", "medium", "low"], "description": "Scheduling urgency (primary sort key). Default: medium." },
+                                "severity": { "type": "string", "enum": ["critical", "major", "minor", "trivial"], "description": "Impact severity (tiebreaker after priority). Default: minor." },
+                                "order": { "type": "integer", "minimum": 0, "description": "Optional explicit execution order within the same priority/severity; lower numbers run first and precede unordered tasks." },
+                                "auto_work": { "type": "boolean", "description": "Whether the execution runner may start this task automatically once dependencies are done. Set false for tasks requiring manual trigger. Default: true." },
+                                "agent_config": {
+                                    "type": "object",
+                                    "description": "Optional per-task coding agent override. Omit or set mode='default' to inherit workspace defaults.",
+                                    "properties": {
+                                        "mode": { "type": "string", "enum": ["default", "custom"] },
+                                        "agent": { "type": "string", "description": "Runner ID (required when mode='custom')." },
+                                        "model": { "type": "string", "description": "Optional model override for the chosen runner." },
+                                        "thinking_level": { "type": "string", "description": "Optional reasoning effort level (e.g. low, medium, high)." }
+                                    }
+                                },
+                                "executor_node_id": { "type": "string", "description": "Optional execution node ID that owns running this task." },
+                                "task_group": { "type": "string", "description": "Optional routing group matching an execution node's task_group policy; defaults to the origin node's task_group." },
+                                "target_repo": { "type": "string", "description": "Repository name this task modifies (required when workspace/node has multiple targets)." },
+                                "target_paths": { "type": "array", "items": { "type": "string" }, "description": "Narrow allowlist of repo-relative file/glob paths this task may edit; must be a subset of the executor node's allowed paths." },
+                                "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task IDs that must be Done before this task can execute. May reference existing tasks or sibling IDs in the same batch; cycles and unknown IDs are rejected." }
                             }
                         }
                     },
+                    "workspace": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "icm_update_managed_task",
+            "description": "Update an existing managed task's metadata or specification while its settings are unlocked (status Open or Assigned, and no Running, AwaitingReview, Conflict, or Merged execution record). Enforces dependency integrity and executor target-scope checks.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["work_item_id", "run_id", "task_id"],
+                "properties": {
+                    "work_item_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "task_id": { "type": "string", "description": "ID of the managed task to update." },
+                    "title": { "type": "string", "description": "Updated imperative task title (non-empty)." },
+                    "body": { "type": "string", "description": "Updated Markdown task specification." },
+                    "status": { "type": "string", "enum": ["open", "assigned", "in_progress", "in_review", "blocked", "done", "cancelled"], "description": "Optional status transition. Cannot bypass ReconciliationRequired or mark coding tasks Done directly (use merge)." },
+                    "priority": { "type": "string", "enum": ["critical", "high", "medium", "low"], "description": "Scheduling urgency (primary sort key)." },
+                    "severity": { "type": "string", "enum": ["critical", "major", "minor", "trivial"], "description": "Impact severity (tiebreaker after priority)." },
+                    "order": { "type": ["integer", "null"], "minimum": 0, "description": "Explicit execution order (lower runs first). Pass null to clear." },
+                    "auto_work": { "type": "boolean", "description": "Whether the execution runner may pick up this task automatically." },
+                    "agent_config": {
+                        "type": "object",
+                        "description": "Per-task coding agent override. Set mode='default' to clear custom overrides.",
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["default", "custom"] },
+                            "agent": { "type": "string", "description": "Runner ID (required when mode='custom')." },
+                            "model": { "type": "string" },
+                            "thinking_level": { "type": "string" }
+                        }
+                    },
+                    "executor_node_id": { "type": ["string", "null"], "description": "Execution node ID owning this task. Pass empty string or null to unassign." },
+                    "task_group": { "type": ["string", "null"], "description": "Routing task group. Pass empty string or null to clear." },
+                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Full replacement list of prerequisite task IDs. Validated against self-deps, unknown IDs, and cycles." },
                     "workspace": { "type": "string" }
                 }
             }
@@ -318,6 +368,9 @@ pub(crate) fn try_call_tool(
         }
         "icm_create_managed_tasks" => {
             handle_create_managed_tasks(args, ws_override, global_config_path, cwd)
+        }
+        "icm_update_managed_task" => {
+            handle_update_managed_task(args, ws_override, global_config_path, cwd)
         }
         "icm_request_human_input" => {
             handle_request_human_input(args, ws_override, global_config_path, cwd)
@@ -1156,6 +1209,47 @@ fn handle_create_managed_tasks(
             }
         };
 
+        let severity = match raw.get("severity").and_then(|v| v.as_str()) {
+            None | Some("minor") => ManagedTaskSeverity::Minor,
+            Some("critical") => ManagedTaskSeverity::Critical,
+            Some("major") => ManagedTaskSeverity::Major,
+            Some("trivial") => ManagedTaskSeverity::Trivial,
+            Some(other) => {
+                return Err(format!(
+                    "Invalid tasks[{pos}].severity '{other}'; expected critical, major, minor, or trivial"
+                ));
+            }
+        };
+
+        let order = match raw.get("order") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                u32::try_from(
+                    v.as_u64()
+                        .ok_or_else(|| format!("Invalid tasks[{pos}].order; expected non-negative integer"))?,
+                )
+                .map_err(|_| format!("Invalid tasks[{pos}].order; value out of range"))?,
+            ),
+        };
+
+        let auto_work = match raw.get("auto_work") {
+            None | Some(Value::Null) => true,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("Invalid tasks[{pos}].auto_work; expected boolean"))?,
+        };
+
+        let agent_config = match raw.get("agent_config") {
+            None | Some(Value::Null) => ManagedTaskAgentConfig::default(),
+            Some(v) => {
+                let parsed: ManagedTaskAgentConfig = serde_json::from_value(v.clone())
+                    .map_err(|e| format!("Invalid tasks[{pos}].agent_config: {e}"))?;
+                parsed
+                    .normalized()
+                    .map_err(|e| format!("Invalid tasks[{pos}].{e}"))?
+            }
+        };
+
         let executor_node_id = opt_non_empty_str(raw, "executor_node_id");
         if let Some(ref exec_id) = executor_node_id {
             if wf.node(exec_id).is_none() {
@@ -1169,7 +1263,7 @@ fn handle_create_managed_tasks(
         let task_group = opt_non_empty_str(raw, "task_group").or_else(|| default_task_group.clone());
         let target_repo = opt_non_empty_str(raw, "target_repo");
         let target_paths = string_array_arg(raw, "target_paths");
-        let depends_on = string_array_arg(raw, "depends_on");
+        let depends_on = normalize_task_depends_on(string_array_arg(raw, "depends_on"));
         let body = raw
             .get("body")
             .and_then(|v| v.as_str())
@@ -1182,6 +1276,10 @@ fn handle_create_managed_tasks(
                 title,
                 status: ManagedTaskStatus::Open,
                 priority,
+                severity,
+                order,
+                auto_work,
+                agent_config,
                 origin_node_id: node_id.to_owned(),
                 origin_attempt: expected_attempt,
                 origin_epoch: run.epoch,
@@ -1205,6 +1303,12 @@ fn handle_create_managed_tasks(
         to_save.push(task);
     }
 
+    let mut all_tasks = store
+        .list_managed_tasks(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    all_tasks.extend(to_save.iter().cloned());
+    validate_task_dependencies(&all_tasks)?;
+
     for task in &to_save {
         store
             .save_managed_task(work_item_id, run_id, task)
@@ -1218,6 +1322,228 @@ fn handle_create_managed_tasks(
         "attempt": expected_attempt,
         "epoch": run.epoch,
         "created": to_save,
+    }))
+}
+
+fn handle_update_managed_task(
+    args: &Value,
+    ws_override: Option<&str>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<Value, String> {
+    let work_item_id = req_str(args, "work_item_id")?;
+    let run_id = req_str(args, "run_id")?;
+    let task_id = req_str(args, "task_id")?;
+
+    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
+    let store = store_for(global_config_path, &ws);
+    let _lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(|e| e.to_string())?;
+
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let mut task = store
+        .load_managed_task(work_item_id, run_id, task_id)
+        .map_err(|e| e.to_string())?;
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .unwrap_or_default();
+    let exec_record = exec_state.tasks.get(task_id);
+
+    let has = |key: &str| args.get(key).is_some();
+    let mutates_locked_fields = has("title")
+        || has("body")
+        || has("priority")
+        || has("severity")
+        || has("order")
+        || has("auto_work")
+        || has("agent_config")
+        || has("executor_node_id")
+        || has("task_group")
+        || has("depends_on");
+
+    if mutates_locked_fields && is_task_settings_locked(&task, exec_record) {
+        let reason = match exec_record {
+            Some(rec)
+                if matches!(
+                    rec.status,
+                    TaskExecStatus::Running
+                        | TaskExecStatus::AwaitingReview
+                        | TaskExecStatus::Conflict
+                        | TaskExecStatus::Merged
+                ) =>
+            {
+                format!(
+                    "Cannot modify task '{task_id}' settings while execution status is {:?}",
+                    rec.status
+                )
+            }
+            _ => format!(
+                "Cannot modify task '{task_id}' settings while status is {:?}; settings are editable only while Open or Assigned",
+                task.meta.status
+            ),
+        };
+        return Err(IcmError::InvalidTransition(reason).to_string());
+    }
+
+    let prev_executor_node_id = task.meta.executor_node_id.clone();
+    let prev_task_group = task.meta.task_group.clone();
+
+    if let Some(raw_title) = args.get("title") {
+        let trimmed = raw_title
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "title must be a non-empty string".to_owned())?;
+        task.meta.title = trimmed.to_owned();
+    }
+    if let Some(raw_body) = args.get("body") {
+        let text = raw_body
+            .as_str()
+            .ok_or_else(|| "body must be a string".to_owned())?;
+        task.body = text.to_owned();
+    }
+    if let Some(raw_status) = args.get("status") {
+        let status: ManagedTaskStatus = serde_json::from_value(raw_status.clone())
+            .map_err(|e| format!("Invalid status: {e}"))?;
+        if task.meta.status == ManagedTaskStatus::ReconciliationRequired
+            && status != ManagedTaskStatus::ReconciliationRequired
+        {
+            return Err(IcmError::InvalidTransition(format!(
+                "cannot change task '{task_id}' out of ReconciliationRequired via icm_update_managed_task"
+            ))
+            .to_string());
+        }
+        if status == ManagedTaskStatus::Done && task.meta.target_repo.is_some() {
+            return Err(IcmError::InvalidTransition(format!(
+                "cannot mark coding task '{task_id}' Done via icm_update_managed_task; merge enforces scope and trunk checks"
+            ))
+            .to_string());
+        }
+        task.meta.status = status;
+    }
+    if let Some(raw_prio) = args.get("priority") {
+        task.meta.priority = match raw_prio.as_str() {
+            Some("critical") => ManagedTaskPriority::Critical,
+            Some("high") => ManagedTaskPriority::High,
+            Some("medium") => ManagedTaskPriority::Medium,
+            Some("low") => ManagedTaskPriority::Low,
+            _ => {
+                return Err(
+                    "Invalid priority; expected critical, high, medium, or low".to_owned()
+                );
+            }
+        };
+    }
+    if let Some(raw_sev) = args.get("severity") {
+        task.meta.severity = match raw_sev.as_str() {
+            Some("critical") => ManagedTaskSeverity::Critical,
+            Some("major") => ManagedTaskSeverity::Major,
+            Some("minor") => ManagedTaskSeverity::Minor,
+            Some("trivial") => ManagedTaskSeverity::Trivial,
+            _ => {
+                return Err(
+                    "Invalid severity; expected critical, major, minor, or trivial".to_owned()
+                );
+            }
+        };
+    }
+    if let Some(raw_order) = args.get("order") {
+        task.meta.order = match raw_order {
+            Value::Null => None,
+            v => Some(
+                u32::try_from(
+                    v.as_u64()
+                        .ok_or_else(|| "Invalid order; expected non-negative integer or null".to_owned())?,
+                )
+                .map_err(|_| "Invalid order; value out of range".to_owned())?,
+            ),
+        };
+    }
+    if let Some(raw_auto) = args.get("auto_work") {
+        task.meta.auto_work = raw_auto
+            .as_bool()
+            .ok_or_else(|| "Invalid auto_work; expected boolean".to_owned())?;
+    }
+    if let Some(raw_agent) = args.get("agent_config") {
+        let parsed: ManagedTaskAgentConfig = serde_json::from_value(raw_agent.clone())
+            .map_err(|e| format!("Invalid agent_config: {e}"))?;
+        task.meta.agent_config = parsed.normalized()?;
+    }
+    if let Some(raw_exec) = args.get("executor_node_id") {
+        task.meta.executor_node_id = match raw_exec {
+            Value::Null => None,
+            v => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| "Invalid executor_node_id; expected string or null".to_owned())?;
+                if s.is_empty() {
+                    None
+                } else {
+                    if wf.node(s).is_none() {
+                        return Err(format!(
+                            "Executor node '{s}' not found in workflow '{}'",
+                            wf.id
+                        ));
+                    }
+                    Some(s.to_owned())
+                }
+            }
+        };
+    }
+    if let Some(raw_group) = args.get("task_group") {
+        task.meta.task_group = match raw_group {
+            Value::Null => None,
+            v => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| "Invalid task_group; expected string or null".to_owned())?;
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_owned())
+                }
+            }
+        };
+    }
+    if has("depends_on") {
+        if !args["depends_on"].is_array() {
+            return Err("Invalid depends_on; expected array of task IDs".to_owned());
+        }
+        task.meta.depends_on = normalize_task_depends_on(string_array_arg(args, "depends_on"));
+        let mut all_tasks = store
+            .list_managed_tasks(work_item_id, run_id)
+            .map_err(|e| e.to_string())?;
+        if let Some(slot) = all_tasks.iter_mut().find(|t| t.meta.id == task.meta.id) {
+            *slot = task.clone();
+        } else {
+            all_tasks.push(task.clone());
+        }
+        validate_task_dependencies(&all_tasks)?;
+    }
+
+    let owner_changed = task.meta.executor_node_id != prev_executor_node_id
+        || task.meta.task_group != prev_task_group;
+    if owner_changed && (task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty()) {
+        validate_task_scope(&store, &ws, &run, &wf, &task)?;
+    }
+
+    task.meta.updated_at = Utc::now();
+    store
+        .save_managed_task(work_item_id, run_id, &task)
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "work_item_id": work_item_id,
+        "run_id": run_id,
+        "task": task,
     }))
 }
 
@@ -1804,6 +2130,7 @@ fn handle_fail_managed_task(
             dirty_worktree: false,
             existing_commits: Vec::new(),
             scope_violations: Vec::new(),
+            diff_stats: None,
             last_error: None,
             updated_at: Some(now),
         });
@@ -1904,6 +2231,7 @@ mod tests {
         "icm_submit_artifact",
         "icm_update_internal_task",
         "icm_create_managed_tasks",
+        "icm_update_managed_task",
         "icm_request_human_input",
         "icm_complete_node",
         "icm_request_revision",
@@ -2229,7 +2557,7 @@ mod tests {
         }
         assert!(names.contains("list_work_items"));
         assert!(names.contains("get_stage_context"));
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
     }
 
     #[test]
@@ -2746,5 +3074,117 @@ mod tests {
         assert!(!is_err, "get review context failed: {err_text}");
         let revs = ctx_review["authorized_revisions"].as_array().expect("revisions array");
         assert!(revs.iter().any(|r| r["target_node_id"] == "draft" && r["source"] == "edge"));
+    }
+
+    #[test]
+    fn update_managed_task_validates_fields_deps_and_locks() {
+        let (_tmp, global_cfg, repo, _ws, store) = setup_icm_env();
+
+        // Create two sibling tasks with explicit IDs and dependency.
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            1,
+            "icm_create_managed_tasks",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "tasks": [
+                    {
+                        "id": "t-a",
+                        "title": "Task A",
+                        "priority": "high",
+                        "severity": "major",
+                        "order": 1,
+                        "auto_work": true
+                    },
+                    {
+                        "id": "t-b",
+                        "title": "Task B",
+                        "depends_on": ["t-a"]
+                    }
+                ]
+            }),
+        );
+        assert!(!is_err, "create tasks failed: {err_text}");
+
+        // Update unlocked task t-a with custom agent_config and clear order with null.
+        let (is_err, updated, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            2,
+            "icm_update_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "task_id": "t-a",
+                "severity": "critical",
+                "order": null,
+                "auto_work": false,
+                "agent_config": {
+                    "mode": "custom",
+                    "agent": "codex",
+                    "model": "gpt-5",
+                    "thinking_level": "high"
+                }
+            }),
+        );
+        assert!(!is_err, "update t-a failed: {err_text}");
+        assert_eq!(updated["task"]["meta"]["severity"], "critical");
+        assert!(updated["task"]["meta"].get("order").is_none());
+        assert_eq!(updated["task"]["meta"]["auto_work"], false);
+        assert_eq!(updated["task"]["meta"]["agent_config"]["mode"], "custom");
+        assert_eq!(updated["task"]["meta"]["agent_config"]["agent"], "codex");
+
+        // Reject cyclic dependency when updating t-a to depend on t-b.
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            3,
+            "icm_update_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "task_id": "t-a",
+                "depends_on": ["t-b"]
+            }),
+        );
+        assert!(is_err && err_text.contains("circular"), "expected cycle error, got: {err_text}");
+
+        // Reject custom agent_config missing agent.
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            4,
+            "icm_update_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "task_id": "t-a",
+                "agent_config": { "mode": "custom" }
+            }),
+        );
+        assert!(is_err, "expected empty custom agent error, got: {err_text}");
+
+        // Lock settings once task moves to InProgress.
+        let mut t_a = store.load_managed_task("wi-1", "run-1", "t-a").expect("load t-a");
+        t_a.meta.status = ManagedTaskStatus::InProgress;
+        store.save_managed_task("wi-1", "run-1", &t_a).expect("save t-a");
+
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            5,
+            "icm_update_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "task_id": "t-a",
+                "priority": "low"
+            }),
+        );
+        assert!(is_err && err_text.contains("Cannot modify"), "expected lock error, got: {err_text}");
     }
 }

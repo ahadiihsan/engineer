@@ -517,7 +517,7 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
         && !session_id.starts_with('.')
         && session_id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
     if !valid {
         return Err(EngineerError::CommandFailed {
             cmd: "validate_session_id".to_string(),
@@ -896,6 +896,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         assert!(safe_session_log_path(tmp.path(), "sess-001").is_ok());
         assert!(safe_session_chat_path(tmp.path(), "sess-001").is_ok());
+        assert!(safe_session_chat_path(tmp.path(), "run-1:dev:t-101:exec-1").is_ok());
         for bad in [
             "",
             ".",

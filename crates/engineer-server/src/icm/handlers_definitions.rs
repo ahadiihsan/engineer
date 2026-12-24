@@ -24,7 +24,6 @@ use engineer_icm::store::{PolicySummary, WorkflowSummary};
 use engineer_icm::templates::get_template;
 use engineer_icm::{has_errors, validate_slug, validate_workflow_with_policies};
 
-use crate::http::workspace::WorkspaceQuery;
 use crate::http::{load_ws, ApiError};
 use crate::icm::dto::{
     EnforcementBoundarySummary, InstallTemplateBody, InstallTemplateResponse, PolicyPreviewRequest,
@@ -35,11 +34,43 @@ use crate::AppState;
 
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const GLOBAL_WORKSPACE_SENTINEL: &str = "__global__";
+
+#[derive(serde::Deserialize, Default)]
+struct OptionalWorkspaceQuery {
+    #[serde(default)]
+    workspace: String,
+}
+
 #[derive(serde::Deserialize)]
 struct WorkflowListQuery {
+    #[serde(default)]
     workspace: String,
     #[serde(default)]
     include_usage: bool,
+}
+
+fn is_global_workspace_param(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed == GLOBAL_WORKSPACE_SENTINEL
+}
+
+fn resolve_def_store(
+    state: &AppState,
+    workspace: &str,
+    scope: Option<PolicyScope>,
+) -> Result<(Option<WorkspaceConfig>, engineer_icm::IcmStore), ApiError> {
+    if is_global_workspace_param(workspace) {
+        if scope == Some(PolicyScope::Workspace) {
+            return Err(ApiError::bad_request(
+                "A workspace is required for workspace-scoped workflows and policies.",
+            ));
+        }
+        return Ok((None, state.icm.global_store(&state.global_config_path)));
+    }
+    let ws = load_ws(state, workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    Ok((Some(ws), store))
 }
 
 #[derive(serde::Serialize)]
@@ -113,11 +144,15 @@ async fn list_workflows(
     State(state): State<Arc<AppState>>,
     Query(query): Query<WorkflowListQuery>,
 ) -> Result<Json<Vec<WorkflowListEntry>>, ApiError> {
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
-    let summaries = store.list_workflows().map_err(icm_err_to_api)?;
+    let (ws_opt, store) = resolve_def_store(&state, &query.workspace, None)?;
+    let summaries = store
+        .list_workflows()
+        .map_err(icm_err_to_api)?
+        .into_iter()
+        .filter(|s| ws_opt.is_some() || s.scope == PolicyScope::Global)
+        .collect::<Vec<_>>();
     let mut run_counts = BTreeMap::new();
-    if query.include_usage {
+    if query.include_usage && ws_opt.is_some() {
         for item in store.list_work_items().map_err(icm_err_to_api)? {
             for run in store.list_runs(&item.id).map_err(icm_err_to_api)? {
                 *run_counts
@@ -147,8 +182,7 @@ async fn create_workflow(
     State(state): State<Arc<AppState>>,
     Json(mut body): Json<SaveWorkflowBody>,
 ) -> Result<(StatusCode, Json<WorkflowDef>), ApiError> {
-    let ws = load_ws(&state, &body.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &body.workspace, Some(body.workflow.scope))?;
     body.workflow.updated_at = Some(Utc::now());
     store
         .save_workflow_draft(&body.workflow)
@@ -160,8 +194,7 @@ async fn install_workflow_from_template(
     State(state): State<Arc<AppState>>,
     Json(body): Json<InstallTemplateBody>,
 ) -> Result<(StatusCode, Json<InstallTemplateResponse>), ApiError> {
-    let ws = load_ws(&state, &body.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &body.workspace, body.scope)?;
 
     let bundle = get_template(&body.template_id).ok_or_else(|| {
         ApiError::not_found(format!(
@@ -230,11 +263,10 @@ async fn install_workflow_from_template(
 async fn get_workflow_draft(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<WorkflowDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
         store
             .load_workflow_draft(scope, &id)
@@ -245,7 +277,7 @@ async fn get_workflow_draft(
 async fn put_workflow_draft(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
     Json(mut workflow): Json<WorkflowDef>,
 ) -> Result<Json<WorkflowDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
@@ -255,8 +287,7 @@ async fn put_workflow_draft(
             workflow.id
         )));
     }
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     workflow.scope = scope;
     workflow.updated_at = Some(Utc::now());
     store.save_workflow_draft(&workflow).map_err(icm_err_to_api)?;
@@ -266,12 +297,11 @@ async fn put_workflow_draft(
 async fn validate_workflow_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
     body: Bytes,
 ) -> Result<Json<ValidationResponse>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
 
     let workflow = if body.iter().all(u8::is_ascii_whitespace) {
         store
@@ -293,11 +323,10 @@ async fn validate_workflow_handler(
 async fn publish_workflow_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<WorkflowDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
         store
             .publish_workflow(scope, &id)
@@ -308,11 +337,10 @@ async fn publish_workflow_handler(
 async fn get_workflow_version(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id, version)): AxumPath<(String, String, u32)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<WorkflowDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
         store
             .load_workflow_version(scope, &id, version)
@@ -322,19 +350,23 @@ async fn get_workflow_version(
 
 async fn list_policies(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<Vec<PolicySummary>>, ApiError> {
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
-    Ok(Json(store.list_policies().map_err(icm_err_to_api)?))
+    let (ws_opt, store) = resolve_def_store(&state, &query.workspace, None)?;
+    let policies = store
+        .list_policies()
+        .map_err(icm_err_to_api)?
+        .into_iter()
+        .filter(|p| ws_opt.is_some() || p.scope == PolicyScope::Global)
+        .collect();
+    Ok(Json(policies))
 }
 
 async fn create_policy(
     State(state): State<Arc<AppState>>,
     Json(mut body): Json<SavePolicyBody>,
 ) -> Result<(StatusCode, Json<ContextPolicyDef>), ApiError> {
-    let ws = load_ws(&state, &body.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &body.workspace, Some(body.policy.scope))?;
     body.policy.updated_at = Some(Utc::now());
     store
         .save_policy_draft(&body.policy)
@@ -345,11 +377,10 @@ async fn create_policy(
 async fn get_policy_draft(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<ContextPolicyDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
         store
             .load_policy_draft(scope, &id)
@@ -360,7 +391,7 @@ async fn get_policy_draft(
 async fn put_policy_draft(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
     Json(mut policy): Json<ContextPolicyDef>,
 ) -> Result<Json<ContextPolicyDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
@@ -370,8 +401,7 @@ async fn put_policy_draft(
             policy.id
         )));
     }
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     policy.scope = scope;
     policy.updated_at = Some(Utc::now());
     store.save_policy_draft(&policy).map_err(icm_err_to_api)?;
@@ -381,11 +411,10 @@ async fn put_policy_draft(
 async fn publish_policy_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((scope_raw, id)): AxumPath<(String, String)>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<OptionalWorkspaceQuery>,
 ) -> Result<Json<ContextPolicyDef>, ApiError> {
     let scope = parse_scope(&scope_raw)?;
-    let ws = load_ws(&state, &query.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
         store.publish_policy(scope, &id).map_err(icm_err_to_api)?,
     ))
@@ -494,8 +523,7 @@ async fn preview_policy(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PolicyPreviewRequest>,
 ) -> Result<Json<PolicyPreviewResponse>, ApiError> {
-    let ws = load_ws(&state, &body.workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let (ws_opt, store) = resolve_def_store(&state, &body.workspace, None)?;
     let now = Utc::now();
 
     let refs: Vec<PolicyRef> = if body.policy_refs.is_empty() {
@@ -630,7 +658,11 @@ async fn preview_policy(
         }
     };
 
-    let repo_roots = repo_roots_for(&ws);
+    let repo_roots = ws_opt.as_ref().map(repo_roots_for).unwrap_or_default();
+    let preview_artifacts_dir = ws_opt
+        .as_ref()
+        .map(|ws| ws.artifacts_dir.clone())
+        .unwrap_or_else(|| scratch.path().join("artifacts"));
     let session_isolation = body.session_isolation.unwrap_or(EnforcementLevel::Enforced);
 
     let snapshot = resolve_context_snapshot(ResolveContextInput {
@@ -639,7 +671,7 @@ async fn preview_policy(
         epoch: run.epoch,
         run: &run,
         policies: &policies,
-        artifacts_dir: &ws.artifacts_dir,
+        artifacts_dir: &preview_artifacts_dir,
         work_item_dir: &work_item_dir,
         run_dir: &run_dir,
         repo_roots: &repo_roots,
@@ -878,36 +910,28 @@ fn find_blocking_items_for_ws(
 fn build_assignments_response(state: &AppState) -> Result<WorkflowAssignmentsResponse, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let global_icm_root = state.icm.global_icm_root(&state.global_config_path);
     let mut global_workflow = None;
     let mut global_options = Vec::new();
     let mut workspaces = Vec::new();
 
-    // Collect global workflow options from the first reachable workspace (or global store directly).
-    if let Some((_first_id, first_path)) = global.workspaces.iter().next() {
-        if let Ok(first_ws) = WorkspaceConfig::load_from_dir(first_path) {
-            let store = state.icm.store_for(&state.global_config_path, &first_ws);
-            if let Ok(summaries) = store.list_workflows() {
-                for s in summaries {
-                    if let Some(latest_version) = s.latest_version.filter(|&v| v > 0) {
-                        if s.scope == PolicyScope::Global {
-                            global_options.push(WorkflowRefInfo {
-                                scope: s.scope,
-                                id: s.id,
-                                name: s.name,
-                                latest_version,
-                            });
-                        }
-                    }
+    // Collect global workflow options from the global ICM store (works even with zero workspaces).
+    let global_store = state.icm.global_store(&state.global_config_path);
+    if let Ok(summaries) = global_store.list_workflows() {
+        for s in summaries {
+            if let Some(latest_version) = s.latest_version.filter(|&v| v > 0) {
+                if s.scope == PolicyScope::Global {
+                    global_options.push(WorkflowRefInfo {
+                        scope: s.scope,
+                        id: s.id,
+                        name: s.name,
+                        latest_version,
+                    });
                 }
             }
-            if let Some(ref binding) = global.icm_default_workflow {
-                global_workflow = resolve_workflow_info(&store, binding);
-            }
         }
-    } else if let Some(ref binding) = global.icm_default_workflow {
-        let store = engineer_icm::IcmStore::new(&global_icm_root, &global_icm_root);
-        global_workflow = resolve_workflow_info(&store, binding);
+    }
+    if let Some(ref binding) = global.icm_default_workflow {
+        global_workflow = resolve_workflow_info(&global_store, binding);
     }
 
     for (ws_id, ws_path) in &global.workspaces {
@@ -1916,6 +1940,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: Vec::new(),
+                diff_stats: None,
                 last_error: None,
                 updated_at: None,
             },
@@ -1934,6 +1959,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: Vec::new(),
+                diff_stats: None,
                 last_error: None,
                 updated_at: None,
             },

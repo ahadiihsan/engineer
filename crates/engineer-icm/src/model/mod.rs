@@ -27,9 +27,11 @@ pub use run::{
     WorkflowRun,
 };
 pub use task::{
-    InternalTask, InternalTaskStatus, ManagedTask, ManagedTaskMeta, ManagedTaskPriority,
-    ManagedTaskStatus, RunExecutionState, ScopeExceptionRecord, TaskExecRecord, TaskExecStatus,
-    TrunkState,
+    is_task_settings_locked, normalize_task_depends_on, unsatisfied_task_dependencies,
+    validate_task_dependencies, InternalTask, InternalTaskStatus, ManagedTask,
+    ManagedTaskAgentConfig, ManagedTaskAgentMode, ManagedTaskMeta, ManagedTaskPriority,
+    ManagedTaskSeverity, ManagedTaskStatus, RunExecutionState, ScopeExceptionRecord, TaskDiffStats,
+    TaskExecRecord, TaskExecStatus, TrunkState,
 };
 pub use workflow::{EdgeDef, EdgeKind, PinnedPolicyRef, WorkflowDef};
 
@@ -485,6 +487,9 @@ mod tests {
         assert!(ManagedTaskPriority::Critical.rank() < ManagedTaskPriority::High.rank());
         assert!(ManagedTaskPriority::High.rank() < ManagedTaskPriority::Medium.rank());
         assert!(ManagedTaskPriority::Medium.rank() < ManagedTaskPriority::Low.rank());
+        assert!(ManagedTaskSeverity::Critical.rank() < ManagedTaskSeverity::Major.rank());
+        assert!(ManagedTaskSeverity::Major.rank() < ManagedTaskSeverity::Minor.rank());
+        assert!(ManagedTaskSeverity::Minor.rank() < ManagedTaskSeverity::Trivial.rank());
 
         let task = ManagedTask {
             meta: ManagedTaskMeta {
@@ -492,6 +497,15 @@ mod tests {
                 title: "Implement endpoint".into(),
                 status: ManagedTaskStatus::ReconciliationRequired,
                 priority: ManagedTaskPriority::High,
+                severity: ManagedTaskSeverity::Major,
+                order: Some(1),
+                auto_work: true,
+                agent_config: ManagedTaskAgentConfig {
+                    mode: ManagedTaskAgentMode::Custom,
+                    agent: Some("claude".into()),
+                    model: Some("claude-sonnet-4".into()),
+                    thinking_level: Some("high".into()),
+                },
                 origin_node_id: "plan".into(),
                 origin_attempt: 1,
                 origin_epoch: 1,
@@ -542,6 +556,11 @@ mod tests {
                 dirty_worktree: true,
                 existing_commits: vec!["deadbeef".into()],
                 scope_violations: vec!["README.md".into()],
+                diff_stats: Some(TaskDiffStats {
+                    files_changed: 2,
+                    additions: 14,
+                    deletions: 3,
+                }),
                 last_error: Some("server restarted".into()),
                 updated_at: Some(ts("2026-12-19T02:00:00Z")),
             },
@@ -719,5 +738,133 @@ mod tests {
             run.latest_execution("spec").map(|e| e.governance_state),
             Some(GovernanceState::Approved)
         );
+    }
+
+    #[test]
+    fn managed_task_legacy_defaults_and_agent_config_normalization() {
+        let legacy_yaml = r#"
+id: T-LEGACY
+title: Legacy task
+origin_node_id: tickets
+origin_attempt: 1
+origin_epoch: 1
+created_at: 2026-12-19T00:00:00Z
+updated_at: 2026-12-19T00:00:00Z
+"#;
+        let meta: ManagedTaskMeta =
+            serde_yaml::from_str(legacy_yaml).expect("deserialize legacy meta");
+        assert_eq!(meta.priority, ManagedTaskPriority::Medium);
+        assert_eq!(meta.severity, ManagedTaskSeverity::Minor);
+        assert_eq!(meta.order, None);
+        assert!(meta.auto_work);
+        assert_eq!(meta.agent_config.mode, ManagedTaskAgentMode::Default);
+
+        // Default mode clears stray overrides.
+        let cleared = ManagedTaskAgentConfig {
+            mode: ManagedTaskAgentMode::Default,
+            agent: Some("claude".into()),
+            model: Some("sonnet".into()),
+            thinking_level: Some("high".into()),
+        }
+        .normalized()
+        .expect("default normalized");
+        assert!(cleared.agent.is_none());
+        assert!(cleared.model.is_none());
+        assert!(cleared.thinking_level.is_none());
+
+        // Custom mode requires an agent runner and trims values.
+        assert!(ManagedTaskAgentConfig {
+            mode: ManagedTaskAgentMode::Custom,
+            agent: Some("   ".into()),
+            model: None,
+            thinking_level: None,
+        }
+        .normalized()
+        .is_err());
+
+        let custom = ManagedTaskAgentConfig {
+            mode: ManagedTaskAgentMode::Custom,
+            agent: Some(" codex ".into()),
+            model: Some(" ".into()),
+            thinking_level: Some(" high ".into()),
+        }
+        .normalized()
+        .expect("custom normalized");
+        assert_eq!(custom.agent.as_deref(), Some("codex"));
+        assert!(custom.model.is_none());
+        assert_eq!(custom.thinking_level.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn managed_task_dependency_validation_and_settings_lock() {
+        let mk = |id: &str, status: ManagedTaskStatus, deps: Vec<&str>| ManagedTask {
+            meta: ManagedTaskMeta {
+                id: id.into(),
+                title: id.into(),
+                status,
+                priority: ManagedTaskPriority::Medium,
+                severity: ManagedTaskSeverity::Minor,
+                order: None,
+                auto_work: true,
+                agent_config: ManagedTaskAgentConfig::default(),
+                origin_node_id: "tickets".into(),
+                origin_attempt: 1,
+                origin_epoch: 1,
+                executor_node_id: Some("dev".into()),
+                task_group: None,
+                target_repo: None,
+                target_paths: vec![],
+                depends_on: deps.into_iter().map(str::to_owned).collect(),
+                retained_in_epoch: None,
+                scope_exceptions: vec![],
+                created_at: ts("2026-12-19T00:00:00Z"),
+                updated_at: ts("2026-12-19T00:00:00Z"),
+            },
+            body: String::new(),
+        };
+
+        // Valid DAG.
+        let dag = vec![
+            mk("a", ManagedTaskStatus::Done, vec![]),
+            mk("b", ManagedTaskStatus::Open, vec!["a"]),
+            mk("c", ManagedTaskStatus::Open, vec!["a", "b"]),
+        ];
+        assert!(validate_task_dependencies(&dag).is_ok());
+        assert!(unsatisfied_task_dependencies(&dag[1], &dag).is_empty());
+        assert_eq!(unsatisfied_task_dependencies(&dag[2], &dag), vec!["b"]);
+
+        // Self-dependency, unknown dependency, and 3-node cycle.
+        assert!(validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["a"])]).is_err());
+        assert!(validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["nope"])]).is_err());
+        let cycle = vec![
+            mk("a", ManagedTaskStatus::Open, vec!["c"]),
+            mk("b", ManagedTaskStatus::Open, vec!["a"]),
+            mk("c", ManagedTaskStatus::Open, vec!["b"]),
+        ];
+        let err = validate_task_dependencies(&cycle).expect_err("must detect cycle");
+        assert!(err.contains("circular"), "unexpected error: {err}");
+
+        // Lock rules.
+        let open = mk("o", ManagedTaskStatus::Open, vec![]);
+        assert!(!is_task_settings_locked(&open, None));
+        let running_rec = TaskExecRecord {
+            task_id: "o".into(),
+            status: TaskExecStatus::Running,
+            task_exec_attempt: 1,
+            executor_attempt: 1,
+            executor_node_id: Some("dev".into()),
+            repo: None,
+            branch: None,
+            worktree_path: None,
+            dirty_worktree: false,
+            existing_commits: vec![],
+            scope_violations: vec![],
+            diff_stats: None,
+            last_error: None,
+            updated_at: None,
+        };
+        assert!(is_task_settings_locked(&open, Some(&running_rec)));
+        assert!(is_task_settings_locked(&mk("p", ManagedTaskStatus::InProgress, vec![]), None));
+        assert!(is_task_settings_locked(&mk("d", ManagedTaskStatus::Done, vec![]), None));
     }
 }

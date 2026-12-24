@@ -102,6 +102,12 @@ impl IcmService {
         IcmStore::new(self.global_icm_root(global_config_path), &ws.artifacts_dir)
     }
 
+    /// Builds an [`IcmStore`] exposing only the global ICM library (when no workspace is selected/registered).
+    pub fn global_store(&self, global_config_path: &Path) -> IcmStore {
+        let root = self.global_icm_root(global_config_path);
+        IcmStore::new(&root, root.join(".global-only-no-workspace"))
+    }
+
     /// Scans every run's `execution_state.yaml` across `workspaces` and transitions
     /// any `TaskExecStatus::Running` record to `TaskExecStatus::Interrupted`, marking
     /// `active = false` and persisting atomically.

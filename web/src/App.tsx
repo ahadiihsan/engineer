@@ -2983,6 +2983,11 @@ export function App() {
         "@container/shell me-2 mb-2 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-xs sm:me-5 sm:mb-3 sm:rounded-3xl",
         usesSidebar ? "ms-0.5 mt-2 sm:mt-3" : "ms-2 sm:ms-5 sm:mt-2",
       )}>
+        {activeSection === "icm" ? (
+          <h1 id="engineer-page-title" tabIndex={-1} className="sr-only">
+            {sectionTitle}
+          </h1>
+        ) : (
         <div className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default">
           <div className={cx(
             "grid min-h-14 items-start gap-x-3 gap-y-2 p-3 @lg/topbar:px-4",
@@ -3105,12 +3110,6 @@ export function App() {
                     <h1 id="engineer-page-title" tabIndex={-1} className="text-title-2-semibold text-text-primary focus-visible:outline-border-focus-ring">
                       {sectionTitle}
                     </h1>
-                    {activeSection === "icm" && activeWorkspaceId && (
-                      <Chip variant="caption" color="soft">{activeWorkspaceId}</Chip>
-                    )}
-                    {activeSection === "icm" && workspacesLoaded && !activeWorkspaceId && (
-                      <Button size="small" variant="secondary" onClick={() => setAddWorkspaceOpen(true)}>Add Workspace</Button>
-                    )}
                     {activeSection === "dashboard" && workspaces.length > 0 && (
                       <Chip variant="caption" color="soft">
                         All {dashboard?.workspaces.length ?? workspaces.length} workspaces
@@ -3273,6 +3272,7 @@ export function App() {
             )}
           </div>
         </div>
+        )}
 
         <main
           className={cx(
@@ -3319,7 +3319,14 @@ export function App() {
         )}
         {activeSection === "icm" ? (
           <Suspense fallback={<p role="status" className="p-4 text-body-regular text-text-secondary">Loading ICM…</p>}>
-            <IcmWorkspaceView workspaceId={activeWorkspaceId} workspaces={workspaces} onDirtyChange={setIcmDirty} />
+            <IcmWorkspaceView
+              workspaceId={activeWorkspaceId}
+              workspaces={workspaces}
+              theme={theme}
+              onDirtyChange={setIcmDirty}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onOpenSettings={() => setActiveSection("settings")}
+            />
           </Suspense>
         ) : activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState

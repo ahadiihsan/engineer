@@ -85,7 +85,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             id: "planning".to_owned(),
             name: "Planning".to_owned(),
             description: "Split work into disjoint backend and frontend managed tasks.".to_owned(),
-            instructions: "Write plan.md and generate at least 2 managed tasks partitioned into 'backend' and 'frontend' task_groups.".to_owned(),
+            instructions: "Write plan.md and create at least 2 managed tasks via icm_create_managed_tasks partitioned into 'backend' and 'frontend' task_groups. For every task, fill: explicit id (when wiring dependencies in the same batch), concise title, clear Markdown body with acceptance criteria, priority (critical/high/medium/low), severity (critical/major/minor/trivial), optional order (lower runs first within the same priority/severity), auto_work (set false only for manual-only tasks), target_repo and narrow disjoint target_paths, and depends_on (acyclic task IDs). Leave agent_config omitted unless a custom runner, model, or thinking level is needed. You can refine unlocked (open/assigned) tasks via icm_update_managed_task before execution starts.".to_owned(),
             instruction_constraints: Vec::new(),
             kind: NodeKind::Task,
             context: NodeContextSpec {

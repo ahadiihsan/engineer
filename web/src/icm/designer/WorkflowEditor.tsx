@@ -616,10 +616,11 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
 
   useEffect(() => {
     let active = true;
+    const isGlobalOnly = !workspaceId || workspaceId === "__global__";
     Promise.allSettled([
-      icmApi.listPolicies(workspaceId),
-      icmApi.getActors(workspaceId),
-      icmApi.getWorkspaceCatalog(workspaceId),
+      icmApi.listPolicies(isGlobalOnly ? "__global__" : workspaceId),
+      isGlobalOnly ? Promise.resolve({ actors: [] }) : icmApi.getActors(workspaceId),
+      isGlobalOnly ? Promise.resolve(null) : icmApi.getWorkspaceCatalog(workspaceId),
     ]).then(([contextPolicies, directory, wsCatalog]) => {
       if (!active) return;
       if (contextPolicies.status === "fulfilled") setPolicies(contextPolicies.value);

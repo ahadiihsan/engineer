@@ -73,10 +73,11 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
   onClose: () => void; onCreate: (workspaceId: string, workflow: WorkflowDef) => void;
 }) {
   const [step, setStep] = useState<1 | 2>(1);
+  const hasWorkspaces = workspaces.length > 0;
   const currentWorkspace = defaultWorkspaceId || workspaces[0]?.id || "";
   const [selectedWorkspace, setSelectedWorkspace] = useState(currentWorkspace);
   const [scope, setScope] = useState<PolicyScope>("global");
-  const requestWorkspace = scope === "global" ? currentWorkspace : selectedWorkspace;
+  const requestWorkspace = scope === "global" ? (currentWorkspace || "__global__") : selectedWorkspace;
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [id, setId] = useState("");
@@ -218,7 +219,7 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
                   onSelectionChange={(keys) => setScope(keys.has("global") ? "global" : "workspace")}
                 >
                   <SegmentedControlItem id="global" className="flex-1">Global</SegmentedControlItem>
-                  <SegmentedControlItem id="workspace" className="flex-1">Workspace</SegmentedControlItem>
+                  <SegmentedControlItem id="workspace" className="flex-1" isDisabled={!hasWorkspaces}>Workspace</SegmentedControlItem>
                 </SegmentedControl>
               </div>
 

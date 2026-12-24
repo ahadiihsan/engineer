@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
@@ -831,6 +832,41 @@ async fn update_work_item_handler(
     Ok(Json(item))
 }
 
+async fn serve_persisted_session_snapshot(
+    mut socket: WebSocket,
+    runner: String,
+    model: Option<String>,
+    thinking_level: Option<String>,
+    messages: Vec<crate::chat::ChatMessage>,
+) {
+    let snapshot = json!({
+        "type": "snapshot",
+        "messages": messages,
+        "pending_approvals": [],
+        "queued_prompts": [],
+        "approval_level": "auto_edits",
+        "runner": runner,
+        "current_model": model,
+        "current_thinking_level": thinking_level,
+        "available_models": [],
+        "active_turn": false,
+        "live_thinking": "",
+        "live_text": "",
+    });
+    if socket
+        .send(Message::Text(snapshot.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Some(Ok(msg)) = socket.recv().await {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+    }
+}
+
 async fn ws_task_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -843,27 +879,101 @@ async fn ws_task_chat(
     let exec_state = store
         .load_execution_state(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
-    let record = exec_state
-        .tasks
-        .get(&task_id)
-        .ok_or_else(|| ApiError::not_found(format!("No execution record for task `{task_id}`")))?;
-    let exec_node_id = record
-        .executor_node_id
+    let record = exec_state.tasks.get(&task_id);
+    let sid_opt = record.and_then(|rec| {
+        rec.executor_node_id
+            .as_deref()
+            .map(|exec_node_id| format!("{run_id}:{exec_node_id}:{task_id}:exec-{}", rec.task_exec_attempt))
+    });
+
+    if let Some(ref sid) = sid_opt {
+        let chat_key = ChatHub::key(&ws.id, &work_item_id, sid);
+        if let Some(running) = state.chat_hub.get(&chat_key) {
+            let ws_name = ws.id.clone();
+            return Ok(ws_upgrade.on_upgrade(move |socket| {
+                chat::attach_chat_socket(socket, running, ws_name, work_item_id)
+            }));
+        }
+    }
+
+    let item_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let persisted = sid_opt
         .as_deref()
-        .ok_or_else(|| ApiError::not_found(format!("Task `{task_id}` has no executor node")))?;
-    let sid = format!(
-        "{run_id}:{exec_node_id}:{task_id}:exec-{}",
-        record.task_exec_attempt
-    );
-    let chat_key = ChatHub::key(&ws.id, &work_item_id, &sid);
-    let running = state.chat_hub.get(&chat_key).ok_or_else(|| {
-        ApiError::not_found(format!(
-            "Live chat session `{sid}` for task `{task_id}` is not currently running"
-        ))
-    })?;
-    let ws_name = ws.id.clone();
+        .and_then(|sid| engineer_core::sessions::get_session_record(&item_dir, sid))
+        .or_else(|| {
+            // Fall back to the latest saved session matching this task_id.
+            engineer_core::sessions::list_sessions(&item_dir)
+                .ok()
+                .and_then(|list| {
+                    list.into_iter().find(|rec| {
+                        let (_, _, tid) = parse_icm_session_meta(&run_id, &rec.id);
+                        tid.as_deref() == Some(task_id.as_str())
+                    })
+                })
+        });
+    let Some(sess_rec) = persisted else {
+        return Err(ApiError::not_found(format!(
+            "No live or saved session found for task `{task_id}`"
+        )));
+    };
+    let task_opt = store.load_managed_task(&work_item_id, &run_id, &task_id).ok();
+    let is_resumable = task_opt.as_ref().is_some_and(|t| {
+        t.meta.status == engineer_icm::model::ManagedTaskStatus::InProgress
+    }) && record.is_none_or(|r| r.status != engineer_icm::model::TaskExecStatus::Merged);
+
+    if is_resumable {
+        let task = task_opt.as_ref();
+        let target_repo_name = record
+            .and_then(|r| r.repo.as_deref())
+            .or_else(|| task.and_then(|t| t.meta.target_repo.as_deref()));
+        let matched_target = target_repo_name
+            .and_then(|name| ws.targets.iter().find(|t| t.name == name))
+            .or_else(|| ws.targets.first());
+        let cwd = record
+            .and_then(|r| r.worktree_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| matched_target.map(|t| t.path.clone()))
+            .unwrap_or_else(|| item_dir.clone());
+        let mention_targets = ws
+            .targets
+            .iter()
+            .map(|t| (t.name.clone(), t.path.clone()))
+            .collect();
+        let stage = record
+            .and_then(|r| r.executor_node_id.clone())
+            .or_else(|| task.and_then(|t| t.meta.executor_node_id.clone()));
+        let cfg = ChatLaunchConfig {
+            workspace: ws.id.clone(),
+            cwd,
+            runner: sess_rec.runner,
+            session_id: sess_rec.id,
+            item_id: work_item_id,
+            stage,
+            item_dir,
+            artifacts_dir: ws.artifacts_dir.clone(),
+            extra_source_dirs: Vec::new(),
+            mention_targets,
+            mention_issue_cache: Arc::clone(&state.mention_issues),
+            seed_prompt: None,
+            system_instruction: None,
+            resume: true,
+            model: sess_rec.model,
+            thinking_level: sess_rec.thinking_level,
+            sql_mcp_enabled: false,
+            sql_mcp_internal: false,
+            agent_session_id: sess_rec.agent_session_id,
+        };
+        let hub = Arc::clone(&state.chat_hub);
+        return Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, hub)));
+    }
+
+    let messages = chat::load_persisted_chat_messages(&item_dir, &sess_rec.id);
+    let runner = sess_rec.runner;
+    let model = sess_rec.model;
+    let thinking_level = sess_rec.thinking_level;
     Ok(ws_upgrade.on_upgrade(move |socket| {
-        chat::attach_chat_socket(socket, running, ws_name, work_item_id)
+        serve_persisted_session_snapshot(socket, runner, model, thinking_level, messages)
     }))
 }
 

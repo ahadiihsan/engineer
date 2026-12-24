@@ -14,9 +14,9 @@ use engineer_core::config::WorkspaceConfig;
 use engineer_icm::context::{resolve_context_snapshot, validate_task_target_subset, ResolveContextInput};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ContextSnapshot, EnforcementLevel, ExecutionProfile, ManagedTask, ManagedTaskStatus, NodeDef,
-    NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkState, WorkflowDef,
-    WorkflowRun,
+    ContextSnapshot, EnforcementLevel, ExecutionProfile, ManagedTask, ManagedTaskAgentMode,
+    ManagedTaskStatus, NodeDef, NodeExecStatus, RunExecutionState, TaskDiffStats, TaskExecRecord,
+    TaskExecStatus, TrunkState, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::IcmStore;
 use tokio::sync::watch;
@@ -102,6 +102,9 @@ pub fn select_eligible_tasks(
             ) {
                 return false;
             }
+            if !task.meta.auto_work {
+                return false;
+            }
             if !task_in_node_scope(task, node_id, task_group) {
                 return false;
             }
@@ -126,12 +129,14 @@ pub fn select_eligible_tasks(
         })
         .collect();
 
-    // `ManagedTaskPriority::rank()` returns 0 for Critical up to 3 for Low.
+    // `rank()` returns 0 for Critical up to 3 for Low/Trivial; explicit order precedes unordered tasks.
     eligible.sort_by(|a, b| {
         a.meta
             .priority
             .rank()
             .cmp(&b.meta.priority.rank())
+            .then_with(|| a.meta.severity.rank().cmp(&b.meta.severity.rank()))
+            .then_with(|| a.meta.order.unwrap_or(u32::MAX).cmp(&b.meta.order.unwrap_or(u32::MAX)))
             .then_with(|| a.meta.id.cmp(&b.meta.id))
     });
 
@@ -505,6 +510,7 @@ pub(crate) fn launch_task_execution(
         dirty_worktree,
         existing_commits,
         scope_violations: Vec::new(),
+        diff_stats: None,
         last_error: None,
         updated_at: Some(now),
     };
@@ -524,12 +530,26 @@ pub(crate) fn launch_task_execution(
 
     // Launch a fresh headless ChatHub session keyed under `node_lock_key` so
     // `cleanup_superseded_execution`'s `chat_hub.kill_prefix(&nkey)` cancels it cleanly.
+    let custom_agent = if task.meta.agent_config.mode == ManagedTaskAgentMode::Custom {
+        Some(&task.meta.agent_config)
+    } else {
+        None
+    };
     let runner_name = runner_override
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| custom_agent.and_then(|c| c.agent.clone()).filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| ws.dev_execution.default_agent.agent.clone());
-    let model = model_override.or_else(|| ws.dev_execution.default_agent.model.clone());
+    let model = model_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| custom_agent.and_then(|c| c.model.clone()).filter(|s| !s.trim().is_empty()))
+        .or_else(|| ws.dev_execution.default_agent.model.clone());
     let thinking_level = thinking_override
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            custom_agent
+                .and_then(|c| c.thinking_level.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| match &node.participant {
             engineer_icm::model::ParticipantSpec::Agent { thinking_level, .. }
             | engineer_icm::model::ParticipantSpec::HumanAgent { thinking_level, .. } => {
@@ -643,6 +663,49 @@ async fn finalize_task_execution_callback(
         return;
     };
 
+    // Best-effort diff stats capture before updating the execution record.
+    let computed_stats = (|| -> Option<(TaskDiffStats, Vec<String>)> {
+        let task = store.load_managed_task(work_item_id, run_id, task_id).ok()?;
+        let rec = exec_state.tasks.get(task_id)?;
+        let repo_name = rec.repo.as_deref().or(task.meta.target_repo.as_deref())?;
+        let (repo_path, _) = resolve_ws_target(&ws, repo_name).ok()?;
+        let trunk_branch = exec_state
+            .trunks
+            .get(repo_name)
+            .map(|t| t.trunk_branch.clone())
+            .unwrap_or_else(|| run_trunk_branch(run_id));
+        let task_branch = rec
+            .branch
+            .clone()
+            .unwrap_or_else(|| task_branch_name(run_id, task_id));
+        let wt_dir = rec
+            .worktree_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| task_worktree_dir(&repo_path, run_id, task_id));
+        let git_dir = if wt_dir.exists() && wt_dir.join(".git").exists() {
+            wt_dir.as_path()
+        } else {
+            repo_path.as_path()
+        };
+        let summary = crate::icm::git::compute_task_diff(
+            git_dir,
+            &trunk_branch,
+            &task_branch,
+            &task.meta.target_paths,
+            &[],
+        )
+        .ok()?;
+        Some((
+            TaskDiffStats {
+                files_changed: summary.files_changed,
+                additions: summary.additions,
+                deletions: summary.deletions,
+            },
+            summary.scope_violations,
+        ))
+    })();
+
     let Some(rec) = exec_state.tasks.get_mut(task_id) else {
         return;
     };
@@ -652,6 +715,10 @@ async fn finalize_task_execution_callback(
         || rec.status != TaskExecStatus::Running
     {
         return;
+    }
+
+    if let Some((stats, _)) = computed_stats {
+        rec.diff_stats = Some(stats);
     }
 
     let now = Utc::now();
@@ -1064,6 +1131,10 @@ mod tests {
                 title: format!("Task {id}"),
                 status,
                 priority,
+                severity: engineer_icm::model::ManagedTaskSeverity::Minor,
+                order: None,
+                auto_work: true,
+                agent_config: engineer_icm::model::ManagedTaskAgentConfig::default(),
                 origin_node_id: "plan".to_owned(),
                 origin_attempt: 1,
                 origin_epoch,
@@ -1256,6 +1327,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: Vec::new(),
+                diff_stats: None,
                 last_error: None,
                 updated_at: None,
             },
@@ -1274,6 +1346,7 @@ mod tests {
                 dirty_worktree: false,
                 existing_commits: Vec::new(),
                 scope_violations: Vec::new(),
+                diff_stats: None,
                 last_error: None,
                 updated_at: None,
             },
@@ -1310,6 +1383,85 @@ mod tests {
         ));
         let direct = select_eligible_tasks(&by_exec, &exec, "backend_dev", None, 2, 3);
         assert_eq!(direct, vec!["be-direct"]);
+    }
+
+    #[test]
+    fn select_eligible_tasks_respects_auto_work_severity_and_order() {
+        let mut t_manual = make_task(
+            "t-manual",
+            ManagedTaskStatus::Open,
+            ManagedTaskPriority::Critical,
+            1,
+            None,
+            Some("dev"),
+            None,
+            &[],
+            Some("api"),
+            &["src/a.rs"],
+        );
+        t_manual.meta.auto_work = false;
+
+        let mut t_minor_ord1 = make_task(
+            "t-minor-1",
+            ManagedTaskStatus::Open,
+            ManagedTaskPriority::High,
+            1,
+            None,
+            Some("dev"),
+            None,
+            &[],
+            Some("api"),
+            &["src/b.rs"],
+        );
+        t_minor_ord1.meta.severity = engineer_icm::model::ManagedTaskSeverity::Minor;
+        t_minor_ord1.meta.order = Some(1);
+
+        let mut t_major_ord2 = make_task(
+            "t-major-2",
+            ManagedTaskStatus::Open,
+            ManagedTaskPriority::High,
+            1,
+            None,
+            Some("dev"),
+            None,
+            &[],
+            Some("api"),
+            &["src/c.rs"],
+        );
+        t_major_ord2.meta.severity = engineer_icm::model::ManagedTaskSeverity::Major;
+        t_major_ord2.meta.order = Some(2);
+
+        let mut t_minor_unord = make_task(
+            "t-minor-unord",
+            ManagedTaskStatus::Open,
+            ManagedTaskPriority::High,
+            1,
+            None,
+            Some("dev"),
+            None,
+            &[],
+            Some("api"),
+            &["src/d.rs"],
+        );
+        t_minor_unord.meta.severity = engineer_icm::model::ManagedTaskSeverity::Minor;
+        t_minor_unord.meta.order = None;
+
+        let mut t_minor_ord0 = t_minor_ord1.clone();
+        t_minor_ord0.meta.id = "t-minor-0".to_owned();
+        t_minor_ord0.meta.order = Some(0);
+
+        let picked = select_eligible_tasks(
+            &[t_manual, t_minor_unord, t_minor_ord1, t_major_ord2, t_minor_ord0],
+            &RunExecutionState::default(),
+            "dev",
+            None,
+            1,
+            10,
+        );
+        assert_eq!(
+            picked,
+            vec!["t-major-2", "t-minor-0", "t-minor-1", "t-minor-unord"]
+        );
     }
 
     #[test]
@@ -1427,6 +1579,7 @@ mod tests {
             dirty_worktree: false,
             existing_commits: Vec::new(),
             scope_violations: Vec::new(),
+            diff_stats: None,
             last_error: None,
             updated_at: None,
         };

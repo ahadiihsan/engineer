@@ -964,7 +964,7 @@ mod tests {
         .unwrap();
         let result = list_resp.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
         assert!(tools.iter().any(|tool| tool["name"] == "cite_code"));
 
         let ctx_resp = handle_line(
@@ -1043,7 +1043,7 @@ mod tests {
         )
         .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 32);
+        assert_eq!(tools, 33);
 
         // sql_list_databases filters to "demo" workspace and hides password
         let db_resp = handle_line(
@@ -1073,7 +1073,7 @@ mod tests {
             .as_array()
             .unwrap()
             .len();
-        assert_eq!(tools2, 26);
+        assert_eq!(tools2, 27);
     }
 
     #[test]

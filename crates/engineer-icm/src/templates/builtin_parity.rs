@@ -290,7 +290,7 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
             id: "tickets".to_owned(),
             name: "Tickets".to_owned(),
             description: "Break approved design (or bypassed issue) into at least one managed task.".to_owned(),
-            instructions: "Create one or more scoped managed tasks targeting the 'dev' execution node.".to_owned(),
+            instructions: "Create one or more scoped managed tasks targeting the 'dev' execution node via icm_create_managed_tasks. For every task, fill: explicit id (when wiring dependencies in the same batch), concise title, clear Markdown body with acceptance criteria, priority (critical/high/medium/low), severity (critical/major/minor/trivial), optional order (0, 1, 2... when sequence matters within the same priority/severity), auto_work (set false only if a human must trigger it manually), target_repo and narrow target_paths, and depends_on (task IDs that must be Done first — keep the graph acyclic). Leave agent_config omitted unless the task specifically requires a custom runner, model, or thinking level. You can refine unlocked (open/assigned) tasks via icm_update_managed_task before execution starts.".to_owned(),
             instruction_constraints: Vec::new(),
             kind: NodeKind::Task,
             context: NodeContextSpec {

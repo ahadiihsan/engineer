@@ -67,7 +67,7 @@ import type {
 } from "../types";
 import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
 import { CreateIcmWorkItemModal, IcmIntakeChatModal } from "./IcmNewWorkItem";
-import { ManagedTaskPanel } from "./ManagedTaskPanel";
+import { ManagedTaskPanel, TaskDiffPanel } from "./ManagedTaskPanel";
 import { NodeDetailDrawer } from "./NodeDetailDrawer";
 import { NodeStatus, RunGraphCanvas } from "./RunGraphCanvas";
 import { StageWorkView } from "./StageWorkView";
@@ -599,6 +599,8 @@ function RunSurface({
   const [sessions, setSessions] = useState<icmApi.RunSessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [selectedSession, setSelectedSession] = useState<{ id: string; nodeId: string; attempt: number } | null>(null);
+  const [selectedTaskSessionId, setSelectedTaskSessionId] = useState<string | null>(null);
+  const [selectedTaskDiffId, setSelectedTaskDiffId] = useState<string | null>(null);
   const [rewindPrompt, setRewindPrompt] = useState<{ text: string; label: string; nodeId: string } | null>(null);
   const [graphNodeId, setGraphNodeId] = useState<string | null>(null);
   const [highlightTaskId, setHighlightTaskId] = useState<string | null>(initialTaskId);
@@ -734,6 +736,18 @@ function RunSurface({
   const isResumableStatus = (st?: string) =>
     st === "running" || st === "waiting_human" || st === "awaiting_approval" || st === "completed" || st === "failed";
   const activeCanShowSessions = Boolean(activeStageNode && activeStageNode.participant.kind !== "system");
+  const selectedTask = useMemo(
+    () => (selectedTaskSessionId && snapshot ? snapshot.tasks.find((t) => t.meta.id === selectedTaskSessionId) ?? null : null),
+    [selectedTaskSessionId, snapshot],
+  );
+  const selectedTaskRec = selectedTaskSessionId && run ? run.execution_state.tasks[selectedTaskSessionId] : undefined;
+  const selectedTaskIsLive = Boolean(selectedTask && (selectedTask.meta.status === "in_progress" || selectedTaskRec?.status === "running"));
+  const selectedDiffTask = useMemo(
+    () => (selectedTaskDiffId && snapshot ? snapshot.tasks.find((t) => t.meta.id === selectedTaskDiffId) ?? null : null),
+    [selectedTaskDiffId, snapshot],
+  );
+  const selectedDiffOwner = selectedDiffTask && run ? taskOwner(run.workflow, selectedDiffTask) : undefined;
+  const selectedDiffExec = selectedDiffOwner ? executions.get(selectedDiffOwner.id) : undefined;
   const chatTargetNode = useMemo(() => {
     if (!run) return activeStageNode;
     if (selectedSession) {
@@ -742,6 +756,7 @@ function RunSurface({
     return activeStageNode;
   }, [run, selectedSession, activeStageNode]);
   const chatTargetExec = chatTargetNode ? executions.get(chatTargetNode.id) : undefined;
+  const sessionPaneVisible = Boolean(agentOpen && (selectedDiffTask || selectedTask || (chatTargetNode && chatTargetExec)));
   const chatTargetAttempt = selectedSession?.attempt ?? chatTargetExec?.attempt ?? 1;
   const chatTargetSessionId = selectedSession?.id ?? (run && chatTargetNode ? `${run.id}:${chatTargetNode.id}:attempt-${chatTargetAttempt}` : "");
   const chatTargetHumanOnly = chatTargetNode?.participant.kind === "human";
@@ -846,14 +861,23 @@ function RunSurface({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {run && activeCanShowSessions && (
+            {run && (activeCanShowSessions || Boolean(selectedTask) || Boolean(selectedDiffTask)) && (
               <Button
-                variant={agentOpen ? "primary" : "secondary"}
+                variant={agentOpen && !selectedDiffTask ? "primary" : "secondary"}
                 size="small"
                 leadingIcon={RiTerminalBoxLine}
-                onClick={() => setAgentOpen((open) => !open)}
+                onClick={() => {
+                  if (selectedDiffTask) {
+                    setSelectedTaskSessionId(selectedDiffTask.meta.id);
+                    setSelectedTaskDiffId(null);
+                    setSessionView("chat");
+                    setAgentOpen(true);
+                  } else {
+                    setAgentOpen((open) => !open);
+                  }
+                }}
               >
-                {agentOpen ? "Hide sessions" : "Sessions"}
+                {agentOpen && !selectedDiffTask ? "Hide sessions" : "Sessions"}
               </Button>
             )}
             <CloseButton size="md" aria-label="Close work item" onClick={onClose} />
@@ -962,11 +986,17 @@ function RunSurface({
                 started
                 collapsed={railCollapsed}
                 onToggleCollapse={toggleRail}
-                onSelect={setTabKey}
+                onSelect={(nextKey) => {
+                  if (nextKey.startsWith("node:")) {
+                    setSelectedTaskSessionId(null);
+                    setSelectedTaskDiffId(null);
+                  }
+                  setTabKey(nextKey);
+                }}
               />
 
-              <div className={cx("grid min-h-0 min-w-0 flex-1 grid-cols-1", agentOpen && "lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]")}>
-                <div className={cx("flex min-h-0 min-w-0 flex-col bg-background-primary-default", agentOpen && "lg:border-e lg:border-separator-border")}>
+              <div className={cx("grid min-h-0 min-w-0 flex-1 grid-cols-1", sessionPaneVisible && "lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]")}>
+                <div className={cx("flex min-h-0 min-w-0 flex-col bg-background-primary-default", sessionPaneVisible && "lg:border-e lg:border-separator-border")}>
 
                 {/* Overview view */}
                 {tabKey === "overview" && (
@@ -1048,12 +1078,16 @@ function RunSurface({
                       actors={actors}
                       refresh={refresh}
                       onOpenAgent={() => {
+                        setSelectedTaskDiffId(null);
+                        setSelectedTaskSessionId(null);
                         setSelectedSession(null);
                         setSessionView("chat");
                         setAgentOpen(true);
                       }}
                       onRequestRewindPrompt={(activeDownstream, targetNode, customPrompt) => {
                         const downExec = executions.get(activeDownstream.id);
+                        setSelectedTaskDiffId(null);
+                        setSelectedTaskSessionId(null);
                         setTabKey(`node:${activeDownstream.id}`);
                         setSelectedSession(downExec ? {
                           id: `${run.id}:${activeDownstream.id}:attempt-${downExec.attempt}`,
@@ -1083,6 +1117,20 @@ function RunSurface({
                     actors={actors}
                     refresh={refresh}
                     highlightTaskId={highlightTaskId}
+                    onOpenTaskSession={(taskId) => {
+                      setSelectedTaskDiffId(null);
+                      setSelectedTaskSessionId(taskId);
+                      setSelectedSession(null);
+                      setSessionView("chat");
+                      setAgentOpen(true);
+                      void loadSessions();
+                    }}
+                    onOpenTaskDiff={(taskId) => {
+                      setSelectedTaskSessionId(null);
+                      setSelectedSession(null);
+                      setSelectedTaskDiffId(taskId);
+                      setAgentOpen(true);
+                    }}
                   />
                 </div>
                 )}
@@ -1107,25 +1155,91 @@ function RunSurface({
                 )}
                 </div>
 
-              {/* Split Sessions Panel (flush edge-to-edge inside split pane) */}
-              {agentOpen && chatTargetNode && chatTargetExec && (
-                <aside aria-label="Stage sessions" className="flex min-h-0 flex-col bg-background-primary-default">
+              {/* Split Right Panel (alternates between Task Diff and Sessions — zero nested modals) */}
+              {sessionPaneVisible && (
+                <aside aria-label={selectedDiffTask ? "Task diff" : "Sessions"} className="flex min-h-0 flex-col bg-background-primary-default">
+                  {selectedDiffTask ? (
+                    <>
+                      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2.5">
+                        <div className="min-w-0">
+                          <p className="truncate text-body-2-semibold text-text-primary">
+                            Task Diff · {selectedDiffTask.meta.title}
+                          </p>
+                          <p className="text-caption-2-regular text-text-tertiary">
+                            {selectedDiffTask.meta.id} · {readable(selectedDiffTask.meta.status)}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => {
+                              setSelectedTaskSessionId(selectedDiffTask.meta.id);
+                              setSelectedTaskDiffId(null);
+                              setSessionView("chat");
+                              void loadSessions();
+                            }}
+                          >
+                            {selectedDiffTask.meta.status === "in_progress" ? "Active Session" : "Session"}
+                          </Button>
+                          <CloseButton
+                            size="xs"
+                            aria-label="Close diff panel"
+                            onClick={() => {
+                              setSelectedTaskDiffId(null);
+                              setAgentOpen(false);
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <TaskDiffPanel
+                        key={selectedDiffTask.meta.id}
+                        workspaceId={workspaceId}
+                        run={run}
+                        task={selectedDiffTask}
+                        execution={selectedDiffExec}
+                        actors={actors}
+                        refresh={refresh}
+                        onClose={() => {
+                          setSelectedTaskDiffId(null);
+                          setAgentOpen(false);
+                        }}
+                      />
+                    </>
+                  ) : (
+                    <>
                   <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2.5">
                     <div className="min-w-0">
                       <p className="truncate text-body-2-semibold text-text-primary">
                         {sessionView === "history"
                           ? "Session history"
-                          : chatTargetHumanOnly
-                            ? `Q&A · ${chatTargetNode.name}`
-                            : `Session · ${chatTargetNode.name}`}
+                          : selectedTask
+                            ? `${selectedTaskIsLive ? "Active Session" : "Task Session"} · ${selectedTask.meta.title}`
+                            : chatTargetHumanOnly
+                              ? `Q&A · ${chatTargetNode?.name ?? ""}`
+                              : `Session · ${chatTargetNode?.name ?? ""}`}
                       </p>
                       <p className="text-caption-2-regular text-text-tertiary">
                         {sessionView === "history"
                           ? `${filteredSessions.length} session${filteredSessions.length === 1 ? "" : "s"}`
-                          : `Attempt ${chatTargetAttempt} · ${readable(chatTargetExec.status)}`}
+                          : selectedTask
+                            ? `${selectedTask.meta.id} · ${readable(selectedTask.meta.status)}${selectedTaskRec ? ` · Attempt ${selectedTaskRec.task_exec_attempt}` : ""}`
+                            : `Attempt ${chatTargetAttempt} · ${chatTargetExec ? readable(chatTargetExec.status) : ""}`}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      {selectedTask && selectedTaskRec?.branch && sessionView === "chat" && (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          onClick={() => {
+                            setSelectedTaskDiffId(selectedTask.meta.id);
+                            setSelectedTaskSessionId(null);
+                          }}
+                        >
+                          View Diff
+                        </Button>
+                      )}
                       <Button
                         size="xs"
                         variant={sessionView === "history" ? "primary" : "secondary"}
@@ -1193,13 +1307,24 @@ function RunSurface({
                         <ul className="flex flex-col gap-1.5">
                           {filteredSessions.map((sess) => {
                             const stageDef = sess.node_id ? run.workflow.nodes.find((n) => n.id === sess.node_id) : undefined;
-                            const isSelected = chatTargetSessionId === sess.id;
+                            const isSelected = sess.task_id
+                              ? selectedTaskSessionId === sess.task_id
+                              : !selectedTaskSessionId && chatTargetSessionId === sess.id;
                             return (
                               <li key={sess.id}>
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    if (sess.task_id) {
+                                      setSelectedTaskSessionId(sess.task_id);
+                                      setSelectedSession(null);
+                                      setTabKey("tasks");
+                                      setHighlightTaskId(sess.task_id);
+                                      setSessionView("chat");
+                                      return;
+                                    }
                                     if (!sess.node_id) return;
+                                    setSelectedTaskSessionId(null);
                                     setSelectedSession({
                                       id: sess.id,
                                       nodeId: sess.node_id,
@@ -1238,7 +1363,28 @@ function RunSurface({
                     </div>
                   ) : (
                     <div className="flex min-h-0 flex-1 flex-col">
-                      {activeCanChat ? (
+                      {selectedTask ? (
+                        <IcmLiveChatPanel
+                          key={`${run.id}:task:${selectedTask.meta.id}:${selectedTaskRec?.task_exec_attempt ?? 0}`}
+                          workspace={workspaceId}
+                          itemId={run.work_item_id}
+                          sessionId={selectedTask.meta.id}
+                          wsUrl={icmApi.taskChatWsUrl(workspaceId, run.id, selectedTask.meta.id, run.work_item_id)}
+                          readOnly={!selectedTaskIsLive}
+                          notice={!selectedTaskIsLive ? (
+                            <div className="border-b border-separator-border bg-background-secondary-default px-3 py-2 text-caption-1-regular text-text-secondary">
+                              <p>
+                                <span className="font-medium text-text-primary">Read-only task transcript:</span>{" "}
+                                Showing the recorded execution session for <span className="font-mono">{selectedTask.meta.id}</span>.
+                              </p>
+                            </div>
+                          ) : undefined}
+                          onTurnFinished={() => {
+                            void action.reload();
+                            void loadSessions();
+                          }}
+                        />
+                      ) : activeCanChat && chatTargetNode && chatTargetExec ? (
                         <IcmLiveChatPanel
                           key={`${run.id}:${chatTargetSessionId}`}
                           workspace={workspaceId}
@@ -1272,7 +1418,7 @@ function RunSurface({
                             void loadSessions();
                           }}
                         />
-                      ) : (
+                      ) : chatTargetNode && chatTargetExec ? (
                         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
                           <p className="max-w-xs text-body-2-regular text-text-secondary">
                             {chatTargetExec.status === "ready" || chatTargetExec.status === "blocked"
@@ -1297,8 +1443,10 @@ function RunSurface({
                             </Button>
                           )}
                         </div>
-                      )}
+                      ) : null}
                     </div>
+                  )}
+                    </>
                   )}
                 </aside>
               )}
@@ -1356,10 +1504,12 @@ function RunSurface({
 function WorkflowAssignmentsModal({
   assignments,
   onUpdated,
+  onOpenDesigner,
   onClose,
 }: {
   assignments: WorkflowAssignmentsResponse;
   onUpdated: (next: WorkflowAssignmentsResponse) => void;
+  onOpenDesigner?: () => void;
   onClose: () => void;
 }) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -1567,7 +1717,20 @@ function WorkflowAssignmentsModal({
           </div>
         </section>
       </ModalBody>
-      <ModalFooter>
+      <ModalFooter className={onOpenDesigner ? "justify-between" : undefined}>
+        {onOpenDesigner && (
+          <Button
+            variant="secondary"
+            leadingIcon={RiFlowChart}
+            disabled={Boolean(busyKey)}
+            onClick={() => {
+              onClose();
+              onOpenDesigner();
+            }}
+          >
+            Open Workflow Designer
+          </Button>
+        )}
         <Button variant="secondary" disabled={Boolean(busyKey)} onClick={onClose}>Done</Button>
       </ModalFooter>
     </Modal>
@@ -1619,7 +1782,7 @@ function WorkspaceGroupPicker({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-border-button-default bg-background-primary-default px-3 text-body-2-medium text-text-primary shadow-2xs transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg bg-background-secondary-default px-2.5 text-body-2-medium text-text-primary transition-colors duration-150 hover:bg-background-secondary-hover active:bg-background-primary-active outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
         <RiFolder3Line aria-hidden className="size-4 text-foreground-icon-secondary" />
         <span>{label}</span>
@@ -1705,12 +1868,45 @@ interface GroupedTaskEntry {
   task: ManagedTask;
 }
 
-export function RunBoardView({ workspaceId, workspaces }: {
+const SELECTED_RUN_WORKSPACES_KEY = "engineer.icm.selectedRunWorkspaces";
+
+function readPersistedRunWorkspaces(fallbackWorkspaceId: string): string[] {
+  try {
+    const raw = window.localStorage.getItem(SELECTED_RUN_WORKSPACES_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const ids = [...new Set(parsed.filter((v): v is string => typeof v === "string" && v.trim().length > 0))];
+        if (ids.length > 0) return ids;
+      }
+    }
+  } catch {
+    // Ignore storage read or parse errors.
+  }
+  return fallbackWorkspaceId ? [fallbackWorkspaceId] : [];
+}
+
+export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
   workspaceId: string;
   workspaces: WorkspaceSummary[];
+  onOpenDesigner?: () => void;
 }) {
   const [assignments, setAssignments] = useState<WorkflowAssignmentsResponse | null>(null);
-  const [selectedWsIds, setSelectedWsIds] = useState<string[]>(() => (workspaceId ? [workspaceId] : []));
+  const [selectedWsIds, setSelectedWsIds] = useState<string[]>(() => readPersistedRunWorkspaces(workspaceId));
+
+  useEffect(() => {
+    try {
+      if (!selectedWsIds.length) {
+        if (assignments && assignments.workspaces.length === 0) {
+          window.localStorage.removeItem(SELECTED_RUN_WORKSPACES_KEY);
+        }
+        return;
+      }
+      window.localStorage.setItem(SELECTED_RUN_WORKSPACES_KEY, JSON.stringify(selectedWsIds));
+    } catch {
+      // Ignore storage quota or privacy-mode errors.
+    }
+  }, [selectedWsIds, assignments]);
   const [boards, setBoards] = useState<Record<string, WorkspaceBoardResponse>>({});
   const [actorsByWs, setActorsByWs] = useState<Record<string, ActorProfile[]>>({});
   const [loading, setLoading] = useState(true);
@@ -1763,8 +1959,9 @@ export function RunBoardView({ workspaceId, workspaces }: {
   }, [loadAll, change]);
 
   // Fetch boards + actors for selected workspaces
+  const hasRegisteredWorkspace = workspaces.length > 0 || Boolean(assignments?.workspaces.length);
   useEffect(() => {
-    if (!selectedWsIds.length) return;
+    if (!selectedWsIds.length || !hasRegisteredWorkspace) return;
     let active = true;
     Promise.all(
       selectedWsIds.map(async (wsId) => {
@@ -1793,7 +1990,7 @@ export function RunBoardView({ workspaceId, workspaces }: {
       },
     );
     return () => { active = false; };
-  }, [selectedWsIds, change]);
+  }, [selectedWsIds, change, hasRegisteredWorkspace]);
 
   // Subscribe to SSE refreshes for selected workspaces
   useEffect(() => {
@@ -1919,9 +2116,9 @@ export function RunBoardView({ workspaceId, workspaces }: {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background-full text-text-primary">
-      {/* Toolbar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-separator-border bg-background-primary-default px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-2.5">
+      {/* Toolbar — matches Board view single topbar */}
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-4">
+        <div className="flex flex-wrap items-center gap-2">
           {assignments && (
             <WorkspaceGroupPicker
               workspaces={assignments.workspaces}
@@ -1932,10 +2129,12 @@ export function RunBoardView({ workspaceId, workspaces }: {
             />
           )}
 
+          <span aria-hidden className="mx-1 hidden h-6 border-s border-separator-border sm:block" />
+
           <button
             type="button"
             onClick={() => setAssignmentsOpen(true)}
-            className="inline-flex h-9 cursor-pointer items-center gap-2 rounded-lg border border-separator-border bg-background-secondary-default px-3 text-body-2-medium text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <RiStackLine aria-hidden className="size-4 text-foreground-icon-secondary" />
             <span>{activeWfInfo ? activeWfInfo.name : "No workflow assigned"}</span>
@@ -1946,22 +2145,30 @@ export function RunBoardView({ workspaceId, workspaces }: {
           </button>
 
           {isMultiWs && (
-            <span className="text-caption-1-medium text-text-tertiary">
+            <span className="font-mono text-caption-1-medium text-text-tertiary">
               {selectedWsIds.join(", ")}
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-56">
-            <RiSearchLine aria-hidden className="pointer-events-none absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-foreground-icon-tertiary" />
+          <div className="flex h-10 w-60 min-w-0 items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-1.5 transition-colors focus-within:border-border-focus-ring">
+            <span aria-hidden className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
+              <RiSearchLine className="size-4" />
+            </span>
             <input
               type="search"
               aria-label="Filter runs and tasks"
               placeholder="Search items or tasks…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="h-9 w-full rounded-lg border border-border-button-default bg-background-primary-default ps-8 pe-3 text-body-2-regular text-text-primary placeholder:text-text-tertiary outline-none focus:border-border-button-active focus:ring-2 focus:ring-border-focus-ring"
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && search) {
+                  e.preventDefault();
+                  setSearch("");
+                }
+              }}
+              className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body-regular text-text-primary placeholder:text-text-placeholder outline-none"
             />
           </div>
           <Button
@@ -1969,6 +2176,7 @@ export function RunBoardView({ workspaceId, workspaces }: {
             variant="secondary"
             leadingIcon={RiRefreshLine}
             aria-label="Refresh runs board"
+            className="h-10 rounded-lg px-2.5 text-body-2-medium"
             onClick={() => setChange((v) => v + 1)}
           >
             Refresh
@@ -1985,6 +2193,7 @@ export function RunBoardView({ workspaceId, workspaces }: {
               leadingIcon={RiAddLine}
               disabled={!primaryWsId}
               aria-label="New Work Item"
+              className="h-10 rounded-lg px-3 text-body-2-medium"
             >
               New Work Item
             </Button>
@@ -2340,6 +2549,7 @@ export function RunBoardView({ workspaceId, workspaces }: {
             setAssignments(next);
             setChange((v) => v + 1);
           }}
+          onOpenDesigner={onOpenDesigner}
           onClose={() => setAssignmentsOpen(false)}
         />
       )}

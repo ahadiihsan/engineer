@@ -525,11 +525,32 @@ export interface ScopeExceptionRecord {
   approved_at: string;
 }
 
+export type ManagedTaskSeverity = "critical" | "major" | "minor" | "trivial";
+
+export type ManagedTaskAgentMode = "default" | "custom";
+
+export interface ManagedTaskAgentConfig {
+  mode: ManagedTaskAgentMode;
+  agent?: string | null;
+  model?: string | null;
+  thinking_level?: string | null;
+}
+
+export interface TaskDiffStats {
+  files_changed: number;
+  additions: number;
+  deletions: number;
+}
+
 export interface ManagedTaskMeta {
   id: string;
   title: string;
   status: ManagedTaskStatus;
   priority: ManagedTaskPriority;
+  severity?: ManagedTaskSeverity;
+  order?: number | null;
+  auto_work?: boolean;
+  agent_config?: ManagedTaskAgentConfig;
   origin_node_id: string;
   origin_attempt: number;
   origin_epoch: number;
@@ -583,6 +604,7 @@ export interface TaskExecRecord {
   dirty_worktree: boolean;
   existing_commits: string[];
   scope_violations: string[];
+  diff_stats?: TaskDiffStats | null;
   last_error?: string | null;
   updated_at?: string | null;
 }
@@ -816,6 +838,10 @@ export interface CreateManagedTaskRequest {
   title: string;
   body?: string;
   priority?: ManagedTaskPriority;
+  severity?: ManagedTaskSeverity;
+  order?: number | null;
+  auto_work?: boolean;
+  agent_config?: ManagedTaskAgentConfig;
   origin_node_id: string;
   expected_attempt?: number | null;
   executor_node_id?: string | null;
@@ -830,6 +856,10 @@ export interface UpdateManagedTaskRequest {
   body?: string | null;
   status?: ManagedTaskStatus | null;
   priority?: ManagedTaskPriority | null;
+  severity?: ManagedTaskSeverity | null;
+  order?: number | null;
+  auto_work?: boolean | null;
+  agent_config?: ManagedTaskAgentConfig | null;
   executor_node_id?: string | null;
   task_group?: string | null;
   depends_on?: string[] | null;

@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
   RiAddLine,
+  RiArrowLeftLine,
   RiArrowRightSLine,
   RiFlowChart,
   RiFolder3Line,
   RiGlobalLine,
   RiLayoutGridLine,
   RiListCheck,
+  RiShieldLine,
 } from "@remixicon/react";
 import { Chip } from "@/components/base/badges/chip";
 import { StatusDot } from "@/components/base/badges/status-dot";
@@ -21,6 +23,7 @@ import type { WorkspaceSummary } from "../../types";
 import * as icmApi from "../api";
 import { ErrorNotice } from "../fields";
 import type { PolicyScope, WorkflowDef, WorkflowSummary } from "../types";
+import { PolicyLibraryView } from "../policies/PolicyLibraryView";
 import { NewWorkflowDialog } from "./WorkflowDetailsDialog";
 import { WorkflowEditor } from "./WorkflowEditor";
 
@@ -143,13 +146,15 @@ function WorkflowUsageLabel({ entry, failed }: { entry: WorkflowEntry; failed: b
   );
 }
 
-export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChange, discardSignal }: {
+export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChange, discardSignal, onBack }: {
   workspaceId: string; workspaces: WorkspaceSummary[]; active: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   discardSignal?: number;
+  onBack?: () => void;
 }) {
   const initialState = useRef(readDesignerState()).current;
   const pendingRestore = useRef<StoredOpenWorkflow | null>(readOpenWorkflow());
+  const [section, setSection] = useState<"workflows" | "policies">("workflows");
   const [restoring, setRestoring] = useState(() => pendingRestore.current !== null);
   const [open, setOpen] = useState<OpenWorkflow | null>(null);
   const [entries, setEntries] = useState<WorkflowEntry[]>([]);
@@ -189,8 +194,8 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
     if (!active || inEditor) return;
     let current = true;
     setLoading(true);
-    const ids = workspaces.map(({ id }) => id);
-    Promise.allSettled(ids.map((id) => icmApi.listWorkflows(id, true))).then((results) => {
+    const ids = workspaces.length > 0 ? workspaces.map(({ id }) => id) : ["__global__"];
+    Promise.allSettled(ids.map((id) => icmApi.listWorkflows(id, id !== "__global__"))).then((results) => {
       if (!current) return;
       const byKey = new Map<string, WorkflowEntry>();
       const unavailable: string[] = [];
@@ -198,14 +203,14 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
       results.forEach((result, index) => {
         const id = ids[index];
         if (result.status === "rejected") {
-          unavailable.push(id);
+          unavailable.push(id === "__global__" ? "Global library" : id);
           return;
         }
         for (const summary of result.value) {
           const key = JSON.stringify([summary.scope, summary.scope === "workspace" ? id : null, summary.id]);
           const entry = byKey.get(key) ?? { key, summary, workspaceId: id, usedIn: [] };
           if (id === workspaceId) entry.workspaceId = id;
-          if (summary.run_count) entry.usedIn.push(id);
+          if (id !== "__global__" && summary.run_count) entry.usedIn.push(id);
           byKey.set(key, entry);
         }
       });
@@ -299,34 +304,84 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
 
   const hasFilters = term !== "" || activeFilter !== "all";
 
-  return (
-    <div className="relative flex min-h-0 flex-1 bg-background-full">
-      <section aria-labelledby="workflow-list-title" onScroll={fade.onScroll} className="w-full overflow-y-auto">
-        <div className="mx-auto flex max-w-6xl flex-col gap-6 p-4 sm:p-6 lg:p-8">
-          <header className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2.5">
-                <h2 id="workflow-list-title" className="text-title-1-semibold text-text-primary">
-                  Workflows
-                </h2>
-                {!loading && entries.length > 0 && (
-                  <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-background-tertiary-default px-2 text-caption-1-semibold text-text-secondary tabular-nums">
-                    {entries.length}
-                  </span>
-                )}
-              </div>
-              <p className="text-body-regular text-text-secondary">
-                Automated engineering workflows and review playbooks
-              </p>
-            </div>
+  const designerNavBar = (
+    <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-4">
+      <div className="flex items-center gap-2.5">
+        {onBack && (
+          <>
             <Button
-              leadingIcon={RiAddLine}
-              disabled={!!opening || !workspaces.length}
-              onClick={() => setCreating(true)}
+              variant="secondary"
+              size="small"
+              leadingIcon={RiArrowLeftLine}
+              className="h-10 rounded-lg px-2.5 text-body-2-medium"
+              onClick={onBack}
             >
-              New workflow
+              Runs
             </Button>
-          </header>
+            <span aria-hidden className="h-6 border-s border-separator-border" />
+          </>
+        )}
+        <ButtonGroup size="small" aria-label="Workflow Designer sections">
+          <ButtonGroupItem
+            size="small"
+            selected={section === "workflows"}
+            leadingIcon={RiFlowChart}
+            onClick={() => setSection("workflows")}
+          >
+            Workflows
+          </ButtonGroupItem>
+          <ButtonGroupItem
+            size="small"
+            selected={section === "policies"}
+            leadingIcon={RiShieldLine}
+            onClick={() => setSection("policies")}
+          >
+            Context Policies
+          </ButtonGroupItem>
+        </ButtonGroup>
+      </div>
+    </div>
+  );
+
+  if (section === "policies") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {designerNavBar}
+        <PolicyLibraryView key={workspaceId || "__global__"} workspaceId={workspaceId} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {designerNavBar}
+      <div className="relative flex min-h-0 flex-1 bg-background-full">
+        <section aria-labelledby="workflow-list-title" onScroll={fade.onScroll} className="w-full overflow-y-auto">
+          <div className="mx-auto flex max-w-6xl flex-col gap-6 p-4 sm:p-6 lg:p-8">
+            <header className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center gap-2.5">
+                  <h2 id="workflow-list-title" className="text-title-1-semibold text-text-primary">
+                    Workflows
+                  </h2>
+                  {!loading && entries.length > 0 && (
+                    <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-background-tertiary-default px-2 text-caption-1-semibold text-text-secondary tabular-nums">
+                      {entries.length}
+                    </span>
+                  )}
+                </div>
+                <p className="text-body-regular text-text-secondary">
+                  Automated engineering workflows and review playbooks
+                </p>
+              </div>
+              <Button
+                leadingIcon={RiAddLine}
+                disabled={!!opening}
+                onClick={() => setCreating(true)}
+              >
+                New workflow
+              </Button>
+            </header>
 
           {error && <ErrorNotice message={error} />}
           {!!failed.length && (
@@ -556,6 +611,7 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
           }}
         />
       )}
+      </div>
     </div>
   );
 }
