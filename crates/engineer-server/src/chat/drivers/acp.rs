@@ -14,9 +14,9 @@ use crate::chat::drivers::queue::{
 };
 use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
-    apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve,
-    ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
-    EffortOption, ModelOption, PendingApproval, PromptMode,
+    apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve_acp,
+    AgentFolders, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
+    DriverCommand, EffortOption, ModelOption, PendingApproval, PromptMode,
 };
 
 async fn write_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
@@ -98,7 +98,7 @@ struct AcpTurnState {
     tool_titles: std::collections::HashMap<String, String>,
 }
 
-fn acp_tool_call_input(update: &Value) -> Option<Value> {
+pub(crate) fn acp_tool_call_input(update: &Value) -> Option<Value> {
     let raw = update
         .get("rawInput")
         .or_else(|| update.get("arguments"))
@@ -485,6 +485,7 @@ where
     W: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
+    let folders = AgentFolders::of(&cfg);
     let next_id = AtomicU64::new(1);
     let init_id = next_id.fetch_add(1, Ordering::Relaxed);
     write_rpc(
@@ -952,7 +953,7 @@ where
                         });
 
                         let level = emitter.approval_level().await;
-                        if should_auto_approve(level, &tool_name) {
+                        if should_auto_approve_acp(level, &folders, &tool_name, &params["toolCall"]) {
                             if let Some(opt) = allow_opt {
                                 write_rpc(
                                     &mut stdin,
