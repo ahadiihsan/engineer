@@ -856,11 +856,9 @@ export function BoardPage({
       workspace !== null && item !== null && isCurrentItem(workspace, item);
     let chatRunner = params.get("runner");
     const handleEvent = (event: ChatEvent) => {
-      if (typeof event.runner === "string") chatRunner = event.runner;
-      if (chatRunner && Array.isArray(event.available_models)) {
-        cacheRunnerModels(chatRunner, event.available_models as ChatModelOption[]);
-      }
-      if (event.type === "snapshot" && typeof event.session_id === "string") setLiveSessionId(event.session_id);
+      if (event.runner) chatRunner = event.runner;
+      if (chatRunner && event.available_models) cacheRunnerModels(chatRunner, event.available_models);
+      if (event.type === "snapshot") setLiveSessionId(event.session_id);
       if ((event.type === "snapshot" || event.type === "runner_switched") && item && workspace) {
         void fetchSessions(workspace, item);
       }

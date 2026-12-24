@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ChatSocket, chatMessage, chatSnapshot, stubBrowser } from "../testing/chatSocket";
-import type { SessionRecord, WorkspaceSummary } from "../types";
+import { ChatSocket, chatApproval, chatMessage, chatSnapshot, stubBrowser } from "../testing/chatSocket";
+import type { ChatMessage, SessionRecord, WorkspaceSummary } from "../types";
 import { ChatPage } from "./ChatPage";
 import type { ChatRequest } from "./chatRequest";
 
@@ -15,7 +15,7 @@ const session = (id: string, title: string): SessionRecord => ({
 });
 
 let sessions: SessionRecord[];
-let history: Record<string, unknown[]>;
+let history: Record<string, ChatMessage[]>;
 
 beforeEach(() => {
   stubBrowser();
@@ -73,14 +73,14 @@ it("shows a session's history, then its reply while it is written", async () => 
 
   socket.receive(
     chatSnapshot("s1", { messages: history.s1 }),
-    { type: "turn_state", active_turn: true },
+    { type: "turn_state", active_turn: true, status: "running" },
     { type: "assistant_delta", kind: "text", delta: "Half an ans" },
   );
   expect(screen.getByText("Half an ans")).toBeTruthy();
 
   socket.receive(
     { type: "assistant_message", message: chatMessage("a1", "assistant", "Half an answer, finished") },
-    { type: "turn_state", active_turn: false },
+    { type: "turn_state", active_turn: false, status: "idle" },
   );
   expect(screen.getByText("Half an answer, finished")).toBeTruthy();
   expect(screen.queryByText("Half an ans")).toBeNull();
@@ -131,8 +131,8 @@ it("sends answers, removed prompts and stop to the agent", async () => {
   const socket = await open("First chat");
   socket.receive(chatSnapshot("s1", {
     active_turn: true,
-    pending_approvals: [{ request_id: "r1", tool_name: "Bash", input: { command: "ls" } }],
-    queued_prompts: [{ id: "q1", text: "And then this", attachments: [] }],
+    pending_approvals: [chatApproval("r1")],
+    queued_prompts: [{ id: "q1", text: "And then this", attachments: [], order: 0 }],
   }));
   fireEvent.click(screen.getByRole("button", { name: /^Allow/ }));
   fireEvent.click(screen.getByRole("button", { name: "Remove queued prompt" }));
@@ -166,7 +166,7 @@ it("forgets the previous session when another one is opened", async () => {
   const second = await open("Second chat");
   expect(first.readyState).toBe(3);
   first.receive({ type: "assistant_message", message: chatMessage("late", "assistant", "Too late") });
-  second.receive({ type: "turn_state", active_turn: true });
+  second.receive({ type: "turn_state", active_turn: true, status: "running" });
   expect(screen.queryByText(/From the first/)).toBeNull();
   expect(screen.queryByText("An earlier question")).toBeNull();
   expect(screen.queryByText("Too late")).toBeNull();

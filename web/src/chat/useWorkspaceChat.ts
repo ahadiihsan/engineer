@@ -57,7 +57,7 @@ export function useWorkspaceChat({ byWorkspace, refresh, rename }: Sessions, fir
 
     const follow = (event: ChatEvent) => {
       if (event.type === "snapshot") {
-        if (typeof event.session_id === "string") setSessionId(event.session_id);
+        setSessionId(event.session_id);
         setError("");
         void refresh(options.workspace);
         if (waiting && send({ type: "send_message", ...waiting })) waiting = undefined;
@@ -65,7 +65,7 @@ export function useWorkspaceChat({ byWorkspace, refresh, rename }: Sessions, fir
       if (event.type === "runner_switched") void refresh(options.workspace);
       if (event.type === "error") {
         // The chat shows all of it; the header has room for one line.
-        setError(typeof event.message === "string" ? event.message.split("\n", 1)[0] : "The chat stopped with an error.");
+        setError(event.message.split("\n", 1)[0]);
       }
       const renamed = titleUpdate(event);
       if (renamed) rename(options.workspace, renamed.sessionId, renamed.title);
