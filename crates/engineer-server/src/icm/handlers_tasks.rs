@@ -6,7 +6,7 @@
 //! work-item state machine: it MUST NOT import `crate::orchestrator` or
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,17 +14,17 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use engineer_icm::context::validate_task_target_subset;
-use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
+use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     is_task_settings_locked, normalize_task_depends_on, unsatisfied_task_dependencies,
     validate_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskCompletionRule,
-    ManagedTaskMeta, ManagedTaskStatus, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
-    TaskExecRecord, TaskExecStatus, TrunkState,
+    ManagedTaskMeta, ManagedTaskStatus, NodeDef, NodeExecStatus, ScopeExceptionRecord,
+    TaskDiffStats, TaskExecRecord, TaskExecStatus, TrunkState,
 };
-use engineer_icm::validate_slug;
+use engineer_icm::{validate_slug, OpenRun};
 
 use crate::http::ApiError;
 use crate::icm::dto::{
@@ -40,7 +40,7 @@ use crate::icm::git::{
     task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
-    build_run_detail, compute_artifact_digests, generate_slug, resolve_work_item_id, run_lock_key,
+    build_run_detail, generate_slug, open_run, resolve_work_item_id, run_lock_key,
     verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
 };
 use crate::icm::icm_err_to_api;
@@ -854,6 +854,54 @@ async fn get_task_diff_handler(
     }))
 }
 
+/// Finishes a running step once every task it owns is merged, if its rules say so. A step that
+/// cannot finish yet, for example because a document is missing, stays open for its owner.
+fn complete_when_all_merged(
+    open: &mut OpenRun<'_>,
+    owner: &NodeDef,
+    attempt: u32,
+    (actor_id, actor_role): (String, String),
+    now: DateTime<Utc>,
+) -> engineer_icm::Result<bool> {
+    let is_running = open
+        .run
+        .latest_execution(&owner.id)
+        .is_some_and(|exec| exec.status == NodeExecStatus::Running);
+    let Some(policy) = owner.task_policy.managed_tasks.as_ref() else {
+        return Ok(false);
+    };
+    let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule else {
+        return Ok(false);
+    };
+    let statuses: Vec<ManagedTaskStatus> = open
+        .tasks
+        .iter()
+        .filter(|t| task_in_node_scope(t, &owner.id, policy.task_group.as_deref()))
+        .map(|t| t.meta.status)
+        .filter(|status| *status != ManagedTaskStatus::Cancelled)
+        .collect();
+    let all_done = statuses.iter().all(|s| *s == ManagedTaskStatus::Done);
+    if !is_running || !all_done || (statuses.is_empty() && !allow_zero_done) {
+        return Ok(false);
+    }
+
+    let submission = CompleteNodeInput {
+        outcome: "tasks_merged".to_owned(),
+        data: BTreeMap::default(),
+        actor_id: Some(actor_id),
+        actor_role: Some(actor_role),
+        summary: format!(
+            "All scoped managed tasks merged into run trunk ({} done)",
+            statuses.len()
+        ),
+    };
+    match open.complete(&owner.id, attempt, submission, now) {
+        Ok(applied) => open.commit(&applied).map(|()| true),
+        Err(IcmError::ContractViolation(_) | IcmError::InvalidTransition(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 async fn merge_task_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
@@ -866,28 +914,11 @@ async fn merge_task_handler(
     let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
     let actor_role = validate_non_empty(&body.actor_role, "actor_role")?.to_owned();
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
+    let mut exec_state = open.execution.clone();
 
     if matches!(
         task.meta.status,
@@ -901,8 +932,8 @@ async fn merge_task_handler(
         ))));
     }
 
-    let owner = find_owning_node(&wf, &task)?.clone();
-    let owner_exec_idx = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+    let owner = find_owning_node(&open.workflow, &task)?.clone();
+    verify_latest_attempt(&open.run, &owner.id, body.expected_attempt)?;
 
     // Verify expected_task_exec_attempt to reject stale merges from earlier retries.
     let current_exec_attempt = exec_state
@@ -932,7 +963,7 @@ async fn merge_task_handler(
         )));
     }
 
-    let snapshot = resolve_node_snapshot(&store, &ws, &run, &owner, body.expected_attempt)?;
+    let snapshot = resolve_node_snapshot(&store, &ws, &open.run, &owner, body.expected_attempt)?;
     let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
     let (repo_path, base_branch) = resolve_ws_target(&ws, &repo_name)?;
 
@@ -940,17 +971,17 @@ async fn merge_task_handler(
         .trunks
         .get(&repo_name)
         .map(|t| t.trunk_branch.clone())
-        .unwrap_or_else(|| run_trunk_branch(&run.id));
+        .unwrap_or_else(|| run_trunk_branch(&run_id));
     let task_branch = exec_state
         .tasks
         .get(&task_id)
         .and_then(|r| r.branch.clone())
-        .unwrap_or_else(|| task_branch_name(&run.id, &task_id));
+        .unwrap_or_else(|| task_branch_name(&run_id, &task_id));
     let wt_dir = exec_state
         .tasks
         .get(&task_id)
         .and_then(|r| r.worktree_path.as_deref().map(PathBuf::from))
-        .unwrap_or_else(|| task_worktree_dir(&repo_path, &run.id, &task_id));
+        .unwrap_or_else(|| task_worktree_dir(&repo_path, &run_id, &task_id));
 
     let diff = compute_diff_for_task(
         &repo_path,
@@ -1062,84 +1093,20 @@ async fn merge_task_handler(
         .save_execution_state(&work_item_id, &run_id, &exec_state)
         .map_err(icm_err_to_api)?;
 
-    // Check governance-preserving auto-completion when owning node has AllDone.
-    let mut node_auto_completed = false;
-    if run.executions[owner_exec_idx].status == NodeExecStatus::Running {
-        if let Some(policy) = owner.task_policy.managed_tasks.as_ref() {
-            if let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule {
-                let all_tasks = store
-                    .list_managed_tasks(&work_item_id, &run_id)
-                    .map_err(icm_err_to_api)?;
-                let mut done_count = 0usize;
-                let mut all_done = true;
-                for t in &all_tasks {
-                    if !task_in_node_scope(t, &owner.id, policy.task_group.as_deref())
-                        || t.meta.status == ManagedTaskStatus::Cancelled
-                    {
-                        continue;
-                    }
-                    if t.meta.status == ManagedTaskStatus::Done {
-                        done_count += 1;
-                    } else {
-                        all_done = false;
-                        break;
-                    }
-                }
-                if all_done && (done_count > 0 || allow_zero_done) {
-                    let artifact_digests = compute_artifact_digests(
-                        &store,
-                        &work_item_id,
-                        &run_id,
-                        &owner.id,
-                        body.expected_attempt,
-                    )
-                    .map_err(icm_err_to_api)?;
-                    let complete_res = complete_node_with_trunks(
-                        &mut run,
-                        &wf,
-                        &work_item,
-                        &all_tasks,
-                        Some(&exec_state.trunks),
-                        &owner.id,
-                        body.expected_attempt,
-                        CompleteNodeInput {
-                            outcome: "tasks_merged".to_owned(),
-                            data: Default::default(),
-                            actor_id: Some(actor_id),
-                            actor_role: Some(actor_role),
-                            summary: format!(
-                                "All scoped managed tasks merged into run trunk ({done_count} done)"
-                            ),
-                        },
-                        &artifact_digests,
-                        now,
-                    );
-                    if complete_res.is_ok() {
-                        if let Some(result) = run
-                            .executions
-                            .iter()
-                            .find(|e| e.node_id == owner.id && e.attempt == body.expected_attempt)
-                            .and_then(|e| e.result.as_ref())
-                        {
-                            store
-                                .save_node_result(
-                                    &work_item_id,
-                                    &run_id,
-                                    &owner.id,
-                                    body.expected_attempt,
-                                    result,
-                                )
-                                .map_err(icm_err_to_api)?;
-                        }
-                        store.save_run(&run).map_err(icm_err_to_api)?;
-                        node_auto_completed = true;
-                    }
-                }
-            }
-        }
-    }
+    open.execution = exec_state;
+    open.tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let node_auto_completed = complete_when_all_merged(
+        &mut open,
+        &owner,
+        body.expected_attempt,
+        (actor_id, actor_role),
+        now,
+    )
+    .map_err(icm_err_to_api)?;
 
-    let run_detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    let run_detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
     Ok(Json(MergeTaskResponse {
         task,
         exec_record: updated_rec,

@@ -15,7 +15,7 @@ pub mod validate;
 
 pub use error::{IcmError, Result};
 pub use paths::{sanitize_relative_path, validate_slug, verify_canonical_containment};
-pub use store::{IcmStore, RunFileLock};
+pub use store::{IcmStore, OpenRun, RunFileLock};
 pub use validate::{
     forward_ancestors, forward_descendants, has_errors, validate_workflow,
     validate_workflow_with_policies, IssueSeverity, ValidationIssue,

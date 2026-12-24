@@ -22,19 +22,18 @@ use engineer_icm::context::{
     detect_context_drift, resolve_context_snapshot, resolve_inputs, resolve_reference_file,
     sha256_digest, ResolveContextInput,
 };
-use engineer_icm::engine::runtime::{
-    approve_node_with_trunks, complete_node_with_trunks, compute_candidate_digest,
-    recompute_run_status, reopen_completed_node, request_revision, resolve_reconciliation,
-    retry_node, start_node, start_run, submit_human_input, update_internal_task, CompleteNodeInput,
+use engineer_icm::engine::{
+    compute_candidate_digest, start_run, Applied, CompleteNodeInput, NodeAction, RunCommand,
+    RunEffect, Waiver,
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ApprovalDecision, ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, ContextSnapshot,
-    EnforcementLevel, GovernanceState, IcmWorkItem, InternalTaskStatus, ManagedTask, NodeDef,
-    NodeExecStatus, ParticipantSpec, PinnedPolicyRef, PolicyScope, RunExecutionState,
-    TaskExecStatus, WorkflowDef, WorkflowRun,
+    ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, ContextSnapshot, EnforcementLevel,
+    IcmWorkItem, ManagedTask, NodeDef, NodeExecStatus, ParticipantSpec, PinnedPolicyRef,
+    PolicyScope, RunExecutionState, TaskExecStatus, WorkflowDef, WorkflowRun,
 };
-use engineer_icm::{forward_descendants, validate_slug, IcmStore};
+use engineer_icm::{forward_descendants, validate_slug, IcmStore, OpenRun};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::http::ApiError;
 use crate::icm::dto::{
@@ -266,47 +265,40 @@ pub(crate) fn verify_latest_attempt(
     Ok(idx)
 }
 
-pub(crate) fn compute_artifact_digests(
-    store: &IcmStore,
+/// Locks a run against every other change, here and in the MCP tools, and loads it.
+pub(crate) async fn open_run<'s>(
+    state: &AppState,
+    workspace: &str,
+    store: &'s IcmStore,
     work_item_id: &str,
     run_id: &str,
-    node_id: &str,
-    attempt: u32,
-) -> Result<BTreeMap<String, String>, IcmError> {
-    let paths = store.list_artifacts(work_item_id, run_id, node_id, attempt)?;
-    let mut digests = BTreeMap::new();
-    for rel_path in paths {
-        let bytes = store.read_artifact(work_item_id, run_id, node_id, attempt, &rel_path)?;
-        digests.insert(rel_path, sha256_digest(&bytes));
-    }
-    Ok(digests)
+) -> Result<(OwnedMutexGuard<()>, OpenRun<'s>), ApiError> {
+    let key = run_lock_key(workspace, work_item_id, run_id);
+    let inproc = state.icm.run_lock(&key).await.lock_owned().await;
+    let open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+    Ok((inproc, open))
 }
 
-fn collect_completed_artifact_keys(
-    run: &WorkflowRun,
-    current_override: Option<(&str, &BTreeMap<String, String>)>,
-) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    let node_ids: BTreeSet<&str> = run.executions.iter().map(|e| e.node_id.as_str()).collect();
-    for nid in node_ids {
-        if let Some(latest) = run.latest_execution(nid) {
-            if latest.status == NodeExecStatus::Completed
-                && latest.governance_state != GovernanceState::Rejected
-            {
-                if let Some(ref res) = latest.result {
-                    for path in res.artifact_digests.keys() {
-                        set.insert(format!("{nid}/{path}"));
-                    }
-                }
-            }
+/// Saves a command. When it voids earlier work, that work's agents are stopped and its worktrees
+/// set aside first, so that nothing keeps writing for an attempt that no longer counts.
+async fn carry_out(
+    state: &AppState,
+    workspace: &str,
+    store: &IcmStore,
+    open: &mut OpenRun<'_>,
+    applied: &Applied,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    for effect in &applied.effects {
+        if let RunEffect::WorkSuperseded { target_node_id } = effect {
+            let epoch = applied.run.epoch;
+            cleanup_superseded_execution(state, workspace, store, open, target_node_id, epoch, now)
+                .await?;
         }
     }
-    if let Some((cur_node, digests)) = current_override {
-        for path in digests.keys() {
-            set.insert(format!("{cur_node}/{path}"));
-        }
-    }
-    set
+    open.commit(applied).map_err(icm_err_to_api)
 }
 
 pub(crate) fn build_run_detail(
@@ -483,9 +475,9 @@ fn build_node_context_response(
 
     let awaiting_approval = exec.status == NodeExecStatus::AwaitingApproval;
     let current_digest = if awaiting_approval {
-        let digests =
-            compute_artifact_digests(store, &run.work_item_id, &run.id, node_id, exec.attempt)
-                .map_err(icm_err_to_api)?;
+        let digests = store
+            .artifact_digests(&run.work_item_id, &run.id, node_id, exec.attempt)
+            .map_err(icm_err_to_api)?;
         Some(match &exec.result {
             Some(submitted) => {
                 compute_candidate_digest(&submitted.outcome, &submitted.data, &digests)
@@ -609,21 +601,18 @@ fn unique_quarantine_dest(root: &Path, label: &str) -> PathBuf {
     root.join(format!("{label}-{seq}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn cleanup_superseded_execution(
     state: &AppState,
     workspace: &str,
     store: &IcmStore,
-    work_item_id: &str,
-    run_id: &str,
-    wf: &WorkflowDef,
+    open: &mut OpenRun<'_>,
     target_node_id: &str,
     new_epoch: u32,
-    tasks: &[ManagedTask],
-    exec_state: &mut RunExecutionState,
     now: DateTime<Utc>,
 ) -> Result<(), ApiError> {
-    let mut affected = forward_descendants(wf, target_node_id);
+    let (work_item_id, run_id) = (open.run.work_item_id.as_str(), open.run.id.as_str());
+    let exec_state = &mut open.execution;
+    let mut affected = forward_descendants(&open.workflow, target_node_id);
     affected.insert(target_node_id.to_owned());
 
     // 1. Cancel active runner handles for the run and every superseded node.
@@ -642,7 +631,8 @@ async fn cleanup_superseded_execution(
     }
 
     // 2. Quarantine any existing task worktrees owned by superseded nodes.
-    let mut affected_task_ids: BTreeSet<String> = tasks
+    let mut affected_task_ids: BTreeSet<String> = open
+        .tasks
         .iter()
         .filter(|t| {
             affected.contains(&t.meta.origin_node_id)
@@ -937,32 +927,21 @@ async fn start_node_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let node = wf
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let node = open
+        .workflow
         .node(&node_id)
         .ok_or_else(|| {
             ApiError::not_found(format!(
                 "Node '{node_id}' not found in workflow '{}'",
-                wf.id
+                open.workflow.id
             ))
         })?
         .clone();
 
-    // Enforce expected_attempt and startable status before writing any snapshot or captured inputs.
-    let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let current_status = run.executions[idx].status;
+    // Reading the inputs is only worth it for an attempt that can start.
+    let idx = verify_latest_attempt(&open.run, &node_id, body.expected_attempt)?;
+    let current_status = open.run.executions[idx].status;
     if !matches!(
         current_status,
         NodeExecStatus::Ready | NodeExecStatus::Blocked
@@ -972,7 +951,8 @@ async fn start_node_handler(
         ))));
     }
 
-    let policies = load_pinned_policies_for_node(&store, &run, &node).map_err(icm_err_to_api)?;
+    let policies =
+        load_pinned_policies_for_node(&store, &open.run, &node).map_err(icm_err_to_api)?;
     let work_item_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
     let run_dir = store
         .run_dir(&work_item_id, &run_id)
@@ -983,8 +963,8 @@ async fn start_node_handler(
     let snapshot = resolve_context_snapshot(ResolveContextInput {
         node: &node,
         attempt: body.expected_attempt,
-        epoch: run.epoch,
-        run: &run,
+        epoch: open.run.epoch,
+        run: &open.run,
         policies: &policies,
         artifacts_dir: &ws.artifacts_dir,
         work_item_dir: &work_item_dir,
@@ -995,51 +975,33 @@ async fn start_node_handler(
     })
     .map_err(icm_err_to_api)?;
 
-    let start_res = start_node(
-        &mut run,
-        &wf,
-        &node_id,
-        body.expected_attempt,
-        &snapshot.inputs,
-        now,
-    );
-    match start_res {
-        Ok(()) => {
-            store
-                .save_context_snapshot(
-                    &work_item_id,
-                    &run_id,
-                    &node_id,
-                    body.expected_attempt,
-                    &snapshot,
-                )
-                .map_err(icm_err_to_api)?;
-            store.save_run(&run).map_err(icm_err_to_api)?;
-            Ok(Json(build_node_context_response(
-                &store,
-                &ws,
-                &run,
-                &wf,
-                &node_id,
-                Some(body.expected_attempt),
-            )?))
-        }
-        Err(err @ IcmError::InputBlocked(_)) => {
-            // Persist snapshot diagnostics, Blocked status, and blocked_reason before returning 409.
-            store
-                .save_context_snapshot(
-                    &work_item_id,
-                    &run_id,
-                    &node_id,
-                    body.expected_attempt,
-                    &snapshot,
-                )
-                .map_err(icm_err_to_api)?;
-            store.save_run(&run).map_err(icm_err_to_api)?;
-            Err(icm_err_to_api(err))
-        }
-        Err(err) => Err(icm_err_to_api(err)),
+    let action = NodeAction::Start {
+        inputs: snapshot.inputs.clone(),
+    };
+    let command = RunCommand::node(&node_id, body.expected_attempt, action);
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    store
+        .save_context_snapshot(
+            &work_item_id,
+            &run_id,
+            &node_id,
+            body.expected_attempt,
+            &snapshot,
+        )
+        .map_err(icm_err_to_api)?;
+    open.commit(&applied).map_err(icm_err_to_api)?;
+    if let Some(reason) = applied.blocked_reason() {
+        return Err(icm_err_to_api(IcmError::InputBlocked(reason.to_owned())));
     }
+
+    Ok(Json(build_node_context_response(
+        &store,
+        &ws,
+        &open.run,
+        &open.workflow,
+        &node_id,
+        Some(body.expected_attempt),
+    )?))
 }
 
 async fn get_artifact(
@@ -1165,38 +1127,14 @@ async fn human_input_handler(
         return Err(ApiError::bad_request("content must not be empty"));
     }
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let status = run.executions[idx].status;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
     let now = Utc::now();
-
-    match status {
-        NodeExecStatus::WaitingHuman => {
-            submit_human_input(&mut run, &node_id, body.expected_attempt, now)
-                .map_err(icm_err_to_api)?;
-            recompute_run_status(&mut run, &wf);
-        }
-        NodeExecStatus::Running => {
-            run.updated_at = now;
-        }
-        other => {
-            return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-                "cannot submit human input for node '{node_id}' from status {other:?}"
-            ))));
-        }
-    }
+    let command = RunCommand::node(
+        &node_id,
+        body.expected_attempt,
+        NodeAction::SubmitHumanInput,
+    );
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
 
     let entry = format!(
         "## Human Input — {} ({})\n\n{}",
@@ -1213,13 +1151,13 @@ async fn human_input_handler(
             &entry,
         )
         .map_err(icm_err_to_api)?;
-    store.save_run(&run).map_err(icm_err_to_api)?;
+    open.commit(&applied).map_err(icm_err_to_api)?;
 
     Ok(Json(build_node_context_response(
         &store,
         &ws,
-        &run,
-        &wf,
+        &open.run,
+        &open.workflow,
         &node_id,
         Some(body.expected_attempt),
     )?))
@@ -1235,79 +1173,25 @@ async fn complete_node_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let submission = CompleteNodeInput {
+        outcome: body.outcome,
+        data: body.data,
+        actor_id: body.actor_id,
+        actor_role: body.actor_role,
+        summary: body.summary,
+    };
+    let applied = open
+        .complete(&node_id, body.expected_attempt, submission, Utc::now())
         .map_err(icm_err_to_api)?;
+    open.commit(&applied).map_err(icm_err_to_api)?;
 
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
-    let tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-
-    let _ = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let artifact_digests = compute_artifact_digests(
+    Ok(Json(build_run_detail(
         &store,
-        &work_item_id,
-        &run_id,
-        &node_id,
-        body.expected_attempt,
-    )
-    .map_err(icm_err_to_api)?;
-
-    let now = Utc::now();
-    let _newly_ready = complete_node_with_trunks(
-        &mut run,
-        &wf,
-        &work_item,
-        &tasks,
-        Some(&exec_state.trunks),
-        &node_id,
-        body.expected_attempt,
-        CompleteNodeInput {
-            outcome: body.outcome,
-            data: body.data,
-            actor_id: body.actor_id,
-            actor_role: body.actor_role,
-            summary: body.summary,
-        },
-        &artifact_digests,
-        now,
-    )
-    .map_err(icm_err_to_api)?;
-
-    if let Some(result) = run
-        .executions
-        .iter()
-        .find(|e| e.node_id == node_id && e.attempt == body.expected_attempt)
-        .and_then(|e| e.result.as_ref())
-    {
-        store
-            .save_node_result(
-                &work_item_id,
-                &run_id,
-                &node_id,
-                body.expected_attempt,
-                result,
-            )
-            .map_err(icm_err_to_api)?;
-    }
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    Ok(Json(build_run_detail(&store, &run, &work_item, &wf)?))
+        &open.run,
+        &open.work_item,
+        &open.workflow,
+    )?))
 }
 
 /// Returns the trimmed actor and role, or an error if the decision names nobody or uses a role
@@ -1347,139 +1231,34 @@ async fn approve_node_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
-    let mut tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-
-    let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let (actor_id, actor_role) = validate_approver(&wf, &node_id, &body)?;
-    let current_artifact_digests = compute_artifact_digests(
-        &store,
-        &work_item_id,
-        &run_id,
-        &node_id,
-        body.expected_attempt,
-    )
-    .map_err(icm_err_to_api)?;
-
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let (actor_id, actor_role) = validate_approver(&open.workflow, &node_id, &body)?;
     let now = Utc::now();
-    let record = ApprovalRecord {
-        attempt: body.expected_attempt,
-        candidate_digest: body.expected_candidate_digest.clone(),
-        authority_enforcement: AuthorityEnforcement::AdvisoryLocal,
-        actor_id: actor_id.clone(),
-        actor_role,
-        decision: body.decision.clone(),
-        comment: body.comment,
-        decided_at: now,
+    let action = NodeAction::Decide {
+        record: ApprovalRecord {
+            attempt: body.expected_attempt,
+            candidate_digest: body.expected_candidate_digest,
+            authority_enforcement: AuthorityEnforcement::AdvisoryLocal,
+            actor_id,
+            actor_role,
+            decision: body.decision,
+            comment: body.comment,
+            decided_at: now,
+        },
+        artifact_digests: open
+            .artifact_digests(&node_id, body.expected_attempt)
+            .map_err(icm_err_to_api)?,
     };
+    let command = RunCommand::node(&node_id, body.expected_attempt, action);
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    carry_out(&state, &workspace, &store, &mut open, &applied, now).await?;
 
-    match body.decision {
-        ApprovalDecision::Approved | ApprovalDecision::Rejected => {
-            let known_artifacts =
-                collect_completed_artifact_keys(&run, Some((&node_id, &current_artifact_digests)));
-            let artifact_exists = |key: &str| known_artifacts.contains(key);
-            let _newly_ready = approve_node_with_trunks(
-                &mut run,
-                &wf,
-                &work_item,
-                &tasks,
-                Some(&exec_state.trunks),
-                &node_id,
-                body.expected_attempt,
-                &body.expected_candidate_digest,
-                &current_artifact_digests,
-                record,
-                &artifact_exists,
-                now,
-            )
-            .map_err(icm_err_to_api)?;
-            store.save_run(&run).map_err(icm_err_to_api)?;
-        }
-        ApprovalDecision::RevisionRequested {
-            target_node_id,
-            reason,
-        } => {
-            let exec = &run.executions[idx];
-            if exec.status != NodeExecStatus::AwaitingApproval {
-                return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-                    "cannot approve node '{node_id}' from status {:?}",
-                    exec.status
-                ))));
-            }
-            if let Some(submitted) = &exec.result {
-                if submitted.candidate_digest != body.expected_candidate_digest {
-                    return Err(icm_err_to_api(IcmError::ContractViolation(format!(
-                        "stored candidate_digest '{}' does not match expected '{}'",
-                        submitted.candidate_digest, body.expected_candidate_digest
-                    ))));
-                }
-            }
-
-            let original_tasks = tasks.clone();
-            if let Some(exec_mut) = run.executions.get_mut(idx) {
-                exec_mut.approvals.push(record);
-                exec_mut.governance_state = GovernanceState::RevisionRequested;
-            }
-            let _new_attempt = request_revision(
-                &mut run,
-                &wf,
-                &mut tasks,
-                &exec_state,
-                &node_id,
-                body.expected_attempt,
-                &target_node_id,
-                reason,
-                actor_id,
-                now,
-            )
-            .map_err(icm_err_to_api)?;
-
-            for (task, orig) in tasks.iter().zip(original_tasks.iter()) {
-                if task != orig {
-                    store
-                        .save_managed_task(&work_item_id, &run_id, task)
-                        .map_err(icm_err_to_api)?;
-                }
-            }
-            cleanup_superseded_execution(
-                &state,
-                &workspace,
-                &store,
-                &work_item_id,
-                &run_id,
-                &wf,
-                &target_node_id,
-                run.epoch,
-                &tasks,
-                &mut exec_state,
-                now,
-            )
-            .await?;
-            store.save_run(&run).map_err(icm_err_to_api)?;
-        }
-    }
-
-    Ok(Json(build_run_detail(&store, &run, &work_item, &wf)?))
+    Ok(Json(build_run_detail(
+        &store,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
+    )?))
 }
 
 async fn retry_node_handler(
@@ -1492,27 +1271,17 @@ async fn retry_node_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let now = Utc::now();
+    let command = RunCommand::node(&node_id, body.expected_attempt, NodeAction::Retry);
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    carry_out(&state, &workspace, &store, &mut open, &applied, now).await?;
 
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let _new_attempt = retry_node(&mut run, &wf, &node_id, body.expected_attempt, Utc::now())
-        .map_err(icm_err_to_api)?;
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    Ok(Json(build_run_detail_from_store(
+    Ok(Json(build_run_detail(
         &store,
-        &work_item_id,
-        &run,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
     )?))
 }
 
@@ -1526,28 +1295,17 @@ async fn reopen_node_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let now = Utc::now();
+    let command = RunCommand::node(&node_id, body.expected_attempt, NodeAction::Reopen);
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    carry_out(&state, &workspace, &store, &mut open, &applied, now).await?;
 
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let _new_attempt =
-        reopen_completed_node(&mut run, &wf, &node_id, body.expected_attempt, Utc::now())
-            .map_err(icm_err_to_api)?;
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    Ok(Json(build_run_detail_from_store(
+    Ok(Json(build_run_detail(
         &store,
-        &work_item_id,
-        &run,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
     )?))
 }
 
@@ -1561,71 +1319,25 @@ async fn revision_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let mut tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let original_tasks = tasks.clone();
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
     let now = Utc::now();
-    let _new_attempt = request_revision(
-        &mut run,
-        &wf,
-        &mut tasks,
-        &exec_state,
+    let command = RunCommand::node(
         &node_id,
         body.expected_attempt,
-        &body.target_node_id,
-        body.reason,
-        body.actor_id,
-        now,
-    )
-    .map_err(icm_err_to_api)?;
+        NodeAction::Revise {
+            target_node_id: body.target_node_id,
+            reason: body.reason,
+            actor_id: body.actor_id,
+        },
+    );
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    carry_out(&state, &workspace, &store, &mut open, &applied, now).await?;
 
-    for (task, orig) in tasks.iter().zip(original_tasks.iter()) {
-        if task != orig {
-            store
-                .save_managed_task(&work_item_id, &run_id, task)
-                .map_err(icm_err_to_api)?;
-        }
-    }
-
-    cleanup_superseded_execution(
-        &state,
-        &workspace,
+    Ok(Json(build_run_detail(
         &store,
-        &work_item_id,
-        &run_id,
-        &wf,
-        &body.target_node_id,
-        run.epoch,
-        &tasks,
-        &mut exec_state,
-        now,
-    )
-    .await?;
-
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    Ok(Json(build_run_detail_from_store(
-        &store,
-        &work_item_id,
-        &run,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
     )?))
 }
 
@@ -1639,51 +1351,28 @@ async fn update_internal_task_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
     let now = Utc::now();
-
-    update_internal_task(
-        &mut run,
+    let command = RunCommand::node(
         &node_id,
         body.expected_attempt,
-        &task_id,
-        body.status,
-        now,
-    )
-    .map_err(icm_err_to_api)?;
-
-    if body.status == InternalTaskStatus::Skipped {
-        if let Some(exec) = run
-            .executions
-            .iter_mut()
-            .find(|e| e.node_id == node_id && e.attempt == body.expected_attempt)
-        {
-            if let Some(task) = exec.internal_tasks.iter_mut().find(|t| t.id == task_id) {
-                task.waiver_reason = body.waiver_reason;
-                task.waived_by = body.waived_by;
-            }
-        }
-    }
-
-    store.save_run(&run).map_err(icm_err_to_api)?;
+        NodeAction::UpdateInternalTask {
+            task_id,
+            status: body.status,
+            waiver: Waiver {
+                reason: body.waiver_reason,
+                waived_by: body.waived_by,
+            },
+        },
+    );
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    carry_out(&state, &workspace, &store, &mut open, &applied, now).await?;
 
     Ok(Json(build_node_context_response(
         &store,
         &ws,
-        &run,
-        &wf,
+        &open.run,
+        &open.workflow,
         &node_id,
         Some(body.expected_attempt),
     )?))
@@ -1703,29 +1392,20 @@ async fn resolve_reconciliation_handler(
         return Err(ApiError::bad_request("actor_id must not be empty"));
     }
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let command = RunCommand::ResolveReconciliation {
+        item_id,
+        actor_id: body.actor_id,
+        note: body.note,
+    };
+    let applied = open.apply(command, Utc::now()).map_err(icm_err_to_api)?;
+    open.commit(&applied).map_err(icm_err_to_api)?;
 
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-
-    resolve_reconciliation(&mut run, &item_id, &body.actor_id, body.note, Utc::now())
-        .map_err(icm_err_to_api)?;
-    recompute_run_status(&mut run, &wf);
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    Ok(Json(build_run_detail_from_store(
+    Ok(Json(build_run_detail(
         &store,
-        &work_item_id,
-        &run,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
     )?))
 }
 
@@ -1735,7 +1415,6 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::init_workspace;
-    use engineer_icm::engine::runtime::request_human_input;
     use engineer_icm::model::{
         ArtifactContract, ContextSource, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec,
         ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus, NodeContextSpec, NodeKind,
@@ -2073,11 +1752,13 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
 
         // Simulate HumanAgent pausing for a human decision (as MCP icm_request_human_input does)
-        let mut r = store
-            .load_run("prd-onboarding", "run-prd-1")
-            .expect("load run");
-        request_human_input(&mut r, "eng_feasibility", 1, Utc::now()).expect("request human");
-        store.save_run(&r).expect("save run");
+        let mut open = store
+            .open_run("prd-onboarding", "run-prd-1", 1_000)
+            .expect("open run");
+        let command = RunCommand::node("eng_feasibility", 1, NodeAction::RequestHumanInput);
+        let applied = open.apply(command, Utc::now()).expect("apply");
+        open.commit(&applied).expect("save run");
+        drop(open);
 
         let (st, hi_ctx) = send_json(
             &env.router,

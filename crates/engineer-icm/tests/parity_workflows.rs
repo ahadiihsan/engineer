@@ -3,10 +3,13 @@
 //! snapshots, artifact lineage, governance digest invalidation, explicit joins,
 //! triage bypasses, and post-rewind side-effect reconciliation.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use common::*;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -14,11 +17,7 @@ use engineer_icm::context::{
     resolve_context_snapshot, sha256_digest, validate_task_target_subset, ResolveContextInput,
 };
 use engineer_icm::engine::evaluator::{evaluate_condition, EvalContext};
-use engineer_icm::engine::runtime::{
-    approve_node, complete_node, compute_candidate_digest, fail_node, request_human_input,
-    request_revision, resolve_reconciliation, retry_node, start_node, start_run,
-    submit_human_input, CompleteNodeInput,
-};
+use engineer_icm::engine::{compute_candidate_digest, start_run, CompleteNodeInput};
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, EnforcementLevel,
     GovernanceState, IcmWorkItem, InputResolutionStatus, ManagedTask, ManagedTaskMeta,
@@ -273,37 +272,16 @@ impl TestEnv {
             comment: "reviewed".to_owned(),
             decided_at: step.now,
         };
-        let known: std::collections::BTreeSet<String> = run
-            .executions
-            .iter()
-            .filter(|e| e.status == NodeExecStatus::Completed)
-            .filter_map(|e| {
-                e.result.as_ref().map(|r| {
-                    r.artifact_digests
-                        .keys()
-                        .map(|p| format!("{}/{}", e.node_id, p))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .flatten()
-            .chain(
-                current_digests
-                    .keys()
-                    .map(|p| format!("{}/{p}", step.node_id)),
-            )
-            .collect();
-        let artifact_exists = |key: &str| known.contains(key);
-        let newly_ready = approve_node(
+        let newly_ready = decide_node(
             run,
             wf,
             work_item,
             tasks,
+            &BTreeMap::new(),
             step.node_id,
             step.attempt,
-            step.expected_digest,
             &current_digests,
             record,
-            &artifact_exists,
             step.now,
         )?;
         self.store.save_run(run).expect("save run");
@@ -973,13 +951,13 @@ fn builtin_parity_feature_happy_path_and_design_to_spec_rewind() {
     // Resolving reconciliation unblocks completion.
     resolve_reconciliation(
         &mut run,
+        &wf,
         &rec_id,
         "alice",
         "Verified T-001 matches updated spec v2".to_owned(),
         ts(130),
     )
     .expect("resolve reconciliation");
-    engineer_icm::engine::runtime::recompute_run_status(&mut run, &wf);
     env.store.save_run(&run).expect("save completed run");
 
     let reloaded = env.store.load_run(&item.id, &run.id).expect("reload run");
@@ -1533,7 +1511,7 @@ fn product_prd_non_coding_parallel_join_and_human_collaboration() {
     // HumanAgent collaboration on eng_feasibility: WaitingHuman -> decisions.md -> Running.
     let eng_snap = env.start_node_with_snapshot(&mut run, &wf, "eng_feasibility", 1, ts(30));
     assert!(eng_snap.targets.is_empty());
-    request_human_input(&mut run, "eng_feasibility", 1, ts(31)).expect("request human input");
+    request_human_input(&mut run, &wf, "eng_feasibility", 1, ts(31)).expect("request human input");
     assert_eq!(
         latest_status(&run, "eng_feasibility"),
         NodeExecStatus::WaitingHuman
@@ -1549,7 +1527,7 @@ fn product_prd_non_coding_parallel_join_and_human_collaboration() {
             "## Q: Include external plugin API?\nA: Defer to v2.",
         )
         .expect("append decision");
-    submit_human_input(&mut run, "eng_feasibility", 1, ts(32)).expect("submit human input");
+    submit_human_input(&mut run, &wf, "eng_feasibility", 1, ts(32)).expect("submit human input");
     assert_eq!(
         latest_status(&run, "eng_feasibility"),
         NodeExecStatus::Running

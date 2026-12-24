@@ -43,7 +43,7 @@ const RUNNER_POLL_INTERVAL_MS: u64 = 250;
 
 /// Returns `true` when `task` belongs to the execution scope of `(node_id, task_group)`.
 ///
-/// Matches `engineer_icm::engine::runtime`'s `AllDone` scoping rules exactly:
+/// Matches the engine's `AllDone` scoping rules exactly:
 /// - when `task_group` is `Some(group)`, matches `task.meta.task_group == Some(group)`
 /// - when `task_group` is `None`, matches `task.meta.executor_node_id == Some(node_id)`
 pub fn task_in_node_scope(task: &ManagedTask, node_id: &str, task_group: Option<&str>) -> bool {
