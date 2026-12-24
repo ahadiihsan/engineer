@@ -7,6 +7,7 @@ import { getPrimaryActiveNode, orderedWorkNodes, workItemStatusBadge } from "../
 import { RunGraphCanvas } from "../RunGraphCanvas";
 import { ActionError, latestExecutions, useRunAction } from "../runActions";
 import type { RewindPrompt } from "../step/parityPrompt";
+import { isWorkedOn } from "../step/routes";
 import { StepView } from "../step/StepView";
 import { ManagedTaskPanel } from "../tasks/ManagedTaskPanel";
 import { Button } from "@/ds/Button";
@@ -20,6 +21,7 @@ import { SessionPane } from "./SessionPane";
 import { StageTimelineRail } from "./StageRail";
 import { TaskDiffPane } from "./TaskDiffPane";
 import { attemptSessionId, useSessionPane } from "./useSessionPane";
+import { useDrafts } from "./useDrafts";
 import { useStageRail } from "./useStageRail";
 import { useWorkItemRun } from "./useWorkItemRun";
 import { WorkItemHeader, type WorkItemNavigation } from "./WorkItemHeader";
@@ -45,10 +47,6 @@ const NEEDS_SOMEONE: ReadonlySet<NodeExecStatus> = new Set(["awaiting_approval",
 const WORTH_OPENING: ReadonlySet<NodeExecStatus> = new Set([...NEEDS_SOMEONE, "failed", "blocked"]);
 
 const nodeTab = (nodeId: string) => `node:${nodeId}`;
-
-function isWorkedOn(node: NodeDef): boolean {
-  return node.kind.type === "task" || node.kind.type === "approval";
-}
 
 /** The tab that is open. Once the run is known it moves to what was asked for, or to the step at work. */
 function useOpenTab({ initialView, isLoaded, stageNodes, executions }: {
@@ -85,6 +83,7 @@ export function WorkItemDetail({
   const [graphNodeId, setGraphNodeId] = useState<string | null>(null);
   const [highlightTaskId, setHighlightTaskId] = useState(initialTaskId);
   const rail = useStageRail();
+  const unsaved = useDrafts();
   const action = useRunAction(refresh);
 
   const run = snapshot?.run;
@@ -152,7 +151,7 @@ export function WorkItemDetail({
 
   function openGraphNode(nodeId: string) {
     const node = run?.workflow.nodes.find(({ id }) => id === nodeId);
-    if (node && isWorkedOn(node) && executions.get(nodeId)?.status !== "pending") setTabKey(nodeTab(nodeId));
+    if (node && isWorkedOn(node.kind.type) && executions.get(nodeId)?.status !== "pending") setTabKey(nodeTab(nodeId));
     else setGraphNodeId(nodeId);
   }
 
@@ -257,7 +256,7 @@ export function WorkItemDetail({
                       run={run}
                       stageNodes={stageNodes}
                       executions={executions}
-                      currentNode={currentNode && isWorkedOn(currentNode) ? currentNode : null}
+                      currentNode={currentNode && isWorkedOn(currentNode.kind.type) ? currentNode : null}
                       taskCount={tasks.length}
                       onOpen={setTabKey}
                     />
@@ -273,6 +272,8 @@ export function WorkItemDetail({
                         execution={selectedExecution}
                         actors={actors}
                         refresh={refresh}
+                        draft={unsaved.drafts[selectedStage.id]}
+                        onDraftChange={(change) => unsaved.change(selectedStage.id, change)}
                         onOpenAgent={() => pane.show({ kind: "stage" })}
                         onRequestRewindPrompt={askHolder}
                       />

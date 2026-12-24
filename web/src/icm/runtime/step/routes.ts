@@ -2,6 +2,11 @@ import type { ConditionExpr, NodeDef, NodeExecution, RunDetailDto, WorkflowDef }
 
 const ROUTING_KINDS: ReadonlySet<string> = new Set(["decision", "split", "join", "start", "end"]);
 
+/** Whether a kind of node is worked on by someone. The others only route, and settle by themselves. */
+export function isWorkedOn(kind: NodeDef["kind"]["type"]): boolean {
+  return kind === "task" || kind === "approval";
+}
+
 /** How telling a later step's state is about where the work went. Other states say nothing. */
 const PROGRESS_RANK: Partial<Record<NodeExecution["status"], number>> = {
   running: 3,
@@ -50,7 +55,7 @@ export function findDownstreamActiveNode(
   return first?.node ?? null;
 }
 
-/** The steps `node` may be sent back to. */
+/** The steps `node` may be sent back to: earlier ones that someone works on. */
 export function revisionTargets({ workflow }: RunDetailDto, node: NodeDef): NodeDef[] {
   const targets = new Set(
     workflow.edges.filter((edge) => edge.kind === "revision" && edge.from === node.id).map((edge) => edge.to),
@@ -68,7 +73,7 @@ export function revisionTargets({ workflow }: RunDetailDto, node: NodeDef): Node
       }
     }
   }
-  return workflow.nodes.filter(({ id }) => targets.has(id));
+  return workflow.nodes.filter(({ id, kind }) => targets.has(id) && id !== node.id && isWorkedOn(kind.type));
 }
 
 function comparedOutcomes(condition: ConditionExpr | null | undefined): string[] {

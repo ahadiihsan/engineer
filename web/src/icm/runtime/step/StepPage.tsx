@@ -5,6 +5,7 @@ import { ActionError, latestExecutions } from "../runActions";
 import { NodeStatus } from "../RunGraphCanvas";
 import { participantLabel, stepAccess } from "./access";
 import { DocumentCard } from "./DocumentCard";
+import type { DraftStore } from "./drafts";
 import type { RewindPrompt } from "./parityPrompt";
 import { findDownstreamActiveNode } from "./routes";
 import { SendBackDialog } from "./SendBackDialog";
@@ -16,14 +17,14 @@ import { TrunkIntegration } from "./TrunkIntegration";
 import type { Step } from "./useStep";
 import { useStepDocuments } from "./useStepDocuments";
 
-export interface StepPageActions {
+export interface StepPageProps extends DraftStore {
   onOpenAgent?: () => void;
   /** Opens the session of the step that holds the work, with a question about changing this one. */
   onRequestRewindPrompt?: (holder: NodeDef, target: NodeDef, prompt?: RewindPrompt) => void;
 }
 
 /** A step as the place to work: its documents, checklist, conversation and the next action. */
-export function StepPage({ step, onOpenDetails, onOpenAgent, onRequestRewindPrompt }: StepPageActions & {
+export function StepPage({ step, onOpenDetails, onOpenAgent, onRequestRewindPrompt, draft, onDraftChange }: StepPageProps & {
   step: Step;
   onOpenDetails: () => void;
 }) {
@@ -42,6 +43,8 @@ export function StepPage({ step, onOpenDetails, onOpenAgent, onRequestRewindProm
   );
   const access = stepAccess({ node, status: execution.status, downstream, canPropose: Boolean(onRequestRewindPrompt) });
   const documents = useStepDocuments(step, {
+    draft,
+    onDraftChange,
     editRoute: access.editRoute,
     proposeEdit: (prompt) => { if (downstream) onRequestRewindPrompt?.(downstream, node, prompt(downstream)); },
   });

@@ -79,7 +79,7 @@ function EditActions({ step, documents, document }: DocumentCardProps) {
   if (document.isEditing) {
     return (
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button size="small" variant="secondary" isDisabled={busy} onPress={documents.cancel}>Cancel</Button>
+        <Button size="small" variant="secondary" isDisabled={busy} onPress={() => documents.cancel(path)}>Cancel</Button>
         <Button variant="primary" size="small" isDisabled={busy} onPress={() => void documents.save(path, text)}>
           {isProposal ? "Check parity" : "Save"}
         </Button>
@@ -112,8 +112,8 @@ function DocumentBody({ step, documents, document, onOpenAgent }: DocumentCardPr
     return (
       <div className="bg-surface">
         <MarkdownEditor
-          value={documents.draft}
-          onChange={documents.setDraft}
+          value={document.draft}
+          onChange={(next) => documents.write(path, next)}
           theme={theme}
           placeholder={`Write ${path} in Markdown…`}
         />

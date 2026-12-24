@@ -3,7 +3,7 @@ import * as icmApi from "../../api";
 import type {
   ActorProfile, ApprovalDecision, InternalTaskStatus, NodeContextResponse, NodeDef, NodeExecution, RunDetailDto,
 } from "../../types";
-import { approverRole, rememberActor, useActor, useRunAction } from "../runActions";
+import { approverRole, latestExecutions, rememberActor, useActor, useRunAction } from "../runActions";
 import { revisionTargets } from "./routes";
 
 export interface StepInput {
@@ -92,6 +92,18 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
     start: () => action.perform(() => icmApi.startNode(...ref, at, query)),
     retry: () => action.perform(() => icmApi.retryNode(...ref, at, query)),
     reopen: () => action.perform(() => icmApi.reopenNode(...ref, at, query)),
+    /** Reopens a finished step and starts its new attempt, so that its text can be changed at once. */
+    reopenForEditing: (onReopened: (attempt: number) => void) => action.perform(async () => {
+      const reopened = await icmApi.reopenNode(...ref, at, query);
+      const next = latestExecutions(reopened).get(node.id)?.attempt;
+      if (next === undefined) return;
+      onReopened(next);
+      try {
+        await icmApi.startNode(...ref, { expected_attempt: next }, { ...query, attempt: next });
+      } catch {
+        // The step is reopened either way. It then shows as ready, and its own Start says what is wrong.
+      }
+    }),
     complete: (result: { outcome: string; data?: Record<string, unknown>; summary?: string }) =>
       action.perform(() => icmApi.completeNode(...ref, {
         ...at,

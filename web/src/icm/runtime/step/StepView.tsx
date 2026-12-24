@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { StepPage, type StepPageActions } from "./StepPage";
+import { StepPage, type StepPageProps } from "./StepPage";
 import { StepPanel } from "./StepPanel";
 import { useStep, type StepInput } from "./useStep";
 
 type StepViewProps = StepInput & (
-  | ({ layout: "page" } & StepPageActions)
+  | ({ layout: "page" } & StepPageProps)
   | { layout: "panel"; onClose: () => void }
 );
 
@@ -22,6 +22,8 @@ export function StepView(props: StepViewProps) {
       onOpenDetails={() => setPanelOpen(true)}
       onOpenAgent={props.onOpenAgent}
       onRequestRewindPrompt={props.onRequestRewindPrompt}
+      draft={props.draft}
+      onDraftChange={props.onDraftChange}
     />
     {isPanelOpen && <StepPanel step={step} onClose={() => setPanelOpen(false)} />}
   </>;

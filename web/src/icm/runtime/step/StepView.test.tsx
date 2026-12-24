@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ActorProfile, NodeDef, NodeExecution, RunDetailDto } from "../../types";
 import { approverRole } from "../runActions";
+import type { StepDraft } from "./drafts";
 import { StepView } from "./StepView";
+import type { StepInput } from "./useStep";
 
 const DOC = "spec.md";
+
+/** The page with a place to keep its unsaved text, as the work item window gives it. */
+function Page(props: StepInput) {
+  const [draft, setDraft] = useState<StepDraft | undefined>();
+  return <StepView layout="page" {...props} draft={draft} onDraftChange={setDraft} />;
+}
 
 const node = {
   id: "draft",
@@ -84,7 +93,7 @@ afterEach(() => {
 
 function view(execution: NodeExecution, actors: ActorProfile[] = []) {
   return (
-    <StepView layout="page"
+    <Page
       workspaceId="demo"
       run={runWith(execution)}
       node={node}
@@ -220,7 +229,7 @@ function revisable(execution: NodeExecution) {
   const edges = [{ from: "draft", to: "brief", kind: "revision" }];
   const nodes = [{ ...node, id: "brief", name: "Brief" }, node];
   return (
-    <StepView layout="page" workspaceId="demo" node={node} execution={execution} actors={knownApprover}
+    <Page workspaceId="demo" node={node} execution={execution} actors={knownApprover}
       run={{ ...run, workflow: { ...run.workflow, nodes, edges } } as unknown as RunDetailDto} refresh={async () => {}} />
   );
 }

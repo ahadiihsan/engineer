@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { NodeDef } from "../../types";
 import type { EditRoute } from "./access";
+import { carryDraft, closeDraft, discardDraft, type DraftStore, openDraft, writeDraft } from "./drafts";
 import { parityPrompt, type RewindPrompt } from "./parityPrompt";
 import { useArtifactBodies } from "./useArtifactBodies";
 import type { Step } from "./useStep";
@@ -8,16 +9,17 @@ import type { Step } from "./useStep";
 export type DocumentMode = "preview" | "raw";
 
 /** The step's documents as the page shows them: which are open, their text, and the one being edited. */
-export function useStepDocuments(step: Step, { editRoute, proposeEdit }: {
+export function useStepDocuments(step: Step, { editRoute, proposeEdit, draft, onDraftChange }: DraftStore & {
   editRoute: EditRoute;
   /** Asks the later step that holds the work whether an edit here is fine. */
   proposeEdit: (prompt: (holder: NodeDef) => RewindPrompt) => void;
 }) {
   const { workspaceId, run, node, query, context, digest, isAwaitingApproval } = step;
+  const { attempt } = step.execution;
+  const own = draft?.attempt === attempt ? draft : undefined;
+  const editingPath = own?.openPath ?? null;
   const [modes, setModes] = useState<Record<string, DocumentMode>>({});
   const [toggled, setToggled] = useState<Record<string, { open: boolean; version: string }>>({});
-  const [editingPath, setEditingPath] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
 
   const existing = context?.artifacts ?? [];
   const paths = useMemo(
@@ -56,8 +58,9 @@ export function useStepDocuments(step: Step, { editRoute, proposeEdit }: {
       exists,
       isOpen: isOpen(path),
       isEditing: editingPath === path,
+      draft: own?.texts[path]?.text ?? "",
       isLoading: exists && !body,
-      mode: modes[path] ?? "preview",
+      mode: editingPath === path ? "raw" : modes[path] ?? "preview",
       text: body && "text" in body ? body.text : "",
       error: body && "error" in body ? body.error : "",
     };
@@ -66,8 +69,7 @@ export function useStepDocuments(step: Step, { editRoute, proposeEdit }: {
   return {
     editRoute,
     editingPath,
-    draft,
-    setDraft,
+    write: (path: string, text: string) => onDraftChange(writeDraft(path, text)),
     review,
     documents: paths.map(document),
     toggle: (path: string) => {
@@ -76,25 +78,30 @@ export function useStepDocuments(step: Step, { editRoute, proposeEdit }: {
     },
     preview: (path: string) => {
       setMode(path, "preview");
-      if (editingPath === path) setEditingPath(null);
+      onDraftChange(closeDraft(path));
     },
     showRaw: (path: string) => setMode(path, "raw"),
     edit: async (path: string, text: string) => {
-      if (editRoute === "reopen" && !await step.reopen()) return;
-      setMode(path, "raw");
-      setDraft(text);
-      setEditingPath(path);
-    },
-    cancel: () => setEditingPath(null),
-    save: async (path: string, previous: string) => {
-      if (editRoute === "propose") {
-        setEditingPath(null);
-        if (draft !== previous) proposeEdit((holder) => parityPrompt({ node, holder, path, previous, proposed: draft }));
+      if (editRoute === "reopen") {
+        const unsaved = own?.texts[path];
+        const carried = unsaved?.base === text ? unsaved.text : text;
+        await step.reopenForEditing((next) => onDraftChange(carryDraft(next, path, carried)));
         return;
       }
-      if (!await step.saveArtifact(path, draft)) return;
-      setText(path, draft);
-      setEditingPath(null);
+      setMode(path, "raw");
+      onDraftChange(openDraft(attempt, path, text));
+    },
+    cancel: (path: string) => onDraftChange(discardDraft(path)),
+    save: async (path: string, previous: string) => {
+      const proposed = own?.texts[path]?.text ?? previous;
+      if (editRoute === "propose") {
+        onDraftChange(discardDraft(path));
+        if (proposed !== previous) proposeEdit((holder) => parityPrompt({ node, holder, path, previous, proposed }));
+        return;
+      }
+      if (!await step.saveArtifact(path, proposed)) return;
+      setText(path, proposed);
+      onDraftChange(discardDraft(path));
     },
   };
 }
