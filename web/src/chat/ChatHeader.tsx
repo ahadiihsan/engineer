@@ -66,7 +66,7 @@ interface ConnectionBarProps {
 export function ConnectionBar({ connection, onReconnect, onResume }: ConnectionBarProps) {
   if (connection !== "reconnecting" && connection !== "disconnected" && connection !== "closed") return null;
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2 text-compact font-normal text-ink-soft">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-ground px-4 py-2 text-compact font-normal text-ink-soft motion-safe:animate-rise-in">
       <span role="status">{PROBLEMS[connection]}</span>
       {connection === "disconnected" && <Button size="small" onPress={onReconnect}>Reconnect</Button>}
       {connection === "closed" && onResume && <Button size="small" onPress={onResume}>Resume Session</Button>}

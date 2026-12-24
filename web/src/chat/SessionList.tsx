@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { RiArchiveLine } from "@remixicon/react";
 import { Button } from "@/ds/Button";
+import { Skeleton } from "@/ds/Skeleton";
 import type { SessionRecord } from "../types";
 import { SessionRow } from "./SessionRow";
 
@@ -22,7 +23,8 @@ interface SessionListProps {
 export function SessionList({ sessions, hasFailed, openId, isOpenAnswering, onStart, onOpen, onArchive, onDelete }: SessionListProps) {
   const [showsArchived, setShowsArchived] = useState(false);
   if (!sessions) {
-    return <p className="px-2 py-1 text-caption font-normal text-ink-soft">{hasFailed ? "Could not load the chats. Trying again…" : "Loading…"}</p>;
+    if (!hasFailed) return <Skeleton label="Loading chats" rows={3} className="px-2 py-1.5" />;
+    return <p className="px-2 py-1 text-caption font-normal text-ink-soft">Could not load the chats. Trying again…</p>;
   }
   if (sessions.length === 0) {
     return <Button size="small" variant="quiet" className="self-start font-normal" onPress={onStart}>Start a chat…</Button>;

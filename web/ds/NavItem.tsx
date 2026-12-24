@@ -2,7 +2,7 @@ import { Button as AriaButton } from "react-aria-components";
 import { cx } from "./cx";
 import { Icon, type IconName } from "./Icon";
 import { withShortcut } from "./shortcut";
-import { focusRing } from "./styles";
+import { focusRing, inkFill, press, stateMotion } from "./styles";
 import { Tooltip } from "./Tooltip";
 
 interface NavItemProps {
@@ -26,8 +26,10 @@ export function NavItem({ icon, label, isCurrent = false, isRail = false, shortc
         render={withShortcut(shortcut?.keys)}
         onPress={onPress}
         className={cx(
-          "flex h-9 w-full shrink-0 cursor-pointer items-center gap-3 overflow-hidden rounded-control px-2.25 text-label transition-colors duration-150",
-          isCurrent ? "bg-ink text-surface" : "text-ink-soft data-hovered:bg-ink/5 data-hovered:text-ink",
+          "flex h-9 w-full shrink-0 cursor-pointer items-center gap-3 overflow-hidden rounded-control px-2.25 text-label",
+          stateMotion,
+          press,
+          isCurrent ? inkFill : "text-ink-soft data-hovered:bg-ink/6 data-hovered:text-ink",
           focusRing,
         )}
       >

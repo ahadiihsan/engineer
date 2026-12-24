@@ -49,7 +49,7 @@ export function FileList({ workspace, files, context, isLoading, filterLabel, em
         </div>
       )}
       {shown.length > 0 ? (
-        <ul className="max-w-4xl shrink-0 divide-y divide-line rounded-panel border border-line-strong">
+        <ul className="max-w-4xl shrink-0 divide-y divide-line rounded-panel border border-line bg-surface shadow-rest">
           {shown.map((file) => (
             <FileRow
               key={file.url}

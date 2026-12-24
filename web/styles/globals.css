@@ -125,6 +125,9 @@ body {
  * those generated utilities back to the live dark elevation tokens so the
  * class-based theme can adjust opacity without component-level overrides.
  *
+ * ecplane points these tokens at its own design system in both themes
+ * (src/styles.css), so the overrides apply in light too.
+ *
  * Each override is part of its utility (`@utility`), so Tailwind emits it in
  * the utilities layer right after the base utilities and before every variant:
  * a later variant such as `disabled:shadow-none` wins in dark as it does in
@@ -137,54 +140,34 @@ body {
  * takes effect, with its light value, where the base class's dark value used
  * to win in every state. */
 @utility shadow-2xs {
-  &:where(.dark .shadow-2xs) {
-    --tw-shadow: var(--shadow-2xs);
-  }
+  --tw-shadow: var(--shadow-2xs);
 }
 @utility shadow-xs {
-  &:where(.dark .shadow-xs) {
-    --tw-shadow: var(--shadow-xs);
-  }
+  --tw-shadow: var(--shadow-xs);
 }
 @utility shadow-sm {
-  &:where(.dark .shadow-sm) {
-    --tw-shadow: var(--shadow-sm);
-  }
+  --tw-shadow: var(--shadow-sm);
 }
 @utility shadow-md {
-  &:where(.dark .shadow-md) {
-    --tw-shadow: var(--shadow-md);
-  }
+  --tw-shadow: var(--shadow-md);
 }
 @utility shadow-lg {
-  &:where(.dark .shadow-lg) {
-    --tw-shadow: var(--shadow-lg);
-  }
+  --tw-shadow: var(--shadow-lg);
 }
 @utility shadow-xl {
-  &:where(.dark .shadow-xl) {
-    --tw-shadow: var(--shadow-xl);
-  }
+  --tw-shadow: var(--shadow-xl);
 }
 @utility shadow-card {
-  &:where(.dark .shadow-card) {
-    --tw-shadow: var(--shadow-card);
-  }
+  --tw-shadow: var(--shadow-card);
 }
 @utility shadow-dropdown {
-  &:where(.dark .shadow-dropdown) {
-    --tw-shadow: var(--shadow-dropdown);
-  }
+  --tw-shadow: var(--shadow-dropdown);
 }
 @utility shadow-sidebar {
-  &:where(.dark .shadow-sidebar) {
-    --tw-shadow: var(--shadow-sidebar);
-  }
+  --tw-shadow: var(--shadow-sidebar);
 }
 @utility shadow-waitlist {
-  &:where(.dark .shadow-waitlist) {
-    --tw-shadow: var(--shadow-waitlist);
-  }
+  --tw-shadow: var(--shadow-waitlist);
 }
 
 /* Hide default expand arrow on Safari */

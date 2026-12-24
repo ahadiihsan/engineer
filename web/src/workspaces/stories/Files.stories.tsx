@@ -15,7 +15,7 @@ const done = async () => {};
 /** Deleting asks right in the row. The filled bookmark marks a context resource. */
 export const Rows: Story = {
   render: () => (
-    <ul className="max-w-4xl divide-y divide-line rounded-panel border border-line-strong">
+    <ul className="max-w-4xl divide-y divide-line rounded-panel border border-line bg-surface shadow-rest">
       {FILES.map((file) => (
         <FileRow
           key={file.id}
@@ -44,7 +44,7 @@ function TreeDemo({ tree }: { tree: TreeNode[] }) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set([TREE[0].key, TREE[0].children![0].key]));
   const [current, setCurrent] = useState<string | null>(null);
   return (
-    <div className="flex h-80 w-80 flex-col rounded-panel border border-line-strong">
+    <div className="flex h-80 w-80 flex-col rounded-panel border border-line bg-surface shadow-rest">
       <FolderTree
         workspace="shop"
         tree={tree}

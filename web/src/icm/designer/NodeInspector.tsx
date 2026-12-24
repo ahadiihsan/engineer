@@ -497,7 +497,7 @@ function UpstreamInputsField({
                             className={cx(
                               "mt-0.5 grid size-4 shrink-0 cursor-pointer place-items-center rounded border transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
                               selected
-                                ? "border-accent-600 bg-accent-600 text-white"
+                                ? "border-accent-600 bg-accent-600 text-surface"
                                 : "border-border-button-default bg-background-primary-default hover:border-border-button-hover",
                             )}
                           >
@@ -1019,7 +1019,7 @@ function PolicyReferences({ policies, refs, onChange }: {
                           className={cx(
                             "mt-0.5 grid size-4 shrink-0 place-items-center rounded border transition-colors duration-150",
                             attached
-                              ? "border-accent-600 bg-accent-600 text-white"
+                              ? "border-accent-600 bg-accent-600 text-surface"
                               : "border-border-button-default bg-background-primary-default",
                           )}
                         >

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Tab, TabList, TabPanel, Tabs as AriaTabs } from "react-aria-components";
+import { SelectionIndicator, Tab, TabList, TabPanel, Tabs as AriaTabs } from "react-aria-components";
 import type { IconComponent } from "./Button";
 import { cx } from "./cx";
-import { focusRing } from "./styles";
+import { focusRing, riseIn } from "./styles";
 
 export interface TabItem<Id extends string> {
   id: Id;
@@ -49,15 +49,21 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
             key={id}
             id={id}
             className={cx(
-              "relative inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2 text-label text-ink-soft transition-colors",
-              "data-hovered:text-ink data-selected:text-ink data-selected:after:absolute data-selected:after:inset-x-2 data-selected:after:bottom-0 data-selected:after:h-0.5 data-selected:after:bg-ink",
+              "group relative inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2 text-label text-ink-soft transition-colors duration-150",
+              "data-hovered:text-ink data-selected:text-ink",
               focusRing,
               "data-focus-visible:ring-inset data-focus-visible:ring-offset-0",
             )}
           >
             {Glyph && <Glyph aria-hidden className="size-4 shrink-0" />}
             {text}
-            {count !== undefined && <span className="text-caption tabular-nums text-ink-soft">{count}</span>}
+            {count !== undefined && (
+              <span className="rounded-full bg-ink/6 px-1.5 text-caption tabular-nums text-ink-soft transition-colors duration-150 group-data-selected:bg-ink/10 group-data-selected:text-ink">
+                {count}
+              </span>
+            )}
+            {/* One line for the whole strip: it slides to the tab that is opened. */}
+            <SelectionIndicator className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-ink motion-safe:transition-[translate,width] motion-safe:duration-250 motion-safe:ease-swift" />
           </Tab>
         ))}
       </TabList>
@@ -66,7 +72,7 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
           key={id}
           id={id}
           shouldForceMount={keepsState && visited.includes(id)}
-          className={cx("flex min-h-0 flex-1 flex-col data-inert:hidden", focusRing, "data-focus-visible:ring-inset data-focus-visible:ring-offset-0")}
+          className={cx("flex min-h-0 flex-1 flex-col data-inert:hidden", riseIn, focusRing, "data-focus-visible:ring-inset data-focus-visible:ring-offset-0")}
         >
           {content}
         </TabPanel>

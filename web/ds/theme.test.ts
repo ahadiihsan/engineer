@@ -62,3 +62,35 @@ test("there are only a few colours", () => {
 test("the dark theme changes every colour", () => {
   expect(Object.keys(dark).sort()).toEqual(Object.keys(light).sort());
 });
+
+/** Names set in a block, such as every `--shadow-…`. */
+function names(css: string, selector: string, prefix: string): string[] {
+  const start = css.indexOf(`${selector} {`);
+  const body = start < 0 ? "" : css.slice(start, css.indexOf("\n}", start));
+  return [...body.matchAll(new RegExp(`^\\s*--${prefix}-([\\w-]+):`, "gm"))].map(([, name]) => name).sort();
+}
+
+test("depth is drawn anew for the dark theme, where a black shadow is hard to see", () => {
+  const lightDepths = names(themeCss, "\n:root", "depth");
+
+  expect(lightDepths.length).toBeGreaterThan(0);
+  expect(names(themeCss, "\n.dark", "depth")).toEqual(lightDepths);
+});
+
+test("a shadow class reads its value when it is used, so the dark theme can change it", () => {
+  const start = themeCss.indexOf("@theme static {");
+  const theme = themeCss.slice(start, themeCss.indexOf("\n}", start));
+  const depths = names(themeCss, "\n:root", "depth");
+
+  for (const depth of depths) {
+    expect(theme).toContain(`--shadow-${depth}: var(--depth-${depth});`);
+  }
+});
+
+test("every animation has its keyframes", () => {
+  const used = [...themeCss.matchAll(/--animate-[\w-]+:\s*([\w-]+)\s/g)].map(([, name]) => name);
+  const drawn = [...themeCss.matchAll(/@keyframes ([\w-]+)/g)].map(([, name]) => name);
+
+  expect(used.length).toBeGreaterThan(0);
+  expect(used.filter((name) => !drawn.includes(name))).toEqual([]);
+});

@@ -1,3 +1,4 @@
+import { Skeleton } from "@/ds/Skeleton";
 import { useRef, useState } from "react";
 import { RiFolderOpenLine, RiRefreshLine, RiUploadCloud2Line } from "@remixicon/react";
 import { FileTrigger } from "react-aria-components";
@@ -76,7 +77,7 @@ export function ContextPane({ workspace, context: { data, error, refresh }, onOp
   if (!data) {
     return error
       ? <Notice tone="error" className="m-4" action={<Button size="small" onPress={() => void refresh()}>Try again</Button>}>{error}</Notice>
-      : <p role="status" className="p-4 text-body text-ink-soft">Loading resources…</p>;
+      : <Skeleton label="Loading resources" rows={4} className="p-4" />;
   }
   const { entries, counts } = data;
   const pending = counts.unindexed + counts.stale;

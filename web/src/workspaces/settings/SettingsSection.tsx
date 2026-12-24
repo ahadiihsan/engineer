@@ -16,7 +16,7 @@ export function SettingsSection({ title, children }: { title: string; children: 
 /** A setting with its control beside it. */
 export function SettingsCard({ title, details, children }: { title: string; details: ReactNode; children: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line-strong p-3">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-surface shadow-rest p-3">
       <div className="flex min-w-48 flex-1 flex-col gap-0.5">
         <span className="text-label text-ink">{title}</span>
         {details}
@@ -29,7 +29,7 @@ export function SettingsCard({ title, details, children }: { title: string; deta
 /** Things that can be added and removed. The last line adds one. */
 export function SettingsList({ children, add }: { children: ReactNode; add: ReactNode }) {
   return (
-    <div className="overflow-hidden rounded-card border border-line-strong">
+    <div className="overflow-hidden rounded-card border border-line bg-surface shadow-rest">
       <ul className="divide-y divide-line not-empty:border-b not-empty:border-line">{children}</ul>
       {add}
     </div>

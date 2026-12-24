@@ -122,9 +122,9 @@ export function EngineerSettings({
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[44rem]/shell:flex-row">
       <nav
         aria-label="Settings categories"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border bg-ground/60 p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
       >
-        <span className="hidden px-2.5 pb-1.5 text-caption-1-semibold text-text-tertiary @min-[44rem]/shell:block">
+        <span className="hidden px-2 pb-2 text-caption tracking-wide text-ink-soft uppercase @min-[44rem]/shell:block">
           Engineer settings
         </span>
         {navCategories.map((cat) => {
@@ -137,16 +137,21 @@ export function EngineerSettings({
               onClick={() => setActiveTab(cat.id)}
               aria-current={active ? "page" : undefined}
               className={cx(
-                "flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[44rem]/shell:w-full",
+                "group flex shrink-0 cursor-pointer items-center gap-2.5 rounded-card p-1.5 pe-3 text-start outline-none transition-[background-color,box-shadow,color] duration-150 ease-out focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[44rem]/shell:w-full",
                 active
-                  ? "bg-background-secondary-default text-text-primary"
-                  : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+                  ? "bg-surface text-ink shadow-rest inset-ring inset-ring-line"
+                  : "text-ink-soft hover:bg-ink/5 hover:text-ink",
               )}
             >
-              <Icon
-                aria-hidden
-                className={cx("size-4 shrink-0", active ? "text-foreground-icon-primary" : "text-foreground-icon-secondary")}
-              />
+              {/* The icon sits in a tile; the open category fills it with ink. */}
+              <span
+                className={cx(
+                  "inline-flex size-8 shrink-0 items-center justify-center rounded-control transition-[background-color,color,box-shadow] duration-200 ease-out",
+                  active ? "bg-ink bg-(image:--sheen-ink) text-surface shadow-ink" : "bg-ink/5 text-ink-soft group-hover:text-ink",
+                )}
+              >
+                <Icon aria-hidden className="size-4 shrink-0" />
+              </span>
               <span className="flex min-w-0 flex-col">
                 <span className="truncate text-body-2-medium">{cat.label}</span>
                 <span className="hidden truncate text-caption-2-regular text-text-tertiary @min-[44rem]/shell:block">
@@ -159,7 +164,7 @@ export function EngineerSettings({
       </nav>
 
       <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 sm:p-8">
-        <div className={cx("flex max-w-3xl flex-col gap-6", activeTab !== "appearance" && "mx-auto")}>
+        <div key={activeTab} className={cx("flex max-w-3xl flex-col gap-6 motion-safe:animate-rise-in", activeTab !== "appearance" && "mx-auto")}>
           {activeTab === "agents" && (
             <AgentSettings
               agents={settings?.agents}
@@ -182,8 +187,8 @@ export function EngineerSettings({
 
           {activeTab === "github" && (
             <section className="flex flex-col gap-4">
-              <h2 className="text-title-2-semibold text-text-primary">GitHub</h2>
-              <div className="flex max-w-2xl flex-col gap-3 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
+              <h2 className="text-title-2-semibold tracking-tight text-text-primary">GitHub</h2>
+              <div className="flex max-w-2xl flex-col gap-3 rounded-panel border border-line bg-surface shadow-rest p-4">
                 <Switch
                   isSelected={settings?.github_issue_listener ?? false}
                   isDisabled={!settings || saving}

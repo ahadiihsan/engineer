@@ -108,10 +108,10 @@ export function GcloudSettings({
   return (
     <section className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3 max-w-2xl">
-        <h2 className="text-title-2-semibold text-text-primary">GCloud CLI</h2>
+        <h2 className="text-title-2-semibold tracking-tight text-text-primary">GCloud CLI</h2>
       </div>
 
-      <div className="flex max-w-2xl flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
+      <div className="flex max-w-2xl flex-col gap-4 rounded-panel border border-line bg-surface shadow-rest p-4">
         {serverLoaded && !settings && (
           <p
             role="alert"

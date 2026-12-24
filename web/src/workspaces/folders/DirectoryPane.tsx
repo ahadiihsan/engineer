@@ -1,3 +1,4 @@
+import { Skeleton } from "@/ds/Skeleton";
 import { useCallback, useState } from "react";
 import { cx } from "@/ds/cx";
 import { EmptyState } from "@/ds/EmptyState";
@@ -22,7 +23,7 @@ interface DirectoryPaneProps {
   theme: "light" | "dark";
 }
 
-const CARD = "min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line-strong @min-[42rem]/shell:flex";
+const CARD = "min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest @min-[42rem]/shell:flex";
 
 /** Look through the project folders and read a file, without changing anything. */
 export function DirectoryPane({ workspace, file, context, onContextChanged, theme }: DirectoryPaneProps) {
@@ -54,7 +55,7 @@ export function DirectoryPane({ workspace, file, context, onContextChanged, them
         </div>
         {error && <Notice tone="error" className="m-2">{error}</Notice>}
         {folders.isLoading ? (
-          <p role="status" className="p-4 text-body text-ink-soft">Loading folders…</p>
+          <Skeleton label="Loading folders" rows={5} className="p-4" />
         ) : (
           <FolderTree
             workspace={workspace}

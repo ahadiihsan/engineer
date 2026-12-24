@@ -112,7 +112,7 @@ export function TabList<T extends object>({ className, wrap = false, ref, ...pro
       {!wrap && underline && (
         <span
           aria-hidden
-          className="pointer-events-none absolute bottom-0 left-0 h-0.5 bg-accent-600 transition-[transform,width] duration-200 ease"
+          className="pointer-events-none absolute bottom-0 left-0 h-0.5 rounded-full bg-accent-600 transition-[transform,width] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]"
           style={{
             transform: `translateX(${underline.left}px)`,
             width: underline.width,

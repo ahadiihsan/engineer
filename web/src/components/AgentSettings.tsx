@@ -154,7 +154,7 @@ export function AgentSettings({
   return (
     <section className="flex flex-col gap-4">
       <div className="flex max-w-2xl items-center justify-between gap-3">
-        <h2 className="text-title-2-semibold text-text-primary">Agents</h2>
+        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Agents</h2>
         <Button
           variant="secondary"
           size="small"
@@ -169,7 +169,7 @@ export function AgentSettings({
         </Button>
       </div>
 
-      <div className="flex max-w-2xl flex-col overflow-hidden rounded-3xl border border-border-button-default bg-background-primary-default">
+      <div className="flex max-w-2xl flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
         {serverLoaded && !agents && (
           <p
             role="alert"

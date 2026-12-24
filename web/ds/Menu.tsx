@@ -2,6 +2,7 @@ import { Fragment, type ReactElement } from "react";
 import { Menu as AriaMenu, MenuItem, MenuTrigger, Popover, Separator, Text } from "react-aria-components";
 import type { IconComponent } from "./Button";
 import { cx } from "./cx";
+import { floatBox, floatRow, popMotion } from "./styles";
 
 export interface MenuOption<Id extends string> {
   id: Id;
@@ -29,7 +30,7 @@ export function Menu<Id extends string>({ label, options, onPick, placement = "b
       <Popover
         placement={placement}
         offset={6}
-        className="min-w-56 rounded-card border border-line bg-surface p-1.5 shadow-float"
+        className={cx("min-w-56 p-1.5 font-sans", floatBox, popMotion)}
       >
         <AriaMenu aria-label={label} onAction={(key) => onPick(key as Id)} className="flex flex-col gap-0.5 outline-none">
           {options.map(({ id, label: text, description, icon: Glyph, isDanger, isDisabled }, index) => (
@@ -40,11 +41,12 @@ export function Menu<Id extends string>({ label, options, onPick, placement = "b
                 textValue={text}
                 isDisabled={isDisabled}
                 className={cx(
-                  "flex cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2 outline-none data-focused:bg-ink/5 data-focused:outline-hidden data-disabled:cursor-not-allowed data-disabled:opacity-50",
-                  isDanger ? "text-fail" : "text-ink",
+                  "flex items-start gap-2.5 px-2.5 py-2",
+                  floatRow,
+                  isDanger ? "text-fail data-focused:bg-fail/8" : "text-ink",
                 )}
               >
-                {Glyph && <Glyph aria-hidden className="mt-0.5 size-4 shrink-0" />}
+                {Glyph && <Glyph aria-hidden className={cx("mt-0.5 size-4 shrink-0", !isDanger && "text-ink-soft")} />}
                 <span className="flex flex-col">
                   <Text slot="label" className="text-label">{text}</Text>
                   {description && (

@@ -47,7 +47,7 @@ type VectorLogProps = Pick<ContextResourcesResponse, "counts" | "entries" | "rec
 export function VectorLog({ counts, entries, recent_runs, last_sync_at, last_sync_duration_ms }: VectorLogProps) {
   const synced = entries.filter(({ status }) => status === "synced");
   return (
-    <aside aria-label="Vector log" className="flex min-h-0 flex-col overflow-hidden rounded-panel border border-line-strong">
+    <aside aria-label="Vector log" className="flex min-h-0 flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
       <div className="shrink-0 border-b border-line px-5 py-3">
         <h3 className="text-label text-ink">Vector log</h3>
         <p className="text-caption font-normal tabular-nums text-ink-soft">

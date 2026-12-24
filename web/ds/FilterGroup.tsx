@@ -1,6 +1,6 @@
 import { ToggleButton, ToggleButtonGroup } from "react-aria-components";
 import { cx } from "./cx";
-import { focusRing } from "./styles";
+import { focusRing, press, stateMotion } from "./styles";
 
 export interface FilterOption<Id extends string> {
   id: Id;
@@ -35,8 +35,10 @@ export function FilterGroup<Id extends string>({ label, options, value, onChange
           key={id}
           id={id}
           className={cx(
-            "inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-3 text-compact text-ink transition-colors duration-150",
-            "data-hovered:border-ink-soft data-selected:border-ink data-selected:bg-ink data-selected:text-surface",
+            "inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-3 text-compact text-ink shadow-rest",
+            stateMotion,
+            press,
+            "data-hovered:border-ink/35 data-hovered:bg-ground data-selected:border-ink data-selected:bg-ink data-selected:bg-(image:--sheen-ink) data-selected:text-surface data-selected:shadow-ink",
             focusRing,
           )}
         >

@@ -2,64 +2,11 @@
   --font-inter: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono-source: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 
-  /* Safety Orange / Warm Coral Accent Ramp */
-  --color-accent-50:  #fff4ed;
-  --color-accent-100: #ffe6d5;
-  --color-accent-200: #fec8a9;
-  --color-accent-300: #fda474;
-  --color-accent-400: #F1804F;
-  --color-accent-500: #EA5B1C;
-  --color-accent-600: #a93612;
-  --color-accent-700: #942d0e;
-  --color-accent-800: #8b2c13;
-  --color-accent-900: #712713;
-  --color-accent-950: #3d1107;
-
-  --color-border-focus-ring:            var(--color-text-tertiary);
-  --color-button-ghost-background:      #fff4ed;
-  --color-button-ghost-hover:           #ffe6d5;
-  --color-button-ghost-active:          #fec8a9;
-  --color-button-ghost-foreground:      #8b2c13;
-
-  --color-text-error-primary: #a21b32;
-  --gradient-button-primary-default: linear-gradient(180deg, #b33d14, #a33413);
-  --gradient-button-primary-hover: linear-gradient(180deg, #a33413, #8b2c13);
-  --gradient-button-primary-active: linear-gradient(180deg, #8b2c13, #712713);
-
-  /* Sage Green Positive / Success Indicators */
-  --color-notification-success-background: color-mix(in srgb, #9DB38F 22%, #FFFFFF);
-  --color-notification-success-foreground: #546A46;
-  --color-status-yellow-background: #FFF0D1;
-  --color-status-yellow-text: #694313;
-
-  /* Terminal Surface (FleetX Dark Console Tokens) */
+  /* The console is dark in both themes. */
   --color-terminal-bg:     #121316;
   --color-terminal-bar:    #1C1E22;
   --color-terminal-border: #26292E;
   --color-terminal-text:   #9CA0A8;
-}
-
-.dark {
-  /* Dark Mode Safety Orange / Coral Accent */
-  --color-accent-50:  #3b231c;
-  --color-accent-400: #F58D5E;
-  --color-accent-500: #F26A2E;
-  --color-accent-600: #FFA986;
-  --color-accent-700: #d14810;
-
-  --color-border-focus-ring:            var(--color-text-tertiary);
-  --color-button-ghost-background:      color-mix(in srgb, #F26A2E 16%, #1C1E22);
-  --color-button-ghost-hover:           color-mix(in srgb, #F26A2E 24%, #1C1E22);
-  --color-button-ghost-active:          color-mix(in srgb, #F26A2E 32%, #1C1E22);
-  --color-button-ghost-foreground:      #F58D5E;
-
-  --color-text-error-primary: #ff9ca8;
-
-  /* Dark Mode Sage Green */
-  --color-notification-success-background: color-mix(in srgb, #8AA67C 18%, #1C1E22);
-  --color-notification-success-foreground: #AAC59C;
-  --color-status-yellow-background: #443222;
-  --color-status-yellow-text: #F6CC8E;
 }
 
 /* Screens that still use BoardUI get their greys from our design system (ds/theme.css).
@@ -88,6 +35,81 @@
   --color-border-button-group: var(--color-line-strong);
   --color-button-ghost-disabled: var(--color-background-secondary-default);
   --color-button-ghost-disabled-foreground: color-mix(in srgb, var(--color-ink-soft) 65%, transparent);
+
+  /* Ink is the accent: BoardUI's blue-to-orange ramp becomes steps of ink on the surface,
+   * so the same classes read right in both themes. */
+  --color-accent-50:  color-mix(in srgb, var(--color-ink) 4%, var(--color-surface));
+  --color-accent-100: color-mix(in srgb, var(--color-ink) 8%, var(--color-surface));
+  --color-accent-200: color-mix(in srgb, var(--color-ink) 14%, var(--color-surface));
+  --color-accent-300: color-mix(in srgb, var(--color-ink) 26%, var(--color-surface));
+  --color-accent-400: color-mix(in srgb, var(--color-ink) 62%, var(--color-surface));
+  --color-accent-500: color-mix(in srgb, var(--color-ink) 90%, var(--color-surface));
+  --color-accent-600: var(--color-ink);
+  --color-accent-700: var(--color-ink);
+  --color-accent-800: var(--color-ink);
+  --color-accent-900: var(--color-ink);
+  --color-accent-950: var(--color-ink);
+  --color-border-focus-ring: var(--color-ink);
+  --color-text-white: var(--color-surface);
+
+  --color-button-ghost-background: color-mix(in srgb, var(--color-ink) 6%, transparent);
+  --color-button-ghost-hover:      color-mix(in srgb, var(--color-ink) 10%, transparent);
+  --color-button-ghost-active:     color-mix(in srgb, var(--color-ink) 15%, transparent);
+  --color-button-ghost-foreground: var(--color-ink);
+
+  --gradient-button-primary-default: var(--sheen-ink), linear-gradient(var(--color-ink), var(--color-ink));
+  --gradient-button-primary-hover: var(--sheen-ink),
+    linear-gradient(color-mix(in srgb, var(--color-ink) 86%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 86%, var(--color-surface)));
+  --gradient-button-primary-active:
+    linear-gradient(color-mix(in srgb, var(--color-ink) 78%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 78%, var(--color-surface)));
+  --gradient-button-primary-disabled:
+    linear-gradient(color-mix(in srgb, var(--color-ink) 12%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 12%, var(--color-surface)));
+  --color-button-primary-disabled-foreground: var(--color-ink-soft);
+
+  /* Red is the one colour: failures and deleting. */
+  --color-text-error-primary: var(--color-fail);
+  --color-text-error-placeholder: color-mix(in srgb, var(--color-fail) 70%, var(--color-surface));
+  --color-border-error-default: var(--color-fail);
+  --color-notification-error-background: color-mix(in srgb, var(--color-fail) 9%, var(--color-surface));
+  --color-notification-error-foreground: var(--color-fail);
+  --color-status-rose-background: color-mix(in srgb, var(--color-fail) 10%, var(--color-surface));
+  --color-status-rose-text: var(--color-fail);
+  --gradient-button-danger-default: linear-gradient(var(--color-fail), var(--color-fail));
+  --gradient-button-danger-hover:
+    linear-gradient(color-mix(in srgb, var(--color-fail) 88%, var(--color-ink)), color-mix(in srgb, var(--color-fail) 88%, var(--color-ink)));
+  --gradient-button-danger-active:
+    linear-gradient(color-mix(in srgb, var(--color-fail) 78%, var(--color-ink)), color-mix(in srgb, var(--color-fail) 78%, var(--color-ink)));
+
+  /* Every other state is a step of ink. What needs the reader is the darkest. */
+  --color-notification-success-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-notification-success-foreground: var(--color-ink);
+  --color-notification-information-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-notification-information-foreground: var(--color-ink);
+  --color-status-yellow-background: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
+  --color-status-yellow-text: var(--color-ink);
+  --color-status-orange-background: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
+  --color-status-orange-text: var(--color-ink);
+  --color-status-lime-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-status-lime-text: var(--color-ink);
+  --color-status-cyan-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-status-cyan-text: var(--color-ink-soft);
+  --color-status-blue-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-status-blue-text: var(--color-ink-soft);
+  --color-status-purple-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-status-purple-text: var(--color-ink-soft);
+  --color-status-dot-green-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  --color-status-dot-yellow-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  --color-status-dot-indigo-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
+
+  /* Depth comes from the design system's shadows. */
+  --shadow-2xs: var(--shadow-rest);
+  --shadow-xs: var(--shadow-rest);
+  --shadow-sm: var(--shadow-rest);
+  --shadow-card: var(--shadow-rest);
+  --shadow-md: var(--shadow-lift);
+  --shadow-lg: var(--shadow-float);
+  --shadow-dropdown: var(--shadow-float);
+  --shadow-xl: var(--shadow-modal);
 }
 
 /* In the dark, raised parts are lighter than the panel they sit on, not darker. */

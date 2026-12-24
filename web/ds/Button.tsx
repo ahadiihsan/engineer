@@ -8,24 +8,29 @@ import {
   type LinkProps,
 } from "react-aria-components";
 import { cx } from "./cx";
-import { focusRing } from "./styles";
+import { focusRing, inkFill, press, stateMotion } from "./styles";
 import { Tooltip } from "./Tooltip";
 
 export type IconComponent = RemixiconComponentType;
 
 const VARIANTS = {
   /** The main action. One per view. */
-  primary: "bg-ink text-surface data-hovered:bg-ink/85 data-pressed:bg-ink/75",
+  primary: cx(inkFill, "data-hovered:bg-ink/88 data-pressed:bg-ink/80 data-pressed:shadow-none"),
   /** Every other action that needs an outline to be found. */
-  secondary: "border border-line-strong bg-surface text-ink data-hovered:border-ink-soft data-pressed:bg-ink/5",
+  secondary:
+    "border border-line-strong bg-surface text-ink shadow-rest data-hovered:border-ink/35 data-hovered:bg-ground data-pressed:bg-ink/6 data-pressed:shadow-none",
   /** Actions beside content, such as in a toolbar or a row. */
   quiet: "text-ink-soft data-hovered:bg-ink/5 data-hovered:text-ink data-pressed:bg-ink/10",
   /** Deletes or stops something. */
-  danger: "border border-line-strong bg-surface text-fail data-hovered:border-fail data-pressed:bg-fail/10",
+  danger:
+    "border border-line-strong bg-surface text-fail shadow-rest data-hovered:border-fail/60 data-hovered:bg-fail/5 data-pressed:bg-fail/10 data-pressed:shadow-none",
 } as const;
 
-const BASE =
-  "relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-control transition-colors duration-150 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-pending:cursor-progress";
+const BASE = cx(
+  "relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-control select-none data-disabled:cursor-not-allowed data-disabled:opacity-50 data-disabled:shadow-none data-pending:cursor-progress",
+  stateMotion,
+  press,
+);
 
 const SIZES = { small: "h-8 px-2.5 text-compact", medium: "h-10 px-3 text-label" } as const;
 
@@ -45,7 +50,7 @@ export interface ButtonProps extends SharedProps {
 
 function Spinner() {
   return (
-    <ProgressBar aria-label="Working" isIndeterminate className="absolute inset-0 flex items-center justify-center">
+    <ProgressBar aria-label="Working" isIndeterminate className="absolute inset-0 flex items-center justify-center motion-safe:animate-fade-in">
       <span className="size-4 rounded-full border-2 border-current border-e-transparent motion-safe:animate-spin" />
     </ProgressBar>
   );
@@ -74,7 +79,7 @@ export function Button({
       {({ isPending }) => (
         <>
           {/* The label keeps its place while working, so the button does not change width. */}
-          <span className={cx("inline-flex items-center gap-1.5", isPending && "opacity-0")}>
+          <span className={cx("inline-flex items-center gap-1.5 transition-opacity duration-150", isPending && "opacity-0")}>
             {Leading && <Leading aria-hidden className="size-4 shrink-0" />}
             {children}
             {Trailing && <Trailing aria-hidden className="size-4 shrink-0" />}
@@ -102,7 +107,7 @@ export function IconButton({ variant = "quiet", size = "medium", icon: Glyph, la
       >
         {({ isPending }) => (
           <>
-            <Glyph aria-hidden className={cx("size-4.5", isPending && "opacity-0")} />
+            <Glyph aria-hidden className={cx("size-4.5 transition-opacity duration-150", isPending && "opacity-0")} />
             {isPending && <Spinner />}
           </>
         )}

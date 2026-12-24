@@ -32,9 +32,10 @@ const styles = sortCx({
     indigo: "bg-status-dot-indigo-halo",
   },
   dot: {
-    green: "bg-green-500",
-    yellow: "bg-yellow-500",
-    indigo: "bg-indigo-500",
+    // ecplane tells states apart by ink, not colour: what waits is the darkest.
+    green: "bg-ink-soft",
+    yellow: "bg-ink",
+    indigo: "bg-ink-soft",
   },
 });
 

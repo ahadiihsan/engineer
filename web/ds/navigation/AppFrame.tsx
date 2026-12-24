@@ -34,7 +34,7 @@ export function AppFrame({ navigation, hasSidebar, pageRef, children }: AppFrame
         id={PAGE_ID}
         tabIndex={-1}
         className={cx(
-          "@container/shell me-2 mb-2 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest outline-none sm:me-5 sm:mb-3 sm:rounded-shell",
+          "@container/shell me-2 mb-2 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-shell outline-none sm:me-5 sm:mb-3 sm:rounded-shell",
           hasSidebar ? "ms-0.5 mt-2 sm:mt-3" : "ms-2 sm:ms-5 sm:mt-2",
         )}
       >

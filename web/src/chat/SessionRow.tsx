@@ -25,18 +25,26 @@ export function SessionRow({ session, isOpen, isWorking, onOpen, onArchive, onDe
   const isArchived = Boolean(session.archived);
   const isRunning = session.status === "running";
   return (
-    <li className={cx("group flex h-8 items-center rounded-control transition-colors", isOpen ? "bg-ink/8" : "hover:bg-ink/5")}>
+    <li
+      className={cx(
+        "group flex h-8 items-center rounded-control transition-[background-color,box-shadow] duration-150",
+        isOpen ? "bg-ink/7 inset-ring inset-ring-ink/8" : "hover:bg-ink/5",
+      )}
+    >
       <AriaButton
         onPress={onOpen}
         aria-current={isOpen || undefined}
         className={cx("flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-control px-2 text-start", focusRing, "data-focus-visible:ring-inset data-focus-visible:ring-offset-0")}
       >
         {isRunning ? (
-          <span className="flex size-3.5 shrink-0 items-center justify-center"><span className="size-1.5 rounded-full bg-ink" /></span>
+          <span className="relative flex size-3.5 shrink-0 items-center justify-center">
+            <span className="absolute size-1.5 rounded-full bg-ink motion-safe:animate-halo" />
+            <span className="relative size-1.5 rounded-full bg-ink" />
+          </span>
         ) : (
           <RiChat3Line aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
         )}
-        <span className={cx("min-w-0 flex-1 truncate text-compact", isOpen ? "text-ink" : "text-ink-soft")}>{title}</span>
+        <span className={cx("min-w-0 flex-1 truncate text-compact transition-colors duration-150", isOpen ? "text-ink" : "font-normal text-ink-soft group-hover:text-ink")}>{title}</span>
         {isRunning && !isWorking && <span className="sr-only">is running</span>}
         {isWorking ? (
           <>

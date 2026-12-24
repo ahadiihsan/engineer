@@ -36,7 +36,7 @@ export function ExecutionSection({ draft, onChange, renderModelControl, isDisabl
 
   return (
     <SettingsSection title="Dev Execution">
-      <div className="grid gap-3 rounded-card border border-line-strong p-3 sm:grid-cols-2">
+      <div className="grid gap-3 rounded-card border border-line bg-surface shadow-rest p-3 sm:grid-cols-2">
         <Select
           label="Default agent"
           options={agents}

@@ -68,16 +68,16 @@ export type ModalSize = "sm" | "md" | "lg" | "xl" | "full";
 const styles = sortCx({
   overlay: "group/modal fixed inset-x-0 top-0 z-100 flex h-(--visual-viewport-height) items-center justify-center p-4 sm:p-6",
   backdrop: [
-    "absolute inset-0 bg-black/70",
-    "transition-opacity duration-300 ease-out",
+    "absolute inset-0 bg-black/45 backdrop-blur-[2px]",
+    "transition-opacity duration-200 ease-out",
     "group-data-[entering]/modal:opacity-0 group-data-[exiting]/modal:opacity-0",
   ].join(" "),
   modal: [
     "relative flex max-h-full w-full flex-col outline-none",
-    "transform-gpu transition-[opacity,scale,filter] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]",
+    "transform-gpu transition-[opacity,scale,filter] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)]",
     "data-[entering]:opacity-0 data-[exiting]:opacity-0",
-    "motion-safe:data-[entering]:scale-[0.85] motion-safe:data-[entering]:blur-[4px]",
-    "motion-safe:data-[exiting]:scale-[0.85] motion-safe:data-[exiting]:blur-[4px]",
+    "motion-safe:data-[entering]:scale-[0.96] motion-safe:data-[entering]:blur-[2px]",
+    "motion-safe:data-[exiting]:scale-[0.98]",
   ].join(" "),
   dialog: [
     // overflow-CLIP, not hidden: a hidden box is still programmatically
@@ -88,7 +88,7 @@ const styles = sortCx({
     "flex min-h-0 flex-col gap-2 overflow-clip py-4 outline-none",
     // Settings Modal's surface: page white in light mode, and in dark mode a
     // ground darker than the inputs and menus it holds, so they keep an edge.
-    "rounded-3xl border border-separator-border bg-background-full shadow-xs",
+    "rounded-3xl border border-separator-border bg-background-full shadow-xl",
   ].join(" "),
   size: {
     sm: "max-w-[400px]",

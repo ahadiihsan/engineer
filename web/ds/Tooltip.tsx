@@ -20,10 +20,10 @@ export function Tooltip({ text, shortcut, placement = "top", isDisabled, childre
       <AriaTooltip
         placement={placement}
         offset={8}
-        className="rounded-control bg-ink px-2 py-1 text-caption text-surface shadow-float"
+        className="rounded-control bg-ink px-2 py-1 font-sans text-caption text-surface shadow-lift motion-safe:data-entering:animate-fade-in motion-safe:data-exiting:animate-fade-out"
       >
         {text}
-        {shortcut && <span className="ms-2 opacity-70">{shortcut}</span>}
+        {shortcut && <span className="ms-2 rounded-sm bg-surface/15 px-1 py-px">{shortcut}</span>}
       </AriaTooltip>
     </TooltipTrigger>
   );

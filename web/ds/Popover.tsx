@@ -1,5 +1,7 @@
 import type { ReactElement, ReactNode } from "react";
 import { Dialog, DialogTrigger, Heading, Popover as AriaPopover } from "react-aria-components";
+import { cx } from "./cx";
+import { floatBox, popMotion } from "./styles";
 
 interface PopoverProps {
   title: string;
@@ -22,7 +24,7 @@ export function Popover({ title, action, placement = "bottom end", isOpen, onOpe
       <AriaPopover
         placement={placement}
         offset={8}
-        className="flex w-80 max-w-[calc(100vw-5.5rem)] flex-col rounded-card border border-line bg-surface font-sans text-ink shadow-float"
+        className={cx("flex w-80 max-w-[calc(100vw-5.5rem)] flex-col font-sans text-ink", floatBox, popMotion)}
       >
         <Dialog className="flex min-h-0 flex-1 flex-col outline-none">
           <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-line py-2 ps-4 pe-2">

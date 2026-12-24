@@ -1,6 +1,6 @@
 import { RiMoonLine, RiSunLine } from "@remixicon/react";
 import { useRef } from "react";
-import { ToggleButton, ToggleButtonGroup } from "react-aria-components";
+import { SelectionIndicator, ToggleButton, ToggleButtonGroup } from "react-aria-components";
 import { IconButton } from "./Button";
 import { cx } from "./cx";
 import { focusRing } from "./styles";
@@ -57,12 +57,14 @@ export function ThemeSwitch({ theme, onChange, variant, className }: ThemeSwitch
           id={id}
           data-theme-option={id}
           className={cx(
-            "flex h-8 flex-1 cursor-pointer items-center justify-center gap-2 rounded-control text-compact text-ink-soft transition-colors duration-150 data-hovered:text-ink data-selected:bg-surface data-selected:text-ink data-selected:shadow-rest",
+            "relative flex h-8 flex-1 cursor-pointer items-center justify-center gap-2 rounded-control text-compact text-ink-soft transition-colors duration-150 data-hovered:text-ink data-selected:text-ink",
             focusRing,
           )}
         >
-          <Glyph aria-hidden className="size-4" />
-          {label}
+          {/* The raised part slides to the theme that is picked. */}
+          <SelectionIndicator className="absolute inset-0 rounded-control bg-surface shadow-rest motion-safe:transition-[translate,width] motion-safe:duration-250 motion-safe:ease-swift" />
+          <Glyph aria-hidden className="relative size-4" />
+          <span className="relative">{label}</span>
         </ToggleButton>
       ))}
     </ToggleButtonGroup>

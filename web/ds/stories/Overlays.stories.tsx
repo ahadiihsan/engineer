@@ -1,10 +1,11 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { RiAddLine } from "@remixicon/react";
+import { RiAddLine, RiFileList3Line } from "@remixicon/react";
 import { useState } from "react";
 import { Button } from "../Button";
 import { ConfirmDialog, Dialog } from "../Dialog";
 import { EmptyState } from "../EmptyState";
 import { Notice } from "../Notice";
+import { Skeleton } from "../Skeleton";
 import { Select } from "../Select";
 import { Tabs } from "../Tabs";
 import { Tag } from "../Tag";
@@ -72,7 +73,7 @@ function TabsDemo() {
         onChange={setValue}
         tabs={[
           { id: "files", label: "Files", count: 2, content: <p className="p-4 text-body text-ink-soft">Two files</p> },
-          { id: "context", label: "Context", count: 0, content: <EmptyState title="Nothing here yet">Files agents can search show up here.</EmptyState> },
+          { id: "context", label: "Context", count: 0, content: <EmptyState title="Nothing here yet" icon={RiFileList3Line}>Files agents can search show up here.</EmptyState> },
           { id: "settings", label: "Settings", keepsState: true, content: <div className="p-4"><TextField label="Name" /></div> },
         ]}
       />
@@ -80,6 +81,14 @@ function TabsDemo() {
   );
 }
 export const PartsOfOneThing: Story = { render: () => <TabsDemo /> };
+
+export const StillLoading: Story = {
+  render: () => (
+    <div className="max-w-sm rounded-panel border border-line shadow-rest">
+      <Skeleton label="Loading chats" rows={5} className="p-4" />
+    </div>
+  ),
+};
 
 function SelectDemo() {
   const [value, setValue] = useState("squash");

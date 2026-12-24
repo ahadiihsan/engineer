@@ -488,7 +488,7 @@ export function EmbeddingSettings() {
   if (!data || !draft) {
     return (
       <section className="flex max-w-2xl flex-col gap-4">
-        <h2 className="text-title-2-semibold text-text-primary">Embeddings</h2>
+        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Embeddings</h2>
         <p
           role="alert"
           className="rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary"
@@ -502,7 +502,7 @@ export function EmbeddingSettings() {
   return (
     <section className="flex max-w-2xl flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-title-2-semibold text-text-primary">Embeddings</h2>
+        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Embeddings</h2>
         <Chip variant="caption" color={data.ready ? "lime" : "neutral"}>
           {data.config.backend === "open_ai_compat" ? "Cloud" : "Local"} ·{" "}
           {data.ready ? "Ready" : "Not configured"}
@@ -577,7 +577,7 @@ export function EmbeddingSettings() {
         )}
       </div>
 
-      <div className="flex flex-col gap-3 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
+      <div className="flex flex-col gap-3 rounded-panel border border-line bg-surface shadow-rest p-4">
         <div>
           <p className="text-body-medium text-text-primary">Model source</p>
           <div className="mt-2 flex flex-wrap gap-2">

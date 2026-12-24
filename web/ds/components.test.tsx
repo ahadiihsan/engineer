@@ -3,10 +3,12 @@ import { RiAddLine } from "@remixicon/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Button, IconButton } from "./Button";
 import { cx } from "./cx";
+import { EmptyState } from "./EmptyState";
 import { FilterGroup } from "./FilterGroup";
 import { Meter } from "./Meter";
 import { NavItem } from "./NavItem";
 import { SearchField, TextField } from "./TextField";
+import { Skeleton } from "./Skeleton";
 import { Popover } from "./Popover";
 import { ThemeSwitch } from "./ThemeSwitch";
 import { STATES, Status, StatusMark } from "./Status";
@@ -176,4 +178,35 @@ test("Meter says what it measures and how much is left", () => {
   const meter = screen.getByRole("meter", { name: "Claude Weekly" });
   expect(meter.getAttribute("aria-valuenow")).toBe("12");
   expect(meter.getAttribute("aria-valuetext")).toBe("12% left");
+});
+
+test("Skeleton tells screen readers what is loading, and hides its lines from them", () => {
+  render(<Skeleton label="Loading chats" rows={4} />);
+
+  const status = screen.getByRole("status");
+
+  expect(status.textContent).toBe("Loading chats");
+  expect(status.querySelectorAll("[aria-hidden]")).toHaveLength(4);
+});
+
+test("EmptyState shows its title, what belongs there and the way to get it", () => {
+  render(
+    <EmptyState title="Nothing here yet" icon={RiAddLine} action={<Button onPress={() => {}}>Add a file</Button>}>
+      Files agents can search show up here.
+    </EmptyState>,
+  );
+
+  expect(screen.getByText("Nothing here yet")).toBeTruthy();
+  expect(screen.getByText("Files agents can search show up here.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Add a file" })).toBeTruthy();
+});
+
+describe("cx keeps the design system's own names apart", () => {
+  test("a later shadow replaces an earlier one", () => {
+    expect(cx("shadow-rest", "shadow-lift")).toBe("shadow-lift");
+  });
+
+  test("a text size does not remove a text colour", () => {
+    expect(cx("text-ink", "text-display")).toBe("text-ink text-display");
+  });
 });

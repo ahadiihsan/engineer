@@ -48,7 +48,7 @@ function Row({ resource, canSyncNow, onSync, onRemove }: Omit<ResourceTableProps
 export function ResourceTable({ resources, ...actions }: ResourceTableProps) {
   const synced = resources.filter(({ status }) => status === "synced").length;
   return (
-    <section aria-label="Tracked resources" className="flex min-h-72 min-w-0 flex-col overflow-hidden rounded-panel border border-line-strong">
+    <section aria-label="Tracked resources" className="flex min-h-72 min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-5 py-3">
         <h3 className="text-label text-ink">Tracked resources</h3>
         <span className="text-caption tabular-nums text-ink-soft">{resources.length} total · {synced} synced</span>

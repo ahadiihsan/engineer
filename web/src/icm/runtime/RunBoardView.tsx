@@ -71,6 +71,7 @@ import { ManagedTaskPanel, TaskDiffPanel } from "./ManagedTaskPanel";
 import { NodeDetailDrawer } from "./NodeDetailDrawer";
 import { NodeStatus, RunGraphCanvas } from "./RunGraphCanvas";
 import { StageWorkView } from "./StageWorkView";
+import { StatusMark, type State } from "@/ds/Status";
 import { ActionError, ActorFields, latestExecutions, taskOwner, useActor, useRunAction } from "./runActions";
 
 function workflowKey(wf: { scope: string; id: string } | null | undefined): string {
@@ -115,18 +116,14 @@ function deriveColumnsFromWorkflow(wf: WorkflowDef | null | undefined): string[]
   return cols;
 }
 
-function resolveColumnDotColor(group: string, index: number, total: number): string {
+/** Where a column stands in the flow, as one of the design system's state marks: told apart by shape, not colour. */
+function resolveColumnMark(group: string, index: number, total: number): State {
   const lower = group.toLowerCase();
   if (index === total - 1 || lower.includes("deliver") || lower.includes("done") || lower.includes("sign-off") || lower.includes("approval")) {
-    return "bg-notification-success-foreground";
+    return "done";
   }
-  if (lower.includes("verif") || lower.includes("review") || lower.includes("qa")) {
-    return "bg-status-yellow-text";
-  }
-  if (lower.includes("exec") || lower.includes("dev") || lower.includes("progress")) {
-    return "bg-accent-500";
-  }
-  return "bg-text-tertiary";
+  // Everything between the first and the last column is work under way.
+  return index === 0 ? "idle" : "started";
 }
 
 function workTypeTone(workType: string): { label: string; className: string } {
@@ -2152,7 +2149,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex h-10 w-60 min-w-0 items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-1.5 transition-colors focus-within:border-border-focus-ring">
+          <div className="flex h-10 w-60 min-w-0 items-center gap-1.5 rounded-control border border-line-strong bg-ground px-1.5 transition-[border-color,box-shadow,background-color] duration-150 ease-out hover:border-ink/35 focus-within:border-ink focus-within:bg-surface focus-within:shadow-halo">
             <span aria-hidden className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
               <RiSearchLine className="size-4" />
             </span>
@@ -2295,7 +2292,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
               const colItems = itemsByCol.map.get(col) ?? [];
               const colTasks = itemsByCol.tasksMap.get(col) ?? [];
               const colCount = colItems.length + colTasks.length;
-              const dot = resolveColumnDotColor(col, colIdx, boardColumns.length);
+              const mark = resolveColumnMark(col, colIdx, boardColumns.length);
 
               // Group child tasks by workspace + work_item.id matching main Board view
               const taskGroups = new Map<string, { workspaceId: string; entry: BoardWorkItemEntry; tasks: ManagedTask[] }>();
@@ -2310,14 +2307,15 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
                 <section
                   key={col}
                   aria-label={`${col} column`}
-                  className="flex w-72 shrink-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-secondary-default lg:min-w-64 lg:flex-1"
+                  style={{ animationDelay: `${colIdx * 50}ms` }}
+                  className="flex w-72 shrink-0 flex-col overflow-hidden rounded-panel border border-line bg-ground motion-safe:animate-rise-in lg:min-w-64 lg:flex-1"
                 >
                   <header className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-3.5 py-2.5">
                     <div className="flex min-w-0 items-center gap-2">
-                      <span aria-hidden className={cx("size-2 shrink-0 rounded-full", dot)} />
-                      <h2 className="truncate text-headline-semibold text-text-primary">{col}</h2>
+                      <StatusMark state={mark} />
+                      <h2 className="truncate text-heading text-ink">{col}</h2>
                     </div>
-                    <span className="rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 font-mono text-caption-1-medium text-text-secondary tabular-nums">
+                    <span className="rounded-full bg-ink/7 px-2 py-0.5 text-caption text-ink-soft tabular-nums">
                       {colCount}
                     </span>
                   </header>
@@ -2341,7 +2339,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
                               initialTaskId: null,
                             });
                           }}
-                          className="group flex cursor-pointer flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 text-start shadow-2xs transition-colors duration-150 hover:border-border-button-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          className="group flex cursor-pointer flex-col gap-2 rounded-card border border-line bg-surface p-3.5 text-start shadow-rest transition-[border-color,box-shadow,translate] duration-200 ease-swift hover:border-ink/25 hover:shadow-lift motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0 active:shadow-rest outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
                         >
                           <span className="flex w-full min-w-0 items-center justify-between gap-2">
                             <span className="flex min-w-0 items-center gap-1.5">
@@ -2382,7 +2380,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
                             </span>
                             {activeNode && (
                               <span className="ms-auto inline-flex items-center gap-1 text-caption-2-medium text-text-tertiary">
-                                <span aria-hidden className={cx("size-1.5 rounded-full", dot)} />
+                                <StatusMark state={mark} />
                                 {activeNode.name}
                               </span>
                             )}
@@ -2449,7 +2447,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
                                       initialTaskId: task.meta.id,
                                     });
                                   }}
-                                  className="flex cursor-pointer flex-col gap-2 rounded-lg border border-separator-border bg-background-primary-default p-3 text-start shadow-2xs transition-colors duration-150 hover:border-border-button-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                                  className="flex cursor-pointer flex-col gap-2 rounded-control border border-line bg-surface p-3 text-start shadow-rest transition-[border-color,box-shadow,translate] duration-200 ease-swift hover:border-ink/25 hover:shadow-lift motion-safe:hover:-translate-y-0.5 motion-safe:active:translate-y-0 active:shadow-rest outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
                                 >
                                   <span className="flex w-full min-w-0 items-center justify-between gap-2">
                                     <span className="inline-flex min-w-0 items-center gap-1 font-mono text-caption-1-medium text-text-secondary">
@@ -2483,9 +2481,12 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
                     })}
 
                     {colCount === 0 && (
-                      <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-separator-border-strong px-4 py-8 text-center">
-                        <RiFileList3Line aria-hidden className="size-5 text-foreground-icon-tertiary" />
-                        <p className="text-caption-1-medium text-text-tertiary">No work items</p>
+                      <div className="relative isolate flex flex-col items-center justify-center gap-2.5 overflow-hidden rounded-card border border-dashed border-line-strong px-4 py-9 text-center">
+                        <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
+                        <span className="inline-flex size-9 items-center justify-center rounded-control border border-line bg-surface text-ink-soft shadow-rest">
+                          <RiFileList3Line aria-hidden className="size-4.5" />
+                        </span>
+                        <p className="text-caption text-ink-soft">No work items</p>
                       </div>
                     )}
                   </div>

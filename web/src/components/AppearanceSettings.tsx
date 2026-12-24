@@ -47,7 +47,7 @@ export function AppearanceSettings({
 }) {
   return (
     <section className="@container/appearance flex flex-col gap-5">
-      <h2 className="text-title-2-semibold text-text-primary">Appearance</h2>
+      <h2 className="text-title-2-semibold tracking-tight text-text-primary">Appearance</h2>
       <div className="flex flex-col gap-1">
         <h3 id="navigation-layout-label" className="text-body-semibold text-text-primary">Navigation layout</h3>
         <p className="text-body-regular text-text-secondary">Choose where the main menu, agent usage, and theme switcher appear.</p>
@@ -65,14 +65,14 @@ export function AppearanceSettings({
             id={id}
             aria-labelledby={`navigation-layout-${id}`}
             aria-describedby={`navigation-description-${id}`}
-            className="group flex min-w-0 flex-col items-stretch justify-start gap-3 rounded-xl border border-separator-border bg-background-primary-default p-3 text-start whitespace-normal shadow-xs hover:border-border-button-hover data-selected:border-text-primary data-selected:ring-1 data-selected:ring-inset data-selected:ring-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+            className="group flex min-w-0 flex-col items-stretch justify-start gap-3 rounded-panel border border-line bg-surface p-3 text-start whitespace-normal shadow-rest transition-[border-color,box-shadow,translate] duration-200 ease-swift hover:border-ink/25 hover:shadow-lift motion-safe:hover:-translate-y-0.5 data-selected:border-ink data-selected:ring-1 data-selected:ring-inset data-selected:ring-ink focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
           >
             <NavigationPreview layout={id} />
             <span className="flex flex-col gap-1">
               <span id={`navigation-layout-${id}`} className="text-body-semibold text-text-primary">{label}</span>
               <span id={`navigation-description-${id}`} className="text-body-2-regular text-text-secondary">{description}</span>
             </span>
-            <span aria-hidden className="absolute end-3 top-3 hidden size-6 items-center justify-center rounded-full bg-notification-success-foreground text-background-primary-default group-data-selected:flex">
+            <span aria-hidden className="absolute end-3 top-3 hidden size-6 items-center justify-center rounded-full bg-ink bg-(image:--sheen-ink) text-surface shadow-ink motion-safe:animate-pop-in group-data-selected:flex">
               <RiCheckLine className="size-4" />
             </span>
           </SegmentedControlItem>

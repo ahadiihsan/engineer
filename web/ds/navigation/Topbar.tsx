@@ -2,7 +2,7 @@ import { Button as AriaButton } from "react-aria-components";
 import { cx } from "../cx";
 import { Logo } from "../Logo";
 import { withShortcut } from "../shortcut";
-import { focusRing } from "../styles";
+import { focusRing, inkFill, press, stateMotion } from "../styles";
 import { Tooltip } from "../Tooltip";
 import type { NavigationProps } from "./types";
 
@@ -26,8 +26,10 @@ export function Topbar<Id extends string>({ items, current, onSelect, tools, nav
               render={withShortcut(shortcut?.keys)}
               onPress={() => onSelect(id)}
               className={cx(
-                "h-11 flex-1 cursor-pointer rounded-control px-1.5 text-compact transition-colors duration-150 sm:flex-none sm:px-4 md:h-10",
-                id === current ? "bg-ink text-surface" : "font-normal text-ink-soft data-hovered:text-ink",
+                "h-11 flex-1 cursor-pointer rounded-control px-1.5 text-compact sm:flex-none sm:px-4 md:h-10",
+                stateMotion,
+                press,
+                id === current ? inkFill : "font-normal text-ink-soft data-hovered:bg-ink/6 data-hovered:text-ink",
                 focusRing,
               )}
             >

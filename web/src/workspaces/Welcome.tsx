@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { RiCheckLine, RiFileCopyLine, RiFlowChart, RiFolderAddLine, RiSettings3Line, RiTerminalBoxLine } from "@remixicon/react";
+import { RiArrowRightSLine, RiCheckLine, RiFileCopyLine, RiFlowChart, RiFolderAddLine, RiSettings3Line, RiTerminalBoxLine } from "@remixicon/react";
 import { Button as AriaButton } from "react-aria-components";
 import { IconButton, type IconComponent } from "@/ds/Button";
 import { cx } from "@/ds/cx";
 import { Logo } from "@/ds/Logo";
-import { focusRing } from "@/ds/styles";
+import { focusRing, liftCard } from "@/ds/styles";
 
 const INIT_COMMAND = "engineer init my-repo --target . --artifacts ~/.engineer/workspaces/my-repo";
 const COPIED_MS = 1800;
@@ -35,15 +35,26 @@ function Choice({ icon: Glyph, title, text, isMain, onPress }: ChoiceProps) {
   return (
     <AriaButton
       onPress={onPress}
-      className={cx("flex w-full cursor-pointer items-center gap-3 rounded-panel border border-line-strong px-4 py-3 text-start transition-colors data-hovered:border-ink-soft", isMain && "bg-ground", focusRing)}
+      className={cx("group flex w-full cursor-pointer items-center gap-3 rounded-panel px-4 py-3 text-start", liftCard, focusRing)}
     >
-      <span className={cx("inline-flex size-9 shrink-0 items-center justify-center rounded-card", isMain ? "bg-ink text-surface" : "bg-ground text-ink-soft")}>
+      <span
+        className={cx(
+          "inline-flex size-9 shrink-0 items-center justify-center rounded-control transition-[background-color,color,border-color] duration-200",
+          isMain
+            ? "bg-ink bg-(image:--sheen-ink) text-surface shadow-ink"
+            : "border border-line bg-ground text-ink-soft group-data-hovered:border-ink/25 group-data-hovered:text-ink",
+        )}
+      >
         <Glyph aria-hidden className="size-4.5" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="text-label text-ink">{title}</span>
-        <span className="text-caption font-normal text-ink-soft">{text}</span>
+        <span className="text-caption font-normal text-pretty text-ink-soft">{text}</span>
       </span>
+      <RiArrowRightSLine
+        aria-hidden
+        className="size-4.5 shrink-0 text-ink-soft transition-[translate,color] duration-200 ease-swift group-data-hovered:translate-x-0.5 group-data-hovered:text-ink rtl:rotate-180"
+      />
     </AriaButton>
   );
 }
@@ -62,11 +73,12 @@ export function Welcome({ page, onAddWorkspace, onOpenSettings, onOpenDesigner }
   };
 
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
-      <div className="flex w-full max-w-xl flex-col items-center text-center">
+    <div className="relative isolate flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 py-10">
+      <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
+      <div className="flex w-full max-w-xl flex-col items-center text-center motion-safe:animate-rise-in">
         <Logo className="text-[2.5rem]" />
-        <h2 className="mt-4 text-title text-ink">Welcome to ecplane</h2>
-        <p className="mt-1.5 max-w-md text-body text-ink-soft">{HINTS[page]} Register a repository workspace to get started.</p>
+        <h2 className="mt-5 text-display text-balance text-ink">Welcome to ecplane</h2>
+        <p className="mt-2 max-w-md text-body text-pretty text-ink-soft">{HINTS[page]} Register a repository workspace to get started.</p>
         <div className="mt-7 flex w-full max-w-md flex-col gap-2 text-start">
           <span className="px-1 text-caption text-ink-soft">Start</span>
           <Choice isMain icon={RiFolderAddLine} title="Add workspace…" text="Create a standalone workspace or connect a local project folder" onPress={onAddWorkspace} />
@@ -85,7 +97,7 @@ export function Welcome({ page, onAddWorkspace, onOpenSettings, onOpenDesigner }
             <RiTerminalBoxLine aria-hidden className="size-3.5" />
             Or initialize from terminal
           </span>
-          <div className="flex items-center gap-2 rounded-card border border-line bg-ground py-1 ps-3 pe-1">
+          <div className="flex items-center gap-2 rounded-card border border-line bg-surface py-1 ps-3 pe-1 shadow-rest">
             <code tabIndex={0} className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-caption font-normal text-ink-soft">{INIT_COMMAND}</code>
             <IconButton size="small" icon={isCopied ? RiCheckLine : RiFileCopyLine} label={isCopied ? "Copied" : "Copy command"} onPress={() => void copy()} />
           </div>

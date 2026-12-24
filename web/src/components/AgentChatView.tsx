@@ -422,8 +422,8 @@ function UserTextBubble({ text }: { text: string }) {
   const hasMentions = segments.some((s) => s.type === "mention");
 
   return (
-    <div className="flex max-w-[72%] flex-col items-end gap-1">
-      <div className="w-full rounded-2xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-body-2-regular leading-relaxed text-text-primary">
+    <div className="flex max-w-[72%] flex-col items-end gap-1 motion-safe:animate-rise-in">
+      <div className="w-full rounded-2xl rounded-ee-md bg-ink/6 px-3.5 py-2.5 text-body-2-regular leading-relaxed text-ink inset-ring inset-ring-ink/6">
         <div
           className={cx(
             "whitespace-pre-wrap wrap-anywhere",
@@ -915,9 +915,12 @@ export function AgentChatView({
         >
           <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
             {visibleMessages.length === 0 && !activeTurn && (
-              <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
-                <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                <span>Send a message or paste/drop an image to start collaborating.</span>
+              <div className="relative isolate my-auto flex flex-col items-center gap-3 py-16 text-center text-body text-ink-soft motion-safe:animate-rise-in">
+                <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
+                <span className="inline-flex size-11 items-center justify-center rounded-card border border-line bg-surface text-ink-soft shadow-rest">
+                  <RiImageLine aria-hidden className="size-5" />
+                </span>
+                <span className="max-w-xs text-pretty">Send a message or paste/drop an image to start collaborating.</span>
                 {!readOnly && suggestions && suggestions.length > 0 && (
                   <div className="mt-2 flex flex-wrap justify-center gap-2">
                     {suggestions.map((suggestion) => (
@@ -1252,7 +1255,7 @@ export function AgentChatView({
         <div className="shrink-0 bg-background-primary-default px-5 pb-3.5 pt-1.5">
           <div className="mx-auto w-full max-w-3xl">
           {/* Context bar tucked behind the composer card */}
-          <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-separator-border bg-background-secondary-default px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-text-secondary">
+          <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-line bg-ground px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-ink-soft">
             <div className="flex min-w-0 items-center gap-3">
               {branchControl ?? (branch && (
                 <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -1306,9 +1309,9 @@ export function AgentChatView({
           <ComposerLoader
             active={activeTurn}
             radius={22}
-            className="relative z-10 w-full rounded-[22px] shadow-sm"
+            className="relative z-10 w-full rounded-[22px] shadow-lift transition-shadow duration-200 ease-out focus-within:shadow-[var(--shadow-halo),var(--shadow-lift)]"
           >
-            <div className="flex w-full flex-col gap-2.5 rounded-[22px] border border-separator-border bg-transparent px-3.5 pt-3 pb-2.5">
+            <div className="flex w-full flex-col gap-2.5 rounded-[22px] border border-line-strong bg-transparent px-3.5 pt-3 pb-2.5 transition-[border-color] duration-200 ease-out focus-within:border-ink/45">
               {attachments.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {attachments.map((att) => {
@@ -1467,7 +1470,7 @@ export function AgentChatView({
                     leadingIcon={RiAddLine}
                     aria-label="Attach image or file"
                     title="Attach image or file"
-                    className="size-8 rounded-full border-transparent bg-background-secondary-default shadow-none hover:bg-background-secondary-hover"
+                    className="size-8 rounded-full border-transparent bg-ink/6 shadow-none hover:bg-ink/10"
                     onClick={() => fileInputRef.current?.click()}
                   />
                   <Select
@@ -1543,8 +1546,8 @@ export function AgentChatView({
                       }
                       disabled={!speechSupported || !connected}
                       className={cx(
-                        "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
-                        listening && "border-accent-500 bg-accent-50 text-accent-600"
+                        "size-8 rounded-full border-transparent bg-transparent shadow-none hover:bg-ink/6",
+                        listening && "border-ink bg-ink text-surface hover:border-ink hover:bg-ink active:border-ink active:bg-ink motion-safe:animate-pulse"
                       )}
                       onClick={toggleVoiceInput}
                     />

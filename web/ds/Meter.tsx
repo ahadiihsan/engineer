@@ -25,7 +25,7 @@ export function Meter({ owner, label, value, valueText, isLow = false }: MeterPr
           </span>
           <span className="block h-1.5 overflow-hidden rounded-full bg-ink/10">
             <span
-              className={cx("block h-full rounded-full forced-color-adjust-none", isLow ? "bg-fail" : "bg-ink")}
+              className={cx("block h-full rounded-full transition-[width] duration-500 ease-swift forced-color-adjust-none", isLow ? "bg-fail" : "bg-ink")}
               style={{ width: `${percentage}%` }}
             />
           </span>

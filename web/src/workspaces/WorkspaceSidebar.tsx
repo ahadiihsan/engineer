@@ -23,7 +23,7 @@ export function WorkspaceSidebar({ workspaces, selected, error, top, renderConte
       <div className="flex shrink-0 flex-col gap-1.5 border-b border-line p-3">{top}</div>
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-2.5">
         {error && <Notice tone="error">{error}</Notice>}
-        {workspaces.length === 0 && <p className="px-2 py-4 text-caption font-normal text-ink-soft">No workspaces configured yet.</p>}
+        {workspaces.length === 0 && <p className="px-2 py-4 text-caption font-normal text-pretty text-ink-soft">No workspaces configured yet.</p>}
         {workspaces.map((id) => (
           <WorkspaceGroup key={id} id={id} isSelected={id === selected} {...actions}>{renderContent(id)}</WorkspaceGroup>
         ))}

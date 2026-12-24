@@ -49,7 +49,7 @@ export function Dialog({
   const content = (
     <>
       {children && <div className="min-h-0 overflow-y-auto px-5 pt-1 pb-5">{children}</div>}
-      {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
+      {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line bg-ground/60 px-5 py-3">{footer}</div>}
     </>
   );
 
@@ -61,19 +61,19 @@ export function Dialog({
       }}
       isDismissable={!isBusy && !isAlert}
       isKeyboardDismissDisabled={isBusy}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 font-sans"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 font-sans backdrop-blur-[2px] motion-safe:data-entering:animate-fade-in motion-safe:data-exiting:animate-fade-out"
     >
       <Modal
         className={cx(
-          "flex max-h-full w-full flex-col overflow-hidden rounded-panel border border-line bg-surface text-ink shadow-float",
+          "flex max-h-full w-full flex-col overflow-hidden rounded-panel border border-line bg-surface text-ink shadow-modal motion-safe:data-entering:animate-modal-in motion-safe:data-exiting:animate-modal-out",
           WIDTHS[size],
         )}
       >
         <AriaDialog role={isAlert ? "alertdialog" : "dialog"} className="flex min-h-0 flex-1 flex-col outline-none">
           <div className="flex shrink-0 items-start gap-3 pt-4 pb-3 ps-5 pe-3">
             <div className="flex min-w-0 flex-1 flex-col gap-1 pt-1">
-              <Heading slot="title" className="wrap-anywhere text-heading">{title}</Heading>
-              {description && <p className="wrap-anywhere text-body text-ink-soft">{description}</p>}
+              <Heading slot="title" className="wrap-anywhere text-heading text-balance">{title}</Heading>
+              {description && <p className="wrap-anywhere text-body text-pretty text-ink-soft">{description}</p>}
             </div>
             {action}
             <IconButton icon={RiCloseLine} label="Close" size="small" isDisabled={isBusy} onPress={onClose} />
