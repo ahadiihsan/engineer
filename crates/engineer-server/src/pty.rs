@@ -413,92 +413,6 @@ fn build_runner_command(cfg: &PtyLaunchConfig) -> RunnerWrapper {
     RunnerWrapper(cmd)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn base_cfg(runner: &str, resume: bool) -> PtyLaunchConfig {
-        PtyLaunchConfig {
-            workspace: "ws".into(),
-            cwd: PathBuf::from("/tmp/repo"),
-            runner: runner.into(),
-            session_id: "sess-1".into(),
-            item_id: "item-1".into(),
-            stage: Some("dev".into()),
-            item_dir: PathBuf::from("/tmp/item"),
-            artifacts_dir: PathBuf::from("/tmp/artifacts"),
-            extra_source_dirs: Vec::new(),
-            seed_prompt: Some("hello world".into()),
-            resume,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
-        }
-    }
-
-    fn argv(cfg: &PtyLaunchConfig) -> Vec<String> {
-        build_runner_command(cfg)
-            .0
-            .get_argv()
-            .iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    #[test]
-    fn opencode_fresh_and_resume_commands() {
-        assert_eq!(
-            argv(&base_cfg("opencode", false)),
-            vec!["opencode", "--prompt", "hello world"]
-        );
-        assert_eq!(
-            argv(&base_cfg("opencode", true)),
-            vec!["opencode", "--continue"]
-        );
-    }
-
-    #[test]
-    fn deepseek_fresh_and_resume_commands() {
-        assert_eq!(
-            argv(&base_cfg("deepseek", false)),
-            vec!["deepseek", "hello world"]
-        );
-        assert_eq!(
-            argv(&base_cfg("deepseek", true)),
-            vec!["deepseek", "--continue"]
-        );
-    }
-
-    #[test]
-    fn commandcode_fresh_and_resume_commands() {
-        assert_eq!(
-            argv(&base_cfg("commandcode", false)),
-            vec!["command-code", "--add-dir", "/tmp/item", "hello world"]
-        );
-        assert_eq!(
-            argv(&base_cfg("commandcode", true)),
-            vec!["command-code", "--continue", "--add-dir", "/tmp/item"]
-        );
-    }
-
-    #[test]
-    fn terminal_scrollback_caps_bytes() {
-        let mut buf = TerminalScrollback::new(10);
-        buf.push(b"123456");
-        buf.push(b"7890abcd");
-        assert_eq!(buf.snapshot(), b"567890abcd");
-    }
-
-    #[test]
-    fn terminal_hub_key_is_scoped_by_workspace() {
-        assert_eq!(TerminalHub::key("eng", "t-1"), "eng:t-1");
-        assert_ne!(
-            TerminalHub::key("ws-a", "t-1"),
-            TerminalHub::key("ws-b", "t-1")
-        );
-    }
-}
-
 const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -839,4 +753,90 @@ pub async fn handle_terminal_socket(
     });
 
     attach_terminal_socket(socket, running).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn base_cfg(runner: &str, resume: bool) -> PtyLaunchConfig {
+        PtyLaunchConfig {
+            workspace: "ws".into(),
+            cwd: PathBuf::from("/tmp/repo"),
+            runner: runner.into(),
+            session_id: "sess-1".into(),
+            item_id: "item-1".into(),
+            stage: Some("dev".into()),
+            item_dir: PathBuf::from("/tmp/item"),
+            artifacts_dir: PathBuf::from("/tmp/artifacts"),
+            extra_source_dirs: Vec::new(),
+            seed_prompt: Some("hello world".into()),
+            resume,
+            sql_mcp_enabled: false,
+            sql_mcp_internal: false,
+        }
+    }
+
+    fn argv(cfg: &PtyLaunchConfig) -> Vec<String> {
+        build_runner_command(cfg)
+            .0
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn opencode_fresh_and_resume_commands() {
+        assert_eq!(
+            argv(&base_cfg("opencode", false)),
+            vec!["opencode", "--prompt", "hello world"]
+        );
+        assert_eq!(
+            argv(&base_cfg("opencode", true)),
+            vec!["opencode", "--continue"]
+        );
+    }
+
+    #[test]
+    fn deepseek_fresh_and_resume_commands() {
+        assert_eq!(
+            argv(&base_cfg("deepseek", false)),
+            vec!["deepseek", "hello world"]
+        );
+        assert_eq!(
+            argv(&base_cfg("deepseek", true)),
+            vec!["deepseek", "--continue"]
+        );
+    }
+
+    #[test]
+    fn commandcode_fresh_and_resume_commands() {
+        assert_eq!(
+            argv(&base_cfg("commandcode", false)),
+            vec!["command-code", "--add-dir", "/tmp/item", "hello world"]
+        );
+        assert_eq!(
+            argv(&base_cfg("commandcode", true)),
+            vec!["command-code", "--continue", "--add-dir", "/tmp/item"]
+        );
+    }
+
+    #[test]
+    fn terminal_scrollback_caps_bytes() {
+        let mut buf = TerminalScrollback::new(10);
+        buf.push(b"123456");
+        buf.push(b"7890abcd");
+        assert_eq!(buf.snapshot(), b"567890abcd");
+    }
+
+    #[test]
+    fn terminal_hub_key_is_scoped_by_workspace() {
+        assert_eq!(TerminalHub::key("eng", "t-1"), "eng:t-1");
+        assert_ne!(
+            TerminalHub::key("ws-a", "t-1"),
+            TerminalHub::key("ws-b", "t-1")
+        );
+    }
 }

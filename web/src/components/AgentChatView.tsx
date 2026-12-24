@@ -35,6 +35,7 @@ import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/
 import { cx } from "@/utils/cx";
 import { AgentSelector } from "./AgentSelector";
 import { ChangedFilesCard } from "./ChangedFilesCard";
+import { CopyMessageButton } from "./CopyMessageButton";
 import { ModelSelector } from "./ModelSelector";
 import { SessionUsageDialog } from "./SessionUsageDialog";
 import { RichMarkdown, type LocalFileCitation } from "./RichMarkdown";
@@ -58,6 +59,7 @@ import {
   parseMentions,
   serializeMentions,
 } from "../utils/mentions";
+import { copySelectionWithoutCitations } from "../utils/chatCopy";
 
 export interface ComposerAttachmentItem {
   localId: string;
@@ -910,7 +912,10 @@ export function AgentChatView({
           }}
           className="h-full overflow-y-auto px-5 py-4"
         >
-          <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
+          <div
+            className="mx-auto flex w-full max-w-3xl flex-col px-1"
+            onCopy={copySelectionWithoutCitations}
+          >
             {visibleMessages.length === 0 && !activeTurn && (
               <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
                 <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
@@ -1097,15 +1102,20 @@ export function AgentChatView({
                     }
                     if (block.type === "text") {
                       return (
-                        <div className="chat-prose min-w-0 text-text-primary">
-                          <RichMarkdown
-                            content={block.text}
-                            theme={theme}
-                            onOpenLocalFile={onOpenLocalFile}
-                            citations={block.citations}
-                            onOpenCitation={onOpenCitation}
-                          />
-                        </div>
+                        <>
+                          <div className="chat-prose min-w-0 text-text-primary">
+                            <RichMarkdown
+                              content={block.text}
+                              theme={theme}
+                              onOpenLocalFile={onOpenLocalFile}
+                              citations={block.citations}
+                              onOpenCitation={onOpenCitation}
+                            />
+                          </div>
+                          {block.text.trim() && (
+                            <CopyMessageButton text={block.text} citations={block.citations} />
+                          )}
+                        </>
                       );
                     }
                     if (block.type === "file_changes") {
