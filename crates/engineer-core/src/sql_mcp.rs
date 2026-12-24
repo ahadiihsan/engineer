@@ -1,11 +1,15 @@
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{EngineerError, Result};
 use crate::store::crypto;
+
+/// Raise the version on purpose, after reading what changed.
+const SQL_MCP_PACKAGE: &str = "@adetxt/sql-mcp@0.0.8";
 
 fn default_true() -> bool {
     true
@@ -248,6 +252,46 @@ pub fn master_key_path(global_config_path: &Path) -> PathBuf {
     crypto::key_file_path(global_config_path, "master.key")
 }
 
+/// The command that talks to databases. It receives connection strings with passwords.
+pub fn sql_mcp_command(global_config_path: &Path) -> Result<Command> {
+    if let Ok(bin) = std::env::var("ENGINEER_SQL_MCP_BIN") {
+        if bin.ends_with(".js") || bin.ends_with(".mjs") {
+            let mut node = Command::new("node");
+            node.arg(bin);
+            return Ok(node);
+        }
+        return Ok(Command::new(bin));
+    }
+    if command_exists("sql-mcp") {
+        return Ok(Command::new("sql-mcp"));
+    }
+    npx_command(global_config_path)
+}
+
+/// npx prefers a copy of the package, and a registry, that it finds in the folder it runs
+/// for. That must not be the project, whose files an agent or a stranger may have written.
+fn npx_command(global_config_path: &Path) -> Result<Command> {
+    let own_folder = crypto::key_file_path(global_config_path, "npm");
+    std::fs::create_dir_all(&own_folder).map_err(|source| EngineerError::Io {
+        path: own_folder.clone(),
+        source,
+    })?;
+    let mut npx = Command::new("npx");
+    npx.arg("--prefix")
+        .arg(own_folder)
+        .args(["-y", SQL_MCP_PACKAGE]);
+    Ok(npx)
+}
+
+fn command_exists(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Loads or creates the 256-bit AES-GCM master key.
 pub fn load_or_create_master_key(global_config_path: &Path) -> Result<[u8; 32]> {
     crypto::load_or_create_key(
@@ -413,5 +457,23 @@ mod tests {
         assert!(!redacted.contains("topsecret"));
         assert!(redacted.contains("<redacted-connection-string>"));
         assert!(redacted.contains("postgres://other:***@10.0.0.2/db"));
+    }
+
+    #[test]
+    fn the_database_package_cannot_be_replaced_by_a_project() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let npx = npx_command(&tmp.path().join("config.yaml")).unwrap();
+        let args: Vec<_> = npx.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let own_folder = tmp.path().join("npm");
+        assert!(own_folder.is_dir());
+        assert_eq!(
+            args,
+            [
+                "--prefix",
+                own_folder.to_str().unwrap(),
+                "-y",
+                "@adetxt/sql-mcp@0.0.8"
+            ]
+        );
     }
 }

@@ -10,9 +10,9 @@ use tokio::sync::mpsc;
 
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
-    apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
-    ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage, DriverCommand,
-    EffortOption, ModelOption, PendingApproval,
+    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalQuestion,
+    ApprovalQuestionOption, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig,
+    ChatMessage, DriverCommand, EffortOption, ModelOption, PendingApproval,
 };
 
 pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
@@ -259,6 +259,7 @@ pub async fn run_claude_driver(
         emitter.set_turn_active(false, "idle").await;
     }
 
+    let folders = AgentFolders::of(&cfg);
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut agent_session_reported = false;
     let mut interrupt_pending = false;
@@ -585,7 +586,7 @@ pub async fn run_claude_driver(
                                 let tool_name = req.get("tool_name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                                 let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
                                 let level = emitter.approval_level().await;
-                                if tool_name != "AskUserQuestion" && should_auto_approve(level, &tool_name) {
+                                if tool_name != "AskUserQuestion" && should_auto_approve(level, &folders, &tool_name, &input) {
                                     let resp = json!({
                                         "type": "control_response",
                                         "response": {

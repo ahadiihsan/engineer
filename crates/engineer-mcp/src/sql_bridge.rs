@@ -1,14 +1,17 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use engineer_core::config::{resolve_workspace, GlobalConfig};
+use engineer_core::config::{GlobalConfig, WorkspaceConfig};
+use engineer_core::error::EngineerError;
 use engineer_core::sql_mcp::{
-    decrypt_secret, load_or_create_master_key, redact_connection_secrets, DbCredentialRecord,
-    DbCredentialView,
+    decrypt_secret, load_or_create_master_key, redact_connection_secrets, sql_mcp_command,
+    DbCredentialRecord, DbCredentialView,
 };
 use engineer_core::state::{load_work_item, Stage};
 use serde_json::{json, Value};
+
+use crate::{resolve_ws, WorkItemScope};
 
 pub fn sql_tool_definitions() -> Vec<Value> {
     vec![
@@ -98,7 +101,7 @@ pub fn sql_tool_definitions() -> Vec<Value> {
                     "db_type": { "type": "string", "enum": ["postgres", "mysql", "sqlite"] },
                     "connection_string": { "type": "string" },
                     "workspace": { "type": "string" },
-                    "work_item_id": { "type": "string", "description": "Optional work item ID; enforces read-only SQL when the work item is in triage." }
+                    "work_item_id": { "type": "string", "description": "Optional work item ID. Queries are read-only while this item, or the item of this session, is in triage." }
                 }
             }
         }),
@@ -128,7 +131,11 @@ pub fn handle_sql_tool(
     args: &Value,
     global_config_path: &Path,
     cwd: &Path,
+    scope: Option<WorkItemScope<'_>>,
 ) -> Result<Value, String> {
+    if let Some(scope) = scope {
+        scope.validate_workspace(args.get("workspace").and_then(|v| v.as_str()))?;
+    }
     let global = GlobalConfig::load(global_config_path).map_err(|e| e.to_string())?;
     if !global.sql_mcp.enabled {
         return Err("SQL MCP is disabled in Engineer settings.".to_string());
@@ -138,15 +145,19 @@ pub fn handle_sql_tool(
     }
 
     match name {
-        "sql_list_databases" => handle_list_databases(&global, args, global_config_path, cwd),
+        "sql_list_databases" => {
+            handle_list_databases(&global, args, scope, global_config_path, cwd)
+        }
         "sql_detect_databases" => invoke_sql_mcp(
+            global_config_path,
             "detect_databases",
             args.clone(),
             global.sql_mcp.enable_write_operations,
         ),
         "sql_get_tables" => {
-            let forwarded = resolve_connection_args(&global, args, global_config_path, cwd)?;
+            let forwarded = resolve_connection_args(&global, args, scope, global_config_path, cwd)?;
             invoke_sql_mcp(
+                global_config_path,
                 "get_tables",
                 forwarded,
                 global.sql_mcp.enable_write_operations,
@@ -157,9 +168,11 @@ pub fn handle_sql_tool(
                 .get("table_name")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing required string argument `table_name`".to_string())?;
-            let mut forwarded = resolve_connection_args(&global, args, global_config_path, cwd)?;
+            let mut forwarded =
+                resolve_connection_args(&global, args, scope, global_config_path, cwd)?;
             forwarded["table_name"] = json!(table_name);
             invoke_sql_mcp(
+                global_config_path,
                 "get_columns",
                 forwarded,
                 global.sql_mcp.enable_write_operations,
@@ -170,19 +183,21 @@ pub fn handle_sql_tool(
                 .get("query")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Missing required string argument `query`".to_string())?;
-            let triage_read_only = is_triage_work_item(args, global_config_path, cwd)?;
+            let triage_read_only = is_triage_query(args, scope, global_config_path, cwd)?;
             if triage_read_only && !is_read_only_sql(query) {
                 return Err(
                     "Stage `triage` is strictly read-only; mutating SQL statements are not allowed."
                         .to_string(),
                 );
             }
-            let mut forwarded = resolve_connection_args(&global, args, global_config_path, cwd)?;
+            let mut forwarded =
+                resolve_connection_args(&global, args, scope, global_config_path, cwd)?;
             forwarded["query"] = json!(query);
             let allow_write = global.sql_mcp.enable_write_operations && !triage_read_only;
-            invoke_sql_mcp("execute_query", forwarded, allow_write)
+            invoke_sql_mcp(global_config_path, "execute_query", forwarded, allow_write)
         }
         "sql_prompt_story" => invoke_sql_mcp(
+            global_config_path,
             "prompt_story",
             args.clone(),
             global.sql_mcp.enable_write_operations,
@@ -194,13 +209,13 @@ pub fn handle_sql_tool(
 fn handle_list_databases(
     global: &GlobalConfig,
     args: &Value,
+    scope: Option<WorkItemScope<'_>>,
     global_config_path: &Path,
     cwd: &Path,
 ) -> Result<Value, String> {
     let show_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
     let env_filter = args.get("environment").and_then(|v| v.as_str());
-    let ws_override = args.get("workspace").and_then(|v| v.as_str());
-    let resolved_ws = resolve_workspace(ws_override, cwd, global_config_path)
+    let resolved_ws = session_workspace(args, scope, global_config_path, cwd)
         .ok()
         .map(|w| w.id);
 
@@ -234,6 +249,7 @@ fn handle_list_databases(
 fn resolve_connection_args(
     global: &GlobalConfig,
     args: &Value,
+    scope: Option<WorkItemScope<'_>>,
     global_config_path: &Path,
     cwd: &Path,
 ) -> Result<Value, String> {
@@ -245,9 +261,9 @@ fn resolve_connection_args(
             .find(|c| c.id == cred_id)
             .ok_or_else(|| format!("Database credential `{cred_id}` was not found"))?;
 
-        let ws_override = args.get("workspace").and_then(|v| v.as_str());
-        if let Ok(ws) = resolve_workspace(ws_override, cwd, global_config_path) {
-            if !cred.projects.is_empty() && !cred.projects.iter().any(|p| p == &ws.id) {
+        if !cred.projects.is_empty() {
+            let ws = session_workspace(args, scope, global_config_path, cwd)?;
+            if !cred.projects.contains(&ws.id) {
                 return Err(format!(
                     "Database credential `{}` is not bound to workspace `{}`",
                     cred.name, ws.id
@@ -294,22 +310,11 @@ fn decrypt_connection_string(
     Ok(cred.build_connection_string(password.as_deref()))
 }
 
-fn spawn_sql_mcp(enable_write_operations: bool) -> Result<std::process::Child, String> {
-    let mut cmd = if let Ok(bin) = std::env::var("ENGINEER_SQL_MCP_BIN") {
-        if bin.ends_with(".js") || bin.ends_with(".mjs") {
-            let mut c = Command::new("node");
-            c.arg(bin);
-            c
-        } else {
-            Command::new(bin)
-        }
-    } else if command_exists("sql-mcp") {
-        Command::new("sql-mcp")
-    } else {
-        let mut c = Command::new("npx");
-        c.arg("-y").arg("@adetxt/sql-mcp");
-        c
-    };
+fn spawn_sql_mcp(
+    global_config_path: &Path,
+    enable_write_operations: bool,
+) -> Result<std::process::Child, String> {
+    let mut cmd = sql_mcp_command(global_config_path).map_err(|e| e.to_string())?;
 
     if enable_write_operations {
         cmd.arg("--enable-write-operations");
@@ -322,22 +327,13 @@ fn spawn_sql_mcp(enable_write_operations: bool) -> Result<std::process::Child, S
         .map_err(|e| format!("Failed to start @adetxt/sql-mcp: {e}"))
 }
 
-fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 fn invoke_sql_mcp(
+    global_config_path: &Path,
     tool_name: &str,
     arguments: Value,
     enable_write_operations: bool,
 ) -> Result<Value, String> {
-    let mut child = spawn_sql_mcp(enable_write_operations)?;
+    let mut child = spawn_sql_mcp(global_config_path, enable_write_operations)?;
     let mut stdin = child
         .stdin
         .take()
@@ -427,21 +423,52 @@ fn invoke_sql_mcp(
     Ok(result)
 }
 
-fn is_triage_work_item(
+/// The workspace the agent names, or else the one its session belongs to. The folder comes
+/// last, because several workspaces can share a repository.
+fn session_workspace(
     args: &Value,
+    scope: Option<WorkItemScope<'_>>,
+    global_config_path: &Path,
+    cwd: &Path,
+) -> Result<WorkspaceConfig, String> {
+    let named = args.get("workspace").and_then(|v| v.as_str());
+    let workspace = named.or(scope.and_then(|scope| scope.workspace));
+    resolve_ws(workspace, global_config_path, cwd)
+}
+
+/// Whether the session's item, or the item the agent names, is in triage.
+fn is_triage_query(
+    args: &Value,
+    scope: Option<WorkItemScope<'_>>,
     global_config_path: &Path,
     cwd: &Path,
 ) -> Result<bool, String> {
-    let Some(id) = args.get("work_item_id").and_then(|v| v.as_str()) else {
+    let named = args.get("work_item_id").and_then(|v| v.as_str());
+    let session = scope.map(|scope| scope.item);
+    if named.is_none() && session.is_none() {
+        return Ok(false);
+    }
+    let ws = session_workspace(args, scope, global_config_path, cwd)?;
+    if let Some(id) = session {
+        match load_work_item(&ws, id) {
+            Ok(item) if item.readme.meta.stage == Stage::Triage => return Ok(true),
+            // ICM items are not on the board and have no triage stage.
+            Ok(_) | Err(EngineerError::WorkItemNotFound(_)) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    let Some(id) = named else {
         return Ok(false);
     };
-    let ws_override = args.get("workspace").and_then(|v| v.as_str());
-    let ws = resolve_workspace(ws_override, cwd, global_config_path).map_err(|e| e.to_string())?;
     let item = load_work_item(&ws, id).map_err(|e| e.to_string())?;
     Ok(item.readme.meta.stage == Stage::Triage)
 }
 
 pub(crate) fn is_read_only_sql(query: &str) -> bool {
+    // MySQL and MariaDB run what is inside these comments.
+    if query.contains("/*!") || query.to_ascii_uppercase().contains("/*M!") {
+        return false;
+    }
     let mut s = query.trim();
     loop {
         if let Some(rest) = s.strip_prefix("--") {
@@ -489,6 +516,7 @@ pub(crate) fn is_read_only_sql(query: &str) -> bool {
     const MUTATING_KEYWORDS: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "MERGE", "DROP", "ALTER", "TRUNCATE", "CREATE", "REPLACE",
         "GRANT", "REVOKE", "COPY", "CALL", "DO", "EXEC", "EXECUTE", "VACUUM", "ATTACH", "DETACH",
+        "INTO",
     ];
     !tokens
         .iter()

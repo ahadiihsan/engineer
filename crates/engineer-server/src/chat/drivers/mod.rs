@@ -5,6 +5,8 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod queue;
 
+pub(crate) use acp::acp_tool_call_input;
+
 use std::future::Future;
 use std::pin::Pin;
 
