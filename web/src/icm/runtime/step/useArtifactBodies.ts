@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import * as icmApi from "../api";
-import type { RunDetailDto, RunLookupQuery } from "../types";
+import * as icmApi from "../../api";
+import type { RunDetailDto, RunLookupQuery } from "../../types";
 
 /** A loaded document and the submitted version it belongs to, or why loading failed. */
 export type ArtifactBody = { text: string; version: string } | { error: string };

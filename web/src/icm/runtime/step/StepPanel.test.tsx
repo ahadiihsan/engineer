@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { NodeDef, NodeExecution, RunDetailDto } from "../types";
-import { NodeDetailDrawer } from "./NodeDetailDrawer";
+import type { NodeDef, NodeExecution, RunDetailDto } from "../../types";
+import { StepView } from "./StepView";
 
 afterEach(() => {
   cleanup();
@@ -11,6 +11,8 @@ afterEach(() => {
 
 it("does not approve where the submitted documents are not shown", async () => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  Element.prototype.scrollIntoView = () => {};
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
   vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
   const node = {
     id: "draft",
@@ -35,6 +37,8 @@ it("does not approve where the submitted documents are not shown", async () => {
   const run = {
     id: "run-1",
     work_item_id: "wi-1",
+    workflow_scope: "global",
+    workflow_version: 1,
     executions: [execution],
     pinned_policies: {},
     context_drift: {},
@@ -42,11 +46,12 @@ it("does not approve where the submitted documents are not shown", async () => {
   } as unknown as RunDetailDto;
 
   render(
-    <NodeDetailDrawer workspaceId="demo" run={run} node={node} execution={execution}
+    <StepView layout="panel" workspaceId="demo" run={run} node={node} execution={execution}
       actors={[{ id: "sam", name: "Sam", description: "", roles: ["developer"] }]}
-      refresh={async () => {}} onClose={() => {}} embedded hideChatTab />,
+      refresh={async () => {}} onClose={() => {}} />,
   );
 
+  fireEvent.click(await screen.findByRole("tab", { name: "Actions and approval" }));
   await screen.findByText(/Approve this step from its stage page/);
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   // Sam is known, but does not hold the only role that may decide.

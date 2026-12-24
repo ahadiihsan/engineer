@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ManagedTask, NodeExecution, RunDetailDto } from "../types";
+import type { ManagedTask, NodeExecution, RunDetailDto } from "../../types";
 import { ManagedTaskPanel } from "./ManagedTaskPanel";
 
 let executed: string[];

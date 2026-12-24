@@ -108,7 +108,7 @@ function Glyph({ icon: Icon }: { icon: IconComponent }) {
 
 interface StageRailProps {
   stageNodes: NodeDef[];
-  executions: Map<string, NodeExecution>;
+  executions: ReadonlyMap<string, NodeExecution>;
   /** `overview`, `tasks`, `graph` or `node:<id>`. */
   selectedKey: string;
   taskCount: number;

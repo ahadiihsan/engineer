@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ActorProfile, NodeDef, NodeExecution, RunDetailDto } from "../types";
-import { approverRole } from "./runActions";
-import { StageWorkView } from "./StageWorkView";
+import type { ActorProfile, NodeDef, NodeExecution, RunDetailDto } from "../../types";
+import { approverRole } from "../runActions";
+import { StepView } from "./StepView";
 
 const DOC = "spec.md";
 
@@ -43,6 +43,7 @@ let artifacts: string[];
 let loadDocument: () => Promise<Response>;
 let approvals: unknown[];
 let submissions: unknown[];
+let revisions: unknown[];
 let submissionChanged: boolean;
 
 beforeEach(() => {
@@ -52,6 +53,7 @@ beforeEach(() => {
   vi.stubGlobal("CSS", { escape: (value: string) => value });
   approvals = [];
   submissions = [];
+  revisions = [];
   submissionChanged = false;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url.includes("/context")) {
@@ -66,6 +68,10 @@ beforeEach(() => {
       submissions.push(JSON.parse(String(init?.body)));
       return Response.json({});
     }
+    if (url.includes("/revision")) {
+      revisions.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    }
     throw new Error(`unexpected request: ${url}`);
   }));
 });
@@ -78,7 +84,7 @@ afterEach(() => {
 
 function view(execution: NodeExecution, actors: ActorProfile[] = []) {
   return (
-    <StageWorkView
+    <StepView layout="page"
       workspaceId="demo"
       run={runWith(execution)}
       node={node}
@@ -206,4 +212,52 @@ it("offers to submit again when a document changed during approval", async () =>
   fireEvent.click(button("Submit again"));
   await waitFor(() => expect(submissions).toHaveLength(1));
   expect(submissions[0]).toMatchObject({ expected_attempt: 1, outcome: "ready", data: { size: 2 }, summary: "First draft" });
+});
+
+/** The same step, with an earlier one it may be sent back to. */
+function revisable(execution: NodeExecution) {
+  const run = runWith(execution);
+  const edges = [{ from: "draft", to: "brief", kind: "revision" }];
+  const nodes = [{ ...node, id: "brief", name: "Brief" }, node];
+  return (
+    <StepView layout="page" workspaceId="demo" node={node} execution={execution} actors={knownApprover}
+      run={{ ...run, workflow: { ...run.workflow, nodes, edges } } as unknown as RunDetailDto} refresh={async () => {}} />
+  );
+}
+
+async function sendBack(reason: string) {
+  fireEvent.click(button("Send back"));
+  fireEvent.change(await screen.findByLabelText("What needs to change?"), { target: { value: reason } });
+  const confirm = screen.getAllByRole<HTMLButtonElement>("button", { name: "Send back" }).at(-1)!;
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  fireEvent.click(confirm);
+}
+
+it("records sending a submission back as a decision, with the comment and role", async () => {
+  localStorage.setItem("engineer.icm.defaultActor.demo", "sam");
+  render(revisable(executionWith("awaiting_approval", "d1")));
+  await screen.findByText("Version one");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Close, but not yet" } });
+  await sendBack("Scope is unclear");
+
+  await waitFor(() => expect(approvals).toHaveLength(1));
+  expect(approvals[0]).toMatchObject({
+    expected_candidate_digest: "d1",
+    actor_id: "sam",
+    actor_role: "lead",
+    comment: "Close, but not yet",
+    decision: { decision: "revision_requested", target_node_id: "brief", reason: "Scope is unclear" },
+  });
+  expect(revisions).toEqual([]);
+});
+
+it("requests a plain revision when nothing is awaiting approval", async () => {
+  localStorage.setItem("engineer.icm.defaultActor.demo", "sam");
+  digest = null;
+  render(revisable(executionWith("running")));
+  await screen.findByText("Version one");
+  await sendBack("Scope is unclear");
+  await waitFor(() => expect(revisions).toHaveLength(1));
+  expect(revisions[0]).toMatchObject({ target_node_id: "brief", reason: "Scope is unclear", actor_id: "sam" });
+  expect(approvals).toEqual([]);
 });
