@@ -16,7 +16,7 @@ pub mod runner;
 mod task_recovery;
 mod task_turns;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,8 +24,8 @@ use axum::Router;
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
 use engineer_icm::error::IcmError;
-use engineer_icm::model::{PolicyScope, TaskExecStatus};
-use engineer_icm::IcmStore;
+use engineer_icm::model::{EnforcementLevel, PolicyScope, TaskExecStatus};
+use engineer_icm::{IcmStore, Workplace};
 use tokio::sync::{watch, Mutex};
 
 use crate::http::ApiError;
@@ -189,12 +189,14 @@ pub(crate) fn parse_scope(raw: &str) -> Result<PolicyScope, ApiError> {
     }
 }
 
-/// Extracts workspace target repositories as a map from repo name to filesystem path.
-pub(crate) fn repo_roots_for(ws: &WorkspaceConfig) -> BTreeMap<String, PathBuf> {
-    ws.targets
-        .iter()
-        .map(|target| (target.name.clone(), target.path.clone()))
-        .collect()
+/// Where a workspace keeps its files. ecplane starts the sessions itself, so it can keep them apart.
+pub(crate) fn workplace_of(ws: &WorkspaceConfig) -> Workplace {
+    let targets = ws.targets.iter();
+    Workplace {
+        artifacts_dir: ws.artifacts_dir.clone(),
+        repo_roots: targets.map(|t| (t.name.clone(), t.path.clone())).collect(),
+        session_isolation: EnforcementLevel::Enforced,
+    }
 }
 
 /// Builds the combined Axum router for all `/api/icm/*` endpoints.

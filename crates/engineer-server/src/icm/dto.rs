@@ -7,11 +7,10 @@ use engineer_core::config::MergeStrategy;
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, CancelReason, ContextPolicyDef, ContextSnapshot, DriftPolicy,
     EnforcementLevel, GovernanceState, IcmWorkItem, InternalTask, InternalTaskStatus, ManagedTask,
-    ManagedTaskPriority, ManagedTaskStatus, NodeDef, NodeExecStatus, NodeResult, PolicyRef,
-    PolicyScope, ResolvedInput, RunExecutionState, ScopeExceptionRecord, TaskExecRecord,
-    TrunkState, WorkflowDef, WorkflowRun,
+    NodeDef, NodeExecStatus, NodeResult, PolicyRef, PolicyScope, ResolvedInput, RunExecutionState,
+    ScopeExceptionRecord, TaskExecRecord, TrunkState, WorkflowDef, WorkflowRun,
 };
-use engineer_icm::ValidationIssue;
+use engineer_icm::{NewTask, ValidationIssue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -291,76 +290,14 @@ pub(crate) struct ResolveReconciliationRequest {
 // Managed tasks, execution runner, scope exceptions, merge & trunk integration
 // ============================================================================
 
-fn default_true() -> bool {
-    true
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Request body for `POST /api/icm/workspaces/{workspace}/runs/{run_id}/tasks`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CreateManagedTaskRequest {
-    #[serde(default)]
-    pub(crate) id: Option<String>,
-    pub(crate) title: String,
-    #[serde(default)]
-    pub(crate) body: String,
-    #[serde(default)]
-    pub(crate) priority: ManagedTaskPriority,
-    #[serde(default)]
-    pub(crate) severity: engineer_icm::model::ManagedTaskSeverity,
-    #[serde(default)]
-    pub(crate) order: Option<u32>,
-    #[serde(default = "default_true")]
-    pub(crate) auto_work: bool,
-    #[serde(default)]
-    pub(crate) agent_config: engineer_icm::model::ManagedTaskAgentConfig,
     pub(crate) origin_node_id: String,
     #[serde(default)]
     pub(crate) expected_attempt: Option<u32>,
-    #[serde(default)]
-    pub(crate) executor_node_id: Option<String>,
-    #[serde(default)]
-    pub(crate) task_group: Option<String>,
-    #[serde(default)]
-    pub(crate) target_repo: Option<String>,
-    #[serde(default)]
-    pub(crate) target_paths: Vec<String>,
-    #[serde(default)]
-    pub(crate) depends_on: Vec<String>,
-}
-
-/// Request body for `PATCH /api/icm/workspaces/{workspace}/runs/{run_id}/tasks/{task_id}`.
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct UpdateManagedTaskRequest {
-    #[serde(default)]
-    pub(crate) title: Option<String>,
-    #[serde(default)]
-    pub(crate) body: Option<String>,
-    #[serde(default)]
-    pub(crate) status: Option<ManagedTaskStatus>,
-    #[serde(default)]
-    pub(crate) priority: Option<ManagedTaskPriority>,
-    #[serde(default)]
-    pub(crate) severity: Option<engineer_icm::model::ManagedTaskSeverity>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub(crate) order: Option<Option<u32>>,
-    #[serde(default)]
-    pub(crate) auto_work: Option<bool>,
-    #[serde(default)]
-    pub(crate) agent_config: Option<engineer_icm::model::ManagedTaskAgentConfig>,
-    #[serde(default)]
-    pub(crate) executor_node_id: Option<String>,
-    #[serde(default)]
-    pub(crate) task_group: Option<String>,
-    #[serde(default)]
-    pub(crate) depends_on: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(crate) task: NewTask,
 }
 
 /// Reconciliation decision for a task marked `ReconciliationRequired` after rewind.

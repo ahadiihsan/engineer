@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::context::sha256_digest;
 use crate::engine::{apply, Applied, CompleteNodeInput, NodeAction, RunCommand, RunFacts};
-use crate::error::{IcmError, Result};
+use crate::error::Result;
 use crate::model::{IcmWorkItem, ManagedTask, RunExecutionState, WorkflowDef, WorkflowRun};
 use crate::store::{IcmStore, RunFileLock};
 
@@ -19,7 +19,7 @@ pub struct OpenRun<'s> {
     pub work_item: IcmWorkItem,
     pub tasks: Vec<ManagedTask>,
     pub execution: RunExecutionState,
-    store: &'s IcmStore,
+    pub(super) store: &'s IcmStore,
     _lock: RunFileLock,
 }
 
@@ -112,19 +112,17 @@ impl OpenRun<'_> {
         node_id: &str,
         attempt: u32,
     ) -> Result<BTreeMap<String, String>> {
-        let latest = self
-            .run
-            .latest_execution(node_id)
-            .ok_or_else(|| IcmError::NotFound(format!("node '{node_id}' not found in the run")))?;
-        if latest.attempt != attempt {
-            return Err(IcmError::StaleAttempt {
-                node_id: node_id.to_owned(),
-                expected: attempt,
-                current: latest.attempt,
-            });
-        }
+        self.run.latest_attempt(node_id, attempt)?;
         self.store
             .artifact_digests(&self.run.work_item_id, &self.run.id, node_id, attempt)
+    }
+
+    /// Stores what is known about the agents of this run.
+    pub fn save_execution(&mut self, execution: RunExecutionState) -> Result<()> {
+        self.store
+            .save_execution_state(&self.run.work_item_id, &self.run.id, &execution)?;
+        self.execution = execution;
+        Ok(())
     }
 
     /// Stores what a command changed and carries on from there.

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 
 use crate::engine::attempt::{
-    check_expected_attempt, execution_at, execution_at_mut, find_node, make_execution,
+    check_expected_attempt, execution_at, execution_at_mut, make_execution,
 };
 use crate::engine::command::RunFacts;
 use crate::engine::finish::ensure_way_forward;
@@ -121,7 +121,7 @@ pub(super) fn start_node(
     resolved_inputs: &[ResolvedInput],
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let node = find_node(wf, node_id)?;
+    let node = wf.required_node(node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let current_status = execution_at(run, idx)?.status;
 
@@ -304,7 +304,7 @@ pub(super) fn fail_node(
     reason: String,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let _ = find_node(facts.workflow, node_id)?;
+    let _ = facts.workflow.required_node(node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let status = execution_at(run, idx)?.status;
     if !status.is_open() {
@@ -333,7 +333,7 @@ pub(super) fn cancel_node(
     expected_attempt: u32,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let _ = find_node(facts.workflow, node_id)?;
+    let _ = facts.workflow.required_node(node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let status = execution_at(run, idx)?.status;
     if !status.is_open() {

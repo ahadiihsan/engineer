@@ -11,16 +11,14 @@ use std::time::Duration;
 
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
-use engineer_icm::context::{
-    resolve_context_snapshot, validate_task_target_subset, ResolveContextInput,
-};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ContextSnapshot, EnforcementLevel, ExecutionProfile, ManagedTask, ManagedTaskAgentMode,
-    ManagedTaskStatus, NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus,
-    TrunkState, WorkflowDef, WorkflowRun,
+    ContextSnapshot, ExecutionProfile, ManagedTask, ManagedTaskAgentMode, ManagedTaskStatus,
+    NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkState,
+    WorkflowRun,
 };
-use engineer_icm::IcmStore;
+use engineer_icm::task_scope::task_allowed_paths;
+use engineer_icm::{IcmStore, OpenRun};
 use tokio::sync::watch;
 
 use crate::chat::{launch_headless_chat_with_turns, ChatApprovalLevel, ChatLaunchConfig};
@@ -31,12 +29,10 @@ use crate::icm::git::{
     create_task_worktree, ensure_run_trunk, inspect_task_worktree, run_trunk_branch,
     task_branch_name, task_worktree_dir, WorktreeInspection,
 };
-use crate::icm::handlers_runs::{
-    load_pinned_policies_for_node, node_lock_key, run_lock_key, RUN_LOCK_TIMEOUT_MS,
-};
+use crate::icm::handlers_runs::{node_lock_key, open_run, run_lock_key, RUN_LOCK_TIMEOUT_MS};
 use crate::icm::task_recovery::{record_launch_failure, requeue_stopped_tasks};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
-use crate::icm::{icm_err_to_api, repo_roots_for};
+use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
 const RUNNER_POLL_INTERVAL_MS: u64 = 250;
@@ -159,55 +155,6 @@ pub fn select_eligible_tasks(
         .collect()
 }
 
-/// Resolves the repository name authorized for `task` against `snapshot.targets`.
-pub fn resolve_task_repo_name(
-    task: &ManagedTask,
-    snapshot: &ContextSnapshot,
-) -> Result<String, IcmError> {
-    if let Some(ref explicit) = task.meta.target_repo {
-        if explicit.trim().is_empty() {
-            return Err(IcmError::ScopeViolation(format!(
-                "task '{}' has an empty target_repo",
-                task.meta.id
-            )));
-        }
-        return Ok(explicit.clone());
-    }
-    if snapshot.targets.len() == 1 {
-        return Ok(snapshot.targets[0].repo.clone());
-    }
-    Err(IcmError::ScopeViolation(format!(
-        "task '{}' must specify target_repo when node '{}' authorizes {} target(s)",
-        task.meta.id,
-        snapshot.node_id,
-        snapshot.targets.len()
-    )))
-}
-
-/// Validates `task`'s target paths against `snapshot.targets` and returns the
-/// effective allowed paths list for diff checking.
-pub fn resolve_task_allowed_paths(
-    task: &ManagedTask,
-    snapshot: &ContextSnapshot,
-) -> Result<(String, Vec<String>), IcmError> {
-    let repo = resolve_task_repo_name(task, snapshot)?;
-    validate_task_target_subset(&snapshot.targets, &repo, &task.meta.target_paths)?;
-
-    let allowed = if !task.meta.target_paths.is_empty() {
-        task.meta.target_paths.clone()
-    } else {
-        snapshot
-            .targets
-            .iter()
-            .find(|t| t.repo == repo)
-            .or_else(|| snapshot.targets.iter().find(|t| t.repo == "*"))
-            .map(|t| t.allowed_paths.clone())
-            .unwrap_or_default()
-    };
-
-    Ok((repo, allowed))
-}
-
 /// Builds a strict task-scoped prompt after validating that the task's target
 /// repository and paths are a strict subset of `snapshot.targets`.
 ///
@@ -218,7 +165,7 @@ pub fn build_task_prompt(
     snapshot: &ContextSnapshot,
     branch: &str,
 ) -> Result<String, IcmError> {
-    let (repo, effective_allowed) = resolve_task_allowed_paths(task, snapshot)?;
+    let (repo, effective_allowed) = task_allowed_paths(task, snapshot)?;
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -320,94 +267,6 @@ pub fn inspect_interrupted_task_worktree(
     Ok(inspection)
 }
 
-/// Finds the owning `Execution`-profile node for `task`.
-///
-/// Priority:
-/// 1. Explicit `task.meta.executor_node_id`
-/// 2. Unique `Execution` node whose `managed_tasks.task_group` matches `task.meta.task_group`
-/// 3. Fallback to `task.meta.origin_node_id` if no execution node matches
-pub(crate) fn find_owning_node<'a>(
-    wf: &'a WorkflowDef,
-    task: &ManagedTask,
-) -> Result<&'a NodeDef, ApiError> {
-    if let Some(ref exec_id) = task.meta.executor_node_id {
-        if let Some(node) = wf.node(exec_id) {
-            return Ok(node);
-        }
-        return Err(ApiError::not_found(format!(
-            "Executor node '{exec_id}' referenced by task '{}' not found in workflow '{}'",
-            task.meta.id, wf.id
-        )));
-    }
-
-    if let Some(ref group) = task.meta.task_group {
-        let mut matches = wf.nodes.iter().filter(|n| {
-            n.profile == ExecutionProfile::Execution
-                && n.task_policy
-                    .managed_tasks
-                    .as_ref()
-                    .and_then(|p| p.task_group.as_deref())
-                    == Some(group.as_str())
-        });
-        if let Some(first) = matches.next() {
-            if matches.next().is_none() {
-                return Ok(first);
-            }
-            return Err(ApiError::conflict(format!(
-                "Task '{}' task_group '{group}' matches multiple Execution nodes; set executor_node_id explicitly",
-                task.meta.id
-            )));
-        }
-    }
-
-    wf.node(&task.meta.origin_node_id).ok_or_else(|| {
-        ApiError::not_found(format!(
-            "Origin node '{}' for task '{}' not found in workflow '{}'",
-            task.meta.origin_node_id, task.meta.id, wf.id
-        ))
-    })
-}
-
-/// Loads the frozen `ContextSnapshot` for `(node_id, attempt)` if persisted,
-/// otherwise resolves a live snapshot from pinned run policies without writing it.
-pub(crate) fn resolve_node_snapshot(
-    store: &IcmStore,
-    ws: &WorkspaceConfig,
-    run: &WorkflowRun,
-    node: &NodeDef,
-    attempt: u32,
-) -> Result<ContextSnapshot, ApiError> {
-    match store.load_context_snapshot(&run.work_item_id, &run.id, &node.id, attempt) {
-        Ok(snap) => Ok(snap),
-        Err(IcmError::NotFound(_)) => {
-            let policies =
-                load_pinned_policies_for_node(store, run, node).map_err(icm_err_to_api)?;
-            let work_item_dir = store
-                .work_item_dir(&run.work_item_id)
-                .map_err(icm_err_to_api)?;
-            let run_dir = store
-                .run_dir(&run.work_item_id, &run.id)
-                .map_err(icm_err_to_api)?;
-            let repo_roots = repo_roots_for(ws);
-            resolve_context_snapshot(ResolveContextInput {
-                node,
-                attempt,
-                epoch: run.epoch,
-                run,
-                policies: &policies,
-                artifacts_dir: &ws.artifacts_dir,
-                work_item_dir: &work_item_dir,
-                run_dir: &run_dir,
-                repo_roots: &repo_roots,
-                session_isolation: EnforcementLevel::Enforced,
-                now: Utc::now(),
-            })
-            .map_err(icm_err_to_api)
-        }
-        Err(err) => Err(icm_err_to_api(err)),
-    }
-}
-
 /// Resolves workspace target metadata `(repo_name, repo_path, base_branch)`.
 pub(crate) fn resolve_ws_target(
     ws: &WorkspaceConfig,
@@ -471,9 +330,10 @@ pub(crate) fn launch_task_execution(
         }
     }
 
-    let snapshot = resolve_node_snapshot(store, ws, run, node, node_attempt)?;
-    let (repo_name, _allowed) =
-        resolve_task_allowed_paths(task, &snapshot).map_err(icm_err_to_api)?;
+    let snapshot = store
+        .node_context(&workplace_of(ws), run, node, node_attempt, Utc::now())
+        .map_err(icm_err_to_api)?;
+    let (repo_name, _allowed) = task_allowed_paths(task, &snapshot).map_err(icm_err_to_api)?;
     let (repo_path, base_branch) = resolve_ws_target(ws, &repo_name)?;
 
     let trunk_branch = exec_state
@@ -665,48 +525,27 @@ pub(crate) async fn start_execution_loop(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let mut tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
+    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
 
     let nodes_to_run: Vec<NodeDef> = match target_node_id.as_deref() {
         Some(nid) => {
-            let node = wf
-                .node(nid)
-                .ok_or_else(|| {
-                    ApiError::not_found(format!("Node '{nid}' not found in workflow '{}'", wf.id))
-                })?
-                .clone();
+            let node = open.workflow.required_node(nid).map_err(icm_err_to_api)?;
             if node.profile != ExecutionProfile::Execution {
                 return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
                     "node '{nid}' has profile {:?}; expected Execution",
                     node.profile
                 ))));
             }
-            vec![node]
+            vec![node.clone()]
         }
-        None => wf
+        None => open
+            .workflow
             .nodes
             .iter()
             .filter(|n| {
                 n.profile == ExecutionProfile::Execution
-                    && run
+                    && open
+                        .run
                         .latest_execution(&n.id)
                         .is_some_and(|e| e.status == NodeExecStatus::Running)
             })
@@ -722,19 +561,14 @@ pub(crate) async fn start_execution_loop(
 
     let mut scheduled = Vec::new();
     for node in &nodes_to_run {
-        let Some(latest) = run.latest_execution(&node.id) else {
+        let Some(latest) = open.run.latest_execution(&node.id).cloned() else {
             continue;
         };
         if latest.status != NodeExecStatus::Running {
             continue;
         }
-        for queued in requeue_stopped_tasks(&tasks, &exec_state, node, Utc::now()) {
-            store
-                .save_managed_task(&work_item_id, &run_id, &queued)
-                .map_err(icm_err_to_api)?;
-            if let Some(task) = tasks.iter_mut().find(|t| t.meta.id == queued.meta.id) {
-                *task = queued;
-            }
+        for queued in requeue_stopped_tasks(&open.tasks, &open.execution, node, Utc::now()) {
+            open.save_task(&queued).map_err(icm_err_to_api)?;
         }
         let policy = node.task_policy.managed_tasks.as_ref();
         let task_group = policy.and_then(|p| p.task_group.as_deref());
@@ -743,11 +577,11 @@ pub(crate) async fn start_execution_loop(
             .unwrap_or(ws.dev_execution.max_parallel_tasks.max(1));
 
         let picked = select_eligible_tasks(
-            &tasks,
-            &exec_state,
+            &open.tasks,
+            &open.execution,
             &node.id,
             task_group,
-            run.epoch,
+            open.run.epoch,
             max_parallel,
         );
         scheduled.extend(picked);
@@ -769,10 +603,11 @@ pub(crate) async fn start_execution_loop(
         );
     }
 
-    exec_state.active = true;
-    store
-        .save_execution_state(&work_item_id, &run_id, &exec_state)
-        .map_err(icm_err_to_api)?;
+    let execution = RunExecutionState {
+        active: true,
+        ..open.execution.clone()
+    };
+    open.save_execution(execution).map_err(icm_err_to_api)?;
 
     Ok(ExecutionControlResponse {
         active: true,
@@ -793,6 +628,7 @@ pub(crate) async fn stop_execution_loop(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
 
+    // Loads only what stopping needs: a damaged task must not keep agents running.
     let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
     let lock = state.icm.run_lock(&lkey).await;
     let _inproc = lock.lock().await;
@@ -928,32 +764,29 @@ async fn runner_loop_tick(
     let lkey = run_lock_key(workspace, work_item_id, run_id);
     let lock = state.icm.run_lock(&lkey).await;
     let _inproc = lock.lock().await;
-    let Ok(_file_lock) = store.acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS) else {
-        return true;
+    let mut open = match store.open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS) {
+        Ok(open) => open,
+        // Somebody else is changing the run, or the disk did not answer: try again.
+        Err(IcmError::LockBusy(_) | IcmError::Io { .. }) => return true,
+        Err(err) => {
+            eprintln!("icm: the runner of '{run_id}' step '{node_id}' stopped: {err}");
+            return false;
+        }
     };
-
-    let Ok(run) = store.load_run(work_item_id, run_id) else {
-        return false;
-    };
+    let OpenRun {
+        run,
+        workflow,
+        tasks,
+        execution: exec_state,
+        ..
+    } = &mut open;
     let Some(latest) = run.latest_execution(node_id) else {
         return false;
     };
     if latest.attempt != expected_node_attempt || latest.status != NodeExecStatus::Running {
         return false;
     }
-
-    let Ok(wf) =
-        store.load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-    else {
-        return false;
-    };
-    let Some(node) = wf.node(node_id) else {
-        return false;
-    };
-    let Ok(mut tasks) = store.list_managed_tasks(work_item_id, run_id) else {
-        return false;
-    };
-    let Ok(mut exec_state) = store.load_execution_state(work_item_id, run_id) else {
+    let Some(node) = workflow.node(node_id) else {
         return false;
     };
 
@@ -964,8 +797,8 @@ async fn runner_loop_tick(
         .unwrap_or(ws.dev_execution.max_parallel_tasks.max(1));
 
     let eligible = select_eligible_tasks(
-        &tasks,
-        &exec_state,
+        tasks,
+        exec_state,
         node_id,
         task_group,
         run.epoch,
@@ -980,11 +813,11 @@ async fn runner_loop_tick(
                 workspace,
                 &ws,
                 &store,
-                &run,
+                run,
                 node,
                 expected_node_attempt,
                 task,
-                &mut exec_state,
+                exec_state,
                 runner_override.map(str::to_owned),
                 model_override.map(str::to_owned),
                 thinking_override.map(str::to_owned),
@@ -994,7 +827,7 @@ async fn runner_loop_tick(
                 Err(err) => {
                     record_launch_failure(
                         task,
-                        &mut exec_state,
+                        exec_state,
                         node,
                         expected_node_attempt,
                         format!("The task could not start: {err}"),
@@ -1003,7 +836,7 @@ async fn runner_loop_tick(
                     let saved = store
                         .save_managed_task(work_item_id, run_id, task)
                         .and_then(|()| {
-                            store.save_execution_state(work_item_id, run_id, &exec_state)
+                            store.save_execution_state(work_item_id, run_id, exec_state)
                         });
                     if let Err(err) = saved {
                         eprintln!("icm: could not record why '{task_id}' did not start: {err}");
@@ -1023,7 +856,9 @@ async fn runner_loop_tick(
             .tasks
             .values()
             .any(|r| r.status == TaskExecStatus::Running);
-        let _ = store.save_execution_state(work_item_id, run_id, &exec_state);
+        if let Err(err) = store.save_execution_state(work_item_id, run_id, exec_state) {
+            eprintln!("icm: could not record that '{run_id}' has no agents left: {err}");
+        }
         return false;
     }
 
@@ -1033,6 +868,7 @@ async fn runner_loop_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engineer_icm::model::EnforcementLevel;
     use engineer_icm::model::{
         DriftPolicy, ManagedTaskMeta, ManagedTaskPriority, ResolvedTarget, TargetAccessMode,
     };
