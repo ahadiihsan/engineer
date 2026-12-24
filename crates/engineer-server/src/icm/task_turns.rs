@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
@@ -14,19 +15,25 @@ use engineer_icm::model::{
 use tokio::sync::broadcast;
 
 use crate::icm::git::{compute_task_diff, run_trunk_branch, task_branch_name, task_worktree_dir};
-use crate::icm::handlers_runs::run_lock_key;
 use crate::icm::runner::resolve_ws_target;
+use crate::icm::settle::has_running_task;
+use crate::icm::supervisor::{register_agent, Agent, RunKey};
 use crate::icm::task_recovery::wait_for_run_lock;
 use crate::{load_ws, AppState};
 
+/// How long to wait before saving a turn again that could not be saved.
+const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Identifies one attempt at a managed task.
 pub(super) struct TaskSession {
-    pub(super) workspace: String,
-    pub(super) work_item_id: String,
-    pub(super) run_id: String,
+    pub(super) run: RunKey,
     pub(super) task_id: String,
+    pub(super) node_id: String,
     pub(super) node_attempt: u32,
     pub(super) task_exec_attempt: u32,
+    /// The chat it takes place in, and the folder that chat is saved in.
+    pub(super) session_id: String,
+    pub(super) item_dir: PathBuf,
 }
 
 /// Records every turn of `session` until its agent session ends. `in_turn` says
@@ -38,23 +45,42 @@ pub(super) fn follow_task_session(
     mut in_turn: bool,
     mut turns: broadcast::Receiver<(bool, String)>,
 ) {
+    let agent = Agent {
+        node_id: session.node_id.clone(),
+        attempt: session.node_attempt,
+        task_id: Some(session.task_id.clone()),
+        session_id: session.session_id.clone(),
+        item_dir: session.item_dir.clone(),
+    };
+    let on_the_books = register_agent(&state, &session.run, agent);
     tokio::spawn(async move {
+        let _on_the_books = on_the_books;
+        // The last change that could not be saved. Without it a task could count as running for
+        // as long as its agent waits for the next message.
+        let mut unsaved: Option<(bool, String)> = None;
         loop {
-            let (active, status) = match turns.recv().await {
-                Ok(turn) => turn,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => (false, "closed".to_owned()),
+            let received = tokio::select! {
+                turn = turns.recv() => Some(turn),
+                () = tokio::time::sleep(SAVE_RETRY_INTERVAL), if unsaved.is_some() => None,
             };
-            let ended =
-                matches!(status.as_str(), "closed" | "killed") || status.starts_with("error:");
+            let is_retry = received.is_none();
+            let (active, status) = match received {
+                Some(Ok(turn)) => turn,
+                Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Some(Err(broadcast::error::RecvError::Closed)) => (false, "closed".to_owned()),
+                None => unsaved.take().unwrap_or_default(),
+            };
+            let ended = has_ended(&status);
             // A reopened agent reports being idle before it is given anything to do.
-            if active || in_turn || ended {
-                if let Err(err) = record_turn(&state, &session, active, &status).await {
+            if active || in_turn || ended || is_retry {
+                let recorded = record_turn(&state, &session, active, &status).await;
+                if let (Err(err), false) = (&recorded, is_retry) {
                     eprintln!(
                         "icm: could not record a turn of task '{}': {err}",
                         session.task_id
                     );
                 }
+                unsaved = recorded.err().map(|_| (active, status));
             }
             if ended {
                 break;
@@ -62,6 +88,31 @@ pub(super) fn follow_task_session(
             in_turn = active;
         }
     });
+}
+
+/// Keeps the agent of a step's own chat on the books until its session ends.
+pub(super) fn follow_step_session(
+    state: &Arc<AppState>,
+    run: &RunKey,
+    agent: Agent,
+    mut turns: broadcast::Receiver<(bool, String)>,
+) {
+    let on_the_books = register_agent(state, run, agent);
+    tokio::spawn(async move {
+        let _on_the_books = on_the_books;
+        loop {
+            match turns.recv().await {
+                Ok((_, status)) if has_ended(&status) => break,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Whether a turn change reports that the session is over.
+fn has_ended(status: &str) -> bool {
+    matches!(status, "closed" | "killed") || status.starts_with("error:")
 }
 
 /// What the end of an agent's turn means for its task. Only a turn that ran to
@@ -95,18 +146,11 @@ pub(super) async fn record_turn(
     active: bool,
     status: &str,
 ) -> Result<(), String> {
-    let TaskSession {
-        work_item_id,
-        run_id,
-        task_id,
-        ..
-    } = session;
-    let ws = load_ws(state, &session.workspace).map_err(|err| err.to_string())?;
+    let TaskSession { run, task_id, .. } = session;
+    let (work_item_id, run_id) = (&run.work_item_id, &run.run_id);
+    let ws = load_ws(state, &run.workspace).map_err(|err| err.to_string())?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
-    let lock = state
-        .icm
-        .run_lock(&run_lock_key(&session.workspace, work_item_id, run_id))
-        .await;
+    let lock = state.icm.run_lock(run).await;
     let describe = |err: IcmError| err.to_string();
     // Giving up here would leave the task marked as running with no agent behind it.
     let _locks = wait_for_run_lock(lock, &store, work_item_id, run_id)
@@ -157,10 +201,8 @@ pub(super) async fn record_turn(
         ..record.clone()
     };
     exec_state.tasks.insert(task_id.clone(), updated);
-    exec_state.active = exec_state
-        .tasks
-        .values()
-        .any(|record| record.status == TaskExecStatus::Running);
+    exec_state.active =
+        has_running_task(&exec_state) || !state.icm.supervisor.schedules(run).is_empty();
     store
         .save_execution_state(work_item_id, run_id, &exec_state)
         .map_err(describe)

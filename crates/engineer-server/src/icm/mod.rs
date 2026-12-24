@@ -13,85 +13,51 @@ pub(crate) mod handlers_runs;
 pub(crate) mod handlers_runtime_ext;
 pub(crate) mod handlers_tasks;
 pub mod runner;
+mod settle;
+mod supervisor;
+#[cfg(test)]
+mod supervisor_tests;
 mod task_recovery;
 mod task_turns;
+
+pub(crate) use task_recovery::recover_interrupted_tasks;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
 use engineer_icm::error::IcmError;
-use engineer_icm::model::{EnforcementLevel, PolicyScope, TaskExecStatus};
+use engineer_icm::model::{EnforcementLevel, PolicyScope};
 use engineer_icm::{IcmStore, Workplace};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::Mutex;
 
 use crate::http::ApiError;
+use crate::icm::supervisor::{RunKey, Supervisor};
 use crate::AppState;
 
-/// Per-process coordination service for ICM runs, locks, cancellation handles,
-/// store resolution, and startup crash recovery.
+/// What this process knows about ICM runs: who is changing one, and which agents work on it.
 #[derive(Debug, Default)]
 pub struct IcmService {
-    run_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    runner_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    run_locks: Mutex<HashMap<RunKey, Arc<Mutex<()>>>>,
+    supervisor: Supervisor,
 }
 
 impl IcmService {
-    /// Creates a new [`IcmService`] instance with empty lock and cancellation maps.
+    /// Creates a new [`IcmService`] that knows of no run yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns (or initializes) the async mutex guarding mutations for `run_key`.
-    pub async fn run_lock(&self, run_key: &str) -> Arc<Mutex<()>> {
+    /// Returns (or initializes) the async mutex guarding mutations of a run.
+    pub(crate) async fn run_lock(&self, key: &RunKey) -> Arc<Mutex<()>> {
         let mut locks = self.run_locks.lock().await;
         Arc::clone(
             locks
-                .entry(run_key.to_owned())
+                .entry(key.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
-    }
-
-    /// Registers a cancellation channel for an active standalone runner keyed by `run_key`.
-    ///
-    /// If a previous sender existed for `run_key`, it is signalled before being replaced.
-    pub async fn register_runner_cancel(
-        &self,
-        run_key: impl Into<String>,
-    ) -> watch::Receiver<bool> {
-        let key = run_key.into();
-        let (tx, rx) = watch::channel(false);
-        let mut cancels = self.runner_cancels.lock().await;
-        if let Some(prev) = cancels.insert(key, tx) {
-            let _ = prev.send(true);
-        }
-        rx
-    }
-
-    /// Signals cancellation to the active runner for `run_key`, if any, and removes its handle.
-    pub async fn cancel_runner(&self, run_key: &str) -> bool {
-        let mut cancels = self.runner_cancels.lock().await;
-        if let Some(tx) = cancels.remove(run_key) {
-            let _ = tx.send(true);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Removes a runner cancellation handle only when it still matches `rx`,
-    /// preventing an exiting loop from deleting a newer replacement loop's handle.
-    pub async fn clear_runner_cancel(&self, run_key: &str, rx: &watch::Receiver<bool>) {
-        let mut cancels = self.runner_cancels.lock().await;
-        if cancels
-            .get(run_key)
-            .is_some_and(|tx| rx.same_channel(&tx.subscribe()))
-        {
-            cancels.remove(run_key);
-        }
     }
 
     /// Computes the global ICM library directory beside `global_config_path`
@@ -113,50 +79,6 @@ impl IcmService {
     pub fn global_store(&self, global_config_path: &Path) -> IcmStore {
         let root = self.global_icm_root(global_config_path);
         IcmStore::new(&root, root.join(".global-only-no-workspace"))
-    }
-
-    /// Scans every run's `execution_state.yaml` across `workspaces` and transitions
-    /// any `TaskExecStatus::Running` record to `TaskExecStatus::Interrupted`, marking
-    /// `active = false` and persisting atomically.
-    pub fn recover_interrupted_tasks(
-        &self,
-        global_config_path: &Path,
-        workspaces: &[WorkspaceConfig],
-    ) {
-        for ws in workspaces {
-            let store = self.store_for(global_config_path, ws);
-            let Ok(work_items) = store.list_work_items() else {
-                continue;
-            };
-            for item in work_items {
-                let Ok(runs) = store.list_runs(&item.id) else {
-                    continue;
-                };
-                for run in runs {
-                    let Ok(mut exec_state) = store.load_execution_state(&item.id, &run.id) else {
-                        continue;
-                    };
-                    let mut changed = false;
-                    let now = Utc::now();
-                    for record in exec_state.tasks.values_mut() {
-                        if record.status == TaskExecStatus::Running {
-                            record.status = TaskExecStatus::Interrupted;
-                            record.last_error =
-                                Some("ecplane stopped while the agent was working.".to_owned());
-                            record.updated_at = Some(now);
-                            changed = true;
-                        }
-                    }
-                    if exec_state.active {
-                        exec_state.active = false;
-                        changed = true;
-                    }
-                    if changed {
-                        let _ = store.save_execution_state(&item.id, &run.id, &exec_state);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -286,36 +208,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lock_reuses_mutex_per_key_and_runner_cancel_signals() {
+    async fn a_run_has_one_lock_of_its_own() {
         let svc = IcmService::new();
-        let l1 = svc.run_lock("ws:wi-1:run-1").await;
-        let l2 = svc.run_lock("ws:wi-1:run-1").await;
-        let l3 = svc.run_lock("ws:wi-1:run-2").await;
-        assert!(Arc::ptr_eq(&l1, &l2));
-        assert!(!Arc::ptr_eq(&l1, &l3));
-
-        let rx1 = svc.register_runner_cancel("ws:wi-1:run-1").await;
-        assert!(!*rx1.borrow());
-        // Re-registering signals the superseded handle.
-        let rx2 = svc.register_runner_cancel("ws:wi-1:run-1").await;
-        assert!(*rx1.borrow());
-        assert!(!*rx2.borrow());
-        assert!(svc.cancel_runner("ws:wi-1:run-1").await);
-        assert!(*rx2.borrow());
-        assert!(!svc.cancel_runner("ws:wi-1:run-1").await);
-
-        let rx3 = svc.register_runner_cancel("ws:wi-1:run-2").await;
-        let rx4 = svc.register_runner_cancel("ws:wi-1:run-2").await;
-        // Clearing with superseded rx3 must NOT remove replacement rx4.
-        svc.clear_runner_cancel("ws:wi-1:run-2", &rx3).await;
-        assert!(!*rx4.borrow());
-        // Replacement handle must still be registered and cancellable.
-        assert!(svc.cancel_runner("ws:wi-1:run-2").await);
-        assert!(*rx4.borrow());
-        assert!(!svc.cancel_runner("ws:wi-1:run-2").await);
-
-        let rx5 = svc.register_runner_cancel("ws:wi-1:run-3").await;
-        svc.clear_runner_cancel("ws:wi-1:run-3", &rx5).await;
-        assert!(!svc.cancel_runner("ws:wi-1:run-3").await);
+        let first = svc.run_lock(&RunKey::new("ws", "wi-1", "run-1")).await;
+        let same = svc.run_lock(&RunKey::new("ws", "wi-1", "run-1")).await;
+        let other = svc.run_lock(&RunKey::new("ws", "wi-1", "run-2")).await;
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 }

@@ -1708,6 +1708,96 @@ fn urlencoded(input: &str) -> String {
 
 /// Lists configured OpenCode models via `opencode models`.
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A live chat in the middle of a turn, without an agent process behind it.
+    pub(crate) fn chat_in_a_turn(
+        hub: &Arc<ChatHub>,
+        workspace: &str,
+        item_id: &str,
+        session_id: &str,
+        item_dir: &Path,
+        runner: &str,
+    ) -> Arc<RunningChat> {
+        let key = ChatHub::key(workspace, item_id, session_id);
+        let cfg = ChatLaunchConfig {
+            workspace: workspace.to_string(),
+            cwd: item_dir.to_path_buf(),
+            runner: runner.to_string(),
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
+            stage: None,
+            item_dir: item_dir.to_path_buf(),
+            artifacts_dir: item_dir.to_path_buf(),
+            extra_source_dirs: Vec::new(),
+            mention_targets: Vec::new(),
+            mention_issue_cache: Arc::new(crate::github::IssueCache::default()),
+            seed_prompt: None,
+            system_instruction: None,
+            resume: false,
+            model: None,
+            thinking_level: None,
+            sql_mcp_enabled: false,
+            sql_mcp_internal: false,
+            agent_session_id: None,
+        };
+        let (tx, _rx) = broadcast::channel::<String>(32);
+        let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(8);
+        let running = Arc::new(RunningChat {
+            session_id: session_id.to_string(),
+            item_dir: item_dir.to_path_buf(),
+            base_cfg: cfg,
+            hub: Arc::clone(hub),
+            key: key.clone(),
+            driver: StdMutex::new(None),
+            driver_lifecycle: Mutex::new(()),
+            sending: Mutex::new(()),
+            waiting: StdMutex::new(Vec::new()),
+            pending_system_instruction: StdMutex::new(None),
+            session_instruction: None,
+            generation: AtomicU64::new(1),
+            prompt_seq: AtomicU64::new(0),
+            tx,
+            turn_tx,
+            state: Mutex::new(ChatRuntimeState {
+                runner: runner.to_string(),
+                pending_handoff: false,
+                handoff_from: None,
+                messages: Vec::new(),
+                pending_approvals: Vec::new(),
+                queued_prompts: Vec::new(),
+                approval_level: ChatApprovalLevel::Ask,
+                current_model: Some("old-model".to_string()),
+                current_thinking_level: None,
+                available_models: vec![ModelOption::new(
+                    "old-model".to_string(),
+                    "Old".to_string(),
+                )],
+                active_turn: true,
+                live_thinking: "thinking".to_string(),
+                live_text: "draft".to_string(),
+                live_citations: Vec::new(),
+                status: "running".to_string(),
+                agent_session_id: None,
+                title_sync_started: false,
+                turn_diff_baseline: None,
+            }),
+            alive: AtomicBool::new(true),
+            disk_writes: StdMutex::new(()),
+            chat_path: session_chat_path(item_dir, session_id),
+        });
+        hub.insert(key, Arc::clone(&running));
+        running
+    }
+
+    pub(crate) async fn end_turn(running: &Arc<RunningChat>) {
+        let running = Arc::clone(running);
+        ChatEmitter { running }.set_turn_active(false, "idle").await;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use engineer_core::sessions::{create_session_with_mode, list_sessions, SessionMode};
@@ -1755,75 +1845,7 @@ mod tests {
 
     fn test_running_chat(item_dir: &Path, session_id: &str, runner: &str) -> Arc<RunningChat> {
         let hub = Arc::new(ChatHub::default());
-        let key = ChatHub::key("ws", "item", session_id);
-        let cfg = ChatLaunchConfig {
-            workspace: "ws".to_string(),
-            cwd: item_dir.to_path_buf(),
-            runner: runner.to_string(),
-            session_id: session_id.to_string(),
-            item_id: "item".to_string(),
-            stage: None,
-            item_dir: item_dir.to_path_buf(),
-            artifacts_dir: item_dir.to_path_buf(),
-            extra_source_dirs: Vec::new(),
-            mention_targets: Vec::new(),
-            mention_issue_cache: Arc::new(crate::github::IssueCache::default()),
-            seed_prompt: None,
-            system_instruction: None,
-            resume: false,
-            model: None,
-            thinking_level: None,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
-            agent_session_id: None,
-        };
-        let (tx, _rx) = broadcast::channel::<String>(32);
-        let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(8);
-        let running = Arc::new(RunningChat {
-            session_id: session_id.to_string(),
-            item_dir: item_dir.to_path_buf(),
-            base_cfg: cfg,
-            hub: Arc::clone(&hub),
-            key: key.clone(),
-            driver: StdMutex::new(None),
-            driver_lifecycle: Mutex::new(()),
-            sending: Mutex::new(()),
-            waiting: StdMutex::new(Vec::new()),
-            pending_system_instruction: StdMutex::new(None),
-            session_instruction: None,
-            generation: AtomicU64::new(1),
-            prompt_seq: AtomicU64::new(0),
-            tx,
-            turn_tx,
-            state: Mutex::new(ChatRuntimeState {
-                runner: runner.to_string(),
-                pending_handoff: false,
-                handoff_from: None,
-                messages: Vec::new(),
-                pending_approvals: Vec::new(),
-                queued_prompts: Vec::new(),
-                approval_level: ChatApprovalLevel::Ask,
-                current_model: Some("old-model".to_string()),
-                current_thinking_level: None,
-                available_models: vec![ModelOption::new(
-                    "old-model".to_string(),
-                    "Old".to_string(),
-                )],
-                active_turn: true,
-                live_thinking: "thinking".to_string(),
-                live_text: "draft".to_string(),
-                live_citations: Vec::new(),
-                status: "running".to_string(),
-                agent_session_id: None,
-                title_sync_started: false,
-                turn_diff_baseline: None,
-            }),
-            alive: AtomicBool::new(true),
-            disk_writes: StdMutex::new(()),
-            chat_path: session_chat_path(item_dir, session_id),
-        });
-        hub.insert(key, Arc::clone(&running));
-        running
+        test_support::chat_in_a_turn(&hub, "ws", "item", session_id, item_dir, runner)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

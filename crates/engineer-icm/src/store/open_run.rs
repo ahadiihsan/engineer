@@ -2,6 +2,7 @@
 //! order that never leaves a run pointing at work that was not stored.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 
@@ -80,6 +81,11 @@ impl IcmStore {
 }
 
 impl OpenRun<'_> {
+    /// The folder that holds everything about this run.
+    pub fn dir(&self) -> Result<PathBuf> {
+        self.store.run_dir(&self.run.work_item_id, &self.run.id)
+    }
+
     /// Works out what a command does. Nothing changes until [`OpenRun::commit`].
     pub fn apply(&self, command: RunCommand, now: DateTime<Utc>) -> Result<Applied> {
         let facts = RunFacts {

@@ -1176,8 +1176,7 @@ fn handle_request_revision(
     };
     let command = RunCommand::node(from_node_id, expected_attempt, action);
     let applied = open.apply(command, Utc::now()).map_err(|e| e.to_string())?;
-    // The server owns the agents and worktrees of the voided steps and does not hear about this,
-    // so they stay as they are.
+    // The server compares its agents with the run, so it stops the ones this calls off.
     open.commit(&applied).map_err(|e| e.to_string())?;
 
     let run = &open.run;

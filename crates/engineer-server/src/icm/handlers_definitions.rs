@@ -1209,9 +1209,8 @@ mod tests {
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::{init_workspace, WorkspaceConfig};
     use engineer_icm::model::{
-        EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec, IcmWorkItem, NodeContextSpec, NodeDef,
-        NodeKind, ParticipantSpec, ResourceResolutionMode, RunExecutionState, TargetAccessMode,
-        TargetAccessRule, TaskExecRecord, TaskExecStatus, TaskPolicy,
+        EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec, NodeContextSpec, NodeDef, NodeKind,
+        ParticipantSpec, ResourceResolutionMode, TargetAccessMode, TargetAccessRule, TaskPolicy,
     };
     use serde_json::{json, Value};
     use tempfile::TempDir;
@@ -1223,7 +1222,6 @@ mod tests {
         ws: WorkspaceConfig,
         repo: PathBuf,
         router: Router,
-        state: Arc<AppState>,
     }
 
     fn setup_env() -> TestEnv {
@@ -1240,14 +1238,13 @@ mod tests {
         std::fs::write(ws.artifacts_dir.join("guide.md"), "# Workspace Guide\n")
             .expect("write guide");
         let state = crate::app_state(global_cfg.clone());
-        let router = crate::http::router::routes(Arc::clone(&state));
+        let router = crate::http::router::routes(state);
         TestEnv {
             _tmp: tmp,
             global_cfg,
             ws,
             repo,
             router,
-            state,
         }
     }
 
@@ -1890,112 +1887,5 @@ mod tests {
         )
         .await;
         assert_eq!(bad_scope_status, StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn recover_interrupted_tasks_transitions_only_running_records() {
-        let env = setup_env();
-        let store = env.state.icm.store_for(&env.global_cfg, &env.ws);
-        let now = Utc::now();
-
-        store
-            .save_work_item(&IcmWorkItem {
-                id: "wi-1".to_owned(),
-                title: "Recovery test".to_owned(),
-                objective: String::new(),
-                work_type: "feature".to_owned(),
-                tags: Vec::new(),
-                metadata: BTreeMap::new(),
-                active_run_id: Some("run-1".to_owned()),
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("save work item");
-
-        store
-            .save_run(&WorkflowRun {
-                id: "run-1".to_owned(),
-                work_item_id: "wi-1".to_owned(),
-                workflow_id: "product_prd".to_owned(),
-                workflow_scope: PolicyScope::Global,
-                workflow_version: 1,
-                epoch: 1,
-                status: RunStatus::Active,
-                pinned_policies: BTreeMap::new(),
-                executions: Vec::new(),
-                edge_states: BTreeMap::new(),
-                revisions: Vec::new(),
-                reconciliation_items: Vec::new(),
-                created_at: now,
-                updated_at: now,
-            })
-            .expect("save run");
-
-        let mut tasks = BTreeMap::new();
-        tasks.insert(
-            "t-running".to_owned(),
-            TaskExecRecord {
-                task_id: "t-running".to_owned(),
-                status: TaskExecStatus::Running,
-                task_exec_attempt: 1,
-                executor_attempt: 1,
-                executor_node_id: Some("exec".to_owned()),
-                repo: Some("app".to_owned()),
-                branch: Some("icm/task/t-running".to_owned()),
-                worktree_path: None,
-                dirty_worktree: false,
-                existing_commits: Vec::new(),
-                scope_violations: Vec::new(),
-                diff_stats: None,
-                last_error: None,
-                updated_at: None,
-            },
-        );
-        tasks.insert(
-            "t-merged".to_owned(),
-            TaskExecRecord {
-                task_id: "t-merged".to_owned(),
-                status: TaskExecStatus::Merged,
-                task_exec_attempt: 1,
-                executor_attempt: 1,
-                executor_node_id: Some("exec".to_owned()),
-                repo: Some("app".to_owned()),
-                branch: Some("icm/task/t-merged".to_owned()),
-                worktree_path: None,
-                dirty_worktree: false,
-                existing_commits: Vec::new(),
-                scope_violations: Vec::new(),
-                diff_stats: None,
-                last_error: None,
-                updated_at: None,
-            },
-        );
-
-        store
-            .save_execution_state(
-                "wi-1",
-                "run-1",
-                &RunExecutionState {
-                    active: true,
-                    trunks: BTreeMap::new(),
-                    tasks,
-                },
-            )
-            .expect("save exec state");
-
-        env.state
-            .icm
-            .recover_interrupted_tasks(&env.global_cfg, std::slice::from_ref(&env.ws));
-
-        let recovered = store
-            .load_execution_state("wi-1", "run-1")
-            .expect("load recovered");
-        assert!(!recovered.active);
-        assert_eq!(
-            recovered.tasks["t-running"].status,
-            TaskExecStatus::Interrupted
-        );
-        assert!(recovered.tasks["t-running"].updated_at.is_some());
-        assert_eq!(recovered.tasks["t-merged"].status, TaskExecStatus::Merged);
     }
 }

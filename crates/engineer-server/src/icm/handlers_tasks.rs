@@ -27,6 +27,7 @@ use engineer_icm::task_scope::{owning_node, task_repo};
 use engineer_icm::{OpenRun, TaskChanges};
 
 use crate::http::ApiError;
+use crate::icm::chat_sessions::AgentChoice;
 use crate::icm::dto::{
     CreateManagedTaskRequest, ExecuteTaskRequest, ExecutionControlResponse, IntegrateMode,
     IntegrateTrunkRequest, IntegrateTrunkResponse, MergeTaskRequest, MergeTaskResponse,
@@ -39,12 +40,13 @@ use crate::icm::git::{
     task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
-    build_run_detail, open_run, resolve_work_item_id, run_lock_key, RUN_LOCK_TIMEOUT_MS,
+    build_run_detail, open_run, resolve_work_item_id, RUN_LOCK_TIMEOUT_MS,
 };
 use crate::icm::runner::{
-    launch_task_execution, resolve_ws_target, start_execution_loop, stop_execution_loop,
-    task_in_node_scope,
+    launch_task_execution, resolve_ws_target, start_execution, stop_execution, task_in_node_scope,
 };
+use crate::icm::settle::{has_running_task, settle};
+use crate::icm::supervisor::RunKey;
 use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
@@ -214,7 +216,8 @@ async fn create_task_handler(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
-    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
     let created = open
         .create_tasks(
             &workplace_of(&ws),
@@ -241,7 +244,8 @@ async fn update_task_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
     open.change_task(&workplace_of(&ws), &task_id, changes, Utc::now())
         .map(Json)
         .map_err(icm_err_to_api)
@@ -258,7 +262,8 @@ async fn reconcile_task_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
 
-    let (_inproc, open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
     let run = &open.run;
     let mut task = open
         .required_task(&task_id)
@@ -327,7 +332,8 @@ async fn revise_scope_handler(
         return Err(ApiError::bad_request("added_paths must not be empty"));
     }
 
-    let (_inproc, open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
     let (run, wf) = (&open.run, &open.workflow);
     let mut task = open
         .required_task(&task_id)
@@ -449,17 +455,9 @@ async fn start_execution_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let resp = start_execution_loop(
-        state,
-        workspace,
-        work_item_id,
-        run_id,
-        req.node_id,
-        req.runner,
-        req.model,
-        req.thinking_level,
-    )
-    .await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let agent = AgentChoice::new(req.runner, req.model, req.thinking_level);
+    let resp = start_execution(&state, &key, req.node_id, agent).await?;
     Ok(Json(resp))
 }
 
@@ -474,7 +472,8 @@ async fn stop_execution_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let resp = stop_execution_loop(state, workspace, work_item_id, run_id, req.node_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let resp = stop_execution(&state, &key, req.node_id).await?;
     Ok(Json(resp))
 }
 
@@ -488,7 +487,8 @@ async fn execute_task_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let (_inproc, open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
     let (run, wf) = (&open.run, &open.workflow);
     let mut task = open
         .required_task(&task_id)
@@ -509,8 +509,8 @@ async fn execute_task_handler(
     }
 
     let record = launch_task_execution(
-        Arc::clone(&state),
-        &workspace,
+        &state,
+        &key,
         &ws,
         &store,
         run,
@@ -518,9 +518,7 @@ async fn execute_task_handler(
         body.expected_attempt,
         &mut task,
         &mut exec_state,
-        body.runner,
-        body.model,
-        body.thinking_level,
+        AgentChoice::new(body.runner, body.model, body.thinking_level),
     )?;
 
     Ok(Json(record))
@@ -644,7 +642,8 @@ async fn merge_task_handler(
     let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
     let actor_role = validate_non_empty(&body.actor_role, "actor_role")?.to_owned();
 
-    let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
@@ -820,10 +819,8 @@ async fn merge_task_handler(
         rec.updated_at = Some(now);
         rec.clone()
     };
-    exec_state.active = exec_state
-        .tasks
-        .values()
-        .any(|r| r.status == TaskExecStatus::Running);
+    exec_state.active =
+        has_running_task(&exec_state) || !state.icm.supervisor.schedules(&key).is_empty();
 
     task.meta.status = ManagedTaskStatus::Done;
     task.meta.updated_at = now;
@@ -847,6 +844,8 @@ async fn merge_task_handler(
         now,
     )
     .map_err(icm_err_to_api)?;
+    // Finishing the step can satisfy a join, which calls off the branches it no longer needs.
+    settle(&state, &key, &mut open, now).await;
 
     let run_detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
     Ok(Json(MergeTaskResponse {
@@ -869,8 +868,8 @@ async fn integrate_trunk_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&key).await;
     let _inproc = lock.lock().await;
     let _file_lock = store
         .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
@@ -955,6 +954,7 @@ async fn integrate_trunk_handler(
 mod tests {
     use super::*;
     use crate::icm::git::ensure_run_trunk;
+    use crate::icm::supervisor::{register_agent, Agent};
     use crate::icm::task_turns::{follow_task_session, record_turn, TaskSession};
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
@@ -1682,6 +1682,15 @@ mod tests {
         store
             .save_execution_state(&wi_id, &run_id, &exec_state)
             .expect("save exec");
+        let key = RunKey::new(&env.ws_id, &wi_id, &run_id);
+        let agent = Agent {
+            node_id: "build".to_owned(),
+            attempt: 1,
+            task_id: Some("t-run".to_owned()),
+            session_id: format!("{run_id}:build:t-run:exec-1"),
+            item_dir: env.repo.clone(),
+        };
+        let _agent = register_agent(&env.state, &key, agent);
 
         let (st, err) = send_json(
             &env.router,
@@ -2172,6 +2181,24 @@ mod tests {
         assert_eq!(st, StatusCode::CREATED, "create task: {body}");
     }
 
+    /// The session of an agent that works on `t-1`.
+    fn task_session(
+        env: &TaskTestEnv,
+        wi_id: &str,
+        run_id: &str,
+        task_exec_attempt: u32,
+    ) -> TaskSession {
+        TaskSession {
+            run: RunKey::new(&env.ws_id, wi_id, run_id),
+            task_id: "t-1".to_owned(),
+            node_id: "build".to_owned(),
+            node_attempt: 1,
+            task_exec_attempt,
+            session_id: format!("{run_id}:build:t-1:exec-{task_exec_attempt}"),
+            item_dir: env.repo.clone(),
+        }
+    }
+
     /// Waits until the task has stopped running at `exec_attempt` or later.
     async fn wait_until_stopped(
         env: &TaskTestEnv,
@@ -2349,14 +2376,7 @@ mod tests {
         store
             .save_managed_task(&wi_id, &run_id, &task)
             .expect("save task");
-        let session = |task_exec_attempt| TaskSession {
-            workspace: env.ws_id.clone(),
-            work_item_id: wi_id.clone(),
-            run_id: run_id.clone(),
-            task_id: "t-1".to_owned(),
-            node_attempt: 1,
-            task_exec_attempt,
-        };
+        let session = |task_exec_attempt| task_session(&env, &wi_id, &run_id, task_exec_attempt);
         let status = || {
             let state = store.load_execution_state(&wi_id, &run_id).expect("state");
             state.tasks["t-1"].status
@@ -2438,14 +2458,7 @@ mod tests {
                 .expect("save state");
 
             let (tx, turns) = tokio::sync::broadcast::channel(4);
-            let session = TaskSession {
-                workspace: env.ws_id.clone(),
-                work_item_id: wi_id.clone(),
-                run_id: run_id.clone(),
-                task_id: "t-1".to_owned(),
-                node_attempt: 1,
-                task_exec_attempt: 1,
-            };
+            let session = task_session(&env, &wi_id, &run_id, 1);
             follow_task_session(env.state.clone(), session, was_given_work, turns);
             tx.send((false, "failed".to_owned())).expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
