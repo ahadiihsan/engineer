@@ -1,7 +1,6 @@
 @import "tailwindcss" source(none);
 @import "./no-default-palette.css";
 @import "../ds/theme.css";
-@import "./palettes.css";
 @source "../ds";
 @source "./preview.tsx";
 

@@ -1,5 +1,4 @@
 import { describe, expect, test } from "vitest";
-import palettesCss from "../.storybook/palettes.css?raw";
 import themeCss from "./theme.css?raw";
 
 const AA_TEXT = 4.5;
@@ -38,21 +37,8 @@ function contrast(a: string, b: string): number {
 
 const light = tokens(themeCss, "@theme static");
 const dark = tokens(themeCss, "\n.dark");
-const option = (name: string, isDark: boolean): Tokens => ({
-  ...(isDark ? dark : light),
-  ...tokens(palettesCss, `\n${isDark ? ".dark" : ""}[data-palette="${name}"]`),
-});
 
-const PALETTES: [string, Tokens][] = [
-  ["ink, light", light],
-  ["ink, dark", dark],
-  ...["orange", "paper"].flatMap((name): [string, Tokens][] => [
-    [`${name}, light`, option(name, false)],
-    [`${name}, dark`, option(name, true)],
-  ]),
-];
-
-describe.each(PALETTES)("%s", (_name, theme) => {
+describe.each([["light", light], ["dark", dark]] as const)("%s", (_name, theme) => {
   test.each(["ink", "ink-soft", "fail"])("%s is readable on every surface, also under the pointer", (text) => {
     for (const surface of [theme.surface, theme.ground]) {
       expect(contrast(theme[text], surface)).toBeGreaterThanOrEqual(AA_TEXT);
@@ -76,8 +62,3 @@ test("there are only a few colours", () => {
 test("the dark theme changes every colour", () => {
   expect(Object.keys(dark).sort()).toEqual(Object.keys(light).sort());
 });
-
-test.each([["orange", false], ["orange", true], ["paper", false], ["paper", true]] as const)(
-  "the %s option (dark: %s) really changes something",
-  (name, isDark) => expect(option(name, isDark)).not.toEqual(isDark ? dark : light),
-);
