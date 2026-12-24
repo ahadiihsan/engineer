@@ -1367,6 +1367,8 @@ mod tests {
             key: key.clone(),
             driver: StdMutex::new(None),
             driver_lifecycle: Mutex::new(()),
+            sending: Mutex::new(()),
+            waiting: std::sync::Mutex::new(Vec::new()),
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),
