@@ -571,6 +571,27 @@ fn update_trunk_ref(
     Ok(())
 }
 
+/// The rebase acts on whatever is checked out, while the merge takes the named branch.
+/// If the two differ, commits would be left behind and newer files on the trunk could
+/// be replaced by older ones.
+fn ensure_on_branch(worktree_path: &Path, task_branch: &str) -> Result<(), String> {
+    let head = run_git(
+        worktree_path,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+    )?;
+    let head = head.trim();
+    if head == format!("refs/heads/{task_branch}") {
+        return Ok(());
+    }
+    let current = head
+        .strip_prefix("refs/heads/")
+        .map_or("no branch".to_string(), |branch| format!("`{branch}`"));
+    Err(format!(
+        "Nothing was merged: the worktree is on {current}, not on `{task_branch}`. Finish any rebase that is in progress, bring the commits you want to keep onto `{task_branch}`, check it out, and merge again. Worktree: {}",
+        worktree_path.display()
+    ))
+}
+
 pub fn merge_task_to_trunk(
     repo_path: &Path,
     worktree_path: &Path,
@@ -585,6 +606,8 @@ pub fn merge_task_to_trunk(
                 .to_string(),
         );
     }
+
+    ensure_on_branch(worktree_path, task_branch)?;
 
     let rebase_out = Command::new("git")
         .current_dir(worktree_path)
@@ -1025,6 +1048,54 @@ mod tests {
 
         remove_task_worktree(repo.path(), "tasks/item-1/T1", &wt_path).unwrap();
         assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn merging_is_refused_when_the_worktree_left_the_task_branch() {
+        for strategy in [
+            MergeStrategy::Squash,
+            MergeStrategy::Merge,
+            MergeStrategy::RebaseFf,
+        ] {
+            for checkout in [&["switch", "-c", "side"][..], &["switch", "--detach"][..]] {
+                let repo = init_repo();
+                let wt_dir = TempDir::new().unwrap();
+                let wt = wt_dir.path().join("T1");
+                let other = wt_dir.path().join("T2");
+                create_task_worktree(repo.path(), "main", "work/item-1", &other).unwrap();
+                create_task_worktree(repo.path(), "work/item-1", "tasks/item-1/T1", &wt).unwrap();
+
+                std::fs::write(wt.join("task.txt"), "task\n").unwrap();
+                git(&wt, &["add", "."]);
+                git(&wt, &["commit", "-m", "on the task branch"]);
+                git(&wt, checkout);
+                std::fs::write(wt.join("late.txt"), "late\n").unwrap();
+                git(&wt, &["add", "."]);
+                git(&wt, &["commit", "-m", "somewhere else"]);
+                let late_commit = git(&wt, &["rev-parse", "HEAD"]);
+
+                std::fs::write(other.join("README.md"), "newer work\n").unwrap();
+                git(&other, &["commit", "-am", "another task was merged"]);
+                let trunk_before = git(repo.path(), &["rev-parse", "work/item-1"]);
+
+                let err = merge_task_to_trunk(
+                    repo.path(),
+                    &wt,
+                    "work/item-1",
+                    "tasks/item-1/T1",
+                    strategy,
+                    "T1: task",
+                )
+                .expect_err("the late commit is not on the task branch");
+
+                assert!(err.contains("tasks/item-1/T1"), "{err}");
+                assert_eq!(
+                    git(repo.path(), &["rev-parse", "work/item-1"]),
+                    trunk_before
+                );
+                assert_eq!(git(&wt, &["rev-parse", "HEAD"]), late_commit);
+            }
+        }
     }
 
     #[test]
