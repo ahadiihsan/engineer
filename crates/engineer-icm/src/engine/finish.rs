@@ -14,7 +14,7 @@ use crate::error::{IcmError, Result};
 use crate::model::{
     ApprovalDecision, ApprovalRecord, EdgeDef, EdgeState, GovernanceState, InternalTaskStatus,
     ManagedTask, ManagedTaskCompletionRule, ManagedTaskStatus, NodeDef, NodeExecStatus,
-    NodeExecution, NodeKind, NodeResult, RunStatus, TrunkState, WorkflowDef, WorkflowRun,
+    NodeExecution, NodeKind, NodeResult, TrunkState, WorkflowRun,
 };
 
 /// Payload supplied when submitting a candidate result to [`complete_node`].
@@ -135,44 +135,9 @@ fn finish_node(
     next.updated_at = now;
     recompute_run_status(&mut next, facts.workflow);
     ensure_way_forward(Some(run), &next, facts, &node_id)?;
-    if governance_state != GovernanceState::Rejected {
-        ensure_decisions_fit(run, &next, facts.workflow, &node_id)?;
-    }
 
     *run = next;
     Ok(newly_ready)
-}
-
-/// Refuses a transition that fails the run because a decision after it has no way on that fits.
-/// Whoever finishes the step can still change the outcome; nobody can work on the decision.
-fn ensure_decisions_fit(
-    before: &WorkflowRun,
-    run: &WorkflowRun,
-    wf: &WorkflowDef,
-    node_id: &str,
-) -> Result<()> {
-    let has_failed = |run: &WorkflowRun, id: &str| {
-        run.latest_execution(id)
-            .is_some_and(|exec| exec.status == NodeExecStatus::Failed)
-    };
-    let unfit = wf.nodes.iter().find(|node| {
-        matches!(node.kind, NodeKind::Decision)
-            && has_failed(run, &node.id)
-            && !has_failed(before, &node.id)
-    });
-    let Some(decision) = unfit.filter(|_| run.status == RunStatus::Failed) else {
-        return Ok(());
-    };
-    let ways: Vec<String> = wf
-        .outgoing_forward_edges(&decision.id)
-        .into_iter()
-        .map(describe_way)
-        .collect();
-    Err(IcmError::ContractViolation(format!(
-        "'{node_id}' cannot be finished like this: decision '{}' has no way on that fits. It leads to {}",
-        decision.id,
-        ways.join(", ")
-    )))
 }
 
 fn describe_way(edge: &EdgeDef) -> String {

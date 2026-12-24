@@ -10,6 +10,7 @@ use crate::engine::finish::collect_completed_artifacts;
 use crate::engine::propagate::{
     expr_references_governance_decision, propagate, skip_outgoing_edges, PropItem,
 };
+use crate::engine::redo::was_asked_again;
 use crate::engine::status::is_left_behind;
 use crate::model::{
     CancelReason, EdgeDef, EdgeState, GovernanceState, JoinPolicy, NodeDef, NodeExecStatus,
@@ -83,7 +84,8 @@ fn classify_incoming_branch(run: &WorkflowRun, wf: &WorkflowDef, edge: &EdgeDef)
     }
 }
 
-/// Returns `true` if there exists a forward path from any `Start` node to
+/// Returns `true` if there exists a forward path from any `Start` node, or from
+/// a node that somebody can work on however it was reached, to
 /// `target` avoiding `NotTaken` edges and `Skipped` nodes. When
 /// `ignore_failures` is `false`, `Failed | Cancelled` nodes also block the path,
 /// except for a branch that was given up but can still be brought back.
@@ -110,7 +112,10 @@ fn has_viable_path_from_start(
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for node in &wf.nodes {
-        if matches!(node.kind, NodeKind::Start) && !node_blocked(&node.id) {
+        let is_open = run
+            .latest_execution(&node.id)
+            .is_some_and(|exec| exec.status.is_open());
+        if is_open || (matches!(node.kind, NodeKind::Start) && !node_blocked(&node.id)) {
             if node.id == target {
                 return true;
             }
@@ -140,10 +145,32 @@ fn has_viable_path_from_start(
     false
 }
 
+/// Whether the join has to wait for work that somebody asked to be done again: a branch from that
+/// step is still under way, and none from it has succeeded. Going on would drop the redone work,
+/// even if the other branches are enough.
+fn waits_for_redone_work(
+    run: &WorkflowRun,
+    wf: &WorkflowDef,
+    join_id: &str,
+    succeeded_sources: &[String],
+    uncompleted_sources: &[String],
+) -> bool {
+    let comes_from = |source: &String, step: &String| {
+        source == step || forward_ancestors(wf, source).contains(step)
+    };
+    forward_ancestors(wf, join_id)
+        .iter()
+        .filter(|step| was_asked_again(run, step))
+        .any(|step| {
+            uncompleted_sources.iter().any(|s| comes_from(s, step))
+                && !succeeded_sources.iter().any(|s| comes_from(s, step))
+        })
+}
+
 /// How the branches into a join stand.
 #[derive(Default)]
 struct Tally {
-    succeeded: usize,
+    succeeded_sources: Vec<String>,
     /// Includes the branches that were given up.
     failed_or_cancelled: usize,
     still_possible: usize,
@@ -156,7 +183,7 @@ fn tally(run: &WorkflowRun, wf: &WorkflowDef, join_id: &str) -> Tally {
     let mut tally = Tally::default();
     for edge in wf.incoming_forward_edges(join_id) {
         match classify_incoming_branch(run, wf, edge) {
-            BranchState::Succeeded => tally.succeeded += 1,
+            BranchState::Succeeded => tally.succeeded_sources.push(edge.from.clone()),
             BranchState::FailedOrCancelled => {
                 tally.failed_or_cancelled += 1;
                 if was_given_up(run, &edge.from) {
@@ -196,11 +223,12 @@ pub(super) fn needs_given_up_branches(run: &WorkflowRun, wf: &WorkflowDef, node:
         .latest_execution(&node.id)
         .is_some_and(|exec| exec.status == NodeExecStatus::Pending);
     let Tally {
-        succeeded,
+        succeeded_sources,
         still_possible,
         given_up,
         ..
     } = tally(run, wf, &node.id);
+    let succeeded = succeeded_sources.len();
     is_open
         && given_up > 0
         && can_be_reached_with(policy, succeeded, still_possible + given_up)
@@ -226,12 +254,13 @@ pub(super) fn evaluate_join(
     }
 
     let Tally {
-        succeeded,
+        succeeded_sources,
         failed_or_cancelled,
         still_possible,
         given_up,
         uncompleted_sources,
     } = tally(run, wf, join_id);
+    let succeeded = succeeded_sources.len();
 
     enum JoinDecision {
         Wait,
@@ -293,6 +322,14 @@ pub(super) fn evaluate_join(
 
     match decision {
         JoinDecision::Wait => {}
+        JoinDecision::Fire { .. }
+            if waits_for_redone_work(
+                run,
+                wf,
+                join_id,
+                &succeeded_sources,
+                &uncompleted_sources,
+            ) => {}
         JoinDecision::Fire { cancel_remaining } => {
             if cancel_remaining {
                 cancel_exclusive_siblings(run, wf, join_id, &uncompleted_sources, now);

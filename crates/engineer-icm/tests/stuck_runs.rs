@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use common::*;
 use engineer_icm::engine::{next_actions, start_run, CompleteNodeInput, NextActionKind};
 use engineer_icm::model::{
-    CancelReason, JoinPolicy, NodeExecStatus, NodeKind, RunExecutionState, RunStatus, WorkflowDef,
-    WorkflowRun,
+    CancelReason, JoinPolicy, NodeExecStatus, NodeKind, ResolvedInput, RunExecutionState,
+    RunStatus, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::{has_errors, validate_workflow};
 use serde_json::{json, Value};
@@ -505,23 +505,98 @@ fn the_other_branch_takes_over_when_the_step_that_was_sent_back_fails() {
 }
 
 #[test]
-fn an_answer_that_no_way_on_accepts_is_refused_and_can_be_changed() {
+fn an_answer_that_no_way_on_accepts_can_be_changed() {
     let mut story = Story::of(workflow(
         &[("choice", NodeKind::Decision)],
         &["start > a", "a > choice", "choice > b if yes", "b > end"],
     ));
     story.start("a");
-    let before = story.run.clone();
-    let refusal = story.complete("a", "no").unwrap_err().to_string();
-    assert!(
-        refusal.contains("'choice'") && refusal.contains("'b'"),
-        "{refusal}"
-    );
-    assert_eq!(story.run, before);
+    story.complete("a", "no").expect("complete");
+    assert_eq!(story.status("choice"), NodeExecStatus::Failed);
+    assert_eq!(story.run.status, RunStatus::Failed);
 
-    story.complete("a", "yes").expect("yes fits");
+    story.reopen("a").expect("reopen");
+    story.start("a");
+    story.complete("a", "yes").expect("complete");
     story.work("b");
     assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn an_answer_can_still_be_changed_after_it_failed_a_join_as_well() {
+    let all = NodeKind::Join {
+        policy: JoinPolicy::AllActivated,
+    };
+    let mut story = Story::of(workflow(
+        &[("choice", NodeKind::Decision), ("join", all)],
+        &[
+            "start > a",
+            "start > b",
+            "a > choice",
+            "choice > join if yes",
+            "b > join",
+            "join > end",
+        ],
+    ));
+    story.start("a");
+    story.complete("a", "no").expect("complete");
+    story.work("b");
+    assert_eq!(story.run.status, RunStatus::Failed);
+
+    story.reopen("a").expect("reopen");
+    story.start("a");
+    story.complete("a", "yes").expect("complete");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn trying_a_sent_back_step_again_does_not_let_the_run_go_on_without_it() {
+    for cancel_remaining in [true, false] {
+        let mut story = race(cancel_remaining);
+        story.work("b");
+        if !cancel_remaining {
+            story.work("a");
+        }
+        story.start("c");
+        story.send_back("c", "a");
+        let missing: ResolvedInput = serde_json::from_value(json!({
+            "node_id": "start", "path": "brief.md", "required": true, "status": "missing_required",
+        }))
+        .expect("valid input");
+        let attempt = story.attempt("a");
+        assert!(start_node(&mut story.run, &story.wf, "a", attempt, &[missing], now()).is_err());
+        assert_eq!(story.status("a"), NodeExecStatus::Blocked);
+        story.retry("a").expect("retry");
+        assert_eq!(story.status("a"), NodeExecStatus::Ready);
+        assert_ne!(story.status("c"), NodeExecStatus::Ready);
+        let again = story.run.latest_execution("a").expect("a");
+        assert_eq!(again.revision_reason.as_deref(), Some("again"));
+        story.work("a");
+        story.work("c");
+        assert_eq!(story.run.status, RunStatus::Completed);
+    }
+}
+
+#[test]
+fn a_branch_that_finishes_meanwhile_does_not_replace_a_step_that_is_redone() {
+    let sent_back: fn(&mut Story) = |story| {
+        story.start("c");
+        story.send_back("c", "a");
+    };
+    let reopened: fn(&mut Story) = |story| {
+        story.reopen("a").expect("reopen");
+    };
+    for redo in [sent_back, reopened] {
+        let mut story = race(false);
+        story.start("b");
+        story.work("a");
+        redo(&mut story);
+        story.complete("b", "").expect("complete");
+        assert_ne!(story.status("c"), NodeExecStatus::Ready);
+        story.work("a");
+        story.work("c");
+        assert_eq!(story.run.status, RunStatus::Completed);
+    }
 }
 
 #[test]
@@ -586,5 +661,89 @@ fn a_join_waits_for_an_earlier_join_whose_branch_comes_back() {
     for id in ["b", "c", "d"] {
         story.work(id);
     }
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn what_follows_from_a_redone_step_is_done_again_as_well() {
+    let mut story = Story::of(workflow(
+        &[("join", any(true))],
+        &[
+            "start > a",
+            "start > other",
+            "a > b",
+            "b > join",
+            "other > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    story.work("a");
+    story.work("other");
+    story.start("c");
+    story.send_back("c", "a");
+    story.work("a");
+    assert_eq!(story.status("b"), NodeExecStatus::Ready);
+    assert_ne!(story.status("c"), NodeExecStatus::Ready);
+    story.work("b");
+    story.work("c");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn branches_that_were_all_sent_back_still_race() {
+    let mut story = Story::of(workflow(
+        &[("join", any(true))],
+        &[
+            "start > s",
+            "s > a",
+            "s > b",
+            "a > join",
+            "b > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    for id in ["s", "a"] {
+        story.work(id);
+    }
+    story.start("c");
+    story.send_back("c", "s");
+    story.work("s");
+    story.work("b");
+    assert_eq!(story.status("a"), NodeExecStatus::Cancelled);
+    story.work("c");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn a_step_that_was_sent_back_counts_even_if_the_way_to_it_was_not_taken() {
+    let two = NodeKind::Join {
+        policy: JoinPolicy::Quorum {
+            count: 2,
+            cancel_remaining: false,
+        },
+    };
+    let mut story = Story::of(workflow(
+        &[("two", two)],
+        &[
+            "start > a",
+            "start > other",
+            "a > between if yes",
+            "between > b",
+            "b > two",
+            "other > two",
+            "two > end",
+        ],
+    ));
+    story.work("other");
+    story.start("a");
+    story.send_back("two", "b");
+    story.start("b");
+    story.fail("b").expect("fail");
+    story.complete("a", "no").expect("complete");
+    assert_eq!(story.status("between"), NodeExecStatus::Skipped);
+    story.retry("b").expect("retry");
+    story.work("b");
     assert_eq!(story.run.status, RunStatus::Completed);
 }

@@ -48,7 +48,15 @@ pub(super) fn retry_node(
     }
 
     let new_attempt = expected_attempt + 1;
-    let exec = make_execution(node, new_attempt, run.epoch, NodeExecStatus::Ready, None);
+    // Whoever tries again still has to know why the step was sent back.
+    let revision_reason = exec.revision_reason.clone();
+    let exec = make_execution(
+        node,
+        new_attempt,
+        run.epoch,
+        NodeExecStatus::Ready,
+        revision_reason,
+    );
     run.executions.push(exec);
     reopen_failed_downstream_joins(run, facts.workflow, node_id);
     // Some of them may have failed because of another branch as well.
@@ -64,6 +72,21 @@ pub(super) fn can_retry(exec: &NodeExecution) -> bool {
         NodeExecStatus::Cancelled => exec.cancel_reason == Some(CancelReason::UserCancelled),
         _ => false,
     }
+}
+
+/// Whether the latest attempt is there because somebody sent work back to this step or reopened it.
+/// Only reopening replaces an attempt within one epoch.
+pub(super) fn was_asked_again(run: &WorkflowRun, node_id: &str) -> bool {
+    let Some(latest) = run.latest_execution(node_id) else {
+        return false;
+    };
+    let was_reopened = run.executions.iter().any(|exec| {
+        exec.node_id == node_id
+            && exec.status == NodeExecStatus::Superseded
+            && exec.epoch == latest.epoch
+            && exec.attempt < latest.attempt
+    });
+    latest.revision_reason.is_some() || was_reopened
 }
 
 fn reopen_failed_downstream_joins(run: &mut WorkflowRun, wf: &WorkflowDef, node_id: &str) {
@@ -93,7 +116,7 @@ pub(super) fn reopen_failed_join(run: &mut WorkflowRun, join_id: &str) {
 /// (`Task`, `Approval`, or `End`) has started or completed yet. Marks the
 /// previous completed attempt as `Superseded` (preserving its artifacts for
 /// audit history), reverts unstarted downstream nodes and intermediate
-/// completed structural routers (`Decision`/`Split`/`Join`) back to `Pending`,
+/// completed or failed structural routers (`Decision`/`Split`/`Join`) back to `Pending`,
 /// and appends a fresh `Ready` attempt (`expected_attempt + 1`).
 pub(super) fn reopen_completed_node(
     run: &mut WorkflowRun,
@@ -129,10 +152,11 @@ pub(super) fn reopen_completed_node(
         });
         let blocks = match latest.status {
             NodeExecStatus::Completed => !is_router,
+            // A decision that found no way on is the reason to reopen the step before it.
+            NodeExecStatus::Failed => !is_router,
             NodeExecStatus::Running
             | NodeExecStatus::WaitingHuman
             | NodeExecStatus::AwaitingApproval
-            | NodeExecStatus::Failed
             | NodeExecStatus::Blocked => true,
             _ => false,
         };
@@ -159,7 +183,10 @@ pub(super) fn reopen_completed_node(
         if let Some(latest) = run.latest_execution_mut(desc_id) {
             if matches!(
                 latest.status,
-                NodeExecStatus::Ready | NodeExecStatus::Skipped | NodeExecStatus::Completed
+                NodeExecStatus::Ready
+                    | NodeExecStatus::Skipped
+                    | NodeExecStatus::Completed
+                    | NodeExecStatus::Failed
             ) {
                 latest.status = NodeExecStatus::Pending;
                 latest.blocked_reason = None;
