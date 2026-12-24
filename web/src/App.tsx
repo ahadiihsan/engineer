@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { RiRefreshLine } from "@remixicon/react";
-import { AlertDialog } from "@/components/base/modal/modal";
 import { Button } from "@/ds/Button";
+import { ConfirmDialog } from "@/ds/Dialog";
 import { AppFrame } from "@/ds/navigation/AppFrame";
 import { PageHeader } from "./app/PageHeader";
 import { useAgentLimits } from "./app/useAgentLimits";
@@ -11,15 +11,19 @@ import { useServerSettings } from "./app/useServerSettings";
 import { useWorkItems } from "./app/useWorkItems";
 import { useWorkspaces } from "./app/useWorkspaces";
 import { BoardPage, type OpenedItem } from "./board/BoardPage";
+import { ChatPage } from "./chat/ChatPage";
+import type { ChatRequest } from "./chat/chatRequest";
 import { DashboardView } from "./components/DashboardView";
 import { GcloudAuthModal } from "./components/GcloudSettings";
-import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
-import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
-import { EngineerSettings, type SettingsTab } from "./components/WorkspaceSettings";
 import { AppNavigation } from "./navigation/AppNavigation";
 import { useNavigation } from "./navigation/useNavigation";
+import { EngineerSettings, type SettingsTab } from "./settings/EngineerSettings";
 import { enabledRunners } from "./utils/runners";
 import { useThemeMode } from "./utils/theme";
+import { AddWorkspaceDialog } from "./workspaces/AddWorkspaceDialog";
+import type { WorkspacePlace } from "./workspaces/places";
+import { Welcome } from "./workspaces/Welcome";
+import { WorkspacesPage } from "./workspaces/WorkspacesPage";
 
 const IcmWorkspaceView = lazy(() => import("./icm/IcmWorkspaceView"));
 
@@ -34,7 +38,8 @@ export function App() {
   const work = useWorkItems(selection);
   const dashboard = useDashboard(pages.section === "dashboard");
   const [opened, setOpened] = useState<OpenedItem | null>(null);
-  const [launch, setLaunch] = useState<WorkspaceChatLaunch | null>(null);
+  const [chatRequest, setChatRequest] = useState<ChatRequest | null>(null);
+  const [place, setPlace] = useState<WorkspacePlace | null>(null);
   const [isAddOpen, setAddOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("agents");
 
@@ -60,13 +65,17 @@ export function App() {
     pages.open("board");
     setOpened({ workspace, itemId });
   };
-  const startIntake = (workspace: string) => {
+  const openChat = (request: ChatRequest) => {
+    pages.open("chat");
+    setChatRequest(request);
+  };
+  const openWorkspace = (next: WorkspacePlace) => {
     pages.open("workspaces");
-    setLaunch({ nonce: Date.now(), workspace, runner, purpose: "intake", title: "PRD intake" });
+    setPlace(next);
   };
 
-  const emptyState = hasNoWorkspace && section !== "settings" && section !== "icm" && (
-    <WorkspaceEmptyState section={section} theme={theme} onAddWorkspace={addWorkspace} onOpenSettings={() => openSettings()} />
+  const welcome = hasNoWorkspace && (section === "dashboard" || section === "board" || section === "chat") && (
+    <Welcome page={section} onAddWorkspace={addWorkspace} onOpenSettings={() => openSettings()} />
   );
 
   return (
@@ -98,32 +107,47 @@ export function App() {
           agentSettings={server.agents}
           theme={theme}
           onAddWorkspace={addWorkspace}
-          onStartIntake={startIntake}
+          onStartIntake={(workspace) => openChat({ workspace, start: { runner, purpose: "intake", title: "PRD intake" } })}
           onFilesChanged={dashboard.refresh}
-          emptyState={emptyState}
+          emptyState={welcome}
         />
 
-        {section === "workspaces" && <PageHeader title="Workspaces" />}
+        {section === "workspaces" && (
+          <WorkspacesPage
+            selection={selection}
+            place={place}
+            onMove={setPlace}
+            onLeave={pages.leave}
+            onDirtyChange={pages.setDirty}
+            onAdd={addWorkspace}
+            onOpenChat={(workspace) => openChat({ workspace })}
+            onOpenWorkItem={(itemId, workspace) => pages.leave(() => openWorkItem(itemId, workspace))}
+            onOpenEmbeddingSettings={() => pages.leave(() => openSettings("embeddings"))}
+            theme={theme}
+          />
+        )}
+
+        {section === "chat" && <PageHeader title="Chat" />}
+        {section === "chat" && welcome}
+        {/* Stays in the page while another one is open, so a running chat keeps its connection. */}
         {workspaces.length > 0 && (
-          <div className={section === "workspaces" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
-            <WorkspaceChatView
-              isVisible={section === "workspaces"}
+          <div className={section === "chat" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+            <ChatPage
+              isVisible={section === "chat"}
               workspaces={workspaces}
-              activeWorkspace={currentWorkspace}
+              workspace={currentWorkspace}
               defaultRunner={runner}
-              existingTags={work.tags}
-              pendingLaunch={launch}
-              onConsumeLaunch={() => setLaunch(null)}
+              tags={work.tags}
+              request={chatRequest}
               onWorkspacesChanged={selection.refresh}
               onWorkItemsCreated={() => void work.refresh()}
-              onAddWorkspace={addWorkspace}
-              onSelectWorkItem={openWorkItem}
+              onOpenWorkItem={openWorkItem}
+              onOpenWorkspace={openWorkspace}
               onOpenEmbeddingSettings={() => openSettings("embeddings")}
               theme={theme}
             />
           </div>
         )}
-        {section === "workspaces" && emptyState}
 
         {section === "dashboard" && (
           <>
@@ -137,7 +161,7 @@ export function App() {
                 </Button>
               )}
             </PageHeader>
-            {emptyState || (
+            {welcome || (
               <DashboardView
                 selectedWorkspaces={selected}
                 workspaces={workspaces}
@@ -175,7 +199,6 @@ export function App() {
               <IcmWorkspaceView
                 workspaceId={currentWorkspace}
                 workspaces={workspaces}
-                theme={theme}
                 onDirtyChange={pages.setDirty}
                 onAddWorkspace={addWorkspace}
                 onOpenSettings={() => openSettings()}
@@ -185,12 +208,13 @@ export function App() {
         )}
       </AppFrame>
 
-      <AddWorkspaceModal
+      <AddWorkspaceDialog
         isOpen={isAddOpen}
-        onOpenChange={setAddOpen}
-        onCreated={async (id) => {
+        onClose={() => setAddOpen(false)}
+        onAdded={async (id) => {
           await selection.refresh();
           selection.include(id);
+          if (section === "workspaces") setPlace({ id, tab: "folders" });
         }}
       />
 
@@ -205,20 +229,16 @@ export function App() {
         onDisableGcloud={server.gcloud.disable}
       />
 
-      {pages.isLeaving && (
-        <AlertDialog
-          isOpen
-          variant="danger"
-          title="Discard unsaved changes?"
-          description="Your unsaved edits to this workflow draft will be lost."
-          confirmLabel="Discard changes"
-          cancelLabel="Keep editing"
-          onConfirm={pages.discard}
-          onOpenChange={(open) => {
-            if (!open) pages.stay();
-          }}
-        />
-      )}
+      <ConfirmDialog
+        isOpen={pages.isLeaving}
+        onClose={pages.stay}
+        onConfirm={pages.discard}
+        title="Discard unsaved changes?"
+        description="Your changes are not saved yet and will be lost."
+        confirmLabel="Discard changes"
+        cancelLabel="Keep editing"
+        isDanger
+      />
     </>
   );
 }

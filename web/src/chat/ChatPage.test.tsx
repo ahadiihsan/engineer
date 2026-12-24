@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChatSocket, chatMessage, chatSnapshot, stubBrowser } from "../testing/chatSocket";
 import type { SessionRecord, WorkspaceSummary } from "../types";
-import { WorkspaceChatView, type WorkspaceChatLaunch } from "./WorkspaceChatView";
+import { ChatPage } from "./ChatPage";
+import type { ChatRequest } from "./chatRequest";
 
 const workspaces: WorkspaceSummary[] = [
   { id: "alpha", artifacts_dir: "/tmp/alpha", active: true, targets: [], github_projects: [] },
@@ -36,15 +37,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function show(pendingLaunch?: WorkspaceChatLaunch) {
+function show(request?: ChatRequest) {
   render(
-    <WorkspaceChatView
+    <ChatPage
       isVisible
       workspaces={workspaces}
-      activeWorkspace="alpha"
+      workspace="alpha"
       defaultRunner="claude"
-      pendingLaunch={pendingLaunch}
+      request={request}
       onWorkspacesChanged={async () => {}}
+      onWorkItemsCreated={() => {}}
+      onOpenWorkItem={() => {}}
+      onOpenWorkspace={() => {}}
+      onOpenEmbeddingSettings={() => {}}
+      theme="light"
     />,
   );
 }
@@ -94,8 +100,11 @@ it("keeps showing the running reply when the agent prints a warning", async () =
 
 it("sends the first message of a new chat once, also after reconnecting", async () => {
   show({
-    nonce: 1, workspace: "alpha", runner: "codex", purpose: "general", model: "m1",
-    initialPrompt: "Look around", attachmentFilenames: ["a.txt"],
+    workspace: "alpha",
+    start: {
+      runner: "codex", purpose: "general", model: "m1", title: "Look around",
+      firstMessage: { text: "Look around", attachments: ["a.txt"] },
+    },
   });
   await waitFor(() => expect(ChatSocket.all).toHaveLength(1));
   const socket = ChatSocket.last;
@@ -197,4 +206,28 @@ it("keeps the header to one line when a long message was not sent", async () => 
   socket.receive(chatSnapshot("s1"), { type: "error", message: "This message was not sent.\n\nA very long text" });
   expect(screen.getByRole("alert").textContent).toBe("This message was not sent.");
   expect(screen.getByText(/A very long text/)).toBeTruthy();
+});
+
+it("starts a new chat with the picked agent", async () => {
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "New PRD intake" }));
+  fireEvent.click(screen.getByRole("button", { name: "Codex" }));
+  await waitFor(() => expect(ChatSocket.all).toHaveLength(1));
+  expect(Object.fromEntries(ChatSocket.last.query)).toEqual({
+    scope: "workspace", workspace: "alpha", runner: "codex", purpose: "intake", title: "PRD intake",
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("deletes an archived chat only after asking", async () => {
+  sessions = [{ ...session("s1", "First chat"), archived: true, status: "closed" }];
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Archived (1)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete First chat" }));
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  sessions = [];
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  // The server no longer knows the chat, which is as good as deleted.
+  await waitFor(() => expect(screen.queryByText("First chat")).toBeNull());
+  expect(screen.queryByRole("alertdialog")).toBeNull();
 });

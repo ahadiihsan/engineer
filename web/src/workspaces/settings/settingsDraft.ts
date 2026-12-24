@@ -1,0 +1,67 @@
+import type { DevExecutionConfig, WorkspaceSummary } from "../../types";
+import type { WorkspaceSettingsBody } from "../api";
+
+export interface GitHubProject {
+  title: string;
+  url: string;
+}
+
+/** The settings as the user edits them. Nothing is saved until they ask for it. */
+export interface SettingsDraft {
+  folders: string[];
+  projects: GitHubProject[];
+  execution: DevExecutionConfig;
+  /** As typed, so the field can be empty for a moment. */
+  parallelTasks: string;
+}
+
+const DEFAULT_EXECUTION: DevExecutionConfig = {
+  default_agent: { agent: "claude", model: null, thinking_level: null },
+  max_parallel_tasks: 2,
+  merge_strategy: "squash",
+};
+const MAX_PARALLEL_TASKS = 16;
+const PROJECT_URL = /^https:\/\/github\.com\/orgs\/([a-z\d-]+)\/projects\/([1-9]\d*)(?:\/views\/[1-9]\d*)?\/?(?:[?#].*)?$/i;
+
+export function draftOf(workspace: WorkspaceSummary): SettingsDraft {
+  const execution = workspace.dev_execution ?? DEFAULT_EXECUTION;
+  return {
+    folders: workspace.targets.map(({ path }) => path),
+    projects: workspace.github_projects ?? [],
+    execution,
+    parallelTasks: String(execution.max_parallel_tasks),
+  };
+}
+
+/** What is wrong with the number of tasks, or undefined. */
+export function parallelTasksError({ parallelTasks }: SettingsDraft): string | undefined {
+  const count = Number(parallelTasks);
+  const isValid = parallelTasks.trim() !== "" && Number.isInteger(count) && count >= 1 && count <= MAX_PARALLEL_TASKS;
+  return isValid ? undefined : `Enter a whole number from 1 to ${MAX_PARALLEL_TASKS}.`;
+}
+
+export function bodyOf({ folders, projects, execution, parallelTasks }: SettingsDraft): WorkspaceSettingsBody {
+  const { agent, model, thinking_level } = execution.default_agent;
+  return {
+    folders,
+    projects: projects.map(({ url }) => url),
+    dev_execution: {
+      default_agent: { agent, model: model?.trim() || null, thinking_level: thinking_level || null },
+      max_parallel_tasks: Number(parallelTasks),
+      merge_strategy: execution.merge_strategy,
+    },
+  };
+}
+
+export const isSameDraft = (a: SettingsDraft, b: SettingsDraft): boolean =>
+  JSON.stringify(bodyOf(a)) === JSON.stringify(bodyOf(b));
+
+/** Reads the address of an organization Project, also when it points at one of its views. */
+export function parseProject(address: string, known: GitHubProject[]): GitHubProject | { error: string } {
+  const match = PROJECT_URL.exec(address.trim());
+  if (!match) return { error: "Enter the address of an organization Project, such as https://github.com/orgs/my-org/projects/12." };
+  const [, owner, number] = match;
+  const url = `https://github.com/orgs/${owner.toLowerCase()}/projects/${number}`;
+  if (known.some((project) => project.url === url)) return { error: "This Project is already in the list." };
+  return { url, title: `${owner}/projects/${number}` };
+}

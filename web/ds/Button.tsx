@@ -1,6 +1,12 @@
 import type { RemixiconComponentType } from "@remixicon/react";
 import type { ReactNode } from "react";
-import { Button as AriaButton, ProgressBar, type ButtonProps as AriaButtonProps } from "react-aria-components";
+import {
+  Button as AriaButton,
+  Link,
+  ProgressBar,
+  type ButtonProps as AriaButtonProps,
+  type LinkProps,
+} from "react-aria-components";
 import { cx } from "./cx";
 import { focusRing } from "./styles";
 import { Tooltip } from "./Tooltip";
@@ -99,6 +105,24 @@ export function IconButton({ variant = "quiet", size = "medium", icon: Glyph, la
           </>
         )}
       </AriaButton>
+    </Tooltip>
+  );
+}
+
+interface IconLinkProps extends Omit<LinkProps, "children" | "className" | "style"> {
+  icon: IconComponent;
+  /** Read aloud, and shown when pointing at the link. */
+  label: string;
+  size?: "small" | "medium";
+}
+
+/** Looks like an IconButton, but goes to an address or downloads a file. */
+export function IconLink({ icon: Glyph, label, size = "medium", ...props }: IconLinkProps) {
+  return (
+    <Tooltip text={label}>
+      <Link {...props} aria-label={label} className={cx(BASE, focusRing, size === "small" ? "size-8" : "size-10", VARIANTS.quiet)}>
+        <Glyph aria-hidden className="size-4.5" />
+      </Link>
     </Tooltip>
   );
 }

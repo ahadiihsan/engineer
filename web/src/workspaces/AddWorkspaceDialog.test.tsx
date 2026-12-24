@@ -1,0 +1,48 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { stubBrowser } from "../testing/chatSocket";
+import { AddWorkspaceDialog } from "./AddWorkspaceDialog";
+
+const onAdded = vi.fn();
+const onClose = vi.fn();
+let body: unknown;
+let isTaken: boolean;
+
+beforeEach(() => {
+  stubBrowser();
+  vi.clearAllMocks();
+  isTaken = false;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/pick-folder") return Response.json("/code/shop");
+    body = JSON.parse(String(init?.body));
+    return isTaken ? Response.json({ error: "This name is taken." }, { status: 409 }) : Response.json({ id: "shop" });
+  }));
+  render(<AddWorkspaceDialog isOpen onClose={onClose} onAdded={onAdded} />);
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+const field = (name: string) => screen.getByRole<HTMLInputElement>("textbox", { name });
+
+test("names the workspace after the folder that was picked", async () => {
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Add workspace" }).disabled).toBe(true);
+  press("Browse");
+  await waitFor(() => expect(field("Name").value).toBe("shop"));
+  press("Add workspace");
+  await waitFor(() => expect(onAdded).toHaveBeenCalledWith("shop"));
+  expect(body).toEqual({ id: "shop", target_path: "/code/shop", base_branch: "main" });
+  expect(onClose).toHaveBeenCalled();
+});
+
+test("stays open with what was typed when the name is taken", async () => {
+  isTaken = true;
+  fireEvent.change(field("Name"), { target: { value: "payments" } });
+  press("Add workspace");
+  expect((await screen.findByRole("alert")).textContent).toBe("This name is taken.");
+  expect(field("Name").value).toBe("payments");
+  expect(body).toEqual({ id: "payments" });
+  expect(onClose).not.toHaveBeenCalled();
+});

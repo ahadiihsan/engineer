@@ -31,7 +31,7 @@ export function useSection() {
   const [section, setSection] = useState(readSection);
   const [boardView, setBoardView] = useState<BoardView>(() => (readTab(BOARD_VIEW_KEY) === "review" ? "review" : "board"));
   const [isDirty, setDirty] = useState(false);
-  const [waiting, setWaiting] = useState<MainSection | null>(null);
+  const [waiting, setWaiting] = useState<(() => void) | null>(null);
 
   const changeBoardView = useCallback((view: BoardView) => {
     setBoardView(view);
@@ -46,16 +46,21 @@ export function useSection() {
     if (next === "board") changeBoardView("board");
   }, [changeBoardView]);
 
+  /** Runs what leaves unsaved changes behind, after asking about them. */
+  const leave = useCallback((action: () => void) => {
+    if (isDirty) setWaiting(() => action);
+    else action();
+  }, [isDirty]);
+
   const select = useCallback((next: MainSection) => {
-    if (isDirty && next !== section) setWaiting(next);
-    else open(next);
-  }, [isDirty, section, open]);
+    if (next !== section) leave(() => open(next));
+  }, [section, leave, open]);
 
   const discard = () => {
-    if (!waiting) return;
     setWaiting(null);
-    open(waiting);
+    setDirty(false);
+    waiting?.();
   };
 
-  return { section, open, select, boardView, changeBoardView, setDirty, isLeaving: waiting !== null, discard, stay: () => setWaiting(null) };
+  return { section, open, select, leave, boardView, changeBoardView, setDirty, isLeaving: waiting !== null, discard, stay: () => setWaiting(null) };
 }

@@ -8,6 +8,14 @@ interface RequestOptions {
   failure?: string;
 }
 
+/** The server answered, but could not do what was asked. */
+export class RequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "RequestError";
+  }
+}
+
 async function reasonFrom(response: Response): Promise<string | null> {
   const body: unknown = await response.json().catch(() => null);
   const reason = body && typeof body === "object" && "error" in body ? body.error : null;
@@ -22,10 +30,18 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
     signal,
     ...(body && { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw new Error((await reasonFrom(response)) ?? failure);
-  if (response.status === 204) return undefined as T;
-  if (!response.headers.get("content-type")?.includes("application/json")) throw new Error(OLD_SERVER);
-  return (await response.json()) as T;
+  if (!response.ok) throw new RequestError((await reasonFrom(response)) ?? failure, response.status);
+  const type = response.headers.get("content-type") ?? "";
+  // A server that does not know the address answers with the page itself.
+  if (type.includes("text/html")) throw new Error(OLD_SERVER);
+  return (type.includes("application/json") ? await response.json() : undefined) as T;
+}
+
+/** Like `request`, for a list. Anything else is an error, so a page never breaks on an unexpected answer. */
+export async function requestList<T>(url: string, options?: RequestOptions): Promise<T[]> {
+  const answer = await request<unknown>(url, options);
+  if (!Array.isArray(answer)) throw new Error(OLD_SERVER);
+  return answer as T[];
 }
 
 /** What to tell the user about something that was thrown. */

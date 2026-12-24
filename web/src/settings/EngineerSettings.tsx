@@ -1,0 +1,234 @@
+import { useEffect, useState } from "react";
+import { RiCloudLine, RiDatabase2Line, RiFileTextLine, RiGithubLine, RiLayoutLine, RiSparklingLine } from "@remixicon/react";
+import { Switch } from "@/components/base/switch/switch";
+import { cx } from "@/utils/cx";
+import { AgentSettings } from "../components/AgentSettings";
+import { AppearanceSettings } from "../components/AppearanceSettings";
+import { EmbeddingSettings } from "../components/EmbeddingSettings";
+import { GcloudSettings } from "../components/GcloudSettings";
+import { SqlMcpSettings } from "../components/SqlMcpSettings";
+import type { AgentSetting, GcloudSettings as GcloudSettingsData, GcloudStatus, NavigationLayout, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
+import { messageOf, request } from "../utils/request";
+
+type ListenerSettings = {
+  github_issue_listener: boolean;
+  github_error: string | null;
+  sql_mcp: SqlMcpSettingsData;
+  gcloud: GcloudSettingsData;
+  agents?: AgentSetting[];
+};
+
+export type SettingsTab = "agents" | "appearance" | "github" | "sql" | "gcloud" | "embeddings";
+
+export function EngineerSettings({
+  workspaces,
+  gcloudStatus,
+  checkingGcloud,
+  settingsVersion,
+  onCheckGcloud,
+  onOpenGcloudModal,
+  onAgentsChanged,
+  navigationLayout,
+  onNavigationLayoutChange,
+  initialTab,
+}: {
+  workspaces: WorkspaceSummary[];
+  gcloudStatus: GcloudStatus | null;
+  checkingGcloud: boolean;
+  settingsVersion: number;
+  onCheckGcloud: (openModalIfUnauthenticated: boolean) => Promise<void>;
+  onOpenGcloudModal: () => void;
+  onAgentsChanged?: (agents: AgentSetting[]) => void;
+  navigationLayout: NavigationLayout;
+  onNavigationLayoutChange: (layout: NavigationLayout) => void;
+  initialTab?: SettingsTab;
+}) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? "agents");
+  const [settings, setSettings] = useState<ListenerSettings>();
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [refreshingAgents, setRefreshingAgents] = useState(false);
+
+  useEffect(() => {
+    if (saving) return;
+    let disposed = false;
+    const refresh = async () => {
+      try {
+        const data: ListenerSettings = await request("/api/settings");
+        if (!disposed) {
+          setSettings(data);
+          if (data.agents) onAgentsChanged?.(data.agents);
+        }
+      } catch (error) {
+        if (!disposed) setError(messageOf(error));
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [saving, settingsVersion, onAgentsChanged]);
+
+  const refreshAgentsNow = async () => {
+    setRefreshingAgents(true);
+    setError("");
+    try {
+      const data: ListenerSettings = await request("/api/settings");
+      setSettings(data);
+      if (data.agents) onAgentsChanged?.(data.agents);
+    } catch (error) {
+      setError(messageOf(error));
+    } finally {
+      setRefreshingAgents(false);
+    }
+  };
+
+  const updateSettings = async (patch: {
+    github_issue_listener?: boolean;
+    sql_mcp_enabled?: boolean;
+    sql_mcp_internal?: boolean;
+    sql_mcp_enable_write_operations?: boolean;
+    gcloud_enabled?: boolean;
+    gcloud_read_only?: boolean;
+    agents_enabled?: Record<string, boolean>;
+    agents_default_models?: Record<string, string | null>;
+    agents_default_thinking_levels?: Record<string, string | null>;
+  }) => {
+    setSaving(true);
+    setError("");
+    try {
+      const next: ListenerSettings = await request("/api/settings", { method: "PUT", body: patch });
+      setSettings(next);
+      if (next.agents) onAgentsChanged?.(next.agents);
+    } catch (error) {
+      setError(messageOf(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const navCategories: { id: SettingsTab; label: string; description: string; icon: typeof RiSparklingLine }[] = [
+    { id: "agents", label: "AI Agents", description: "Runners & default models", icon: RiSparklingLine },
+    { id: "appearance", label: "Appearance", description: "Navigation layout", icon: RiLayoutLine },
+    { id: "github", label: "GitHub", description: "Issue listener & sync", icon: RiGithubLine },
+    { id: "sql", label: "SQL Databases", description: "MCP database access", icon: RiDatabase2Line },
+    { id: "gcloud", label: "Google Cloud", description: "CLI auth & read-only mode", icon: RiCloudLine },
+    { id: "embeddings", label: "Embeddings", description: "Context Resources vector search", icon: RiFileTextLine },
+  ];
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[44rem]/shell:flex-row">
+      <nav
+        aria-label="Settings categories"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
+      >
+        <span className="hidden px-2.5 pb-1.5 text-caption-1-semibold text-text-tertiary @min-[44rem]/shell:block">
+          Engineer settings
+        </span>
+        {navCategories.map((cat) => {
+          const Icon = cat.icon;
+          const active = activeTab === cat.id;
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setActiveTab(cat.id)}
+              aria-current={active ? "page" : undefined}
+              className={cx(
+                "flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[44rem]/shell:w-full",
+                active
+                  ? "bg-background-secondary-default text-text-primary"
+                  : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+              )}
+            >
+              <Icon
+                aria-hidden
+                className={cx("size-4 shrink-0", active ? "text-foreground-icon-primary" : "text-foreground-icon-secondary")}
+              />
+              <span className="flex min-w-0 flex-col">
+                <span className="truncate text-body-2-medium">{cat.label}</span>
+                <span className="hidden truncate text-caption-2-regular text-text-tertiary @min-[44rem]/shell:block">
+                  {cat.description}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 sm:p-8">
+        <div className={cx("flex max-w-3xl flex-col gap-6", activeTab !== "appearance" && "mx-auto")}>
+          {activeTab === "agents" && (
+            <AgentSettings
+              agents={settings?.agents}
+              serverLoaded={Boolean(settings)}
+              saving={saving}
+              refreshing={refreshingAgents}
+              onToggle={(id, enabled) => updateSettings({ agents_enabled: { [id]: enabled } })}
+              onChangeDefaultModel={(id, model) => updateSettings({ agents_default_models: { [id]: model } })}
+              onChangeDefaultThinkingLevel={(id, level) => updateSettings({ agents_default_thinking_levels: { [id]: level } })}
+              onRefresh={refreshAgentsNow}
+            />
+          )}
+
+          {activeTab === "appearance" && (
+            <AppearanceSettings
+              navigationLayout={navigationLayout}
+              onNavigationLayoutChange={onNavigationLayoutChange}
+            />
+          )}
+
+          {activeTab === "github" && (
+            <section className="flex flex-col gap-4">
+              <h2 className="text-title-2-semibold text-text-primary">GitHub</h2>
+              <div className="flex max-w-2xl flex-col gap-3 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
+                <Switch
+                  isSelected={settings?.github_issue_listener ?? false}
+                  isDisabled={!settings || saving}
+                  onChange={(enabled) => void updateSettings({ github_issue_listener: enabled })}
+                  aria-describedby="github-listener-help"
+                >
+                  GitHub issue listener
+                </Switch>
+                <p id="github-listener-help" className="text-body-regular text-text-secondary">
+                  While Engineer is running, new issues in connected repositories, issues added to organization Projects, and matching issue references go to Draft. Sign in on the Engineer machine with <code>gh auth login</code>. For Project access, run <code>gh auth refresh -h github.com -s read:project</code>.
+                </p>
+                {(error || settings?.github_error) && <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">{error || settings?.github_error}</p>}
+              </div>
+            </section>
+          )}
+
+          {activeTab === "sql" && (
+            <SqlMcpSettings
+              settings={settings?.sql_mcp}
+              serverLoaded={Boolean(settings)}
+              workspaces={workspaces}
+              saving={saving}
+              onToggle={updateSettings}
+              onCredentialsChanged={(nextSqlMcp) =>
+                setSettings((prev) => (prev ? { ...prev, sql_mcp: nextSqlMcp } : prev))
+              }
+            />
+          )}
+
+          {activeTab === "gcloud" && (
+            <GcloudSettings
+              settings={settings?.gcloud}
+              serverLoaded={Boolean(settings)}
+              saving={saving}
+              status={gcloudStatus}
+              checking={checkingGcloud}
+              onToggle={updateSettings}
+              onCheckStatus={onCheckGcloud}
+              onOpenAuthModal={onOpenGcloudModal}
+            />
+          )}
+
+          {activeTab === "embeddings" && <EmbeddingSettings />}
+        </div>
+      </div>
+    </div>
+  );
+}

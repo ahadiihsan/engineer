@@ -747,7 +747,7 @@ export function DashboardView({
                       is_estimated: false,
                       created_at: s.created_at,
                     }))).map((session) => (
-                      <li key={session.session_id}>
+                      <li key={[session.workspace, session.work_item_id, session.session_id].join("/")}>
                         <button
                           type="button"
                           onClick={() => {

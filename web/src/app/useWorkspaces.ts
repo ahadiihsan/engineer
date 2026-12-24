@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { WorkspaceSummary } from "../types";
 import { readPreference, savePreference } from "../utils/preference";
-import { messageOf, request } from "../utils/request";
+import { messageOf, requestList } from "../utils/request";
 
 const SELECTED_KEY = "engineer.selectedWorkspaces";
 
@@ -31,7 +31,7 @@ export function useWorkspaces() {
 
   const refresh = useCallback(async () => {
     try {
-      const next = await request<WorkspaceSummary[]>("/api/workspaces", { failure: "Could not load the workspaces." });
+      const next = await requestList<WorkspaceSummary>("/api/workspaces", { failure: "Could not load the workspaces." });
       setWorkspaces(next);
       setSelected((prev) => keepKnown(prev, next));
       setLoaded(true);

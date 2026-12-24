@@ -5,6 +5,7 @@ const usesMacKeys = /Mac|iPhone|iPad/.test(navigator.platform);
 const PAGES = [
   { id: "dashboard", label: "Dashboard", icon: "dashboard" },
   { id: "workspaces", label: "Workspaces", icon: "workspaces" },
+  { id: "chat", label: "Chat", icon: "chat" },
   { id: "board", label: "Board", icon: "board" },
   { id: "settings", label: "Settings", icon: "settings" },
   { id: "icm", label: "ICM", icon: "icm" },
