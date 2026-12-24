@@ -67,7 +67,7 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
       isOpen={isOpen}
       onClose={close}
       title="Add workspace"
-      description="A workspace keeps the work items, files and chats of one project."
+      description="Create a workspace for work items, specs, and AI sessions, with or without a repository folder."
       isBusy={saving.isPending}
       onSubmit={() => void add()}
       footer={
@@ -80,8 +80,9 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
       <div className="flex flex-col gap-5">
         <TextField
           autoFocus
-          label="Name"
-          placeholder="payments"
+          label="Workspace name"
+          placeholder="e.g. my-project"
+          hint="Artifacts live under ~/.engineer/workspaces/<name>"
           value={shownName}
           onChange={(value) => set({ name: value })}
         />
@@ -89,17 +90,16 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
           <div className="min-w-0 flex-1">
             <TextField label="Project folder (optional)" placeholder="/path/to/project" value={fields.folder} onChange={(value) => set({ folder: value })} />
           </div>
-          <Button icon={RiFolderAddLine} isPending={picking.isPending} onPress={() => void browse()}>Browse</Button>
+          <Button icon={RiFolderAddLine} isPending={picking.isPending} onPress={() => void browse()}>Browse…</Button>
         </div>
-        {folder ? (
+        <p className="-mt-3 text-caption font-normal text-ink-soft">
+          Works with git repositories, plain folders, or leave empty for planning-only workspaces. (Git worktree execution in Dev requires a git repository.)
+        </p>
+        {folder && (
           <div className="grid gap-5 sm:grid-cols-2">
-            <TextField label="Main branch" placeholder="main" value={fields.branch} onChange={(value) => set({ branch: value })} />
-            <TextField label="Check command (optional)" placeholder="npm test" value={fields.check} onChange={(value) => set({ check: value })} />
+            <TextField label="Default base branch" placeholder="main" value={fields.branch} onChange={(value) => set({ branch: value })} />
+            <TextField label="Verification command (optional)" placeholder="e.g. cargo test or npm test" value={fields.check} onChange={(value) => set({ check: value })} />
           </div>
-        ) : (
-          <p className="text-caption text-ink-soft">
-            Without a folder you can plan and chat. Agents need a git repository to change code.
-          </p>
         )}
         {error && <Notice tone="error">{error}</Notice>}
       </div>

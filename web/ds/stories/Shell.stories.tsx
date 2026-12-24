@@ -18,7 +18,6 @@ type Story = StoryObj;
 const PAGES: NavigationItem<string>[] = [
   { id: "dashboard", icon: "dashboard", label: "Dashboard" },
   { id: "workspaces", icon: "workspaces", label: "Workspaces" },
-  { id: "chat", icon: "chat", label: "Chat" },
   { id: "board", icon: "board", label: "Board" },
   { id: "settings", icon: "settings", label: "Settings" },
   { id: "icm", icon: "icm", label: "ICM" },

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { stubBrowser } from "../../testing/chatSocket";
 import type { ContextResourcesResponse, ResourceEntry } from "../../types";
-import { ContextTab } from "./ContextTab";
+import { ContextPane } from "./ContextPane";
 
 const resource = (id: string, rest: Partial<ResourceEntry> = {}): ResourceEntry => ({
   id, source_kind: "uploaded", path: `.workspace/resources/${id}`, display_name: id, mime_type: "text/plain",
@@ -39,26 +39,51 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 const show = (data: ContextResourcesResponse) =>
-  render(<ContextTab workspace="alpha" context={{ data, error: "", isLoading: false, refresh }} onOpenEmbeddingSettings={onOpenEmbeddingSettings} />);
+  render(<ContextPane workspace="alpha" context={{ data, error: "", isLoading: false, refresh }} onOpenEmbeddingSettings={onOpenEmbeddingSettings} />);
 const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 test("deletes an uploaded file, but only unlinks a file that lives elsewhere", async () => {
   show(context());
   press("Delete guide.md");
-  expect(screen.getByRole("alertdialog", { name: "Delete guide.md?" })).toBeTruthy();
-  press("Delete");
-  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-  press("Take main.ts out of the context");
-  press("Take out");
+  expect(screen.getByText(/Permanently deletes this uploaded file/)).toBeTruthy();
+  press("Cancel");
+  press("Delete guide.md");
+  press("Delete file");
+  await waitFor(() => expect(screen.queryByText(/Permanently deletes/)).toBeNull());
+  press("Unlink main.ts");
+  expect(screen.getByText(/The original file stays intact/)).toBeTruthy();
+  press("Unlink file");
   await waitFor(() => expect(calls).toEqual(["DELETE /guide.md?delete_file=true", "DELETE /main.ts"]));
 });
 
-test("indexes what is new, or one file", async () => {
+test("syncs what is waiting, or one file", async () => {
   show(context());
-  press("Index 1 new");
+  press("Sync vectors (1)");
   await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
-  press("Index main.ts");
+  press("Sync main.ts");
   await waitFor(() => expect(calls).toEqual(["POST /sync {}", 'POST /sync {"resource_ids":["main.ts"]}']));
+});
+
+test("offers to sync after an upload", async () => {
+  const { container } = show(context());
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [new File(["x"], "a.txt")] } });
+  expect(await screen.findByText(/^Uploaded 1 file to Context Resources/)).toBeTruthy();
+  press("Start sync");
+  await waitFor(() => expect(screen.queryByText(/^Uploaded 1 file/)).toBeNull());
+  expect(calls.at(-1)).toBe("POST /sync {}");
+});
+
+test("logs what was vectorized and how the last runs went", () => {
+  show(context({
+    recent_runs: [{
+      started_at: "a", finished_at: "b", action: "sync", status: "failed", files_processed: 1, files_removed: 0,
+      files_failed: 1, chunks_written: 3, chunks_removed: 0, error: "Out of memory.",
+    }],
+  }));
+  const log = screen.getByRole("complementary", { name: "Vector log" });
+  expect(log.textContent).toContain("guide.md1c");
+  expect(log.textContent).toContain("+1 synced · −0 removed · 3 chunks · 1 failed");
+  expect(log.textContent).toContain("Out of memory.");
 });
 
 test("reads the list again when only some files were uploaded, and says what went wrong", async () => {
@@ -73,13 +98,29 @@ test("reads the list again when only some files were uploaded, and says what wen
 test("points to the settings while there is no embedding model", () => {
   show(context({ embedding_ready: false, embedding_setup_message: "No model yet." }));
   expect(screen.getByRole("status").textContent).toContain("No model yet.");
-  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Index 1 new" }).disabled).toBe(true);
-  press("Set up");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Sync vectors (1)" }).disabled).toBe(true);
+  press("Open embedding settings");
   expect(onOpenEmbeddingSettings).toHaveBeenCalled();
 });
 
 test("offers to index again after the model changed", async () => {
   show(context({ model_mismatch: true, configured_model: model("large") }));
-  press("Index again");
+  press("Rebuild vectors");
   await waitFor(() => expect(calls).toEqual(['POST /sync {"force_rebuild":true}']));
+});
+
+test("forgets an older error when something else is done, and gives the focus back on cancel", async () => {
+  show(context());
+  isRefused = true;
+  press("Sync vectors (1)");
+  expect((await screen.findByRole("alert")).textContent).toBe("Disk is full.");
+  isRefused = false;
+  press("Resources folder");
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+  const unlink = screen.getByRole("button", { name: "Unlink main.ts" });
+  unlink.focus();
+  fireEvent.click(unlink);
+  press("Cancel");
+  expect(document.activeElement).toBe(unlink);
 });

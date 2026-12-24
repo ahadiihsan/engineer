@@ -5,16 +5,19 @@ interface PopoverProps {
   title: string;
   /** Sits beside the title, such as a refresh button. */
   action?: ReactNode;
-  placement?: "bottom end" | "end bottom";
+  placement?: "bottom end" | "bottom start" | "end bottom";
+  /** Set both to open and close it from outside. */
+  isOpen?: boolean;
+  onOpenChange?: (isOpen: boolean) => void;
   /** The design system button that opens it. */
   trigger: ReactElement;
   children: ReactNode;
 }
 
 /** A small panel beside the button that opens it. Its content scrolls when it is too long. */
-export function Popover({ title, action, placement = "bottom end", trigger, children }: PopoverProps) {
+export function Popover({ title, action, placement = "bottom end", isOpen, onOpenChange, trigger, children }: PopoverProps) {
   return (
-    <DialogTrigger>
+    <DialogTrigger isOpen={isOpen} onOpenChange={onOpenChange}>
       {trigger}
       <AriaPopover
         placement={placement}

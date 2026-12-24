@@ -7,9 +7,9 @@ beforeEach(() => window.sessionStorage.clear());
 
 test("remembers the open page in this browser tab", () => {
   const first = renderHook(useSection);
-  act(() => first.result.current.select("chat"));
+  act(() => first.result.current.select("settings"));
   first.unmount();
-  expect(renderHook(useSection).result.current.section).toBe("chat");
+  expect(renderHook(useSection).result.current.section).toBe("settings");
 });
 
 test("asks before unsaved changes are left behind", () => {

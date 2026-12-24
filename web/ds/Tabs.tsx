@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Tab, TabList, TabPanel, Tabs as AriaTabs } from "react-aria-components";
+import type { IconComponent } from "./Button";
 import { cx } from "./cx";
 import { focusRing } from "./styles";
 
 export interface TabItem<Id extends string> {
   id: Id;
   label: string;
-  count?: number;
+  icon?: IconComponent;
+  /** How many things are inside. A text can say more, such as "3 · 1 waiting". */
+  count?: number | string;
   content: ReactNode;
   /** Once opened, keeps what was typed while another tab is shown. */
   keepsState?: boolean;
@@ -41,7 +44,7 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
       className="flex min-h-0 flex-1 flex-col"
     >
       <TabList ref={strip} aria-label={label} className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-4">
-        {tabs.map(({ id, label: text, count }) => (
+        {tabs.map(({ id, label: text, icon: Glyph, count }) => (
           <Tab
             key={id}
             id={id}
@@ -52,6 +55,7 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
               "data-focus-visible:ring-inset data-focus-visible:ring-offset-0",
             )}
           >
+            {Glyph && <Glyph aria-hidden className="size-4 shrink-0" />}
             {text}
             {count !== undefined && <span className="text-caption tabular-nums text-ink-soft">{count}</span>}
           </Tab>

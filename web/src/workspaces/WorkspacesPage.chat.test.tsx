@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ChatSocket, chatApproval, chatMessage, chatSnapshot, stubBrowser } from "../testing/chatSocket";
 import type { ChatMessage, SessionRecord, WorkspaceSummary } from "../types";
-import { ChatPage } from "./ChatPage";
-import type { ChatRequest } from "./chatRequest";
+import type { ChatRequest } from "../chat/chatRequest";
+import { WorkspacesPage } from "./WorkspacesPage";
 
 const workspaces: WorkspaceSummary[] = [
   { id: "alpha", artifacts_dir: "/tmp/alpha", active: true, targets: [], github_projects: [] },
@@ -38,23 +38,26 @@ afterEach(() => {
 });
 
 const onRequestHandled = vi.fn();
-const page = (request?: ChatRequest) => (
-    <ChatPage
-      isVisible
-      workspaces={workspaces}
-      workspace="alpha"
-      defaultRunner="claude"
-      request={request}
-      onRequestHandled={onRequestHandled}
-      onWorkspacesChanged={async () => {}}
-      onWorkItemsCreated={() => {}}
-      onOpenWorkItem={() => {}}
-      onOpenWorkspace={() => {}}
-      onOpenEmbeddingSettings={() => {}}
-      theme="light"
-    />
+const page = (request?: ChatRequest, list = workspaces) => (
+  <WorkspacesPage
+    isVisible
+    workspaces={list}
+    workspace="alpha"
+    defaultRunner="claude"
+    request={request}
+    onRequestHandled={onRequestHandled}
+    onChanged={async () => true}
+    onLeave={(action) => action()}
+    onDirtyChange={() => {}}
+    onAdd={() => {}}
+    onWorkItemsCreated={() => {}}
+    onOpenWorkItem={() => {}}
+    onOpenEmbeddingSettings={() => {}}
+    theme="light"
+  />
 );
 const show = (request?: ChatRequest) => render(page(request));
+const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
 
 async function open(title: string) {
   const before = ChatSocket.all.length;
@@ -227,35 +230,60 @@ it("deletes an archived chat only after asking", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Delete First chat" }));
   expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   sessions = [];
-  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  press("Delete chat");
   // The server no longer knows the chat, which is as good as deleted.
   await waitFor(() => expect(screen.queryByText("First chat")).toBeNull());
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });
 
-it("keeps the open chat when its workspace is asked for again", async () => {
-  const { rerender } = show();
-  const socket = await open("First chat");
-  rerender(page({ workspace: "alpha" }));
-  expect(onRequestHandled).toHaveBeenCalled();
-  expect(socket.readyState).toBe(1);
-  expect(screen.getByText("An earlier question")).toBeTruthy();
-});
-
-it("goes back from the list to the open chat without connecting again", async () => {
+it("keeps the open chat while its workspace, settings or files are looked at", async () => {
   show();
   const socket = await open("First chat");
-  const isListShown = () => !screen.getByRole("complementary", { name: "Chats" }).classList.contains("hidden");
-  fireEvent.click(screen.getByRole("button", { name: "Show chats" }));
+  press("alpha");
+  expect(screen.getByText("An earlier question")).toBeTruthy();
+
+  press("Actions for alpha");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
+  expect(screen.queryByText("An earlier question")).toBeNull();
+  fireEvent.click(screen.getAllByRole("button", { name: "Back to chat" })[0]);
+  expect(screen.getByText("An earlier question")).toBeTruthy();
+  expect(ChatSocket.all).toEqual([socket]);
+  expect(socket.readyState).toBe(1);
+});
+
+it("opens the list on a narrow page and goes back without connecting again", async () => {
+  show();
+  const socket = await open("First chat");
+  const isListShown = () => !screen.getByRole("complementary", { name: "Workspace chats" }).classList.contains("hidden");
+  press("Show workspace list");
   expect(isListShown()).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Back to the chat" }));
+  press("Hide workspace list");
   expect(isListShown()).toBe(false);
 
-  fireEvent.click(screen.getByRole("button", { name: "Show chats" }));
+  press("Show workspace list");
   fireEvent.click(screen.getByText("First chat", { selector: "aside *" }));
   expect(isListShown()).toBe(false);
   expect(ChatSocket.all).toEqual([socket]);
   expect(socket.readyState).toBe(1);
+});
+
+it("asks for the workspace first when there are several", async () => {
+  render(page(undefined, [...workspaces, { ...workspaces[0], id: "beta" }, { ...workspaces[0], id: "gamma" }]));
+  press("New chat");
+  fireEvent.change(screen.getByRole("searchbox", { name: "Filter workspaces" }), { target: { value: "bet" } });
+  const picker = within(screen.getByRole("dialog", { name: "New chat workspace" }));
+  expect(picker.queryByRole("button", { name: "gamma" })).toBeNull();
+  fireEvent.click(picker.getByRole("button", { name: "beta" }));
+  expect(await screen.findByText(/^Starting in beta/)).toBeTruthy();
+  press("Codex");
+  await waitFor(() => expect(ChatSocket.last?.query.get("workspace")).toBe("beta"));
+});
+
+it("offers to start a chat where there is none", async () => {
+  sessions = [];
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Start a chat…" }));
+  expect(screen.getByRole("dialog", { name: "Choose an agent for new chat" })).toBeTruthy();
 });
 
 it("says when the chats can't be loaded", async () => {

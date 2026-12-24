@@ -24,7 +24,7 @@ export const archiveSession = (workspace: string, session: string, archived: boo
   request<void>(sessionUrl(workspace, session, "archive"), {
     method: "PUT",
     body: { archived },
-    failure: `Could not ${archived ? "archive" : "restore"} this chat.`,
+    failure: `Could not ${archived ? "archive" : "unarchive"} this chat.`,
   });
 
 export async function deleteSession(workspace: string, session: string): Promise<void> {

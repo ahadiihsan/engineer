@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { LocalFileCitation } from "../../components/RichMarkdown";
 import { stubBrowser } from "../../testing/chatSocket";
 import type { ResourceEntry } from "../../types";
-import { FoldersTab } from "./FoldersTab";
+import { DirectoryPane } from "./DirectoryPane";
 
 const entry = (path: string, is_dir = false) => ({
   name: path.split("/").at(-1), path, target_id: "shop", is_dir, size: 1, modified_at: null,
@@ -18,7 +18,7 @@ let roots: unknown[];
 let isFailing: boolean;
 let posted: unknown;
 const onContextChanged = vi.fn(async () => {});
-const linked = { id: "r1", source_kind: "directory_file", target_id: "shop", path: "src/main.ts" } as ResourceEntry;
+const linked = { id: "r1", source_kind: "directory_file", target_id: "shop", path: "src/main.ts", status: "synced" } as ResourceEntry;
 
 beforeEach(() => {
   stubBrowser();
@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 const tab = (file?: LocalFileCitation, context: ResourceEntry[] = []) =>
-  <FoldersTab workspace="alpha" file={file} context={context} onContextChanged={onContextChanged} theme="light" />;
+  <DirectoryPane workspace="alpha" file={file} context={context} onContextChanged={onContextChanged} theme="light" />;
 const show = (file?: LocalFileCitation) => render(tab(file));
 const row = (name: RegExp) => screen.findByRole("row", { name });
 
@@ -77,16 +77,18 @@ test("opens a file an agent mentioned at its line, and shows where it is", async
 test("adds the open file to the context, and follows changes made elsewhere", async () => {
   const file = { ref: "shop/src/main.ts" };
   const { rerender } = show(file);
-  fireEvent.click(await screen.findByRole("button", { name: "Add to context" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Include in Context" }));
   await waitFor(() => expect(onContextChanged).toHaveBeenCalled());
   expect(posted).toEqual({ source_kind: "directory_file", target_id: "shop", path: "src/main.ts" });
 
   rerender(tab(file, [linked]));
-  expect(screen.getByRole("button", { name: "Take out of context" })).toBeTruthy();
-  expect((await row(/^main.ts/)).textContent).toContain("in the context");
+  expect(screen.getByRole("button", { name: "Unlink from Context" })).toBeTruthy();
+  expect(within(await row(/^main.ts/)).getByRole("button", { name: "Unlink main.ts from Context Resources" })).toBeTruthy();
   rerender(tab(file, []));
-  expect(screen.getByRole("button", { name: "Add to context" })).toBeTruthy();
-  expect((await row(/^main.ts/)).textContent).not.toContain("in the context");
+  expect(screen.getByRole("button", { name: "Include in Context" })).toBeTruthy();
+  fireEvent.click(within(await row(/^main.ts/)).getByRole("button", { name: "Include main.ts in Context Resources" }));
+  await waitFor(() => expect(onContextChanged).toHaveBeenCalledTimes(2));
+  expect(screen.getByRole("heading", { name: "main.ts" })).toBeTruthy();
 });
 
 test("closes a folder that can't be read, so it can be opened again", async () => {
@@ -112,5 +114,5 @@ test("says why a file can't be shown", async () => {
 test("explains what to do without project folders", async () => {
   roots = [];
   show();
-  expect(await screen.findByText("No project folders yet")).toBeTruthy();
+  expect(await screen.findByText("No target repositories configured for this workspace.")).toBeTruthy();
 });

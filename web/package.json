@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test": "vitest run",
-    "storybook": "storybook dev --port 6006 --host 127.0.0.1 --no-open --no-version-updates",
+    "storybook": "storybook dev --port 6006 --host 127.0.0.1 --no-version-updates",
     "build-storybook": "storybook build"
   },
   "dependencies": {

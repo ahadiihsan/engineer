@@ -65,10 +65,10 @@ export const isSameDraft = (a: SettingsDraft, b: SettingsDraft): boolean =>
 /** Reads the address of an organization Project, also when it points at one of its views. */
 export function parseProject(address: string, known: GitHubProject[]): GitHubProject | { error: string } {
   const match = PROJECT_URL.exec(address.trim());
-  if (!match) return { error: "Enter the address of an organization Project, such as https://github.com/orgs/my-org/projects/12." };
+  if (!match) return { error: "Enter an organization Project or view URL from github.com." };
   const [, owner, number] = match;
   const url = `https://github.com/orgs/${owner.toLowerCase()}/projects/${number}`;
-  if (known.some((project) => project.url === url)) return { error: "This Project is already in the list." };
+  if (known.some((project) => project.url === url)) return { error: "This Project is already listed." };
   return { url, title: `${owner}/projects/${number}` };
 }
 

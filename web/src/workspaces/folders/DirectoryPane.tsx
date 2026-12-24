@@ -4,62 +4,72 @@ import { EmptyState } from "@/ds/EmptyState";
 import { Notice } from "@/ds/Notice";
 import { SearchField } from "@/ds/TextField";
 import type { LocalFileCitation } from "../../components/RichMarkdown";
-import type { FolderPath } from "../api";
 import type { ResourceEntry } from "../../types";
-import { resourceOf } from "./contextLinks";
+import { useAction } from "../../utils/useAction";
+import type { FolderPath } from "../api";
+import { resourceOf, toggleLink } from "./contextLinks";
 import { FilePane, type OpenFile } from "./FilePane";
 import { FolderTree } from "./FolderTree";
 import { keyOf, useFolders } from "./useFolders";
 
-interface FoldersTabProps {
+interface DirectoryPaneProps {
   workspace: string;
   /** A file to open right away. */
   file?: LocalFileCitation | null;
-  /** What agents can search. Undefined until it was loaded. */
+  /** The context resources. Undefined until they were loaded. */
   context?: ResourceEntry[];
   onContextChanged: () => Promise<void>;
   theme: "light" | "dark";
 }
 
+const CARD = "min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line-strong @min-[42rem]/shell:flex";
+
 /** Look through the project folders and read a file, without changing anything. */
-export function FoldersTab({ workspace, file, context, onContextChanged, theme }: FoldersTabProps) {
+export function DirectoryPane({ workspace, file, context, onContextChanged, theme }: DirectoryPaneProps) {
   const [filter, setFilter] = useState("");
   const folders = useFolders(workspace, filter);
+  const linking = useAction();
   const [open, setOpen] = useState<OpenFile | null>(file ? { reference: file.ref, line: file.line } : null);
   const [current, setCurrent] = useState<string | null>(null);
   const { reveal } = folders;
+  const error = folders.error || linking.error;
 
   const showInTree = useCallback((place: FolderPath | null) => {
     setCurrent(place && keyOf(place));
     if (place) reveal(place);
   }, [reveal]);
 
-  const isInContext = useCallback((place: FolderPath) => Boolean(resourceOf(context, place)), [context]);
+  const find = useCallback((place: FolderPath) => resourceOf(context, place), [context]);
+  const { run } = linking;
+  const toggle = useCallback((place: FolderPath) => void run(async () => {
+    await toggleLink(workspace, place, find(place));
+    await onContextChanged();
+  }), [run, workspace, find, onContextChanged]);
 
-  if (!folders.isLoading && !folders.error && folders.tree.length === 0) {
-    return <EmptyState title="No project folders yet">Add a folder in the settings of this workspace to look through its files.</EmptyState>;
-  }
   return (
-    <div className="flex min-h-0 flex-1">
-      <div className={cx("min-h-0 w-full shrink-0 flex-col border-line @min-[42rem]/shell:flex @min-[42rem]/shell:w-72 @min-[42rem]/shell:border-e", open ? "hidden" : "flex")}>
-        <div className="shrink-0 border-b border-line p-2">
-          <SearchField label="Filter the open folders" placeholder="Filter open folders…" value={filter} onChange={setFilter} />
+    <div className="grid min-h-0 flex-1 gap-4 p-4 @min-[42rem]/shell:grid-cols-[minmax(15rem,21rem)_minmax(0,1fr)]">
+      <div className={cx(CARD, open ? "hidden" : "flex")}>
+        <div className="shrink-0 border-b border-line p-3">
+          <SearchField label="Filter directory files" placeholder="Filter loaded paths…" value={filter} onChange={setFilter} />
         </div>
-        {folders.error && <Notice tone="error" className="m-2">{folders.error}</Notice>}
+        {error && <Notice tone="error" className="m-2">{error}</Notice>}
         {folders.isLoading ? (
           <p role="status" className="p-4 text-body text-ink-soft">Loading folders…</p>
         ) : (
           <FolderTree
+            workspace={workspace}
             tree={folders.tree}
-            isInContext={isInContext}
+            resourceOf={find}
+            canLink={context !== undefined}
             expanded={folders.expanded}
             onExpand={folders.expand}
             current={current}
             onOpen={(place) => setOpen({ target: place.target, path: place.path })}
+            onToggleContext={toggle}
           />
         )}
       </div>
-      <section aria-label="Open file" className={cx("min-h-0 min-w-0 flex-1 flex-col @min-[42rem]/shell:flex", open ? "flex" : "hidden")}>
+      <section aria-label="Open file" className={cx(CARD, open ? "flex" : "hidden")}>
         {open ? (
           <FilePane
             key={JSON.stringify(open)}
@@ -72,7 +82,7 @@ export function FoldersTab({ workspace, file, context, onContextChanged, theme }
             theme={theme}
           />
         ) : (
-          <EmptyState title="Pick a file to read it">Add a file to the context and agents can find what is in it.</EmptyState>
+          <EmptyState title="Select a file to preview">Click the bookmark icon on any file to link it into Context Resources without copying.</EmptyState>
         )}
       </section>
     </div>

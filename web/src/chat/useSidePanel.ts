@@ -84,3 +84,5 @@ export function useSidePanel(workspace: string) {
     close: () => setOpen(false),
   };
 }
+
+export type SidePanel = ReturnType<typeof useSidePanel>;

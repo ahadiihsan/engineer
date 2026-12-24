@@ -15,8 +15,5 @@ export const isAttachment = (file: WorkspaceFileItem): boolean => workItemOf(fil
 export const isMarkdown = ({ filename, mime_type }: WorkspaceFileItem): boolean =>
   mime_type === "text/markdown" || /\.(md|markdown)$/i.test(filename);
 
-export const canPreview = (file: WorkspaceFileItem): boolean =>
-  file.is_image || isMarkdown(file) || file.mime_type === "text/plain" || /\.txt$/i.test(file.filename);
-
-/** ecplane's own list of context files. Deleting it by hand would lose the context. */
-export const isInternal = (file: WorkspaceFileItem): boolean => file.relative_path === ".workspace/context_resources.json";
+export const canPreviewText = (file: WorkspaceFileItem): boolean =>
+  isMarkdown(file) || file.mime_type === "text/plain" || /\.txt$/i.test(file.filename);

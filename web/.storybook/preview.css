@@ -2,6 +2,8 @@
 @import "./no-default-palette.css";
 @import "../ds/theme.css";
 @source "../ds";
+@source "../src/workspaces";
+@source "../src/chat";
 @source "./preview.tsx";
 
 @custom-variant dark (&:where(.dark, .dark *));

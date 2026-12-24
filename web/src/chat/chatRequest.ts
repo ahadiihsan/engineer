@@ -10,8 +10,8 @@ export interface NewChat {
   firstMessage?: { text: string; attachments: string[] };
 }
 
-/** Another page asks for a chat: to show the ones of a workspace, or to start a new one. */
+/** Another page asks for a new chat. */
 export interface ChatRequest {
   workspace: string;
-  start?: NewChat;
+  start: NewChat;
 }

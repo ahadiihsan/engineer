@@ -27,6 +27,8 @@ const VARIANTS = {
 const BASE =
   "relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-control transition-colors duration-150 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-pending:cursor-progress";
 
+const SIZES = { small: "h-8 px-2.5 text-compact", medium: "h-10 px-3 text-label" } as const;
+
 export type ButtonVariant = keyof typeof VARIANTS;
 
 interface SharedProps extends Omit<AriaButtonProps, "children" | "className" | "style"> {
@@ -64,7 +66,7 @@ export function Button({
       className={cx(
         BASE,
         focusRing,
-        size === "small" ? "h-8 px-2.5 text-compact" : "h-10 px-3 text-label",
+        SIZES[size],
         VARIANTS[variant],
         className,
       )}
@@ -109,20 +111,18 @@ export function IconButton({ variant = "quiet", size = "medium", icon: Glyph, la
   );
 }
 
-interface IconLinkProps extends Omit<LinkProps, "children" | "className" | "style"> {
-  icon: IconComponent;
-  /** Read aloud, and shown when pointing at the link. */
-  label: string;
+interface ButtonLinkProps extends Omit<LinkProps, "children" | "className" | "style"> {
+  icon?: IconComponent;
   size?: "small" | "medium";
+  children: ReactNode;
 }
 
-/** Looks like an IconButton, but goes to an address or downloads a file. */
-export function IconLink({ icon: Glyph, label, size = "medium", ...props }: IconLinkProps) {
+/** Looks like a secondary Button, but goes to an address or downloads a file. */
+export function ButtonLink({ icon: Leading, size = "medium", children, ...props }: ButtonLinkProps) {
   return (
-    <Tooltip text={label}>
-      <Link {...props} aria-label={label} className={cx(BASE, focusRing, size === "small" ? "size-8" : "size-10", VARIANTS.quiet)}>
-        <Glyph aria-hidden className="size-4.5" />
-      </Link>
-    </Tooltip>
+    <Link {...props} className={cx(BASE, focusRing, SIZES[size], "gap-1.5", VARIANTS.secondary)}>
+      {Leading && <Leading aria-hidden className="size-4 shrink-0" />}
+      {children}
+    </Link>
   );
 }

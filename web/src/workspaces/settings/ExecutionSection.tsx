@@ -1,73 +1,55 @@
-import { useId } from "react";
+import { useId, type ReactNode } from "react";
 import { Select } from "@/ds/Select";
 import { TextField } from "@/ds/TextField";
-import { useAgentModels } from "../../components/AgentSettings";
-import { ModelSelector } from "../../components/ModelSelector";
-import type { AgentProfile, DevExecutionConfig, MergeStrategy } from "../../types";
+import type { DevExecutionConfig, MergeStrategy } from "../../types";
 import { SettingsSection } from "./SettingsSection";
 import { parallelTasksError, type ChangeDraft, type SettingsDraft } from "./settingsDraft";
 
 const AGENTS = [
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "agy", label: "Antigravity" },
+  { id: "agy", label: "Antigravity (agy)" },
   { id: "opencode", label: "OpenCode" },
   { id: "commandcode", label: "Command Code" },
 ];
 const MERGE_STRATEGIES: { id: MergeStrategy; label: string }[] = [
-  { id: "squash", label: "Squash into one commit" },
-  { id: "rebase_ff", label: "Rebase, no merge commit" },
+  { id: "squash", label: "Squash (default)" },
+  { id: "rebase_ff", label: "Rebase fast-forward" },
   { id: "merge", label: "Merge commit" },
 ];
 
 interface ExecutionSectionProps {
   draft: SettingsDraft;
   onChange: ChangeDraft;
-  isDisabled: boolean;
+  /** Picks the model of the default agent. Gets the id of its label. */
+  renderModelControl: (labelId: string) => ReactNode;
+  isDisabled?: boolean;
 }
 
 /** How agents build the tickets of a work item. */
-export function ExecutionSection({ draft, onChange, isDisabled }: ExecutionSectionProps) {
+export function ExecutionSection({ draft, onChange, renderModelControl, isDisabled }: ExecutionSectionProps) {
   const { execution, parallelTasks } = draft;
-  const agent = execution.default_agent;
-  const { models, loadingModels } = useAgentModels(agent.agent);
+  const { agent } = execution.default_agent;
   const modelLabel = useId();
-  const setExecution = (update: (execution: DevExecutionConfig) => Partial<DevExecutionConfig>) =>
-    onChange((prev) => ({ execution: { ...prev.execution, ...update(prev.execution) } }));
-  const setAgent = (change: Partial<AgentProfile>) =>
-    setExecution((prev) => ({ default_agent: { ...prev.default_agent, ...change } }));
-  const agents = AGENTS.some(({ id }) => id === agent.agent) ? AGENTS : [...AGENTS, { id: agent.agent, label: agent.agent }];
+  const set = (change: Partial<DevExecutionConfig>) => onChange((prev) => ({ execution: { ...prev.execution, ...change } }));
+  const agents = AGENTS.some(({ id }) => id === agent) ? AGENTS : [...AGENTS, { id: agent, label: agent }];
 
   return (
-    <SettingsSection title="Development" description="Used when agents build the tickets of a work item.">
-      <div className="grid gap-5 sm:grid-cols-2">
+    <SettingsSection title="Dev Execution">
+      <div className="grid gap-3 rounded-card border border-line-strong p-3 sm:grid-cols-2">
         <Select
-          label="Agent"
+          label="Default agent"
           options={agents}
-          value={agent.agent}
+          value={agent}
           isDisabled={isDisabled}
-          onChange={(id) => setAgent({ agent: id, model: null, thinking_level: null })}
+          onChange={(id) => set({ default_agent: { agent: id, model: null, thinking_level: null } })}
         />
         <div className="flex min-w-0 flex-col gap-1.5">
-          <span id={modelLabel} className="text-label text-ink">Model</span>
-          <ModelSelector
-            aria-labelledby={modelLabel}
-            currentModel={agent.model ?? null}
-            availableModels={models}
-            thinkingLevel={agent.thinking_level ?? null}
-            loading={loadingModels}
-            defaultLabel="Agent default"
-            placement="bottom start"
-            triggerVariant="field"
-            triggerClassName="h-10 w-full max-w-none"
-            disabled={isDisabled}
-            onChangeModel={(model) => setAgent({ model })}
-            onChangeThinkingLevel={(level) => setAgent({ thinking_level: level })}
-            onSelectDefault={() => setAgent({ model: null, thinking_level: null })}
-          />
+          <span id={modelLabel} className="text-label text-ink">Default model</span>
+          {renderModelControl(modelLabel)}
         </div>
         <TextField
-          label="Tasks at the same time"
+          label="Max parallel tasks"
           inputMode="numeric"
           value={parallelTasks}
           error={parallelTasksError(draft)}
@@ -75,11 +57,11 @@ export function ExecutionSection({ draft, onChange, isDisabled }: ExecutionSecti
           onChange={(value) => onChange(() => ({ parallelTasks: value }))}
         />
         <Select
-          label="How finished work is merged"
+          label="Merge strategy"
           options={MERGE_STRATEGIES}
           value={execution.merge_strategy}
           isDisabled={isDisabled}
-          onChange={(merge_strategy) => setExecution(() => ({ merge_strategy }))}
+          onChange={(merge_strategy) => set({ merge_strategy })}
         />
       </div>
     </SettingsSection>

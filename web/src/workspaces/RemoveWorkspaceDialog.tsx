@@ -27,9 +27,9 @@ export function RemoveWorkspaceDialog({ workspace, onClose, onRemoved }: RemoveW
       isOpen={workspace !== null}
       onClose={close}
       onConfirm={() => workspace && void remove(workspace)}
-      title={`Remove ${workspace ?? "workspace"} from ecplane?`}
-      description="It disappears from ecplane. Your project folders and the workspace files stay on disk, and you can add it again."
-      confirmLabel="Remove"
+      title={`Remove "${workspace ?? "workspace"}" from ecplane?`}
+      description="Your repositories and files on disk will not be deleted. This only unregisters the workspace from the configuration. You can re-add it anytime."
+      confirmLabel="Remove from ecplane"
       isDanger
       isPending={removing.isPending}
       error={removing.error}

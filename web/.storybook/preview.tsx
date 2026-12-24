@@ -5,10 +5,7 @@ import "./preview.css";
 
 const preview: Preview = {
   tags: ["autodocs"],
-  parameters: {
-    layout: "fullscreen",
-    options: { storySort: { order: ["Foundations", "Components", "In context"] } },
-  },
+  parameters: { layout: "fullscreen" },
   globalTypes: {
     theme: {
       description: "Theme",
