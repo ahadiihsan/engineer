@@ -747,3 +747,120 @@ fn a_step_that_was_sent_back_counts_even_if_the_way_to_it_was_not_taken() {
     story.work("b");
     assert_eq!(story.run.status, RunStatus::Completed);
 }
+
+#[test]
+fn a_redo_that_is_finished_does_not_hold_back_a_join() {
+    let mut story = Story::of(workflow(
+        &[("join", any(true))],
+        &[
+            "start > a",
+            "start > other",
+            "a > b",
+            "b > join",
+            "other > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    story.work("a");
+    story.reopen("a").expect("reopen");
+    story.work("a");
+    story.work("other");
+    assert_eq!(story.status("b"), NodeExecStatus::Cancelled);
+    assert_eq!(story.status("c"), NodeExecStatus::Ready);
+}
+
+#[test]
+fn trying_a_later_step_again_does_not_count_as_a_redo() {
+    let mut story = Story::of(workflow(
+        &[("join", any(true))],
+        &[
+            "start > a",
+            "start > other",
+            "a > b",
+            "b > join",
+            "other > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    story.work("a");
+    story.reopen("a").expect("reopen");
+    story.work("a");
+    story.start("b");
+    story.fail("b").expect("fail");
+    story.retry("b").expect("retry");
+    story.work("other");
+    assert_eq!(story.status("c"), NodeExecStatus::Ready);
+}
+
+#[test]
+fn a_join_waits_for_a_sent_back_step_that_had_never_ended() {
+    let mut story = race(false);
+    story.start("a");
+    story.work("b");
+    story.start("c");
+    story.send_back("c", "a");
+    let attempt = story.attempt("a");
+    let missing: ResolvedInput = serde_json::from_value(json!({
+        "node_id": "start", "path": "brief.md", "required": true, "status": "missing_required",
+    }))
+    .expect("valid input");
+    assert!(start_node(&mut story.run, &story.wf, "a", attempt, &[missing], now()).is_err());
+    story.retry("a").expect("retry");
+    assert_ne!(story.status("c"), NodeExecStatus::Ready);
+    story.work("a");
+    story.work("c");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn a_third_branch_does_not_replace_what_follows_from_a_redone_step() {
+    let mut story = Story::of(workflow(
+        &[("join", any(false))],
+        &[
+            "start > a",
+            "start > third",
+            "a > b",
+            "b > join",
+            "third > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    story.start("third");
+    story.work("a");
+    story.work("b");
+    story.start("c");
+    story.send_back("c", "a");
+    story.work("a");
+    story.complete("third", "").expect("complete");
+    assert_eq!(story.status("b"), NodeExecStatus::Ready);
+    assert_ne!(story.status("c"), NodeExecStatus::Ready);
+    story.work("b");
+    story.work("c");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn a_step_that_was_only_started_before_the_redo_does_not_hold_back_a_join() {
+    let mut story = Story::of(workflow(
+        &[("join", any(false))],
+        &[
+            "start > a",
+            "start > third",
+            "a > b",
+            "b > join",
+            "third > join",
+            "join > c",
+            "c > end",
+        ],
+    ));
+    story.start("third");
+    story.work("a");
+    story.start("b");
+    story.send_back("b", "a");
+    story.work("a");
+    story.complete("third", "").expect("complete");
+    assert_eq!(story.status("c"), NodeExecStatus::Ready);
+}

@@ -10,7 +10,7 @@ use crate::engine::finish::collect_completed_artifacts;
 use crate::engine::propagate::{
     expr_references_governance_decision, propagate, skip_outgoing_edges, PropItem,
 };
-use crate::engine::redo::was_asked_again;
+use crate::engine::redo::{has_to_be_redone, was_asked_again};
 use crate::engine::status::is_left_behind;
 use crate::model::{
     CancelReason, EdgeDef, EdgeState, GovernanceState, JoinPolicy, NodeDef, NodeExecStatus,
@@ -146,8 +146,8 @@ fn has_viable_path_from_start(
 }
 
 /// Whether the join has to wait for work that somebody asked to be done again: a branch from that
-/// step is still under way, and none from it has succeeded. Going on would drop the redone work,
-/// even if the other branches are enough.
+/// step is still under way with something to redo on it, and none from it has succeeded. Going on
+/// would drop the redone work, even if the other branches are enough.
 fn waits_for_redone_work(
     run: &WorkflowRun,
     wf: &WorkflowDef,
@@ -158,11 +158,18 @@ fn waits_for_redone_work(
     let comes_from = |source: &String, step: &String| {
         source == step || forward_ancestors(wf, source).contains(step)
     };
-    forward_ancestors(wf, join_id)
+    let before = forward_ancestors(wf, join_id);
+    let is_unfinished = |source: &String, step: &String| {
+        comes_from(source, step)
+            && before.iter().any(|id| {
+                comes_from(id, step) && comes_from(source, id) && has_to_be_redone(run, id)
+            })
+    };
+    before
         .iter()
         .filter(|step| was_asked_again(run, step))
         .any(|step| {
-            uncompleted_sources.iter().any(|s| comes_from(s, step))
+            uncompleted_sources.iter().any(|s| is_unfinished(s, step))
                 && !succeeded_sources.iter().any(|s| comes_from(s, step))
         })
 }

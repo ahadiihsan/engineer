@@ -40,8 +40,8 @@ pub enum NodeKind {
 
 impl NodeKind {
     /// Whether somebody does this node. The other kinds only route the run and complete by
-    /// themselves, except for a decision that found no way on: a person can retry it and take the
-    /// decision by hand.
+    /// themselves, except for a decision that found no way on: a person can retry it by hand. That
+    /// only helps if its conditions read something the person submits.
     pub fn is_worked_on(&self) -> bool {
         matches!(self, Self::Task | Self::Approval)
     }

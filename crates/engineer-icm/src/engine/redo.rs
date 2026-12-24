@@ -89,6 +89,20 @@ pub(super) fn was_asked_again(run: &WorkflowRun, node_id: &str) -> bool {
     latest.revision_reason.is_some() || was_reopened
 }
 
+/// Whether this node is still to be done again: because somebody asked for that, or because it had
+/// ended and sending work back to a step before it made that void.
+pub(super) fn has_to_be_redone(run: &WorkflowRun, node_id: &str) -> bool {
+    let is_unfinished = run
+        .latest_execution(node_id)
+        .is_some_and(|latest| latest.status.is_open() || latest.status == NodeExecStatus::Pending);
+    let was_voided = run.executions.iter().any(|exec| {
+        exec.node_id == node_id
+            && exec.status == NodeExecStatus::Superseded
+            && exec.completed_at.is_some()
+    });
+    is_unfinished && (was_voided || was_asked_again(run, node_id))
+}
+
 fn reopen_failed_downstream_joins(run: &mut WorkflowRun, wf: &WorkflowDef, node_id: &str) {
     for id in forward_descendants(wf, node_id) {
         if !wf
