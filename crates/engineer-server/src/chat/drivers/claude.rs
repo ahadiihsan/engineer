@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
+use crate::chat::agent_title;
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
@@ -159,9 +160,77 @@ fn parse_ask_questions(input: &Value) -> Vec<ApprovalQuestion> {
         .collect()
 }
 
+/// Extracts a user-facing error from a Claude `result` event, if it failed.
+fn result_error_message(val: &Value) -> Option<String> {
+    let is_error = val
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || val
+            .get("subtype")
+            .and_then(Value::as_str)
+            .is_some_and(|subtype| subtype.starts_with("error"));
+    if !is_error {
+        return None;
+    }
+    val.get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| {
+            errors
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|text| !text.is_empty())
+        })
+        .or_else(|| {
+            val.get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| val.get("startup_failure_reason").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
 fn configure_resume(cmd: &mut Command, resume: bool, agent_session_id: Option<&str>) {
     if let (true, Some(session_id)) = (resume, agent_session_id.filter(|id| !id.is_empty())) {
         cmd.args(["--resume", session_id]);
+    }
+}
+
+/// Claude's stream-json host must ask for a session title; the CLI does not
+/// generate one on its own in this mode.
+fn title_request_payload(request_id: &str, description: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "generate_session_title",
+            "description": description,
+            "persist": true,
+        }
+    })
+}
+
+fn generated_title(control_response: &Value) -> Option<&str> {
+    if control_response.get("subtype").and_then(Value::as_str) == Some("error") {
+        return None;
+    }
+    let payload = control_response.get("response").unwrap_or(control_response);
+    payload
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
+fn title_description_seed(text: &str) -> String {
+    const MAX_CHARS: usize = 2000;
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(MAX_CHARS).collect()
     }
 }
 
@@ -261,6 +330,9 @@ pub async fn run_claude_driver(
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut agent_session_reported = false;
+    let mut agent_session_id = cfg.agent_session_id.clone();
+    let mut title_requested = false;
+    let mut pending_title_req: Option<String> = None;
     let mut interrupt_pending = false;
     let mut pending_permissions: HashMap<String, (String, Value)> = HashMap::new();
     let mut tool_names: HashMap<String, String> = HashMap::new();
@@ -280,6 +352,25 @@ pub async fn run_claude_driver(
                         attachments,
                         ..
                     } => {
+                        let mut title_description: Option<String> = None;
+                        if !title_requested {
+                            title_requested = true;
+                            let has_existing_title = emitter.has_agent_title()
+                                || agent_session_id.as_deref().is_some_and(|id| {
+                                    agent_title::lookup_agent_title("claude", id, &cfg.cwd)
+                                        .is_some()
+                                });
+                            if !has_existing_title {
+                                let seed = emitter
+                                    .first_user_text()
+                                    .await
+                                    .unwrap_or_else(|| text.clone());
+                                let seed = title_description_seed(&seed);
+                                if !seed.is_empty() {
+                                    title_description = Some(seed);
+                                }
+                            }
+                        }
                         let mut blocks = Vec::new();
                         for att in &attachments {
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
@@ -299,6 +390,15 @@ pub async fn run_claude_driver(
                         emitter.push_user_message(msg).await;
                         let prompt_text = wire_text.as_deref().unwrap_or(&text);
                         write_ndjson(&mut stdin, &build_user_message_json(prompt_text, &attachments)).await?;
+                        if let Some(description) = title_description {
+                            let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
+                            pending_title_req = Some(req_id.clone());
+                            write_ndjson(
+                                &mut stdin,
+                                &title_request_payload(&req_id, &description),
+                            )
+                            .await?;
+                        }
                     }
                     DriverCommand::AnswerApproval { request_id, decision, answers } => {
                         if let Some((tool_name, orig_input)) = pending_permissions.remove(&request_id) {
@@ -397,6 +497,7 @@ pub async fn run_claude_driver(
                 if !agent_session_reported {
                     if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
                         agent_session_reported = true;
+                        agent_session_id = Some(sid.to_string());
                         emitter.set_agent_session_id(sid.to_string()).await;
                     }
                 }
@@ -435,6 +536,11 @@ pub async fn run_claude_driver(
                                         selected_model = prev_model.clone();
                                         emitter.set_current_model(prev_model).await;
                                     }
+                                }
+                            } else if pending_title_req.as_deref() == Some(req_id) {
+                                pending_title_req = None;
+                                if let Some(title) = generated_title(resp) {
+                                    emitter.set_agent_title(title).await;
                                 }
                             }
                         }
@@ -551,6 +657,12 @@ pub async fn run_claude_driver(
                         }
                     }
                     "result" => {
+                        let interrupted = std::mem::take(&mut interrupt_pending);
+                        if !interrupted {
+                            if let Some(message) = result_error_message(&val) {
+                                emitter.push_error(message).await;
+                            }
+                        }
                         if let Some(u) = val.get("usage") {
                             let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -571,11 +683,7 @@ pub async fn run_claude_driver(
                                     .await;
                             }
                         }
-                        let status = if std::mem::take(&mut interrupt_pending) {
-                            "interrupted"
-                        } else {
-                            "idle"
-                        };
+                        let status = if interrupted { "interrupted" } else { "idle" };
                         emitter.set_turn_active(false, status).await;
                     }
                     "control_request" => {
@@ -647,6 +755,84 @@ mod tests {
 
         configure_resume(&mut cmd, true, Some(session_id));
         assert!(cmd.as_std().get_args().eq(["--resume", session_id]));
+    }
+
+    #[test]
+    fn result_error_message_reads_startup_failures_and_ignores_success() {
+        let failure = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": true,
+            "errors": ["No conversation found with session ID: c4dc43fa-79e2-425b-ba01-fec219c3a4e3"],
+            "startup_failure_reason": "resume_target_not_found"
+        });
+        assert_eq!(
+            result_error_message(&failure).as_deref(),
+            Some("No conversation found with session ID: c4dc43fa-79e2-425b-ba01-fec219c3a4e3")
+        );
+
+        let success = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "All done."
+        });
+        assert_eq!(result_error_message(&success), None);
+
+        let failure_without_errors = json!({
+            "type": "result",
+            "subtype": "error_during_execution",
+            "result": "Request failed."
+        });
+        assert_eq!(
+            result_error_message(&failure_without_errors).as_deref(),
+            Some("Request failed.")
+        );
+    }
+
+    #[test]
+    fn title_request_payload_persists_generated_title() {
+        let payload = title_request_payload("eng-2", "which section is for checking api key?");
+        assert_eq!(payload["type"], "control_request");
+        assert_eq!(payload["request_id"], "eng-2");
+        assert_eq!(payload["request"]["subtype"], "generate_session_title");
+        assert_eq!(
+            payload["request"]["description"],
+            "which section is for checking api key?"
+        );
+        assert_eq!(payload["request"]["persist"], true);
+    }
+
+    #[test]
+    fn generated_title_reads_success_and_ignores_errors() {
+        let ok = json!({
+            "subtype": "success",
+            "request_id": "eng-2",
+            "response": { "title": "API key check location" }
+        });
+        assert_eq!(generated_title(&ok), Some("API key check location"));
+
+        let error = json!({
+            "subtype": "error",
+            "request_id": "eng-2",
+            "error": "title generation failed"
+        });
+        assert_eq!(generated_title(&error), None);
+
+        let empty = json!({
+            "subtype": "success",
+            "request_id": "eng-2",
+            "response": { "title": "  " }
+        });
+        assert_eq!(generated_title(&empty), None);
+    }
+
+    #[test]
+    fn title_description_seed_truncates_long_prompts() {
+        let long = "é".repeat(2100);
+        let seed = title_description_seed(&long);
+        assert_eq!(seed.chars().count(), 2000);
+        assert_eq!(title_description_seed("  hello \n"), "hello");
     }
 
     #[test]

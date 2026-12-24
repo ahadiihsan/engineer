@@ -1095,6 +1095,45 @@ impl ChatEmitter {
         );
     }
 
+    /// First user-authored text in this session, used to seed agent title generation.
+    pub async fn first_user_text(&self) -> Option<String> {
+        let st = self.running.state.lock().await;
+        st.messages.iter().find_map(|msg| {
+            if msg.role != "user" {
+                return None;
+            }
+            msg.blocks.iter().find_map(|block| match block {
+                ChatBlock::Text { text, .. } if !text.trim().is_empty() => {
+                    Some(text.trim().to_string())
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// True once the session record carries a title that came from the agent.
+    pub fn has_agent_title(&self) -> bool {
+        get_session_record(&self.running.item_dir, &self.running.session_id)
+            .is_some_and(|record| record.title_source.as_deref() == Some("agent"))
+    }
+
+    /// Persists an agent-derived title and pushes it to connected clients.
+    pub async fn set_agent_title(&self, title: impl Into<String>) {
+        let title = title.into();
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        let _ = update_session_title_agent(&self.running.item_dir, &self.running.session_id, title);
+        let evt = ChatServerEvent::TitleUpdated {
+            session_id: self.running.session_id.clone(),
+            title: title.to_string(),
+        };
+        if let Ok(json) = serde_json::to_string(&evt) {
+            let _ = self.running.tx.send(json);
+        }
+    }
+
     /// Persists the upstream agent session/thread ID once a driver reports it,
     /// then kicks off background resolution of the agent's real title.
     pub async fn set_agent_session_id(&self, agent_id: impl Into<String>) {
@@ -1140,15 +1179,11 @@ impl ChatEmitter {
                     return;
                 };
                 if let Some(title) = agent_title::lookup_agent_title(&runner, &agent_id, &cwd) {
-                    let _ =
-                        update_session_title_agent(&running.item_dir, &running.session_id, &title);
-                    let evt = ChatServerEvent::TitleUpdated {
-                        session_id: running.session_id.clone(),
-                        title,
-                    };
-                    if let Ok(json) = serde_json::to_string(&evt) {
-                        let _ = running.tx.send(json);
+                    ChatEmitter {
+                        running: Arc::clone(&running),
                     }
+                    .set_agent_title(title)
+                    .await;
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -1297,6 +1332,19 @@ fn launch_chat_with_turns(
     let (tx, _rx) = broadcast::channel::<String>(256);
     let (turn_tx, _turn_rx) = broadcast::channel::<(bool, String)>(32);
     let key = ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
+
+    // `claude --resume <id>` exits with a startup failure when its local
+    // transcript is gone (pruned store, recreated worktree, changed cwd).
+    // Drop the stale id so this falls back to a fresh conversation seeded
+    // with Engineer's persisted transcript instead of dying before init.
+    if cfg.resume
+        && cfg.runner == "claude"
+        && cfg.agent_session_id.as_deref().is_some_and(|id| {
+            !id.trim().is_empty() && !agent_title::claude_session_exists(id, &cfg.cwd)
+        })
+    {
+        cfg.agent_session_id = None;
+    }
 
     let initial_messages = if cfg.resume || replay_task_history {
         load_persisted_chat_messages(&cfg.item_dir, &cfg.session_id)
@@ -1970,6 +2018,80 @@ read -r end
             load_persisted_chat_messages(tmp.path(), &rec.id)[0].id,
             message.id
         );
+    }
+
+    #[tokio::test]
+    async fn stale_claude_resume_falls_back_to_cold_handoff() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
+        let setup = test_running_chat(tmp.path(), &rec.id, "claude");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&setup),
+        };
+        emitter.persist_message(&ChatMessage {
+            id: "persisted-assistant".to_string(),
+            role: "assistant".to_string(),
+            blocks: vec![ChatBlock::Text {
+                text: "Earlier answer.".to_string(),
+                citations: Vec::new(),
+            }],
+            created_at: now_timestamp(),
+        });
+        let hub = Arc::new(ChatHub::default());
+        let mut cfg = setup.base_cfg.clone();
+        cfg.runner = "claude".to_string();
+        cfg.resume = true;
+        cfg.agent_session_id = Some("missing-claude-session".to_string());
+
+        let (running, _turns) = launch_chat_with_turns(cfg, hub, ChatApprovalLevel::Ask, false);
+
+        assert!(running.base_cfg.agent_session_id.is_none());
+        assert!(running.driver.lock().unwrap().is_none());
+        let st = running.state.lock().await;
+        assert!(st.pending_handoff);
+        assert_eq!(st.handoff_from.as_deref(), Some("claude"));
+        assert_eq!(st.messages.len(), 1);
+        assert_eq!(st.messages[0].id, "persisted-assistant");
+    }
+
+    #[tokio::test]
+    async fn set_agent_title_persists_agent_source_and_broadcasts() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
+        let running = test_running_chat(tmp.path(), &rec.id, "claude");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        emitter
+            .push_user_message(ChatMessage {
+                id: "user-1".to_string(),
+                role: "user".to_string(),
+                blocks: vec![ChatBlock::Text {
+                    text: "which section is for checking api key?".to_string(),
+                    citations: Vec::new(),
+                }],
+                created_at: now_timestamp(),
+            })
+            .await;
+
+        assert!(!emitter.has_agent_title());
+        assert_eq!(
+            emitter.first_user_text().await.as_deref(),
+            Some("which section is for checking api key?")
+        );
+
+        let mut rx = running.tx.subscribe();
+        emitter.set_agent_title("API key check location").await;
+
+        let stored = get_session_record(tmp.path(), &rec.id).unwrap();
+        assert_eq!(stored.title.as_deref(), Some("API key check location"));
+        assert_eq!(stored.title_source.as_deref(), Some("agent"));
+        assert!(emitter.has_agent_title());
+        let event = rx.try_recv().unwrap();
+        assert!(event.contains("\"title_updated\""));
+        assert!(event.contains("API key check location"));
     }
 
     #[tokio::test]

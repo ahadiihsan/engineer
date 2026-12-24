@@ -245,6 +245,14 @@ pub(super) fn extract_acp_cost_usd(update: &Value) -> Option<f64> {
     (amount.is_finite() && amount >= 0.0).then_some(amount)
 }
 
+pub(super) fn acp_session_title(update: &Value) -> Option<&str> {
+    update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
 pub(crate) fn extract_acp_thinking_option(container: &Value) -> Option<AcpThinkingOption> {
     let config_opts = container.get("configOptions").and_then(|v| v.as_array())?;
     let opt = config_opts.iter().find(|o| {
@@ -1073,6 +1081,11 @@ where
                                 }
                             }
                         }
+                        "session_info_update" => {
+                            if let Some(title) = acp_session_title(update) {
+                                emitter.set_agent_title(title).await;
+                            }
+                        }
                         "usage_update" => {
                             if let Some(amount) = extract_acp_cost_usd(update) {
                                 let delta = amount - last_reported_cost_usd;
@@ -1257,6 +1270,23 @@ mod tests {
         );
         assert_eq!(
             extract_acp_cost_usd(&json!({ "used": 10, "size": 20 })),
+            None
+        );
+    }
+
+    #[test]
+    fn acp_session_title_reads_session_info_update() {
+        let update = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Inline Source Citations Design"
+        });
+        assert_eq!(
+            acp_session_title(&update),
+            Some("Inline Source Citations Design")
+        );
+        assert_eq!(acp_session_title(&json!({ "title": "   " })), None);
+        assert_eq!(
+            acp_session_title(&json!({ "updatedAt": "2026-12-21T08:24:14Z" })),
             None
         );
     }

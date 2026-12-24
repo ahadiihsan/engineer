@@ -217,11 +217,19 @@ pub fn build_handoff_preamble(
         .unwrap_or("another agent");
     let to_label = runner_display_name(to_runner);
 
-    let header = format!(
-        "## Session Handoff\n\
-        You ({to_label}) are taking over an existing conversation previously handled by {from_label}. \
-        Continue seamlessly from the context below and respond directly to the user's message at the end."
-    );
+    let header = if from_runner == Some(to_runner) {
+        format!(
+            "## Session Handoff\n\
+            You ({to_label}) are continuing an earlier conversation from a saved transcript. \
+            Continue seamlessly from the context below and respond directly to the user's message at the end."
+        )
+    } else {
+        format!(
+            "## Session Handoff\n\
+            You ({to_label}) are taking over an existing conversation previously handled by {from_label}. \
+            Continue seamlessly from the context below and respond directly to the user's message at the end."
+        )
+    };
 
     if rendered.is_empty() {
         return HandoffBundle {
@@ -313,6 +321,15 @@ mod tests {
         assert!(bundle.full_transcript.is_empty());
         assert!(bundle.preamble.contains("Codex"));
         assert!(bundle.preamble.contains("Claude"));
+    }
+
+    #[test]
+    fn same_runner_handoff_reads_as_continuing_a_saved_transcript() {
+        let bundle = build_handoff_preamble(&[], Some("claude"), "claude", 1000, None);
+        assert!(bundle
+            .preamble
+            .contains("continuing an earlier conversation"));
+        assert!(!bundle.preamble.contains("taking over"));
     }
 
     #[test]
