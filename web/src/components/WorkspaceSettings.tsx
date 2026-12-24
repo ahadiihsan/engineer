@@ -165,7 +165,7 @@ function RepositoryLink({ repository }: { repository?: string | null }) {
       className="shrink-0 rounded-full outline-focus-ring focus-visible:outline-2"
     >
       <img
-        src={`https://github.com/${owner}.png?size=40`}
+        src={`https://avatars.githubusercontent.com/${owner}?size=40`}
         alt=""
         className="size-5 rounded-full"
         onError={() => setFailed(true)}
