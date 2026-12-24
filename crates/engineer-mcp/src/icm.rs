@@ -2557,7 +2557,7 @@ mod tests {
         }
         assert!(names.contains("list_work_items"));
         assert!(names.contains("get_stage_context"));
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
     }
 
     #[test]

@@ -154,11 +154,11 @@ export function IcmLiveChatPanel({
     };
   }, [wsUrl, reconnectSeq]);
 
-  const send = useCallback((payload: unknown) => {
+  const send = useCallback((payload: unknown): boolean => {
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
+    if (ws?.readyState !== WebSocket.OPEN) return false;
+    ws.send(JSON.stringify(payload));
+    return true;
   }, []);
 
   return (
@@ -215,8 +215,8 @@ export function IcmLiveChatPanel({
           queuedPrompts={queuedPrompts}
           suggestions={suggestions}
           renderToolCall={renderToolCall}
-          onSendMessage={(text, attachments) =>
-            send({ type: "send_message", text, attachments })
+          onSendMessage={(text, attachments, mode) =>
+            send({ type: "send_message", text, attachments, mode })
           }
           onAnswerApproval={(request_id, decision, answers) =>
             send({ type: "answer_approval", request_id, decision, answers })

@@ -405,6 +405,21 @@ async fn list_run_sessions_handler(
     Ok(Json(out))
 }
 
+/// Attaches to the running chat for `cfg`, starting it first when none is live.
+///
+/// The hub is checked again here because another socket may have started the
+/// same session while this one was still upgrading.
+async fn start_or_attach_chat(socket: WebSocket, cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
+    let workspace = cfg.workspace.clone();
+    let item_id = cfg.item_id.clone();
+    let key = ChatHub::key(&workspace, &item_id, &cfg.session_id);
+    let running = match hub.get(&key) {
+        Some(running) => running,
+        None => chat::start_chat(cfg, hub),
+    };
+    chat::attach_chat_socket(socket, running, workspace, item_id).await;
+}
+
 async fn ws_node_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -549,7 +564,7 @@ async fn ws_node_chat(
     };
 
     let hub = Arc::clone(&state.chat_hub);
-    Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, hub)))
+    Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -718,7 +733,7 @@ async fn ws_intake_chat(
     };
 
     let hub = Arc::clone(&state.chat_hub);
-    Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, hub)))
+    Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)))
 }
 
 async fn batch_create_work_items(
@@ -965,7 +980,7 @@ async fn ws_task_chat(
             agent_session_id: sess_rec.agent_session_id,
         };
         let hub = Arc::clone(&state.chat_hub);
-        return Ok(ws_upgrade.on_upgrade(move |socket| chat::handle_chat_socket(socket, cfg, hub)));
+        return Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)));
     }
 
     let messages = chat::load_persisted_chat_messages(&item_dir, &sess_rec.id);
