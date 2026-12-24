@@ -1652,7 +1652,10 @@ export function WorkspaceChatView({
                   if (!parsed) return null;
                   return (
                     <ProposedWorkItemsCard
+                      key={call.call_id}
                       workspace={selectedWs}
+                      sessionId={activeSessionId ?? undefined}
+                      callId={call.call_id}
                       sourceSummary={parsed.sourceSummary}
                       initialItems={parsed.items}
                       existingTags={existingTags}

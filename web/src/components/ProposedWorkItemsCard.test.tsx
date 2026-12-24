@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { parseProposedWorkItems } from "./ProposedWorkItemsCard";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
 import { parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 
 describe("parseProposedWorkItems", () => {
@@ -115,5 +116,73 @@ describe("parseProposedBranchSwitch", () => {
       create: true,
       reason: "Isolate UI testing",
     });
+  });
+});
+
+describe("ProposedWorkItemsCard persistence", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+    if (typeof globalThis.ResizeObserver === "undefined") {
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+    }
+  });
+
+  it("stays in created state after unmount and remount for the same session and callId", async () => {
+    const createdItem = {
+      id: "PINT-075-12",
+      title: "Save card for payment schedule",
+      type: "ISSUE" as const,
+      stage: "brief" as const,
+      draft: false,
+      gates: {},
+      tags: ["square"],
+    };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [createdItem],
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const props = {
+      workspace: "ws-1",
+      sessionId: "sess-1",
+      callId: "call-1",
+      sourceSummary: "PINT-075",
+      initialItems: [
+        {
+          id: "PINT-075-12",
+          kind: "ISSUE" as const,
+          title: "Save card for payment schedule",
+          description: "Card is not saved on Square Web.",
+          tags: ["square"],
+          suggested_mode: "brief" as const,
+        },
+      ],
+    };
+
+    const first = render(<ProposedWorkItemsCard {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 selected" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Created 1 work item/)).toBeTruthy();
+    });
+    first.unmount();
+
+    // Simulate returning to the same session.
+    render(<ProposedWorkItemsCard {...props} />);
+    expect(screen.getByText(/Created 1 work item/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Create 1 selected" })).toBeNull();
+
+    // A different tool call remains interactive.
+    render(<ProposedWorkItemsCard {...props} callId="call-2" />);
+    expect(screen.getByRole("button", { name: "Create 1 selected" })).toBeTruthy();
   });
 });
