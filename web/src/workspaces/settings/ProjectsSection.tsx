@@ -1,34 +1,26 @@
-import { useState, type KeyboardEvent } from "react";
+import type { KeyboardEvent } from "react";
 import { RiAddLine, RiGithubLine } from "@remixicon/react";
 import { Button } from "@/ds/Button";
 import { TextField } from "@/ds/TextField";
 import { SettingsRow, SettingsSection } from "./SettingsSection";
-import { parseProject, type GitHubProject } from "./settingsDraft";
+import type { ChangeDraft, SettingsDraft } from "./settingsDraft";
 
 interface ProjectsSectionProps {
-  projects: GitHubProject[];
-  onChange: (projects: GitHubProject[]) => void;
+  draft: SettingsDraft;
+  /** What is wrong with the typed address. */
+  error: string;
+  onChange: ChangeDraft;
+  /** Moves the typed address into the list. */
+  onAdd: () => void;
   isDisabled: boolean;
 }
 
-export function ProjectsSection({ projects, onChange, isDisabled }: ProjectsSectionProps) {
-  const [address, setAddress] = useState("");
-  const [error, setError] = useState("");
-
-  const add = () => {
-    const project = parseProject(address, projects);
-    if ("error" in project) {
-      setError(project.error);
-      return;
-    }
-    onChange([...projects, project]);
-    setAddress("");
-  };
+export function ProjectsSection({ draft: { projects, projectAddress }, error, onChange, onAdd, isDisabled }: ProjectsSectionProps) {
   const addOnEnter = (event: KeyboardEvent) => {
     if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
     // Enter adds the Project; it must not save the whole form.
     event.preventDefault();
-    add();
+    if (projectAddress.trim()) onAdd();
   };
 
   return (
@@ -42,7 +34,7 @@ export function ProjectsSection({ projects, onChange, isDisabled }: ProjectsSect
               title={project.title}
               details={project.url}
               isDisabled={isDisabled}
-              onRemove={() => onChange(projects.filter(({ url }) => url !== project.url))}
+              onRemove={() => onChange((draft) => ({ projects: draft.projects.filter(({ url }) => url !== project.url) }))}
             />
           ))}
         </ul>
@@ -52,17 +44,14 @@ export function ProjectsSection({ projects, onChange, isDisabled }: ProjectsSect
           <TextField
             label="Project address"
             placeholder="https://github.com/orgs/my-org/projects/12"
-            value={address}
+            value={projectAddress}
             error={error}
             isDisabled={isDisabled}
-            onChange={(value) => {
-              setAddress(value);
-              setError("");
-            }}
+            onChange={(value) => onChange(() => ({ projectAddress: value }))}
             onKeyDown={addOnEnter}
           />
         </div>
-        <Button icon={RiAddLine} className="mt-6.5" isDisabled={isDisabled || !address.trim()} onPress={add}>Add</Button>
+        <Button icon={RiAddLine} className="mt-6.5" isDisabled={isDisabled || !projectAddress.trim()} onPress={onAdd}>Add</Button>
       </div>
     </SettingsSection>
   );

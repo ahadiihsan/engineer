@@ -24,8 +24,10 @@ const file = (filename: string, rest: Partial<WorkspaceFileItem> = {}): Workspac
 
 let files: WorkspaceFileItem[];
 let failing: string | null;
+let models: { id: string; name: string }[];
+let pickFolder: () => Promise<string>;
 const calls: { url: string; method: string; body: unknown }[] = [];
-const refresh = vi.fn(async () => {});
+const refresh = vi.fn(async () => true);
 const onDirtyChange = vi.fn();
 const onOpenChat = vi.fn();
 const onOpenWorkItem = vi.fn();
@@ -35,6 +37,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   calls.length = 0;
   failing = null;
+  models = [];
+  pickFolder = async () => "/code/api";
   files = [file("notes.md"), file("shot.png", { work_item_id: "BUG-1", work_item_title: "Broken", is_image: true, mime_type: "image/png" })];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -44,7 +48,8 @@ beforeEach(() => {
     if (url.endsWith("/alpha/files")) return Response.json({ workspace: "alpha", artifacts_dir: "/tmp/alpha", files, total_size: 10 });
     if (url.endsWith("/context-resources")) return Response.json({ entries: [], counts: { total: 0 } });
     if (url.endsWith("/directory")) return Response.json({ roots: [], entries: [] });
-    if (url.endsWith("/pick-folder")) return Response.json("/code/api");
+    if (url.endsWith("/pick-folder")) return Response.json(await pickFolder());
+    if (url.endsWith("/claude/models")) return Response.json({ models });
     if (url.endsWith("/folder-repository")) return Response.json(null);
     if (method === "GET" && url.includes("/alpha/files/")) return new Response("Hello there");
     if (method !== "GET") return new Response(null, { status: 204 });
@@ -176,4 +181,68 @@ test("keeps the typed settings when saving fails", async () => {
   expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Tasks at the same time" }).value).toBe("5");
   press("Undo changes");
   expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Tasks at the same time" }).value).toBe("2");
+});
+
+const field = (name: string) => screen.getByRole<HTMLInputElement>("textbox", { name });
+const saved = () => calls.find(({ method }) => method === "PUT")?.body as { folders: string[]; projects: string[]; dev_execution: Record<string, unknown> } | undefined;
+
+test("changes the model when a thinking level is a model of its own", async () => {
+  models = [{ id: "nova-low", name: "Nova (low)" }, { id: "nova-high", name: "Nova (high)" }];
+  const start = { ...alpha, dev_execution: { ...alpha.dev_execution!, default_agent: { agent: "claude", model: "nova-low", thinking_level: "low" } } };
+  show({ id: "alpha", tab: "settings" }, [start]);
+  fireEvent.click(await screen.findByRole("button", { name: /^Model Nova/ }));
+  fireEvent.click(await screen.findByRole("radio", { name: "High" }));
+  press(/^Save$/);
+  await waitFor(() => expect(saved()?.dev_execution.default_agent).toEqual({ agent: "claude", model: "nova-high", thinking_level: "high" }));
+});
+
+test("keeps what was changed while the folder picker was open", async () => {
+  let pick = (_path: string) => {};
+  pickFolder = () => new Promise((resolve) => { pick = resolve; });
+  show({ id: "alpha", tab: "settings" });
+  press("Add folder");
+  fireEvent.change(field("Tasks at the same time"), { target: { value: "7" } });
+  press("Remove shop");
+  await waitFor(() => expect(screen.queryByText("/code/shop")).toBeNull());
+  pick("/code/api");
+  expect(await screen.findByText("/code/api")).toBeTruthy();
+  expect(screen.queryByText("/code/shop")).toBeNull();
+  expect(field("Tasks at the same time").value).toBe("7");
+});
+
+test("saves a typed Project address, or says what is wrong with it", async () => {
+  show({ id: "alpha", tab: "settings" });
+  fireEvent.change(field("Project address"), { target: { value: "https://example.com" } });
+  expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+  press("Save");
+  expect(await screen.findByText(/^Enter the address of an organization Project/)).toBeTruthy();
+  expect(saved()).toBeUndefined();
+
+  fireEvent.change(field("Project address"), { target: { value: "https://github.com/orgs/Shop/projects/3" } });
+  press("Save");
+  await waitFor(() => expect(saved()?.projects).toEqual(["https://github.com/orgs/shop/projects/3"]));
+});
+
+test("keeps the new settings on screen when they can't be loaded again", async () => {
+  refresh.mockResolvedValueOnce(false);
+  show({ id: "alpha", tab: "settings" });
+  fireEvent.change(field("Tasks at the same time"), { target: { value: "5" } });
+  press("Save");
+  expect((await screen.findByRole("alert")).textContent).toContain("saved");
+  expect(field("Tasks at the same time").value).toBe("5");
+});
+
+test("moves the focus to the title of what was opened", () => {
+  show();
+  press(/^alpha/);
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "alpha", level: 1 }));
+  press("All workspaces");
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Workspaces", level: 1 }));
+});
+
+test("only says what went wrong when the files can't be loaded", async () => {
+  failing = "/alpha/files";
+  show({ id: "alpha", tab: "files" });
+  expect((await screen.findByRole("alert")).textContent).toContain("The server said no.");
+  expect(screen.queryByText(/No file matches/)).toBeNull();
 });

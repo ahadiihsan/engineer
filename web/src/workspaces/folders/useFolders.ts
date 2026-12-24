@@ -7,8 +7,6 @@ import { listFolder, type FolderPath } from "../api";
 export interface TreeNode extends FolderPath {
   key: string;
   name: string;
-  /** Set for everything below a project folder. */
-  entry?: DirectoryEntry;
   isFolder: boolean;
   isMissing: boolean;
   /** Undefined until the folder was opened. */
@@ -43,7 +41,9 @@ export function useFolders(workspace: string, filter: string) {
       setEntries((prev) => ({ ...prev, [key]: found }));
       setError("");
     } catch (cause) {
-      asked.current.delete(key); // Opening it again tries again.
+      // Closed again, so opening it tries again.
+      asked.current.delete(key);
+      setExpanded((prev) => new Set([...prev].filter((other) => other !== key)));
       setError(messageOf(cause));
     }
   }, [workspace]);
@@ -61,9 +61,6 @@ export function useFolders(workspace: string, filter: string) {
     for (const folder of above) if (!asked.current.has(keyOf(folder))) void read(folder);
   }, [read]);
 
-  /** Reads the folder of a file again after the file changed. */
-  const refreshAround = useCallback((file: FolderPath) => read(foldersAbove(file).at(-1) ?? file), [read]);
-
   const tree = useMemo(() => {
     const needle = filter.trim().toLowerCase();
     const childrenOf = (folder: FolderPath): TreeNode[] | undefined =>
@@ -72,7 +69,7 @@ export function useFolders(workspace: string, filter: string) {
         .map((entry) => {
           const place = { target: entry.target_id, path: entry.path };
           return {
-            ...place, entry, key: keyOf(place), name: entry.name, isFolder: entry.is_dir, isMissing: false,
+            ...place, key: keyOf(place), name: entry.name, isFolder: entry.is_dir, isMissing: false,
             children: entry.is_dir ? childrenOf(place) : undefined,
           };
         });
@@ -82,5 +79,5 @@ export function useFolders(workspace: string, filter: string) {
     });
   }, [roots.data, entries, filter]);
 
-  return { tree, expanded, expand, reveal, refreshAround, isLoading: roots.isLoading && !roots.data, error: error || roots.error };
+  return { tree, expanded, expand, reveal, isLoading: roots.isLoading && !roots.data, error: error || roots.error };
 }

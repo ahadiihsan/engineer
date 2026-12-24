@@ -46,3 +46,13 @@ test("stays open with what was typed when the name is taken", async () => {
   expect(body).toEqual({ id: "payments" });
   expect(onClose).not.toHaveBeenCalled();
 });
+
+test("follows a typed folder path until a name is typed", () => {
+  const type = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
+  type("Project folder (optional)", "/c");
+  type("Project folder (optional)", "/code/shop");
+  expect(field("Name").value).toBe("shop");
+  type("Name", "payments");
+  type("Project folder (optional)", "/code/shops");
+  expect(field("Name").value).toBe("payments");
+});

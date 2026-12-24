@@ -29,15 +29,18 @@ export function useWorkspaces() {
   const [error, setError] = useState("");
   const [selected, setSelected] = useState(readSelected);
 
-  const refresh = useCallback(async () => {
+  /** True when it worked. */
+  const refresh = useCallback(async (): Promise<boolean> => {
     try {
       const next = await requestList<WorkspaceSummary>("/api/workspaces", { failure: "Could not load the workspaces." });
       setWorkspaces(next);
       setSelected((prev) => keepKnown(prev, next));
       setLoaded(true);
       setError("");
+      return true;
     } catch (cause) {
       setError(messageOf(cause));
+      return false;
     }
   }, []);
 

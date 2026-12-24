@@ -37,23 +37,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function show(request?: ChatRequest) {
-  render(
+const onRequestHandled = vi.fn();
+const page = (request?: ChatRequest) => (
     <ChatPage
       isVisible
       workspaces={workspaces}
       workspace="alpha"
       defaultRunner="claude"
       request={request}
+      onRequestHandled={onRequestHandled}
       onWorkspacesChanged={async () => {}}
       onWorkItemsCreated={() => {}}
       onOpenWorkItem={() => {}}
       onOpenWorkspace={() => {}}
       onOpenEmbeddingSettings={() => {}}
       theme="light"
-    />,
-  );
-}
+    />
+);
+const show = (request?: ChatRequest) => render(page(request));
 
 async function open(title: string) {
   const before = ChatSocket.all.length;
@@ -230,4 +231,43 @@ it("deletes an archived chat only after asking", async () => {
   // The server no longer knows the chat, which is as good as deleted.
   await waitFor(() => expect(screen.queryByText("First chat")).toBeNull());
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("keeps the open chat when its workspace is asked for again", async () => {
+  const { rerender } = show();
+  const socket = await open("First chat");
+  rerender(page({ workspace: "alpha" }));
+  expect(onRequestHandled).toHaveBeenCalled();
+  expect(socket.readyState).toBe(1);
+  expect(screen.getByText("An earlier question")).toBeTruthy();
+});
+
+it("goes back from the list to the open chat without connecting again", async () => {
+  show();
+  const socket = await open("First chat");
+  const isListShown = () => !screen.getByRole("complementary", { name: "Chats" }).classList.contains("hidden");
+  fireEvent.click(screen.getByRole("button", { name: "Show chats" }));
+  expect(isListShown()).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Back to the chat" }));
+  expect(isListShown()).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: "Show chats" }));
+  fireEvent.click(screen.getByText("First chat", { selector: "aside *" }));
+  expect(isListShown()).toBe(false);
+  expect(ChatSocket.all).toEqual([socket]);
+  expect(socket.readyState).toBe(1);
+});
+
+it("says when the chats can't be loaded", async () => {
+  vi.mocked(fetch).mockImplementation(async () => Response.json({ error: "Broken" }, { status: 500 }));
+  show();
+  expect(await screen.findByText("Could not load the chats. Trying again…")).toBeTruthy();
+});
+
+it("archives two chats at the same time", async () => {
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Archive First chat" }));
+  fireEvent.click(screen.getByRole("button", { name: "Archive Second chat" }));
+  const archived = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/archive"));
+  await waitFor(() => expect(archived()).toHaveLength(2));
 });

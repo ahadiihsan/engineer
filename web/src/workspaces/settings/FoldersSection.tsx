@@ -8,6 +8,7 @@ import type { WorkspaceSummary } from "../../types";
 import { useAction } from "../../utils/useAction";
 import { pickFolder, repositoryOf } from "../api";
 import { folderName } from "../folderName";
+import type { ChangeDraft } from "./settingsDraft";
 import { SettingsRow, SettingsSection } from "./SettingsSection";
 
 /** Finds out which GitHub repository each folder belongs to. */
@@ -28,7 +29,7 @@ function useRepositories(workspace: string, folders: string[]): Record<string, s
 interface FoldersSectionProps {
   workspace: WorkspaceSummary;
   folders: string[];
-  onChange: (folders: string[]) => void;
+  onChange: ChangeDraft;
   onBranchSwitched: () => void;
   isDisabled: boolean;
 }
@@ -39,13 +40,16 @@ export function FoldersSection({ workspace, folders, onChange, onBranchSwitched,
   const repositories = useRepositories(workspace.id, folders);
   const [first] = workspace.targets;
 
+  const newest = useRef(folders);
+  newest.current = folders;
   const add = () =>
     picking.run(async () => {
       setNotice("");
       const path = await pickFolder(workspace.id);
       if (!path) return;
-      if (folders.includes(path)) setNotice("This folder is already in the list.");
-      else onChange([...folders, path]);
+      // The list may have changed while the folder was picked.
+      if (newest.current.includes(path)) setNotice("This folder is already in the list.");
+      else onChange((draft) => ({ folders: [...draft.folders, path] }));
     });
 
   return (
@@ -60,7 +64,7 @@ export function FoldersSection({ workspace, folders, onChange, onBranchSwitched,
                 title={folderName(path)}
                 details={path}
                 isDisabled={isDisabled}
-                onRemove={() => onChange(folders.filter((folder) => folder !== path))}
+                onRemove={() => onChange((draft) => ({ folders: draft.folders.filter((folder) => folder !== path) }))}
               >
                 {repositories[path] && (
                   <a

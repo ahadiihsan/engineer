@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { LocalFileCitation } from "../../components/RichMarkdown";
 import { stubBrowser } from "../../testing/chatSocket";
+import type { ResourceEntry } from "../../types";
 import { FoldersTab } from "./FoldersTab";
 
 const entry = (path: string, is_dir = false) => ({
@@ -14,20 +15,20 @@ const FOLDERS: Record<string, unknown[]> = {
   src: [entry("src/main.ts")],
 };
 let roots: unknown[];
-let inContext: boolean;
+let isFailing: boolean;
 let posted: unknown;
-const onContextChanged = vi.fn();
+const onContextChanged = vi.fn(async () => {});
+const linked = { id: "r1", source_kind: "directory_file", target_id: "shop", path: "src/main.ts" } as ResourceEntry;
 
 beforeEach(() => {
   stubBrowser();
   vi.clearAllMocks();
   roots = [{ target_id: "shop", name: "shop", path: "/code/shop", exists: true }];
-  inContext = false;
+  isFailing = false;
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://localhost");
     if (init?.method === "POST") {
       posted = JSON.parse(String(init.body));
-      inContext = true;
       return new Response(null, { status: 204 });
     }
     if (url.pathname.endsWith("/directory/file")) {
@@ -35,10 +36,11 @@ beforeEach(() => {
       if (path === "package.json") return Response.json({ error: "This file is too large." }, { status: 413 });
       return Response.json({
         target_id: "shop", path, filename: path.split("/").at(-1), mime_type: "", size: 20, modified_at: null,
-        content: "const a = 1;\nconst b = '<img src=x>';\n", truncated: false, in_context: inContext, resource_id: inContext ? "r1" : null, context_status: null,
+        content: "const a = 1;\nconst b = '<img src=x>';\n", truncated: false, in_context: false, resource_id: null, context_status: null,
       });
     }
     const path = url.searchParams.get("path");
+    if (isFailing && path === "src") return Response.json({ error: "Not allowed." }, { status: 403 });
     return Response.json({ roots, entries: path === null ? [] : FOLDERS[path] });
   }));
 });
@@ -47,8 +49,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const show = (file?: LocalFileCitation) =>
-  render(<FoldersTab workspace="alpha" file={file} onContextChanged={onContextChanged} theme="light" />);
+const tab = (file?: LocalFileCitation, context: ResourceEntry[] = []) =>
+  <FoldersTab workspace="alpha" file={file} context={context} onContextChanged={onContextChanged} theme="light" />;
+const show = (file?: LocalFileCitation) => render(tab(file));
 const row = (name: RegExp) => screen.findByRole("row", { name });
 
 test("opens folders, filters them, and shows a file as text only", async () => {
@@ -71,12 +74,32 @@ test("opens a file an agent mentioned at its line, and shows where it is", async
   expect(await row(/^main.ts/)).toBeTruthy();
 });
 
-test("adds the open file to the context", async () => {
-  show({ ref: "shop/src/main.ts" });
+test("adds the open file to the context, and follows changes made elsewhere", async () => {
+  const file = { ref: "shop/src/main.ts" };
+  const { rerender } = show(file);
   fireEvent.click(await screen.findByRole("button", { name: "Add to context" }));
-  expect(await screen.findByRole("button", { name: "Take out of context" })).toBeTruthy();
+  await waitFor(() => expect(onContextChanged).toHaveBeenCalled());
   expect(posted).toEqual({ source_kind: "directory_file", target_id: "shop", path: "src/main.ts" });
-  expect(onContextChanged).toHaveBeenCalled();
+
+  rerender(tab(file, [linked]));
+  expect(screen.getByRole("button", { name: "Take out of context" })).toBeTruthy();
+  expect((await row(/^main.ts/)).textContent).toContain("in the context");
+  rerender(tab(file, []));
+  expect(screen.getByRole("button", { name: "Add to context" })).toBeTruthy();
+  expect((await row(/^main.ts/)).textContent).not.toContain("in the context");
+});
+
+test("closes a folder that can't be read, so it can be opened again", async () => {
+  isFailing = true;
+  show();
+  fireEvent.click(await row(/^shop/));
+  fireEvent.click(await row(/^src/));
+  expect((await screen.findByRole("alert")).textContent).toBe("Not allowed.");
+  expect((await row(/^src/)).getAttribute("aria-expanded")).toBe("false");
+  isFailing = false;
+  fireEvent.click(await row(/^src/));
+  expect(await row(/^main.ts/)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("says why a file can't be shown", async () => {

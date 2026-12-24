@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { RiAddLine } from "@remixicon/react";
 import { Button } from "@/ds/Button";
 import { Notice } from "@/ds/Notice";
-import { PageHeader } from "../app/PageHeader";
+import { PAGE_TITLE_ID, PageHeader } from "../app/PageHeader";
 import type { WorkspaceSelection } from "../app/useWorkspaces";
 import { useAction } from "../utils/useAction";
 import { openFolder } from "./api";
@@ -32,6 +32,15 @@ export function WorkspacesPage({ selection, place, onMove, onLeave, onAdd, onOpe
   const [removing, setRemoving] = useState<string | null>(null);
   const folder = useAction();
   const open = place && workspaces.find(({ id }) => id === place.id);
+
+  // What was pressed is gone after moving, so the focus goes to the new title.
+  const openId = open?.id;
+  const shown = useRef(openId);
+  useEffect(() => {
+    if (shown.current === openId) return;
+    shown.current = openId;
+    document.getElementById(PAGE_TITLE_ID)?.focus({ preventScroll: true });
+  }, [openId]);
 
   const actions = {
     onOpenChat: (id: string) => onLeave(() => onOpenChat(id)),

@@ -10,6 +10,7 @@ const INDENT_REM = 1;
 
 interface FolderTreeProps {
   tree: TreeNode[];
+  isInContext: (file: FolderPath) => boolean;
   expanded: ReadonlySet<string>;
   onExpand: (keys: Iterable<string>) => void;
   /** The key of the open file. */
@@ -17,8 +18,14 @@ interface FolderTreeProps {
   onOpen: (file: FolderPath) => void;
 }
 
-function Node({ node, current, onOpen, onToggle }: { node: TreeNode; current: string | null; onOpen: (file: FolderPath) => void; onToggle: (key: string) => void }) {
-  const { key, name, isFolder, isMissing, entry, children } = node;
+interface NodeProps extends Pick<FolderTreeProps, "isInContext" | "current" | "onOpen"> {
+  node: TreeNode;
+  onToggle: (key: string) => void;
+}
+
+function Node({ node, ...shared }: NodeProps) {
+  const { isInContext, current, onOpen, onToggle } = shared;
+  const { key, name, isFolder, isMissing, children } = node;
   const Glyph = isFolder ? RiFolder3Line : RiFileTextLine;
   return (
     <TreeItem
@@ -42,7 +49,7 @@ function Node({ node, current, onOpen, onToggle }: { node: TreeNode; current: st
             <span className="truncate text-compact text-ink">{name}</span>
             {isExpanded && !children && !isMissing && <span className="text-caption font-normal text-ink-soft">Loading…</span>}
             {isMissing && <Tag>Missing</Tag>}
-            {entry?.in_context && (
+            {!isFolder && isInContext(node) && (
               <>
                 <RiBookmarkFill aria-hidden className="ms-auto size-3.5 shrink-0 text-ink-soft" />
                 <span className="sr-only">in the context</span>
@@ -52,26 +59,26 @@ function Node({ node, current, onOpen, onToggle }: { node: TreeNode; current: st
         )}
       </TreeItemContent>
       <Collection items={children ?? []}>
-        {(child) => <Node key={child.key} node={child} current={current} onOpen={onOpen} onToggle={onToggle} />}
+        {(child) => <Node key={child.key} node={child} {...shared} />}
       </Collection>
     </TreeItem>
   );
 }
 
 /** Project folders and their files. The arrow keys move through it. */
-export function FolderTree({ tree, expanded, onExpand, current, onOpen }: FolderTreeProps) {
+export function FolderTree({ tree, isInContext, expanded, onExpand, current, onOpen }: FolderTreeProps) {
   const toggle = (key: string) =>
     onExpand(expanded.has(key) ? [...expanded].filter((other) => other !== key) : [...expanded, key]);
   return (
     <Tree
       aria-label="Project folders"
       items={tree}
-      dependencies={[current, expanded]}
+      dependencies={[current, expanded, isInContext]}
       expandedKeys={expanded}
       onExpandedChange={(keys) => onExpand([...keys].map(String))}
       className="min-h-0 flex-1 overflow-y-auto p-2 outline-none"
     >
-      {(node) => <Node key={node.key} node={node} current={current} onOpen={onOpen} onToggle={toggle} />}
+      {(node) => <Node key={node.key} node={node} isInContext={isInContext} current={current} onOpen={onOpen} onToggle={toggle} />}
     </Tree>
   );
 }

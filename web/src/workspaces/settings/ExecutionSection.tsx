@@ -3,9 +3,9 @@ import { Select } from "@/ds/Select";
 import { TextField } from "@/ds/TextField";
 import { useAgentModels } from "../../components/AgentSettings";
 import { ModelSelector } from "../../components/ModelSelector";
-import type { AgentProfile, MergeStrategy } from "../../types";
+import type { AgentProfile, DevExecutionConfig, MergeStrategy } from "../../types";
 import { SettingsSection } from "./SettingsSection";
-import { parallelTasksError, type SettingsDraft } from "./settingsDraft";
+import { parallelTasksError, type ChangeDraft, type SettingsDraft } from "./settingsDraft";
 
 const AGENTS = [
   { id: "claude", label: "Claude Code" },
@@ -22,7 +22,7 @@ const MERGE_STRATEGIES: { id: MergeStrategy; label: string }[] = [
 
 interface ExecutionSectionProps {
   draft: SettingsDraft;
-  onChange: (change: Partial<SettingsDraft>) => void;
+  onChange: ChangeDraft;
   isDisabled: boolean;
 }
 
@@ -32,8 +32,10 @@ export function ExecutionSection({ draft, onChange, isDisabled }: ExecutionSecti
   const agent = execution.default_agent;
   const { models, loadingModels } = useAgentModels(agent.agent);
   const modelLabel = useId();
+  const setExecution = (update: (execution: DevExecutionConfig) => Partial<DevExecutionConfig>) =>
+    onChange((prev) => ({ execution: { ...prev.execution, ...update(prev.execution) } }));
   const setAgent = (change: Partial<AgentProfile>) =>
-    onChange({ execution: { ...execution, default_agent: { ...agent, ...change } } });
+    setExecution((prev) => ({ default_agent: { ...prev.default_agent, ...change } }));
   const agents = AGENTS.some(({ id }) => id === agent.agent) ? AGENTS : [...AGENTS, { id: agent.agent, label: agent.agent }];
 
   return (
@@ -70,14 +72,14 @@ export function ExecutionSection({ draft, onChange, isDisabled }: ExecutionSecti
           value={parallelTasks}
           error={parallelTasksError(draft)}
           isDisabled={isDisabled}
-          onChange={(value) => onChange({ parallelTasks: value })}
+          onChange={(value) => onChange(() => ({ parallelTasks: value }))}
         />
         <Select
           label="How finished work is merged"
           options={MERGE_STRATEGIES}
           value={execution.merge_strategy}
           isDisabled={isDisabled}
-          onChange={(merge_strategy) => onChange({ execution: { ...execution, merge_strategy } })}
+          onChange={(merge_strategy) => setExecution(() => ({ merge_strategy }))}
         />
       </div>
     </SettingsSection>

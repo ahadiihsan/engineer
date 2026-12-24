@@ -10,10 +10,15 @@ export interface GitHubProject {
 export interface SettingsDraft {
   folders: string[];
   projects: GitHubProject[];
+  /** A Project that was typed but not added yet. Saving adds it. */
+  projectAddress: string;
   execution: DevExecutionConfig;
   /** As typed, so the field can be empty for a moment. */
   parallelTasks: string;
 }
+
+/** Changes the newest draft, so a change that comes late never undoes another one. */
+export type ChangeDraft = (update: (draft: SettingsDraft) => Partial<SettingsDraft>) => void;
 
 const DEFAULT_EXECUTION: DevExecutionConfig = {
   default_agent: { agent: "claude", model: null, thinking_level: null },
@@ -28,6 +33,7 @@ export function draftOf(workspace: WorkspaceSummary): SettingsDraft {
   return {
     folders: workspace.targets.map(({ path }) => path),
     projects: workspace.github_projects ?? [],
+    projectAddress: "",
     execution,
     parallelTasks: String(execution.max_parallel_tasks),
   };
@@ -54,7 +60,7 @@ export function bodyOf({ folders, projects, execution, parallelTasks }: Settings
 }
 
 export const isSameDraft = (a: SettingsDraft, b: SettingsDraft): boolean =>
-  JSON.stringify(bodyOf(a)) === JSON.stringify(bodyOf(b));
+  a.projectAddress.trim() === b.projectAddress.trim() && JSON.stringify(bodyOf(a)) === JSON.stringify(bodyOf(b));
 
 /** Reads the address of an organization Project, also when it points at one of its views. */
 export function parseProject(address: string, known: GitHubProject[]): GitHubProject | { error: string } {
@@ -64,4 +70,11 @@ export function parseProject(address: string, known: GitHubProject[]): GitHubPro
   const url = `https://github.com/orgs/${owner.toLowerCase()}/projects/${number}`;
   if (known.some((project) => project.url === url)) return { error: "This Project is already in the list." };
   return { url, title: `${owner}/projects/${number}` };
+}
+
+/** Moves the typed Project into the list. */
+export function withTypedProject(draft: SettingsDraft): SettingsDraft | { error: string } {
+  if (!draft.projectAddress.trim()) return draft;
+  const project = parseProject(draft.projectAddress, draft.projects);
+  return "error" in project ? project : { ...draft, projects: [...draft.projects, project], projectAddress: "" };
 }

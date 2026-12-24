@@ -5,6 +5,8 @@ import { Notice } from "@/ds/Notice";
 import { SearchField } from "@/ds/TextField";
 import type { LocalFileCitation } from "../../components/RichMarkdown";
 import type { FolderPath } from "../api";
+import type { ResourceEntry } from "../../types";
+import { resourceOf } from "./contextLinks";
 import { FilePane, type OpenFile } from "./FilePane";
 import { FolderTree } from "./FolderTree";
 import { keyOf, useFolders } from "./useFolders";
@@ -13,12 +15,14 @@ interface FoldersTabProps {
   workspace: string;
   /** A file to open right away. */
   file?: LocalFileCitation | null;
-  onContextChanged: () => void;
+  /** What agents can search. Undefined until it was loaded. */
+  context?: ResourceEntry[];
+  onContextChanged: () => Promise<void>;
   theme: "light" | "dark";
 }
 
 /** Look through the project folders and read a file, without changing anything. */
-export function FoldersTab({ workspace, file, onContextChanged, theme }: FoldersTabProps) {
+export function FoldersTab({ workspace, file, context, onContextChanged, theme }: FoldersTabProps) {
   const [filter, setFilter] = useState("");
   const folders = useFolders(workspace, filter);
   const [open, setOpen] = useState<OpenFile | null>(file ? { reference: file.ref, line: file.line } : null);
@@ -29,6 +33,8 @@ export function FoldersTab({ workspace, file, onContextChanged, theme }: Folders
     setCurrent(place && keyOf(place));
     if (place) reveal(place);
   }, [reveal]);
+
+  const isInContext = useCallback((place: FolderPath) => Boolean(resourceOf(context, place)), [context]);
 
   if (!folders.isLoading && !folders.error && folders.tree.length === 0) {
     return <EmptyState title="No project folders yet">Add a folder in the settings of this workspace to look through its files.</EmptyState>;
@@ -45,6 +51,7 @@ export function FoldersTab({ workspace, file, onContextChanged, theme }: Folders
         ) : (
           <FolderTree
             tree={folders.tree}
+            isInContext={isInContext}
             expanded={folders.expanded}
             onExpand={folders.expand}
             current={current}
@@ -59,10 +66,8 @@ export function FoldersTab({ workspace, file, onContextChanged, theme }: Folders
             workspace={workspace}
             file={open}
             onLoaded={showInTree}
-            onContextChanged={(place) => {
-              void folders.refreshAround(place);
-              onContextChanged();
-            }}
+            context={context}
+            onContextChanged={onContextChanged}
             onBack={() => setOpen(null)}
             theme={theme}
           />

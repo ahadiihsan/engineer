@@ -54,10 +54,12 @@ export function FilesTab({ workspace, files, context, isLoading, error, emptyTex
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
       <div className="flex flex-col gap-3">
         {error && <Notice tone="error" action={<Button size="small" onPress={() => void onChanged()}>Try again</Button>}>{error}</Notice>}
-        <div className="max-w-sm">
-          <SearchField label="Search files" placeholder="Search files or work items…" value={query} onChange={setQuery} />
-        </div>
-        {shown.length > 0 ? (
+        {files.length > 0 && (
+          <div className="max-w-sm">
+            <SearchField label="Search files" placeholder="Search files or work items…" value={query} onChange={setQuery} />
+          </div>
+        )}
+        {shown.length > 0 && (
           <ul className="divide-y divide-line rounded-card border border-line">
             {shown.map((file) => (
               <FileRow
@@ -72,7 +74,8 @@ export function FilesTab({ workspace, files, context, isLoading, error, emptyTex
               />
             ))}
           </ul>
-        ) : (
+        )}
+        {files.length > 0 && shown.length === 0 && (
           <p role="status" className="text-body text-ink-soft">No file matches “{query}”.</p>
         )}
       </div>

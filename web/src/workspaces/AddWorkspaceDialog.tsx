@@ -8,7 +8,15 @@ import { useAction } from "../utils/useAction";
 import { addWorkspace, pickFolder } from "./api";
 import { folderName } from "./folderName";
 
-const EMPTY = { name: "", folder: "", branch: "main", check: "" };
+interface Fields {
+  /** Null until a name is typed. Until then the workspace takes the name of its folder. */
+  name: string | null;
+  folder: string;
+  branch: string;
+  check: string;
+}
+
+const EMPTY: Fields = { name: null, folder: "", branch: "main", check: "" };
 
 interface AddWorkspaceDialogProps {
   isOpen: boolean;
@@ -20,13 +28,12 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
   const [fields, setFields] = useState(EMPTY);
   const picking = useAction();
   const saving = useAction();
-  const name = fields.name.trim();
   const folder = fields.folder.trim();
+  const shownName = fields.name ?? folderName(folder);
+  const name = shownName.trim();
   const error = saving.error || picking.error;
 
-  const set = (change: Partial<typeof EMPTY>) => setFields((prev) => ({ ...prev, ...change }));
-  /** A workspace without a name takes the name of its folder. */
-  const setFolder = (path: string) => set({ folder: path, ...(!name && { name: folderName(path) }) });
+  const set = (change: Partial<Fields>) => setFields((prev) => ({ ...prev, ...change }));
 
   const close = () => {
     setFields(EMPTY);
@@ -38,7 +45,7 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
   const browse = () =>
     picking.run(async () => {
       const path = await pickFolder();
-      if (path) setFolder(path);
+      if (path) set({ folder: path });
     });
 
   const add = () =>
@@ -75,12 +82,12 @@ export function AddWorkspaceDialog({ isOpen, onClose, onAdded }: AddWorkspaceDia
           autoFocus
           label="Name"
           placeholder="payments"
-          value={fields.name}
+          value={shownName}
           onChange={(value) => set({ name: value })}
         />
         <div className="flex items-end gap-2">
           <div className="min-w-0 flex-1">
-            <TextField label="Project folder (optional)" placeholder="/path/to/project" value={fields.folder} onChange={setFolder} />
+            <TextField label="Project folder (optional)" placeholder="/path/to/project" value={fields.folder} onChange={(value) => set({ folder: value })} />
           </div>
           <Button icon={RiFolderAddLine} isPending={picking.isPending} onPress={() => void browse()}>Browse</Button>
         </div>

@@ -6,6 +6,7 @@ import { ContextResourcesPicker } from "../components/ContextResourcesPicker";
 import { WorkspaceBranchPicker } from "../components/WorkspaceBranchPicker";
 import { WorkspaceRightPanel } from "../components/WorkspaceRightPanel";
 import type { SessionRecord, WorkspaceSummary } from "../types";
+import { messageOf } from "../utils/request";
 import { useAction } from "../utils/useAction";
 import type { WorkspacePlace } from "../workspaces/places";
 import { ChatHeader, ConnectionBar } from "./ChatHeader";
@@ -35,7 +36,9 @@ interface ChatPageProps {
   tags?: string[];
   /** What another page asked for. */
   request?: ChatRequest | null;
-  onWorkspacesChanged: () => Promise<void>;
+  /** Called once the request was carried out, so it never runs again. */
+  onRequestHandled: () => void;
+  onWorkspacesChanged: () => Promise<unknown>;
   onWorkItemsCreated: () => void;
   onOpenWorkItem: (item: string, workspace: string) => void;
   onOpenWorkspace: (place: WorkspacePlace) => void;
@@ -51,6 +54,7 @@ export function ChatPage({
   defaultRunner,
   tags = [],
   request,
+  onRequestHandled,
   onWorkspacesChanged,
   onWorkItemsCreated,
   onOpenWorkItem,
@@ -65,7 +69,7 @@ export function ChatPage({
   const [newChat, setNewChat] = useState<{ purpose: ChatPurpose; workspace: string } | null>(null);
   const [doomed, setDoomed] = useState<{ workspace: string; session: SessionRecord } | null>(null);
   const [isListOpen, setListOpen] = useState(false);
-  const archiving = useAction();
+  const [archiveError, setArchiveError] = useState("");
   const deleting = useAction();
 
   const { start, openWorkspace } = open;
@@ -73,9 +77,11 @@ export function ChatPage({
   useEffect(() => {
     if (!request || handled.current === request) return;
     handled.current = request;
+    onRequestHandled();
+    setListOpen(false);
     if (request.start) start({ workspace: request.workspace, ...request.start });
-    else openWorkspace(request.workspace);
-  }, [request, start, openWorkspace]);
+    else if (request.workspace !== workspace) openWorkspace(request.workspace);
+  }, [request, onRequestHandled, workspace, start, openWorkspace]);
 
   // The workspace may have been removed on its own page.
   const isGone = !workspaces.some(({ id }) => id === workspace);
@@ -84,15 +90,22 @@ export function ChatPage({
     if (isGone) openWorkspace(fallback);
   }, [isGone, fallback, openWorkspace]);
 
+  // Another chat may be opened while one is archived or deleted.
+  const shown = useRef({ workspace, sessionId });
+  shown.current = { workspace, sessionId };
   const closeIfOpen = (id: string, entry: SessionRecord) => {
-    if (workspace === id && sessionId === entry.id) openWorkspace(id);
+    if (shown.current.workspace === id && shown.current.sessionId === entry.id) openWorkspace(id);
   };
-  const archive = (id: string, entry: SessionRecord, archived: boolean) =>
-    void archiving.run(async () => {
+  const archive = async (id: string, entry: SessionRecord, archived: boolean) => {
+    setArchiveError("");
+    try {
       await archiveSession(id, entry.id, archived);
       closeIfOpen(id, entry);
       await sessions.refresh(id);
-    });
+    } catch (cause) {
+      setArchiveError(messageOf(cause));
+    }
+  };
   const closeDelete = () => {
     deleting.clearError();
     setDoomed(null);
@@ -123,7 +136,9 @@ export function ChatPage({
           workspaces={workspaces}
           sessions={sessions.byWorkspace}
           open={open}
-          error={archiving.error}
+          failed={sessions.failed}
+          error={archiveError}
+          onHide={() => setListOpen(false)}
           onNewChat={(purpose, id = workspace) => setNewChat({ purpose, workspace: id })}
           onOpenWorkspace={(id) => {
             setListOpen(false);
@@ -131,9 +146,11 @@ export function ChatPage({
           }}
           onOpenSession={(id, entry) => {
             setListOpen(false);
+            const isInUse = ["connecting", "connected", "reconnecting"].includes(open.connection);
+            if (workspace === id && sessionId === entry.id && isInUse) return;
             void open.openSession(id, entry);
           }}
-          onArchive={archive}
+          onArchive={(id, entry, archived) => void archive(id, entry, archived)}
           onDelete={(id, entry) => setDoomed({ workspace: id, session: entry })}
         />
       </aside>

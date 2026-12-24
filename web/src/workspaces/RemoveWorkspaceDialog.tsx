@@ -6,7 +6,7 @@ interface RemoveWorkspaceDialogProps {
   /** Null while nothing is being removed. */
   workspace: string | null;
   onClose: () => void;
-  onRemoved: (id: string) => Promise<void> | void;
+  onRemoved: (id: string) => unknown;
 }
 
 export function RemoveWorkspaceDialog({ workspace, onClose, onRemoved }: RemoveWorkspaceDialogProps) {

@@ -65,6 +65,7 @@ export function App() {
     pages.open("board");
     setOpened({ workspace, itemId });
   };
+  const forgetChatRequest = useCallback(() => setChatRequest(null), []);
   const openChat = (request: ChatRequest) => {
     pages.open("chat");
     setChatRequest(request);
@@ -139,6 +140,7 @@ export function App() {
               defaultRunner={runner}
               tags={work.tags}
               request={chatRequest}
+              onRequestHandled={forgetChatRequest}
               onWorkspacesChanged={selection.refresh}
               onWorkItemsCreated={() => void work.refresh()}
               onOpenWorkItem={openWorkItem}

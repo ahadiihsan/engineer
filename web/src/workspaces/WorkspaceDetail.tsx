@@ -19,7 +19,7 @@ interface WorkspaceDetailProps {
   place: WorkspacePlace;
   onMove: (place: WorkspacePlace) => void;
   onBack: () => void;
-  onChanged: () => Promise<void>;
+  onChanged: () => Promise<boolean>;
   onDirtyChange: (isDirty: boolean) => void;
   onOpenChat: (id: string) => void;
   onOpenSettings: (id: string) => void;
@@ -82,7 +82,7 @@ export function WorkspaceDetail({
             id: "folders",
             label: "Folders",
             keepsState: true,
-            content: <FoldersTab workspace={id} file={place.file} onContextChanged={() => void context.refresh()} theme={theme} />,
+            content: <FoldersTab workspace={id} file={place.file} context={context.data?.entries} onContextChanged={context.refresh} theme={theme} />,
           },
           {
             id: "files",

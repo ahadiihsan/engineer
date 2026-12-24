@@ -7,6 +7,7 @@ const REFRESH_MS = 1000;
 /** The chats of every workspace, kept fresh while the page is open. */
 export function useSessions(workspaces: WorkspaceSummary[], isVisible: boolean) {
   const [byWorkspace, setByWorkspace] = useState<Record<string, SessionRecord[]>>({});
+  const [failed, setFailed] = useState<readonly string[]>([]);
   const running = useRef(new Map<string, AbortController>());
 
   const change = useCallback((workspace: string, update: (sessions: SessionRecord[]) => SessionRecord[]) => {
@@ -30,7 +31,9 @@ export function useSessions(workspaces: WorkspaceSummary[], isVisible: boolean) 
       change(workspace, () => sessions);
       return sessions;
     } catch {
-      return undefined; // The next read, a second later, tries again.
+      // The next read, a second later, tries again.
+      if (!signals.aborted) setFailed((prev) => (prev.includes(workspace) ? prev : [...prev, workspace]));
+      return undefined;
     } finally {
       if (running.current.get(workspace) === controller) running.current.delete(workspace);
     }
@@ -59,7 +62,7 @@ export function useSessions(workspaces: WorkspaceSummary[], isVisible: boolean) 
     change(workspace, (sessions) => sessions.filter((session) => session.id !== id));
   }, [change]);
 
-  return { byWorkspace, refresh, rename, forget };
+  return { byWorkspace, failed, refresh, rename, forget };
 }
 
 export type Sessions = ReturnType<typeof useSessions>;

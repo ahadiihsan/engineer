@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/ds/Button";
 import { Notice } from "@/ds/Notice";
 import type { WorkspaceSummary } from "../../types";
@@ -7,12 +7,12 @@ import { saveSettings } from "../api";
 import { ExecutionSection } from "./ExecutionSection";
 import { FoldersSection } from "./FoldersSection";
 import { ProjectsSection } from "./ProjectsSection";
-import { bodyOf, draftOf, isSameDraft, parallelTasksError, type SettingsDraft } from "./settingsDraft";
+import { bodyOf, draftOf, isSameDraft, parallelTasksError, withTypedProject, type ChangeDraft, type SettingsDraft } from "./settingsDraft";
 
 interface SettingsTabProps {
   workspace: WorkspaceSummary;
-  /** Loads the workspaces again. */
-  onChanged: () => Promise<void>;
+  /** Loads the workspaces again. False when that failed. */
+  onChanged: () => Promise<boolean>;
   onDirtyChange: (isDirty: boolean) => void;
 }
 
@@ -22,6 +22,7 @@ export function SettingsTab({ workspace, onChanged, onDirtyChange }: SettingsTab
   // Null follows what is saved, so a branch switched elsewhere shows up here too.
   const [edited, setEdited] = useState<SettingsDraft | null>(null);
   const [isSaved, setSaved] = useState(false);
+  const [projectError, setProjectError] = useState("");
   const saving = useAction();
   const draft = edited ?? saved;
   const isDirty = !isSameDraft(draft, saved);
@@ -31,16 +32,37 @@ export function SettingsTab({ workspace, onChanged, onDirtyChange }: SettingsTab
   }, [isDirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
 
-  const change = (part: Partial<SettingsDraft>) => {
+  const newestSaved = useRef(saved);
+  newestSaved.current = saved;
+  const change: ChangeDraft = (update) => {
     setSaved(false);
-    setEdited({ ...draft, ...part });
+    setProjectError("");
+    setEdited((prev) => {
+      const newest = prev ?? newestSaved.current;
+      return { ...newest, ...update(newest) };
+    });
+  };
+  const addProject = (): SettingsDraft | null => {
+    const next = withTypedProject(draft);
+    if ("error" in next) {
+      setProjectError(next.error);
+      return null;
+    }
+    change(() => next);
+    return next;
+  };
+  const undo = () => {
+    setProjectError("");
+    setEdited(null);
   };
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (!isDirty || parallelTasksError(draft)) return;
+    const next = addProject();
+    if (!next) return;
     const worked = await saving.run(async () => {
-      await saveSettings(workspace.id, bodyOf(draft));
-      await onChanged();
+      await saveSettings(workspace.id, bodyOf(next));
+      if (!(await onChanged())) throw new Error("The settings are saved, but could not be loaded again.");
     });
     if (!worked) return;
     setEdited(null);
@@ -54,11 +76,11 @@ export function SettingsTab({ workspace, onChanged, onDirtyChange }: SettingsTab
           <FoldersSection
             workspace={workspace}
             folders={draft.folders}
-            onChange={(folders) => change({ folders })}
+            onChange={change}
             onBranchSwitched={() => void onChanged()}
             isDisabled={saving.isPending}
           />
-          <ProjectsSection projects={draft.projects} onChange={(projects) => change({ projects })} isDisabled={saving.isPending} />
+          <ProjectsSection draft={draft} error={projectError} onChange={change} onAdd={addProject} isDisabled={saving.isPending} />
           <ExecutionSection draft={draft} onChange={change} isDisabled={saving.isPending} />
           <p className="wrap-anywhere text-caption font-normal text-ink-soft">Workspace files are kept in {workspace.artifacts_dir}</p>
         </div>
@@ -66,7 +88,7 @@ export function SettingsTab({ workspace, onChanged, onDirtyChange }: SettingsTab
       <div className="flex min-h-15 shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line px-4 py-2">
         {saving.error && <Notice tone="error" className="me-auto">{saving.error}</Notice>}
         <span role="status" className="text-caption text-ink-soft">{isDirty ? "Not saved yet" : isSaved ? "Saved" : ""}</span>
-        <Button isDisabled={!isDirty || saving.isPending} onPress={() => setEdited(null)}>Undo changes</Button>
+        <Button isDisabled={!isDirty || saving.isPending} onPress={undo}>Undo changes</Button>
         <Button type="submit" variant="primary" isDisabled={!isDirty || Boolean(parallelTasksError(draft))} isPending={saving.isPending}>
           Save
         </Button>
