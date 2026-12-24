@@ -94,16 +94,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
     println!("Control Plane UI running at {}", access.link());
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
-    if let Ok(global) = engineer_core::config::GlobalConfig::load(&state.global_config_path) {
-        let workspaces: Vec<engineer_core::config::WorkspaceConfig> = global
-            .workspaces
-            .values()
-            .filter_map(|dir| engineer_core::config::WorkspaceConfig::load_from_dir(dir).ok())
-            .collect();
-        state
-            .icm
-            .recover_interrupted_tasks(&state.global_config_path, &workspaces);
-    }
+    icm::recover_interrupted_tasks(&state);
     let github_listener = tokio::spawn(github::listen(state.clone()));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

@@ -19,12 +19,11 @@ use axum::{Json, Router};
 use chrono::Utc;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::rag::ContextResourcesRegistry;
-use engineer_icm::context::{resolve_context_snapshot, ResolveContextInput};
-use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
+use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    AutomationCapability, ContextSnapshot, EnforcementLevel, ExecutionProfile, IcmWorkItem,
-    NodeDef, NodeExecStatus, PolicyScope, WorkflowRun,
+    AutomationCapability, ContextSnapshot, ExecutionProfile, IcmWorkItem, NodeDef, NodeExecStatus,
+    PolicyScope, WorkflowRun,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,12 +36,10 @@ use crate::icm::chat_sessions::{
     AgentChoice,
 };
 use crate::icm::dto::{RunDetailDto, RunLookupQuery};
-use crate::icm::handlers_runs::{
-    build_run_detail, compute_artifact_digests, load_pinned_policies_for_node,
-    resolve_work_item_id, run_lock_key, verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
-};
-use crate::icm::task_turns::{follow_task_session, TaskSession};
-use crate::icm::{icm_err_to_api, repo_roots_for};
+use crate::icm::handlers_runs::{build_run_detail, commit, open_run, resolve_work_item_id};
+use crate::icm::supervisor::{Agent, RunKey};
+use crate::icm::task_turns::{follow_step_session, follow_task_session, TaskSession};
+use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 use engineer_core::sessions::SessionRecord;
 
@@ -450,6 +447,25 @@ async fn start_or_attach_task_chat(
     chat::attach_chat_socket(socket, running, workspace, item_id).await;
 }
 
+/// Like [`start_or_attach_chat`], for the chat of a step's current attempt: its agent is stopped
+/// when that attempt is called off.
+async fn start_or_attach_step_chat(
+    socket: WebSocket,
+    cfg: ChatLaunchConfig,
+    state: Arc<AppState>,
+    run: RunKey,
+    agent: Agent,
+) {
+    let key = run.chat_key(&cfg.session_id);
+    let hub = Arc::clone(&state.chat_hub);
+    let running = hub.get_or_start(&key, || {
+        let (running, turns) = chat::start_chat_with_turns(cfg, Arc::clone(&hub));
+        follow_step_session(&state, &run, agent, turns);
+        running
+    });
+    chat::attach_chat_socket(socket, running, run.workspace, run.work_item_id).await;
+}
+
 async fn ws_node_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -485,7 +501,8 @@ async fn ws_node_chat(
     let should_resume = existing_session.is_some();
 
     if !should_resume {
-        verify_latest_attempt(&run, &node_id, q.attempt)?;
+        run.latest_attempt(&node_id, q.attempt)
+            .map_err(icm_err_to_api)?;
     }
 
     let exec_status = run
@@ -496,40 +513,17 @@ async fn ws_node_chat(
         .map(|e| e.status)
         .unwrap_or(engineer_icm::model::NodeExecStatus::Pending);
 
-    let chat_key = ChatHub::key(&ws.id, &work_item_id, &session_id);
+    let chat_key = ChatHub::key(&workspace, &work_item_id, &session_id);
     if let Some(running) = state.chat_hub.get(&chat_key) {
-        let ws_name = ws.id.clone();
+        let ws_name = workspace.clone();
         return Ok(ws_upgrade.on_upgrade(move |socket| {
             chat::attach_chat_socket(socket, running, ws_name, work_item_id)
         }));
     }
 
-    let snapshot = match store.load_context_snapshot(&work_item_id, &run_id, &node_id, q.attempt) {
-        Ok(snap) => snap,
-        Err(_) => {
-            let policies =
-                load_pinned_policies_for_node(&store, &run, node).map_err(icm_err_to_api)?;
-            let run_dir = store
-                .run_dir(&work_item_id, &run_id)
-                .map_err(icm_err_to_api)?;
-            let wi_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
-            let repo_roots = repo_roots_for(&ws);
-            resolve_context_snapshot(ResolveContextInput {
-                artifacts_dir: &ws.artifacts_dir,
-                work_item_dir: &wi_dir,
-                run_dir: &run_dir,
-                run: &run,
-                node,
-                attempt: q.attempt,
-                epoch: run.epoch,
-                policies: &policies,
-                repo_roots: &repo_roots,
-                session_isolation: EnforcementLevel::Enforced,
-                now: Utc::now(),
-            })
-            .map_err(icm_err_to_api)?
-        }
-    };
+    let snapshot = store
+        .node_context(&workplace_of(&ws), &run, node, q.attempt, Utc::now())
+        .map_err(icm_err_to_api)?;
 
     let agent = choose_agent(
         AgentChoice::new(q.runner, q.model, q.thinking_level),
@@ -558,7 +552,7 @@ async fn ws_node_chat(
         .and_then(|rec| rec.agent_session_id);
 
     let cfg = ChatLaunchConfig {
-        workspace: ws.id.clone(),
+        workspace: workspace.clone(),
         cwd,
         runner: agent.runner,
         session_id,
@@ -579,8 +573,24 @@ async fn ws_node_chat(
         agent_session_id,
     };
 
-    let hub = Arc::clone(&state.chat_hub);
-    Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)))
+    // The session says which attempt it belongs to, because an older one can be opened as well.
+    let (_, session_attempt, _) = parse_icm_session_meta(&run_id, &cfg.session_id);
+    let attempt = session_attempt.unwrap_or(q.attempt);
+    if run.is_called_off(&node_id, attempt) {
+        // Somebody wants to read or ask about work that was called off, so nothing may stop it.
+        let hub = Arc::clone(&state.chat_hub);
+        return Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)));
+    }
+    let key = RunKey::new(&workspace, &cfg.item_id, &run_id);
+    let agent = Agent {
+        node_id,
+        attempt,
+        task_id: None,
+        session_id: cfg.session_id.clone(),
+        item_dir: cfg.item_dir.clone(),
+    };
+    Ok(ws_upgrade
+        .on_upgrade(move |socket| start_or_attach_step_chat(socket, cfg, state, key, agent)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -833,9 +843,9 @@ async fn ws_task_chat(
     });
 
     if let Some(ref sid) = sid_opt {
-        let chat_key = ChatHub::key(&ws.id, &work_item_id, sid);
+        let chat_key = ChatHub::key(&workspace, &work_item_id, sid);
         if let Some(running) = state.chat_hub.get(&chat_key) {
-            let ws_name = ws.id.clone();
+            let ws_name = workspace.clone();
             return Ok(ws_upgrade.on_upgrade(move |socket| {
                 chat::attach_chat_socket(socket, running, ws_name, work_item_id)
             }));
@@ -867,9 +877,15 @@ async fn ws_task_chat(
     let task_opt = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .ok();
-    let is_resumable = task_opt
-        .as_ref()
-        .is_some_and(|t| t.meta.status == engineer_icm::model::ManagedTaskStatus::InProgress)
+    // Work that was called off can be read, but nobody continues it.
+    let is_wanted = store.load_run(&work_item_id, &run_id).is_ok_and(|run| {
+        let work = record.and_then(|r| Some((r.executor_node_id.as_deref()?, r.executor_attempt)));
+        work.is_none_or(|(node_id, attempt)| !run.is_called_off(node_id, attempt))
+    });
+    let is_resumable = is_wanted
+        && task_opt
+            .as_ref()
+            .is_some_and(|t| t.meta.status == engineer_icm::model::ManagedTaskStatus::InProgress)
         && record.is_none_or(|r| r.status != engineer_icm::model::TaskExecStatus::Merged);
 
     if is_resumable {
@@ -909,16 +925,18 @@ async fn ws_task_chat(
         // A chat saved by an earlier attempt has no say in the current one.
         let current_session = record
             .filter(|_| sid_opt.as_deref() == Some(sess_rec.id.as_str()))
-            .map(|rec| TaskSession {
-                workspace: ws.id.clone(),
-                work_item_id: work_item_id.clone(),
-                run_id: run_id.clone(),
+            .zip(stage.clone())
+            .map(|(rec, node_id)| TaskSession {
+                run: RunKey::new(&workspace, &work_item_id, &run_id),
                 task_id: task_id.clone(),
+                node_id,
                 node_attempt: rec.executor_attempt,
                 task_exec_attempt: rec.task_exec_attempt,
+                session_id: sess_rec.id.clone(),
+                item_dir: item_dir.clone(),
             });
         let cfg = ChatLaunchConfig {
-            workspace: ws.id.clone(),
+            workspace: workspace.clone(),
             cwd,
             runner: sess_rec.runner,
             session_id: sess_rec.id,
@@ -1041,22 +1059,10 @@ async fn run_automation_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, q.work_item_id.as_deref())?;
 
-    let lock = state
-        .icm
-        .run_lock(&run_lock_key(&ws.id, &work_item_id, &run_id))
-        .await;
-    let _in_proc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let node = wf
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
+    let node = open
+        .workflow
         .node(&node_id)
         .ok_or_else(|| ApiError::not_found(format!("Node `{node_id}` not found")))?;
 
@@ -1072,11 +1078,14 @@ async fn run_automation_handler(
         ))
     })?;
 
-    let exec_idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    if run.executions[exec_idx].status != NodeExecStatus::Running {
+    let latest = open
+        .run
+        .latest_attempt(&node_id, body.expected_attempt)
+        .map_err(icm_err_to_api)?;
+    if latest.status != NodeExecStatus::Running {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "Node `{node_id}` must be `running` before executing automation (found `{:?}`)",
-            run.executions[exec_idx].status
+            latest.status
         ))));
     }
 
@@ -1102,24 +1111,6 @@ async fn run_automation_handler(
         )
         .map_err(icm_err_to_api)?;
 
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
-    let tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let digests = compute_artifact_digests(
-        &store,
-        &work_item_id,
-        &run_id,
-        &node_id,
-        body.expected_attempt,
-    )
-    .map_err(icm_err_to_api)?;
-
     let mut data: BTreeMap<String, Value> = BTreeMap::new();
     data.insert("exit_code".to_owned(), json!(exit_code));
     data.insert("succeeded".to_owned(), json!(succeeded));
@@ -1133,31 +1124,13 @@ async fn run_automation_handler(
         summary: format!("Automation `{cmd_display}` exited with code {exit_code}."),
     };
 
-    complete_node_with_trunks(
-        &mut run,
-        &wf,
-        &work_item,
-        &tasks,
-        Some(&exec_state.trunks),
-        &node_id,
-        body.expected_attempt,
-        input,
-        &digests,
-        Utc::now(),
-    )
-    .map_err(icm_err_to_api)?;
+    let now = Utc::now();
+    let applied = open
+        .complete(&node_id, body.expected_attempt, input, now)
+        .map_err(icm_err_to_api)?;
+    commit(&state, &key, &mut open, &applied, now).await?;
 
-    if let Some(res) = run
-        .latest_execution(&node_id)
-        .and_then(|exec| exec.result.as_ref())
-    {
-        store
-            .save_node_result(&work_item_id, &run_id, &node_id, body.expected_attempt, res)
-            .map_err(icm_err_to_api)?;
-    }
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    let detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    let detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
     let output_preview = evidence.chars().take(1200).collect();
 
     Ok(Json(RunAutomationResponse {

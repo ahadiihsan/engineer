@@ -6,7 +6,7 @@
 //! work-item state machine: it MUST NOT import `crate::orchestrator` or
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,25 +14,25 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use engineer_icm::context::validate_task_target_subset;
-use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
+use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    is_task_settings_locked, normalize_task_depends_on, unsatisfied_task_dependencies,
-    validate_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskCompletionRule,
-    ManagedTaskMeta, ManagedTaskStatus, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
+    unsatisfied_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskCompletionRule,
+    ManagedTaskStatus, NodeDef, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
     TaskExecRecord, TaskExecStatus, TrunkState,
 };
-use engineer_icm::validate_slug;
+use engineer_icm::task_scope::{owning_node, task_repo};
+use engineer_icm::{OpenRun, TaskChanges};
 
 use crate::http::ApiError;
+use crate::icm::chat_sessions::AgentChoice;
 use crate::icm::dto::{
     CreateManagedTaskRequest, ExecuteTaskRequest, ExecutionControlResponse, IntegrateMode,
     IntegrateTrunkRequest, IntegrateTrunkResponse, MergeTaskRequest, MergeTaskResponse,
     ReconcileTaskAction, ReconcileTaskRequest, ReviseScopeRequest, ReviseScopeResponse,
     RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
-    UpdateManagedTaskRequest,
 };
 use crate::icm::git::{
     branch_commit, compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base,
@@ -40,15 +40,14 @@ use crate::icm::git::{
     task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
-    build_run_detail, compute_artifact_digests, generate_slug, resolve_work_item_id, run_lock_key,
-    verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
+    build_run_detail, open_run, resolve_work_item_id, RUN_LOCK_TIMEOUT_MS,
 };
-use crate::icm::icm_err_to_api;
 use crate::icm::runner::{
-    find_owning_node, launch_task_execution, resolve_node_snapshot, resolve_task_allowed_paths,
-    resolve_task_repo_name, resolve_ws_target, start_execution_loop, stop_execution_loop,
-    task_in_node_scope,
+    launch_task_execution, resolve_ws_target, start_execution, stop_execution, task_in_node_scope,
 };
+use crate::icm::settle::{has_running_task, settle};
+use crate::icm::supervisor::RunKey;
+use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
 /// Sub-router registering all managed task, runner control, scope revision,
@@ -217,117 +216,21 @@ async fn create_task_handler(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
-    let title = validate_non_empty(&body.title, "title")?.to_owned();
-
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
+    let created = open
+        .create_tasks(
+            &workplace_of(&ws),
+            &body.origin_node_id,
+            body.expected_attempt,
+            vec![body.task],
+            Utc::now(),
+        )
         .map_err(icm_err_to_api)?;
-
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let origin_node = wf.node(&body.origin_node_id).ok_or_else(|| {
-        ApiError::not_found(format!(
-            "Origin node '{}' not found in workflow '{}'",
-            body.origin_node_id, wf.id
-        ))
-    })?;
-
-    let origin_attempt = match body.expected_attempt {
-        Some(expected) => {
-            let idx = verify_latest_attempt(&run, &origin_node.id, expected)?;
-            run.executions[idx].attempt
-        }
-        None => run
-            .latest_execution(&origin_node.id)
-            .map(|e| e.attempt)
-            .unwrap_or(1),
-    };
-
-    if let Some(ref exec_id) = body.executor_node_id {
-        if wf.node(exec_id).is_none() {
-            return Err(ApiError::not_found(format!(
-                "Executor node '{exec_id}' not found in workflow '{}'",
-                wf.id
-            )));
-        }
-    }
-
-    let task_id = match body.id {
-        Some(raw) => {
-            validate_slug(&raw).map_err(icm_err_to_api)?;
-            if store
-                .load_managed_task(&work_item_id, &run_id, &raw)
-                .is_ok()
-            {
-                return Err(ApiError::conflict(format!(
-                    "Managed task '{raw}' already exists in run '{run_id}'"
-                )));
-            }
-            raw
-        }
-        None => generate_slug("task"),
-    };
-
-    let agent_config = body
-        .agent_config
-        .normalized()
-        .map_err(ApiError::bad_request)?;
-    let depends_on = normalize_task_depends_on(body.depends_on);
-
-    let now = Utc::now();
-    let task = ManagedTask {
-        meta: ManagedTaskMeta {
-            id: task_id,
-            title,
-            status: ManagedTaskStatus::Open,
-            priority: body.priority,
-            severity: body.severity,
-            order: body.order,
-            auto_work: body.auto_work,
-            agent_config,
-            origin_node_id: origin_node.id.clone(),
-            origin_attempt,
-            origin_epoch: run.epoch,
-            executor_node_id: body.executor_node_id,
-            task_group: body.task_group,
-            target_repo: body.target_repo,
-            target_paths: body.target_paths,
-            depends_on,
-            retained_in_epoch: None,
-            scope_exceptions: Vec::new(),
-            created_at: now,
-            updated_at: now,
-        },
-        body: body.body,
-    };
-
-    let mut all_tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    all_tasks.push(task.clone());
-    validate_task_dependencies(&all_tasks).map_err(ApiError::conflict)?;
-
-    // Validate task target scope against owning execution node whenever targets are declared.
-    if task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty() {
-        let owner = find_owning_node(&wf, &task)?;
-        let owner_attempt = run
-            .latest_execution(&owner.id)
-            .map(|e| e.attempt)
-            .unwrap_or(1);
-        let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
-        let _ = resolve_task_allowed_paths(&task, &snapshot).map_err(icm_err_to_api)?;
-    }
-
-    store
-        .save_managed_task(&work_item_id, &run_id, &task)
-        .map_err(icm_err_to_api)?;
+    let task = created
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::internal("no task was created"))?;
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -335,159 +238,17 @@ async fn update_task_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
     Query(query): Query<RunLookupQuery>,
-    Json(body): Json<UpdateManagedTaskRequest>,
+    Json(changes): Json<TaskChanges>,
 ) -> Result<Json<ManagedTask>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let mut task = store
-        .load_managed_task(&work_item_id, &run_id, &task_id)
-        .map_err(icm_err_to_api)?;
-    let exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let exec_record = exec_state.tasks.get(&task_id);
-
-    let prev_executor_node_id = task.meta.executor_node_id.clone();
-    let prev_task_group = task.meta.task_group.clone();
-
-    let mutates_locked_fields = body.title.is_some()
-        || body.body.is_some()
-        || body.priority.is_some()
-        || body.severity.is_some()
-        || body.order.is_some()
-        || body.auto_work.is_some()
-        || body.agent_config.is_some()
-        || body.executor_node_id.is_some()
-        || body.task_group.is_some()
-        || body.depends_on.is_some();
-
-    if mutates_locked_fields && is_task_settings_locked(&task, exec_record) {
-        let reason = match exec_record {
-            Some(rec)
-                if matches!(
-                    rec.status,
-                    TaskExecStatus::Running
-                        | TaskExecStatus::AwaitingReview
-                        | TaskExecStatus::Conflict
-                        | TaskExecStatus::Merged
-                ) =>
-            {
-                format!(
-                    "cannot modify task '{task_id}' settings while execution status is {:?}",
-                    rec.status
-                )
-            }
-            _ => format!(
-                "cannot modify task '{task_id}' settings while status is {:?}; settings are editable only while Open or Assigned",
-                task.meta.status
-            ),
-        };
-        return Err(icm_err_to_api(IcmError::InvalidTransition(reason)));
-    }
-
-    if let Some(title) = body.title {
-        task.meta.title = validate_non_empty(&title, "title")?.to_owned();
-    }
-    if let Some(text) = body.body {
-        task.body = text;
-    }
-    if let Some(status) = body.status {
-        if task.meta.status == ManagedTaskStatus::ReconciliationRequired
-            && status != ManagedTaskStatus::ReconciliationRequired
-        {
-            return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-                "cannot change task '{task_id}' out of ReconciliationRequired via PATCH; use /reconcile"
-            ))));
-        }
-        if status == ManagedTaskStatus::Done && task.meta.target_repo.is_some() {
-            return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-                "cannot mark coding task '{task_id}' Done via PATCH; use /merge to enforce scope and trunk checks"
-            ))));
-        }
-        task.meta.status = status;
-    }
-    if let Some(priority) = body.priority {
-        task.meta.priority = priority;
-    }
-    if let Some(severity) = body.severity {
-        task.meta.severity = severity;
-    }
-    if let Some(order) = body.order {
-        task.meta.order = order;
-    }
-    if let Some(auto_work) = body.auto_work {
-        task.meta.auto_work = auto_work;
-    }
-    if let Some(agent_config) = body.agent_config {
-        task.meta.agent_config = agent_config.normalized().map_err(ApiError::bad_request)?;
-    }
-    if let Some(executor_node_id) = body.executor_node_id {
-        let trimmed = executor_node_id.trim();
-        task.meta.executor_node_id = if trimmed.is_empty() {
-            None
-        } else {
-            if wf.node(trimmed).is_none() {
-                return Err(ApiError::not_found(format!(
-                    "Executor node '{trimmed}' not found in workflow '{}'",
-                    wf.id
-                )));
-            }
-            Some(trimmed.to_owned())
-        };
-    }
-    if let Some(task_group) = body.task_group {
-        task.meta.task_group = if task_group.trim().is_empty() {
-            None
-        } else {
-            Some(task_group.trim().to_owned())
-        };
-    }
-    if let Some(depends_on) = body.depends_on {
-        task.meta.depends_on = normalize_task_depends_on(depends_on);
-        let mut all_tasks = store
-            .list_managed_tasks(&work_item_id, &run_id)
-            .map_err(icm_err_to_api)?;
-        if let Some(slot) = all_tasks.iter_mut().find(|t| t.meta.id == task.meta.id) {
-            *slot = task.clone();
-        } else {
-            all_tasks.push(task.clone());
-        }
-        validate_task_dependencies(&all_tasks).map_err(ApiError::conflict)?;
-    }
-
-    let owner_changed = task.meta.executor_node_id != prev_executor_node_id
-        || task.meta.task_group != prev_task_group;
-    if owner_changed && (task.meta.target_repo.is_some() || !task.meta.target_paths.is_empty()) {
-        let owner = find_owning_node(&wf, &task)?;
-        let owner_attempt = run
-            .latest_execution(&owner.id)
-            .map(|e| e.attempt)
-            .unwrap_or(1);
-        let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
-        let _ = resolve_task_allowed_paths(&task, &snapshot).map_err(icm_err_to_api)?;
-    }
-
-    task.meta.updated_at = Utc::now();
-
-    store
-        .save_managed_task(&work_item_id, &run_id, &task)
-        .map_err(icm_err_to_api)?;
-    Ok(Json(task))
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
+    open.change_task(&workplace_of(&ws), &task_id, changes, Utc::now())
+        .map(Json)
+        .map_err(icm_err_to_api)
 }
 
 async fn reconcile_task_handler(
@@ -501,19 +262,13 @@ async fn reconcile_task_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let mut task = store
-        .load_managed_task(&work_item_id, &run_id, &task_id)
-        .map_err(icm_err_to_api)?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
+    let run = &open.run;
+    let mut task = open
+        .required_task(&task_id)
+        .map_err(icm_err_to_api)?
+        .clone();
 
     if task.meta.status != ManagedTaskStatus::ReconciliationRequired {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
@@ -535,9 +290,7 @@ async fn reconcile_task_handler(
         ReconcileTaskAction::Rework => {
             task.meta.status = ManagedTaskStatus::Open;
             task.meta.retained_in_epoch = Some(run.epoch);
-            let mut exec_state = store
-                .load_execution_state(&work_item_id, &run_id)
-                .map_err(icm_err_to_api)?;
+            let mut exec_state = open.execution.clone();
             if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
                 if rec.status != TaskExecStatus::Running {
                     rec.status = TaskExecStatus::Idle;
@@ -579,41 +332,36 @@ async fn revise_scope_handler(
         return Err(ApiError::bad_request("added_paths must not be empty"));
     }
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
+    let (run, wf) = (&open.run, &open.workflow);
+    let mut task = open
+        .required_task(&task_id)
+        .map_err(icm_err_to_api)?
+        .clone();
+    let mut exec_state = open.execution.clone();
+
+    let owner = owning_node(wf, &task).map_err(icm_err_to_api)?;
+    run.latest_attempt(&owner.id, body.expected_attempt)
         .map_err(icm_err_to_api)?;
 
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let mut task = store
-        .load_managed_task(&work_item_id, &run_id, &task_id)
-        .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-
-    let owner = find_owning_node(&wf, &task)?;
-    let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
-
-    let all_tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let blocking = unsatisfied_task_dependencies(&task, &all_tasks);
+    let blocking = unsatisfied_task_dependencies(&task, &open.tasks);
     if !blocking.is_empty() {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "cannot execute task '{task_id}': waiting on dependencies: {}",
             blocking.join(", ")
         ))));
     }
-    let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, body.expected_attempt)?;
-    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+    let snapshot = store
+        .node_context(
+            &workplace_of(&ws),
+            run,
+            owner,
+            body.expected_attempt,
+            Utc::now(),
+        )
+        .map_err(icm_err_to_api)?;
+    let repo_name = task_repo(&task, &snapshot).map_err(icm_err_to_api)?;
 
     // Reject any path matching hard_excluded_patterns unconditionally.
     for path in &body.added_paths {
@@ -707,17 +455,9 @@ async fn start_execution_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let resp = start_execution_loop(
-        state,
-        workspace,
-        work_item_id,
-        run_id,
-        req.node_id,
-        req.runner,
-        req.model,
-        req.thinking_level,
-    )
-    .await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let agent = AgentChoice::new(req.runner, req.model, req.thinking_level);
+    let resp = start_execution(&state, &key, req.node_id, agent).await?;
     Ok(Json(resp))
 }
 
@@ -732,7 +472,8 @@ async fn stop_execution_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let resp = stop_execution_loop(state, workspace, work_item_id, run_id, req.node_id).await?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let resp = stop_execution(&state, &key, req.node_id).await?;
     Ok(Json(resp))
 }
 
@@ -746,33 +487,20 @@ async fn execute_task_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
+    let (run, wf) = (&open.run, &open.workflow);
+    let mut task = open
+        .required_task(&task_id)
+        .map_err(icm_err_to_api)?
+        .clone();
+    let mut exec_state = open.execution.clone();
+
+    let owner = owning_node(wf, &task).map_err(icm_err_to_api)?;
+    run.latest_attempt(&owner.id, body.expected_attempt)
         .map_err(icm_err_to_api)?;
 
-    let run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let mut task = store
-        .load_managed_task(&work_item_id, &run_id, &task_id)
-        .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-
-    let owner = find_owning_node(&wf, &task)?;
-    let _ = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
-
-    let all_tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let blocking = unsatisfied_task_dependencies(&task, &all_tasks);
+    let blocking = unsatisfied_task_dependencies(&task, &open.tasks);
     if !blocking.is_empty() {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "cannot execute task '{task_id}': waiting on dependencies: {}",
@@ -781,18 +509,16 @@ async fn execute_task_handler(
     }
 
     let record = launch_task_execution(
-        Arc::clone(&state),
-        &workspace,
+        &state,
+        &key,
         &ws,
         &store,
-        &run,
+        run,
         owner,
         body.expected_attempt,
         &mut task,
         &mut exec_state,
-        body.runner,
-        body.model,
-        body.thinking_level,
+        AgentChoice::new(body.runner, body.model, body.thinking_level),
     )?;
 
     Ok(Json(record))
@@ -820,13 +546,15 @@ async fn get_task_diff_handler(
         .load_execution_state(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
 
-    let owner = find_owning_node(&wf, &task)?;
+    let owner = owning_node(&wf, &task).map_err(icm_err_to_api)?;
     let owner_attempt = run
         .latest_execution(&owner.id)
         .map(|e| e.attempt)
         .unwrap_or(1);
-    let snapshot = resolve_node_snapshot(&store, &ws, &run, owner, owner_attempt)?;
-    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+    let snapshot = store
+        .node_context(&workplace_of(&ws), &run, owner, owner_attempt, Utc::now())
+        .map_err(icm_err_to_api)?;
+    let repo_name = task_repo(&task, &snapshot).map_err(icm_err_to_api)?;
     let (repo_path, _base) = resolve_ws_target(&ws, &repo_name)?;
 
     let trunk_branch = exec_state
@@ -854,6 +582,54 @@ async fn get_task_diff_handler(
     }))
 }
 
+/// Finishes a running step once every task it owns is merged, if its rules say so. A step that
+/// cannot finish yet, for example because a document is missing, stays open for its owner.
+fn complete_when_all_merged(
+    open: &mut OpenRun<'_>,
+    owner: &NodeDef,
+    attempt: u32,
+    (actor_id, actor_role): (String, String),
+    now: DateTime<Utc>,
+) -> engineer_icm::Result<bool> {
+    let is_running = open
+        .run
+        .latest_execution(&owner.id)
+        .is_some_and(|exec| exec.status == NodeExecStatus::Running);
+    let Some(policy) = owner.task_policy.managed_tasks.as_ref() else {
+        return Ok(false);
+    };
+    let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule else {
+        return Ok(false);
+    };
+    let statuses: Vec<ManagedTaskStatus> = open
+        .tasks
+        .iter()
+        .filter(|t| task_in_node_scope(t, &owner.id, policy.task_group.as_deref()))
+        .map(|t| t.meta.status)
+        .filter(|status| *status != ManagedTaskStatus::Cancelled)
+        .collect();
+    let all_done = statuses.iter().all(|s| *s == ManagedTaskStatus::Done);
+    if !is_running || !all_done || (statuses.is_empty() && !allow_zero_done) {
+        return Ok(false);
+    }
+
+    let submission = CompleteNodeInput {
+        outcome: "tasks_merged".to_owned(),
+        data: BTreeMap::default(),
+        actor_id: Some(actor_id),
+        actor_role: Some(actor_role),
+        summary: format!(
+            "All scoped managed tasks merged into run trunk ({} done)",
+            statuses.len()
+        ),
+    };
+    match open.complete(&owner.id, attempt, submission, now) {
+        Ok(applied) => open.commit(&applied).map(|()| true),
+        Err(IcmError::ContractViolation(_) | IcmError::InvalidTransition(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 async fn merge_task_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
@@ -866,28 +642,12 @@ async fn merge_task_handler(
     let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
     let actor_role = validate_non_empty(&body.actor_role, "actor_role")?.to_owned();
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
-    let mut exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
+    let mut exec_state = open.execution.clone();
 
     if matches!(
         task.meta.status,
@@ -901,8 +661,12 @@ async fn merge_task_handler(
         ))));
     }
 
-    let owner = find_owning_node(&wf, &task)?.clone();
-    let owner_exec_idx = verify_latest_attempt(&run, &owner.id, body.expected_attempt)?;
+    let owner = owning_node(&open.workflow, &task)
+        .map_err(icm_err_to_api)?
+        .clone();
+    open.run
+        .latest_attempt(&owner.id, body.expected_attempt)
+        .map_err(icm_err_to_api)?;
 
     // Verify expected_task_exec_attempt to reject stale merges from earlier retries.
     let current_exec_attempt = exec_state
@@ -932,25 +696,33 @@ async fn merge_task_handler(
         )));
     }
 
-    let snapshot = resolve_node_snapshot(&store, &ws, &run, &owner, body.expected_attempt)?;
-    let repo_name = resolve_task_repo_name(&task, &snapshot).map_err(icm_err_to_api)?;
+    let snapshot = store
+        .node_context(
+            &workplace_of(&ws),
+            &open.run,
+            &owner,
+            body.expected_attempt,
+            Utc::now(),
+        )
+        .map_err(icm_err_to_api)?;
+    let repo_name = task_repo(&task, &snapshot).map_err(icm_err_to_api)?;
     let (repo_path, base_branch) = resolve_ws_target(&ws, &repo_name)?;
 
     let trunk_branch = exec_state
         .trunks
         .get(&repo_name)
         .map(|t| t.trunk_branch.clone())
-        .unwrap_or_else(|| run_trunk_branch(&run.id));
+        .unwrap_or_else(|| run_trunk_branch(&run_id));
     let task_branch = exec_state
         .tasks
         .get(&task_id)
         .and_then(|r| r.branch.clone())
-        .unwrap_or_else(|| task_branch_name(&run.id, &task_id));
+        .unwrap_or_else(|| task_branch_name(&run_id, &task_id));
     let wt_dir = exec_state
         .tasks
         .get(&task_id)
         .and_then(|r| r.worktree_path.as_deref().map(PathBuf::from))
-        .unwrap_or_else(|| task_worktree_dir(&repo_path, &run.id, &task_id));
+        .unwrap_or_else(|| task_worktree_dir(&repo_path, &run_id, &task_id));
 
     let diff = compute_diff_for_task(
         &repo_path,
@@ -1047,10 +819,8 @@ async fn merge_task_handler(
         rec.updated_at = Some(now);
         rec.clone()
     };
-    exec_state.active = exec_state
-        .tasks
-        .values()
-        .any(|r| r.status == TaskExecStatus::Running);
+    exec_state.active =
+        has_running_task(&exec_state) || !state.icm.supervisor.schedules(&key).is_empty();
 
     task.meta.status = ManagedTaskStatus::Done;
     task.meta.updated_at = now;
@@ -1062,84 +832,22 @@ async fn merge_task_handler(
         .save_execution_state(&work_item_id, &run_id, &exec_state)
         .map_err(icm_err_to_api)?;
 
-    // Check governance-preserving auto-completion when owning node has AllDone.
-    let mut node_auto_completed = false;
-    if run.executions[owner_exec_idx].status == NodeExecStatus::Running {
-        if let Some(policy) = owner.task_policy.managed_tasks.as_ref() {
-            if let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule {
-                let all_tasks = store
-                    .list_managed_tasks(&work_item_id, &run_id)
-                    .map_err(icm_err_to_api)?;
-                let mut done_count = 0usize;
-                let mut all_done = true;
-                for t in &all_tasks {
-                    if !task_in_node_scope(t, &owner.id, policy.task_group.as_deref())
-                        || t.meta.status == ManagedTaskStatus::Cancelled
-                    {
-                        continue;
-                    }
-                    if t.meta.status == ManagedTaskStatus::Done {
-                        done_count += 1;
-                    } else {
-                        all_done = false;
-                        break;
-                    }
-                }
-                if all_done && (done_count > 0 || allow_zero_done) {
-                    let artifact_digests = compute_artifact_digests(
-                        &store,
-                        &work_item_id,
-                        &run_id,
-                        &owner.id,
-                        body.expected_attempt,
-                    )
-                    .map_err(icm_err_to_api)?;
-                    let complete_res = complete_node_with_trunks(
-                        &mut run,
-                        &wf,
-                        &work_item,
-                        &all_tasks,
-                        Some(&exec_state.trunks),
-                        &owner.id,
-                        body.expected_attempt,
-                        CompleteNodeInput {
-                            outcome: "tasks_merged".to_owned(),
-                            data: Default::default(),
-                            actor_id: Some(actor_id),
-                            actor_role: Some(actor_role),
-                            summary: format!(
-                                "All scoped managed tasks merged into run trunk ({done_count} done)"
-                            ),
-                        },
-                        &artifact_digests,
-                        now,
-                    );
-                    if complete_res.is_ok() {
-                        if let Some(result) = run
-                            .executions
-                            .iter()
-                            .find(|e| e.node_id == owner.id && e.attempt == body.expected_attempt)
-                            .and_then(|e| e.result.as_ref())
-                        {
-                            store
-                                .save_node_result(
-                                    &work_item_id,
-                                    &run_id,
-                                    &owner.id,
-                                    body.expected_attempt,
-                                    result,
-                                )
-                                .map_err(icm_err_to_api)?;
-                        }
-                        store.save_run(&run).map_err(icm_err_to_api)?;
-                        node_auto_completed = true;
-                    }
-                }
-            }
-        }
-    }
+    open.execution = exec_state;
+    open.tasks = store
+        .list_managed_tasks(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let node_auto_completed = complete_when_all_merged(
+        &mut open,
+        &owner,
+        body.expected_attempt,
+        (actor_id, actor_role),
+        now,
+    )
+    .map_err(icm_err_to_api)?;
+    // Finishing the step can satisfy a join, which calls off the branches it no longer needs.
+    settle(&state, &key, &mut open, now).await;
 
-    let run_detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    let run_detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
     Ok(Json(MergeTaskResponse {
         task,
         exec_record: updated_rec,
@@ -1160,8 +868,8 @@ async fn integrate_trunk_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
     let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
 
-    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
-    let lock = state.icm.run_lock(&lkey).await;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&key).await;
     let _inproc = lock.lock().await;
     let _file_lock = store
         .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
@@ -1246,6 +954,7 @@ async fn integrate_trunk_handler(
 mod tests {
     use super::*;
     use crate::icm::git::ensure_run_trunk;
+    use crate::icm::supervisor::{register_agent, Agent};
     use crate::icm::task_turns::{follow_task_session, record_turn, TaskSession};
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
@@ -1973,6 +1682,15 @@ mod tests {
         store
             .save_execution_state(&wi_id, &run_id, &exec_state)
             .expect("save exec");
+        let key = RunKey::new(&env.ws_id, &wi_id, &run_id);
+        let agent = Agent {
+            node_id: "build".to_owned(),
+            attempt: 1,
+            task_id: Some("t-run".to_owned()),
+            session_id: format!("{run_id}:build:t-run:exec-1"),
+            item_dir: env.repo.clone(),
+        };
+        let _agent = register_agent(&env.state, &key, agent);
 
         let (st, err) = send_json(
             &env.router,
@@ -2463,6 +2181,24 @@ mod tests {
         assert_eq!(st, StatusCode::CREATED, "create task: {body}");
     }
 
+    /// The session of an agent that works on `t-1`.
+    fn task_session(
+        env: &TaskTestEnv,
+        wi_id: &str,
+        run_id: &str,
+        task_exec_attempt: u32,
+    ) -> TaskSession {
+        TaskSession {
+            run: RunKey::new(&env.ws_id, wi_id, run_id),
+            task_id: "t-1".to_owned(),
+            node_id: "build".to_owned(),
+            node_attempt: 1,
+            task_exec_attempt,
+            session_id: format!("{run_id}:build:t-1:exec-{task_exec_attempt}"),
+            item_dir: env.repo.clone(),
+        }
+    }
+
     /// Waits until the task has stopped running at `exec_attempt` or later.
     async fn wait_until_stopped(
         env: &TaskTestEnv,
@@ -2571,6 +2307,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_can_be_stopped_while_a_task_file_is_damaged() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let files = [("src/a.rs", "pub fn a() {}\n")];
+        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
+        state.tasks.get_mut("t-1").expect("record").status = TaskExecStatus::Running;
+        store
+            .save_execution_state(&wi_id, &run_id, &state)
+            .expect("save");
+        let tasks = store.run_dir(&wi_id, &run_id).expect("dir").join("tasks");
+        fs::write(tasks.join("t-1.md"), "---\nid: [\n---\n").expect("damage");
+        assert!(store.list_managed_tasks(&wi_id, &run_id).is_err());
+
+        let uri = run_url(&env, &run_id, "execution/stop");
+        let (st, reply) = send_json(&env.router, "POST", &uri, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        let state = store.load_execution_state(&wi_id, &run_id).expect("state");
+        assert_eq!(state.tasks["t-1"].status, TaskExecStatus::Interrupted);
+    }
+
+    #[tokio::test]
     async fn a_failed_task_can_change_agent_and_run_again() {
         let env = setup_task_env();
         let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
@@ -2615,14 +2376,7 @@ mod tests {
         store
             .save_managed_task(&wi_id, &run_id, &task)
             .expect("save task");
-        let session = |task_exec_attempt| TaskSession {
-            workspace: env.ws_id.clone(),
-            work_item_id: wi_id.clone(),
-            run_id: run_id.clone(),
-            task_id: "t-1".to_owned(),
-            node_attempt: 1,
-            task_exec_attempt,
-        };
+        let session = |task_exec_attempt| task_session(&env, &wi_id, &run_id, task_exec_attempt);
         let status = || {
             let state = store.load_execution_state(&wi_id, &run_id).expect("state");
             state.tasks["t-1"].status
@@ -2704,14 +2458,7 @@ mod tests {
                 .expect("save state");
 
             let (tx, turns) = tokio::sync::broadcast::channel(4);
-            let session = TaskSession {
-                workspace: env.ws_id.clone(),
-                work_item_id: wi_id.clone(),
-                run_id: run_id.clone(),
-                task_id: "t-1".to_owned(),
-                node_attempt: 1,
-                task_exec_attempt: 1,
-            };
+            let session = task_session(&env, &wi_id, &run_id, 1);
             follow_task_session(env.state.clone(), session, was_given_work, turns);
             tx.send((false, "failed".to_owned())).expect("send");
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -2735,9 +2482,31 @@ mod tests {
             let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
             assert_eq!(rec.status, TaskExecStatus::Failed);
             // The runner must not keep relaunching a task that fails.
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
             let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
             assert_eq!(rec.task_exec_attempt, attempt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_has_to_wait_starts_when_there_is_room() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        for (id, path) in [
+            ("t-1", "src/a.rs"),
+            ("t-2", "src/b.rs"),
+            ("t-3", "src/c.rs"),
+        ] {
+            create_build_task(&env, &run_id, id, json!([path])).await;
+        }
+        let start = run_url(&env, &run_id, "execution/start");
+        let body = json!({ "node_id": "build", "runner": NO_SUCH_AGENT });
+        let (st, started) = send_json(&env.router, "POST", &start, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "start: {started}");
+        assert_eq!(started["scheduled_tasks"], json!(["t-1", "t-2"]));
+        for id in ["t-1", "t-2", "t-3"] {
+            let rec = wait_until_stopped(&env, &wi_id, &run_id, id, 1).await;
+            assert_eq!(rec.status, TaskExecStatus::Failed, "{id}");
         }
     }
 

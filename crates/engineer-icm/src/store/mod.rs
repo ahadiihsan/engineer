@@ -3,6 +3,9 @@
 
 pub mod definitions;
 pub mod fs;
+mod node_context;
+mod open_run;
+mod run_tasks;
 pub mod runs;
 
 use std::path::{Path, PathBuf};
@@ -12,6 +15,9 @@ pub use fs::{
     atomic_write, format_markdown_frontmatter, load_yaml, parse_markdown_frontmatter, save_yaml,
     RunFileLock,
 };
+pub use node_context::Workplace;
+pub use open_run::OpenRun;
+pub use run_tasks::{NewTask, TaskChanges};
 
 /// Atomic YAML/Markdown store rooted at a global ICM library and a workspace `artifacts_dir/icm`.
 #[derive(Debug, Clone)]

@@ -77,6 +77,16 @@ impl IcmStore {
         RunFileLock::acquire(&dir, timeout_ms)
     }
 
+    /// The IDs of all work items, including those whose files cannot be read.
+    pub fn work_item_ids(&self) -> Result<Vec<String>> {
+        slug_folders(&self.workspace_root().join(WORK_ITEMS_DIR))
+    }
+
+    /// The IDs of all runs of a work item, including those whose files cannot be read.
+    pub fn run_ids(&self, work_item_id: &str) -> Result<Vec<String>> {
+        slug_folders(&self.work_item_dir(work_item_id)?.join(RUNS_DIR))
+    }
+
     /// Lists all persisted work items sorted by `id`.
     pub fn list_work_items(&self) -> Result<Vec<IcmWorkItem>> {
         let root = self.workspace_root().join(WORK_ITEMS_DIR);
@@ -483,4 +493,23 @@ fn collect_regular_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Resu
         }
     }
     Ok(())
+}
+
+/// The names of the folders in `root` that can be IDs, sorted. None if `root` does not exist.
+fn slug_folders(root: &Path) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(IcmError::io(root, source)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| IcmError::io(root, source))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() && validate_slug(&name).is_ok() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }

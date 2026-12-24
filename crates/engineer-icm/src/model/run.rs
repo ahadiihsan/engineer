@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::{IcmError, Result};
 use crate::model::actor::AuthorityEnforcement;
 use crate::model::policy::PolicyScope;
 use crate::model::task::InternalTask;
@@ -66,6 +67,17 @@ impl NodeExecStatus {
             self,
             Self::Completed | Self::Failed | Self::Skipped | Self::Superseded | Self::Cancelled
         )
+    }
+
+    /// Whether an attempt in this status can be started.
+    pub fn can_start(self) -> bool {
+        matches!(self, Self::Ready | Self::Blocked)
+    }
+
+    /// Returns `true` while somebody can work on this execution. A `Pending` one still waits for
+    /// the steps before it.
+    pub fn is_open(self) -> bool {
+        !self.is_terminal() && self != Self::Pending
     }
 }
 
@@ -147,6 +159,9 @@ pub struct ApprovalRecord {
     pub comment: String,
     pub decided_at: DateTime<Utc>,
 }
+
+/// The [`RevisionRecord::actor_id`] of an agent that sends work back through the MCP tools.
+pub const MCP_ACTOR_ID: &str = "mcp";
 
 /// Audit entry recorded whenever an upstream revision increments `run.epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +251,41 @@ impl WorkflowRun {
             .iter()
             .filter(|e| e.node_id == node_id)
             .max_by_key(|e| e.attempt)
+    }
+
+    /// The latest execution of a node, if it is the attempt that the caller has in mind.
+    pub fn latest_attempt(&self, node_id: &str, expected: u32) -> Result<&NodeExecution> {
+        let latest = self
+            .latest_execution(node_id)
+            .ok_or_else(|| IcmError::NotFound(format!("node '{node_id}' not found in the run")))?;
+        if latest.attempt == expected {
+            return Ok(latest);
+        }
+        Err(IcmError::StaleAttempt {
+            node_id: node_id.to_owned(),
+            expected,
+            current: latest.attempt,
+        })
+    }
+
+    /// Whether nobody should work on this attempt any more, because it was cancelled or because
+    /// work was sent back past it. Retrying or reopening a step replaces its attempt too, but the
+    /// work goes on, so then the last attempt before the next send-back decides.
+    pub fn is_called_off(&self, node_id: &str, attempt: u32) -> bool {
+        let is_off = |e: &NodeExecution| {
+            matches!(
+                e.status,
+                NodeExecStatus::Superseded | NodeExecStatus::Cancelled
+            )
+        };
+        let of_node = || self.executions.iter().filter(|e| e.node_id == node_id);
+        let Some(asked) = of_node().find(|e| e.attempt == attempt) else {
+            return false;
+        };
+        let last = of_node()
+            .filter(|e| e.epoch == asked.epoch)
+            .max_by_key(|e| e.attempt);
+        asked.status == NodeExecStatus::Cancelled || last.is_some_and(is_off)
     }
 
     /// Returns a mutable reference to the execution with the highest `attempt` for `node_id`.

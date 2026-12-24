@@ -38,6 +38,15 @@ pub enum NodeKind {
     Approval,
 }
 
+impl NodeKind {
+    /// Whether somebody does this node. The other kinds only route the run and complete by
+    /// themselves, except for a decision that found no way on: a person can retry it by hand. That
+    /// only helps if its conditions read something the person submits.
+    pub fn is_worked_on(&self) -> bool {
+        matches!(self, Self::Task | Self::Approval)
+    }
+}
+
 /// Execution capability profile.
 ///
 /// `Cognitive` is unconditionally clamped to `ReadOnly` for repository targets
