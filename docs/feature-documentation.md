@@ -38,7 +38,7 @@ flowchart TB
     subgraph Disk["Local Filesystem & External CLIs"]
         FS["~/.engineer/ + artifacts_dir/"]
         REPO["Target Git Repos + .worktrees/"]
-        AGENTS["CLIs: claude, codex, agy, opencode, deepseek, command-code, gcloud, sql-mcp"]
+        AGENTS["CLIs: claude, codex, agy, opencode, deepseek, command-code, gcloud, plugin commands"]
     end
 
     WEB --> API & SSE & CHUB & PHUB
@@ -46,7 +46,7 @@ flowchart TB
     CLI -->|"engineer ui"| Server
     CLI -->|"engineer mcp"| MCP
     MCP --> Core
-    MCP -->|"sql_* bridge"| AGENTS
+    MCP -->|"enabled plugin tools"| AGENTS
     API & ORCH & GH --> Core
     ORCH --> WT & CHUB
     WT --> REPO
@@ -59,7 +59,7 @@ flowchart TB
 
 ```text
 ~/.engineer/ (or dirname($ENGINEER_CONFIG))
-├── config.yaml                          # GlobalConfig (workspaces, active_workspace, github_issue_listener, sql_mcp, gcloud, agents)
+├── config.yaml                          # GlobalConfig (workspaces, active_workspace, github_issue_listener, gcloud, agents)
 └── master.key                           # 32-byte AES-256-GCM key (base64, 0600 on Unix)
 
 <artifacts_dir>/
@@ -248,20 +248,23 @@ sequenceDiagram
 - **VS Code–Inspired Welcome Empty State (`WorkspaceEmptyState.tsx`, `AddWorkspaceModal.tsx`)**: When no workspaces are registered, **Dashboard**, **Board**, and **Workspaces** render a centered Welcome screen with **Add workspace…** (`POST /api/workspaces`, supporting git repositories, plain non-git folders via `POST /api/pick-folder`, or standalone planning-only workspaces via `init_standalone_workspace`), **Configure Engineer settings**, and a copyable `engineer init` CLI snippet.
 - **Workspaces Chat View (`WorkspaceChatView.tsx`)**: Two-pane workspace & session explorer:
   - **Sidebar**: Top `New chat` and `New PRD intake` actions (prompting a searchable workspace picker when >1 workspace exists), per-workspace session list with auto-resume on click and hover/focus archive toggle (`PUT /api/workspaces/{ws}/sessions/{sid}/archive`), and hover/focus workspace actions: **`+`** (new chat in workspace) and **`⋮`** menu (**Settings** full panel, **Manage files**, **Open in file manager**, **Delete from Engineer**).
-  - **Workspace Removal (`DELETE /api/workspaces/{ws}`)**: Unregisters the workspace from `~/.engineer/config.yaml` without deleting files/repos on disk, updates `active_workspace`, clears stale board cards/localStorage selection, and delists the workspace from all SQL MCP credentials.
+  - **Workspace Removal (`DELETE /api/workspaces/{ws}`)**: Unregisters the workspace from `~/.engineer/config.yaml` without deleting files/repos on disk, updates `active_workspace` and clears stale board cards/localStorage selection. Plugin workspace restrictions are retained until explicitly edited.
 - **Workspace Settings Panel (`WorkspaceSettingsPanel`, `PUT /api/workspaces/{ws}/settings`)**: Opens directly as a full panel inside the Workspaces main pane (or modal):
   - **Source Folders (`targets`)**: Add/remove target codebases via OS-native folder picker (`POST /pick-folder`). Auto-derives `github_repositories` from `git remote -v` (ignoring non-git folders).
   - **GitHub Organization Projects**: Add/remove `https://github.com/orgs/<org>/projects/<num>` URLs; validates and fetches titles via `gh api graphql`.
   - **Dev Execution**: Configures `default_agent`, `model` + `thinking_level` (via the unified `ModelSelector` with `Agent default` fallback), `max_parallel_tasks`, and `merge_strategy` (`squash` | `rebase_ff` | `merge`). Note: parallel git worktree execution in `Dev` requires a git repository target.
 
 ### 6.2 Global Settings (`GET`/`PUT /api/settings`)
-Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **GitHub**, **SQL Databases**, **Google Cloud**):
+Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **Appearance**, **GitHub**, **Google Cloud**, **Embeddings**):
 1. **AI Agents**: Scans `PATH` for `codex`, `claude`, `agy`, `opencode`, `deepseek`, `command-code`; enables/disables runners and configures `default_model` and `default_thinking_level` via `ModelSelector`.
 2. **GitHub**: Toggles 60s background polling of connected repos and GitHub Projects into Draft work items.
-3. **SQL Databases (SQL MCP)**: Enables SQL tools in `engineer-mcp`, read-only toggle (with hardened read-only SQL filtering), encrypted DB credentials (AES-256-GCM via `~/.engineer/master.key`), per-workspace scoping (delisted automatically on workspace removal), and live connection testing (`SELECT 1`).
-4. **Google Cloud (GCloud CLI)**: Enable toggle, read-only mode, live auth check (`gcloud auth list` + ADC), and modal login flow.
+3. **Google Cloud (GCloud CLI)**: Enable toggle, read-only mode, live auth check (`gcloud auth list` + ADC), and modal login flow.
 
 ---
+
+### 6.3 Plugins
+
+The [Plugins page](plugins.md) manages installation, permissions, encrypted settings and removal. Skill plugins expose SKILL.md instructions and bundled assets to chat runners. The official SQL MCP package by ecplane contributes database credentials, connection tests and SQL tools through the same interfaces as local packages.
 
 ## 7. Dashboard, Usage & Workspace Files
 
@@ -281,4 +284,4 @@ Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **
 | **Task Execution** | Sequential single-ticket "pager" editing target repo directly | **Parallel background `Orchestrator`** with work trunk (`work/<id>`), isolated worktrees (`tasks/<id>/<ticket>`), in-app `TaskDiffReview`, local merge strategies, and conflict supervision. |
 | **Agent Interaction** | Collapsible bottom `xterm.js` PTY terminal only | **Structured Chat Mode** (default, with media attachments & inline approvals) + toggleable **Terminal (PTY)** in a split pane inside the Work Item modal. |
 | **Delivery Stage** | Active Stage 8 agent session that writes ADRs & runs `delivery_sync` | **Auto-archived** to `archive/<ID>` upon advancing from `Verification` or marking last ticket `Done`. |
-| **Integrations** | Not in PRD | **SQL MCP bridge**, **GCloud CLI**, **GitHub Projects**, and **Agent model probing**. |
+| **Integrations** | Not in PRD | **SQL MCP plugin**, **GCloud CLI**, **GitHub Projects**, and **Agent model probing**. |

@@ -129,7 +129,8 @@ Break down raw PRDs into atomic, vertically shippable work items or run multi-ag
 | **Stage & Gate State Machine** | `triage → brief → spec → design → tickets → dev → verification → delivery`, with human approval gates, stage parity checks, and upstream rewind. |
 | **Orchestrated Dev Execution** | Per-task git worktrees, work-trunk branching (`work/<item-id>`), DAG scheduling, in-app diff review, and live agent session jump-in. |
 | **Local Web Control Plane** | `engineer ui` serves an embedded React 19 UI on `127.0.0.1:4321` with Kanban board, interactive PTY terminals, chat mode, and file manager. |
-| **Stdio MCP Server** | `engineer mcp` exposes bounded stage context, artifact submission, verification, PRD proposals, and AES-256-GCM encrypted SQL MCP tooling. |
+| **[Plugins](docs/plugins.md)** | Manage agent skills, local MCP servers, notification hooks, encrypted settings and themes. Load separately distributed plugins from a local catalog or folder. |
+| **Stdio MCP Server** | `engineer mcp` exposes bounded stage context, artifact submission, verification, PRD proposals, and tools from enabled plugins. |
 
 ### Footprint
 
@@ -215,7 +216,7 @@ After restarting `engineer ui`, hard-refresh the browser (`Cmd+Shift+R` / `Ctrl+
 ## 🔒 Security & Privacy
 
 - `engineer ui` binds strictly to `127.0.0.1` and enforces a localhost `Origin` guard on HTTP and WebSocket routes.
-- Database credentials configured for SQL MCP are encrypted at rest with AES-256-GCM using a `0o600` master key (`master.key`, or `ENGINEER_MASTER_KEY`).
+- Secrets configured for plugins, including SQL database passwords, are encrypted at rest with AES-256-GCM using a `0o600` master key (`master.key`, or `ENGINEER_MASTER_KEY`).
 - Uploaded attachments are served with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forced `attachment` disposition for non-raster/SVG content.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and scope.
 

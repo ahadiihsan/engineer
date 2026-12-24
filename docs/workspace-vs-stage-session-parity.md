@@ -17,7 +17,7 @@ The biggest gaps affecting users right now:
 5. **Worktree file resolution gap (backend)** — `resolve_any_workspace_file` only searches `ws.targets` and `ws.artifacts_dir`, not ticket worktree paths, so previewing cited files from a ticket worktree will 404 or show the main repo's copy.
 6. **Custom MCP tool cards (`propose_work_items`, etc.) are not rendered in stage sessions** — `App.tsx` does not pass `renderToolCall`.
 7. **Header controls (`branchControl`, `resourcesControl`) are missing in stage sessions.**
-8. **Intentional vs. incidental backend differences** — SQL MCP is hardcoded `false` in workspace sessions, while `propose_branch_switch` is intentionally gated to workspace sessions only.
+8. **Intentional vs. incidental backend differences** — Enabled plugins are available in both session types, while `propose_branch_switch` is intentionally gated to workspace sessions only.
 
 ---
 
@@ -49,7 +49,6 @@ The biggest gaps affecting users right now:
 | `cwd` | First target repo (fallback `ws.artifacts_dir`) | `resolve_stage_cwd` / `resolve_ticket_cwd` (item dir for Brief/Spec/Tickets/Delivery; target repo or **ticket worktree** for Dev) ([lib.rs](../crates/engineer-server/src/lib.rs#L2815-L2850)) | **OK (intentional)** |
 | `extra_source_dirs` | All `ws.targets` paths | All `ws.targets` only when `stage.is_none()`; empty `Vec::new()` when `stage.is_some()` ([lib.rs](../crates/engineer-server/src/lib.rs#L2472-L2476)) | **OK (review)** |
 | `system_instruction` | `intake_prompt()` if `purpose == "intake"`, else empty + context resources rule | `prep.seed_prompt` (stage prompt + gcloud rule + context resources rule) when not resuming | **OK (intentional)** |
-| `sql_mcp_enabled` / `sql_mcp_internal` | **Hardcoded `false` / `false`** ([lib.rs](../crates/engineer-server/src/lib.rs#L2740-L2741)) | From config (`prep.sql_mcp_enabled` / `prep.sql_mcp_internal`) | **Verify intent** |
 | `model` / `thinking_level` | Raw query params (`q.model`, `q.thinking_level`) | Resolved defaults (`prep.effective_model`, `prep.effective_thinking_level`) | **Minor gap** |
 | Turn diff baseline & `FileChanges` block | Snapshots `base_cfg.mention_targets` (`ws.targets`) ([chat/mod.rs](../crates/engineer-server/src/chat/mod.rs#L900-L908), [chat/mod.rs](../crates/engineer-server/src/chat/mod.rs#L1066-L1094)) | **Same** — still snapshots `ws.targets` instead of the ticket worktree! | **Bug** |
 | Diff review API | `GET /api/workspaces/{ws}/git/diff` → `compute_workspace_diff(&ws)` (uncommitted + untracked across `ws.targets`) ([context_resources.rs](../crates/engineer-server/src/context_resources.rs#L271-L280)) | `GET /api/work-items/{id}/tickets/{ticket}/diff` → `compute_task_diff(&wt_path, &trunk, &task_br)` ([lib.rs](../crates/engineer-server/src/lib.rs#L1315-L1330)) | **Schema/behavior mismatch** |
@@ -61,7 +60,7 @@ The biggest gaps affecting users right now:
 |---|---|---|---|
 | `propose_branch_switch` | Exposed and allowed (`ENGINEER_ITEM == "__workspace__"`) ([lib.rs](../crates/engineer-mcp/src/lib.rs#L291-L314), [lib.rs](../crates/engineer-mcp/src/lib.rs#L579-L592)) | Hidden and rejected | **OK (intentional)** |
 | `propose_work_items` | Exposed and rendered via `ProposedWorkItemsCard` | Exposed in MCP, **but not rendered via `renderToolCall` in `App.tsx`** | **Gap** |
-| All other tools (`get_stage_context`, `submit_stage_artifact`, `advance_stage`, `request_human_approval`, `request_rewind`, `run_verification`, `fail_ticket_verification`, context resources, SQL tools) | Exposed | Exposed | **OK** |
+| All other tools (`get_stage_context`, `submit_stage_artifact`, `advance_stage`, `request_human_approval`, `request_rewind`, `run_verification`, `fail_ticket_verification`, context resources, enabled plugin tools) | Exposed | Exposed | **OK** |
 
 ---
 
@@ -124,7 +123,6 @@ It has no awareness of an optional `item` / `ticket` worktree path, so a cited a
   - **Avoid / make read-only** during active ticket `Dev` sessions that run on an isolated worktree branch (to avoid confusing repo trunk checkout with the worktree branch).
 
 ### Task 5 — Review Intentional Backend Differences (Optional Cleanup)
-- **SQL MCP in workspace sessions:** Confirm whether `sql_mcp_enabled: false` in [lib.rs](../crates/engineer-server/src/lib.rs#L2740-L2741) is intentional for security/scope. If workspace sessions are meant to query SQL MCP when enabled globally, wire `global.sql_mcp.enabled` and `global.sql_mcp.mcp_internal` the same way `prepare_session_launch` does.
 - **Default model & thinking level in workspace sessions:** Currently `ws_chat` only reads `q.model` / `q.thinking_level` instead of resolving global defaults via the same helper used in `prepare_session_launch`.
 
 ---

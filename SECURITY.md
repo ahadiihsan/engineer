@@ -21,8 +21,8 @@ Only the latest release and `main` branch are supported.
 In scope:
 
 - `engineer-server` HTTP/WebSocket control plane, origin guard, and attachment serving;
-- `engineer-core` AES-256-GCM database credential storage (`sql_mcp`), work item/session path handling, and verification runner;
-- `engineer-mcp` stdio MCP server and SQL MCP bridge;
+- `engineer-core` AES-256-GCM plugin secret storage, work item/session path handling, and verification runner;
+- `engineer-mcp` stdio MCP server, plugin execution and the official SQL MCP package;
 - `web/` frontend Markdown/Mermaid sanitization and UI behavior.
 
 Out of scope:
