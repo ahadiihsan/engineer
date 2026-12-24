@@ -270,7 +270,7 @@ export function WorkspaceEmptyState({
             <span className="flex min-w-0 flex-1 flex-col">
               <span className="text-body-medium text-text-primary">Configure Engineer settings</span>
               <span className="text-caption-1-regular text-text-secondary">
-                Enable AI agents, GitHub listener, SQL MCP, or Google Cloud
+                Enable AI agents, GitHub listener, or Google Cloud
               </span>
             </span>
           </button>

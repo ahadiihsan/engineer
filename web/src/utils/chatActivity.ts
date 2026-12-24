@@ -44,7 +44,13 @@ export function reduceActivity(messages: ChatMessage[], event: Record<string, un
               is_error: Boolean(event.is_error),
               images: Array.isArray(event.images) ? (event.images as ChatAttachmentRef[]) : [],
             }
-          : { type: "tool_call", call_id, name, input: event.input },
+          : {
+              type: "tool_call",
+              call_id,
+              name,
+              input: event.input,
+              mcp_server: typeof event.mcp_server === "string" ? event.mcp_server : undefined,
+            },
       ],
     };
     if (result)

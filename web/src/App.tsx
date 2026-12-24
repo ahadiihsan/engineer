@@ -1,3 +1,6 @@
+import { PluginToolLabels, pluginToolLabels } from "./components/pluginToolLabels";
+import { ChatSkills } from "./components/SkillPicker";
+import { Plugins, enabledSkills, usePlugins } from "./components/Plugins";
 import { reduceActivity } from "./utils/chatActivity";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -118,6 +121,7 @@ const MAIN_NAVIGATION = [
   { id: "workspaces", label: "Workspaces", path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
   { id: "board", label: "Board", path: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M8 8v8 M12 8v5 M16 8v7" },
   { id: "settings", label: "Settings", path: "M10 3h4l.6 2.4 1.9 1.1 2.4-.7 2 3.4-1.8 1.7v2.2l1.8 1.7-2 3.4-2.4-.7-1.9 1.1L14 21h-4l-.6-2.4-1.9-1.1-2.4.7-2-3.4 1.8-1.7v-2.2L3.1 9.2l2-3.4 2.4.7 1.9-1.1z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" },
+  { id: "plugins", label: "Plugins", path: "M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0zM12 19v3" },
 ] as const;
 
 function SidebarOutlineIcon({ path, className }: { path: string; className: string }) {
@@ -316,6 +320,9 @@ export function App() {
   const [manifest, setManifest] = useState<ContextManifest | null>(null);
 
   const [activeSection, setActiveSection] = useState<MainSection>("board");
+  const plugins = usePlugins(theme, activeSection === "plugins");
+  const skills = useMemo(() => enabledSkills(plugins.catalog), [plugins.catalog]);
+  const toolLabels = useMemo(() => pluginToolLabels(plugins.catalog?.plugins), [plugins.catalog]);
   const pagePanelRef = useRef<HTMLDivElement>(null);
   const [navigationLayout, setNavigationLayout] = useState(readNavigationLayout);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
@@ -2735,7 +2742,7 @@ export function App() {
   const searchShortcut = usesMacShortcuts ? "⌘K" : "Ctrl K";
   const filledControl = "bg-text-primary text-background-primary-default hover:bg-text-primary active:bg-text-primary";
 
-  const sectionTitle =
+  const sectionTitle = activeSection === "plugins" ? "Plugins" :
     activeSection === "dashboard"
       ? "Dashboard"
       : activeSection === "workspaces"
@@ -2775,7 +2782,7 @@ export function App() {
               "h-11 rounded-lg transition-colors duration-150 focus-visible:ring-offset-0",
               usesSidebar
                 ? "relative mx-0.5 h-9 shrink-0 justify-start px-2.25 text-body-medium focus-visible:ring-inset [&>span]:px-0"
-                : "flex-1 px-1.5 sm:flex-none sm:px-3 md:h-10",
+                : "flex-none px-1 max-sm:text-[12px] max-sm:[&>span]:px-0 sm:px-3 md:h-10",
               usesSidebar && sidebarCollapsed && "lg:pointer-events-auto",
               active && !usesSidebar && "text-body-2-medium",
               active
@@ -2814,6 +2821,8 @@ export function App() {
   );
 
   return (
+    <PluginToolLabels value={toolLabels}>
+    <ChatSkills value={skills}>
     <div className={cx(
       "grid h-dvh overflow-hidden bg-background-secondary-default",
       usesSidebar
@@ -3265,7 +3274,9 @@ export function App() {
             />
           </div>
         )}
-        {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
+        {activeSection === "plugins" ? (
+          <Plugins registry={plugins} />
+        ) : activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
             section={activeSection}
             theme={theme}
@@ -3291,7 +3302,6 @@ export function App() {
           />
         ) : activeSection === "workspaces" ? null : activeSection === "settings" ? (
           <EngineerSettings
-            workspaces={workspaces}
             gcloudStatus={gcloudStatus}
             checkingGcloud={checkingGcloud}
             settingsVersion={settingsVersion}
@@ -5574,6 +5584,8 @@ export function App() {
         onDisableGcloud={disableGcloud}
       />
     </div>
+    </ChatSkills>
+    </PluginToolLabels>
   );
 }
 

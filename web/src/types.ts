@@ -487,7 +487,7 @@ export type ChatBlock =
   | { type: "activity"; activity: import("./utils/chatActivity").Activity }
   | { type: "text"; text: string; citations?: ChatCitation[] }
   | { type: "reasoning"; text: string }
-  | { type: "tool_call"; call_id: string; name: string; input: unknown }
+  | { type: "tool_call"; mcp_server?: string; call_id: string; name: string; input: unknown }
   | {
       type: "tool_result";
       call_id: string;
@@ -634,34 +634,6 @@ export interface TicketCard {
   session_id?: string | null;
   last_error?: string | null;
   diff_stats?: DiffStats | null;
-}
-
-export type DbType = "postgres" | "mysql" | "sqlite";
-export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
-export type DbEnvironment = string;
-
-export interface DbCredentialView {
-  id: string;
-  name: string;
-  db_type: DbType;
-  host: string;
-  port: number | null;
-  database: string;
-  username: string;
-  ssl_mode: SslMode;
-  environment: DbEnvironment;
-  projects: string[];
-  extra_params: string | null;
-  has_password: boolean;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface SqlMcpSettings {
-  enabled: boolean;
-  mcp_internal: boolean;
-  enable_write_operations: boolean;
-  credentials: DbCredentialView[];
 }
 
 export interface GcloudSettings {

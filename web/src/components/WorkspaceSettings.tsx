@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { RiCloseLine, RiCloudLine, RiDatabase2Line, RiFileList3Line, RiFileTextLine, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiLayoutLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
+import { RiCloseLine, RiCloudLine, RiFileList3Line, RiFileTextLine, RiFolder3Line, RiFolderAddLine, RiFolderOpenLine, RiGithubLine, RiLayoutLine, RiAddLine, RiSettings3Line, RiSparklingLine } from "@remixicon/react";
 import { cx } from "@/utils/cx";
 import { Button } from "@/components/base/buttons/button";
 import { Input } from "@/components/base/input/input";
@@ -7,13 +7,12 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Select, SelectItem } from "@/components/base/select/select";
 import { Switch } from "@/components/base/switch/switch";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import type { AgentSetting, DevExecutionConfig, GcloudSettings as GcloudSettingsData, GcloudStatus, MergeStrategy, NavigationLayout, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
+import type { AgentSetting, DevExecutionConfig, GcloudSettings as GcloudSettingsData, GcloudStatus, MergeStrategy, NavigationLayout, WorkspaceSummary } from "../types";
 import { AgentSettings, useAgentModels } from "./AgentSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { EmbeddingSettings } from "./EmbeddingSettings";
 import { GcloudSettings } from "./GcloudSettings";
 import { ModelSelector } from "./ModelSelector";
-import { SqlMcpSettings } from "./SqlMcpSettings";
 import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
 import { WorkspaceFilesView } from "./WorkspaceFilesView";
 
@@ -630,15 +629,13 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
 type ListenerSettings = {
   github_issue_listener: boolean;
   github_error: string | null;
-  sql_mcp: SqlMcpSettingsData;
   gcloud: GcloudSettingsData;
   agents?: AgentSetting[];
 };
 
-export type SettingsTab = "agents" | "appearance" | "github" | "sql" | "gcloud" | "embeddings";
+export type SettingsTab = "agents" | "appearance" | "github" | "gcloud" | "embeddings";
 
 export function EngineerSettings({
-  workspaces,
   gcloudStatus,
   checkingGcloud,
   settingsVersion,
@@ -649,7 +646,6 @@ export function EngineerSettings({
   onNavigationLayoutChange,
   initialTab,
 }: {
-  workspaces: WorkspaceSummary[];
   gcloudStatus: GcloudStatus | null;
   checkingGcloud: boolean;
   settingsVersion: number;
@@ -704,9 +700,6 @@ export function EngineerSettings({
 
   const updateSettings = async (patch: {
     github_issue_listener?: boolean;
-    sql_mcp_enabled?: boolean;
-    sql_mcp_internal?: boolean;
-    sql_mcp_enable_write_operations?: boolean;
     gcloud_enabled?: boolean;
     gcloud_read_only?: boolean;
     agents_enabled?: Record<string, boolean>;
@@ -730,7 +723,6 @@ export function EngineerSettings({
     { id: "agents", label: "AI Agents", description: "Runners & default models", icon: RiSparklingLine },
     { id: "appearance", label: "Appearance", description: "Navigation layout", icon: RiLayoutLine },
     { id: "github", label: "GitHub", description: "Issue listener & sync", icon: RiGithubLine },
-    { id: "sql", label: "SQL Databases", description: "MCP database access", icon: RiDatabase2Line },
     { id: "gcloud", label: "Google Cloud", description: "CLI auth & read-only mode", icon: RiCloudLine },
     { id: "embeddings", label: "Embeddings", description: "Context Resources vector search", icon: RiFileTextLine },
   ];
@@ -815,19 +807,6 @@ export function EngineerSettings({
                 {(error || settings?.github_error) && <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">{error || settings?.github_error}</p>}
               </div>
             </section>
-          )}
-
-          {activeTab === "sql" && (
-            <SqlMcpSettings
-              settings={settings?.sql_mcp}
-              serverLoaded={Boolean(settings)}
-              workspaces={workspaces}
-              saving={saving}
-              onToggle={updateSettings}
-              onCredentialsChanged={(nextSqlMcp) =>
-                setSettings((prev) => (prev ? { ...prev, sql_mcp: nextSqlMcp } : prev))
-              }
-            />
           )}
 
           {activeTab === "gcloud" && (

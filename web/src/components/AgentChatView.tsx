@@ -1,3 +1,5 @@
+import { SkillPicker } from "./SkillPicker";
+import { usePluginToolLabel } from "./pluginToolLabels";
 import { ChatQuestions } from "./ChatQuestions";
 import { buildChatEntries, formatWorkGroupLabel, transcriptActivity } from "../utils/chatActivity";
 import type { WorkStepItem } from "../utils/chatActivity";
@@ -209,7 +211,8 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-function ToolCallCard({
+export function ToolCallCard({
+  server,
   progress,
   name,
   input,
@@ -217,12 +220,14 @@ function ToolCallCard({
   onPreviewImage,
 }: {
   name: string;
+  server?: string;
   input: unknown;
   progress?: string;
   result?: Extract<ChatBlock, { type: "tool_result" }>;
   onPreviewImage: (url: string, alt: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const label = usePluginToolLabel(name, server);
   const summary = summarizeToolInput(name, input);
   const isRunning = !result;
   const isError = Boolean(result?.is_error);
@@ -240,8 +245,8 @@ function ToolCallCard({
             className="size-1.5 shrink-0 rounded-full bg-accent-500 animate-pulse"
           />
         )}
-        <span className="shrink-0 text-text-secondary group-hover:text-text-primary">
-          {name === "commandExecution" ? "Command" : name === "fileChange" ? "File changes" : name === "mcpToolCall" ? "Tool" : name}
+        <span className="truncate text-text-secondary group-hover:text-text-primary">
+          {label ?? (name === "commandExecution" ? "Command" : name === "fileChange" ? "File changes" : name === "mcpToolCall" ? "Tool" : name)}
         </span>
         {summary && (
           <span className="truncate font-mono text-caption-2-regular text-text-tertiary">
@@ -267,6 +272,7 @@ function ToolCallCard({
       </button>
       {open && (
         <div className="mt-1.5 flex flex-col gap-2 rounded-xl border border-separator-border bg-background-secondary-default p-3">
+          {label && <code className="text-caption-2-medium text-text-secondary wrap-anywhere">{name}</code>}
           {input !== null && input !== undefined && (
             <div>
               <div className="mb-1 text-caption-2-semibold text-text-tertiary">Input</div>
@@ -399,6 +405,7 @@ function WorkStepsGroup({
               <ToolCallCard
                 key={item.key}
                 name={block.name}
+                server={block.mcp_server}
                 input={block.input}
                 progress={toolProgress.get(block.call_id)}
                 result={toolResultsById.get(block.call_id)}
@@ -1088,6 +1095,7 @@ export function AgentChatView({
                       return (
                         <ToolCallCard
                           name={block.name}
+                          server={block.mcp_server}
                           input={block.input}
                           progress={toolProgress.get(block.call_id)}
                           result={result}
@@ -1418,20 +1426,29 @@ export function AgentChatView({
               )}
 
               <div className="relative">
-                <MentionEditor
-                  ref={mentionEditorRef}
-                  initialSegments={draftSegments}
-                  disabled={!sessionId}
-                  onChange={handleEditorChange}
-                  onMentionQuery={setMentionQuery}
-                  onSubmit={() => submitMessage()}
-                  onPasteFiles={handlePasteFiles}
-                  placeholder={
-                    connected
-                      ? canChooseDelivery ? "Queue a follow-up or steer…" : "Hi, what do you need today?"
-                      : disconnectedPlaceholder
-                  }
-                />
+                <SkillPicker draft={draftText} runner={currentRunner}
+                  session={sessionId ? new URLSearchParams({ workspace, item: itemId, session: sessionId }).toString() : undefined}
+                  onPick={(command) => {
+                  const editor = mentionEditorRef.current;
+                  editor?.clear();
+                  editor?.focus();
+                  editor?.appendText(command);
+                }}>
+                  <MentionEditor
+                    ref={mentionEditorRef}
+                    initialSegments={draftSegments}
+                    disabled={!sessionId}
+                    onChange={handleEditorChange}
+                    onMentionQuery={setMentionQuery}
+                    onSubmit={() => submitMessage()}
+                    onPasteFiles={handlePasteFiles}
+                    placeholder={
+                      connected
+                        ? canChooseDelivery ? "Queue a follow-up or steer…" : "Hi, what do you need today?"
+                        : disconnectedPlaceholder
+                    }
+                  />
+                </SkillPicker>
                 <MentionPopup
                   workspace={workspace}
                   query={mentionQuery}
