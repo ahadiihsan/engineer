@@ -1237,7 +1237,7 @@ mod tests {
         std::fs::write(ws.artifacts_dir.join("guide.md"), "# Workspace Guide\n")
             .expect("write guide");
         let state = crate::app_state(global_cfg.clone());
-        let router = crate::http::router::build(Arc::clone(&state));
+        let router = crate::http::router::routes(Arc::clone(&state));
         TestEnv {
             _tmp: tmp,
             global_cfg,

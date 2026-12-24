@@ -6,11 +6,9 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-use axum::Router;
 
 mod chat;
 mod context_resources;
@@ -51,9 +49,12 @@ pub(crate) struct AppState {
     pub(crate) embedding_runtime: Arc<embeddings::EmbeddingRuntime>,
 }
 
-/// Builds the Axum router for the local Control Plane server (also used by tests).
-pub fn build_router(global_config_path: PathBuf) -> Router {
-    http::router::build(app_state(global_config_path))
+/// The link that signs a browser in to the Control Plane at `addr`.
+pub fn sign_in_link(
+    global_config_path: &Path,
+    addr: SocketAddr,
+) -> engineer_core::error::Result<String> {
+    Ok(http::access::Access::load(global_config_path, addr)?.link())
 }
 
 pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
@@ -86,8 +87,11 @@ pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
 /// If another `engineer ui` instance is already listening on `addr`, it is stopped gracefully
 /// so the latest terminal takes over cleanly.
 pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), std::io::Error> {
+    let access = http::access::Access::load(&global_config_path, addr)
+        .map(Arc::new)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
     let (listener, _pid_guard) = instance::bind_with_takeover(&global_config_path, addr).await?;
-    println!("Control Plane UI running at http://{addr}");
+    println!("Control Plane UI running at {}", access.link());
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
     if let Ok(global) = engineer_core::config::GlobalConfig::load(&state.global_config_path) {
@@ -104,7 +108,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(async move {
-        axum::serve(listener, http::router::build(state))
+        axum::serve(listener, http::router::build(state, access))
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })

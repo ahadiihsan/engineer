@@ -1309,7 +1309,7 @@ mod tests {
         let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg)
             .expect("init ws");
         let state = crate::app_state(global_cfg);
-        let router = crate::http::router::build(Arc::clone(&state));
+        let router = crate::http::router::routes(Arc::clone(&state));
         TaskTestEnv {
             _tmp: tmp,
             repo,

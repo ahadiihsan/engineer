@@ -201,7 +201,7 @@ mod tests {
             &config,
         )
         .expect("workspace");
-        let router = crate::http::router::build(Arc::clone(&crate::app_state(config)));
+        let router = crate::http::router::routes(Arc::clone(&crate::app_state(config)));
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         tokio::spawn(async move { axum::serve(listener, router).await });

@@ -147,8 +147,10 @@ Launch the local Control Plane Web UI:
 
 ```sh
 engineer ui
-# http://127.0.0.1:4321 (use --port to override)
+# Prints a link such as http://127.0.0.1:4321/?token=... (use --port to override)
 ```
+
+Open the printed link once to sign your browser in; after that, `http://127.0.0.1:4321` works on its own. `engineer ui --print-link` shows the link again.
 
 Common CLI commands:
 
@@ -214,7 +216,9 @@ After restarting `engineer ui`, hard-refresh the browser (`Cmd+Shift+R` / `Ctrl+
 
 ## 🔒 Security & Privacy
 
-- `engineer ui` binds strictly to `127.0.0.1` and enforces a localhost `Origin` guard on HTTP and WebSocket routes.
+- `engineer ui` binds strictly to `127.0.0.1` and answers only signed-in browsers. The access key is a `0o600` file next to the config (`ui.key`); delete it and restart to sign every browser out. Scripts can send the token from `engineer ui --print-link` as the `ecplane_<port>` cookie.
+- Requests are refused unless they use a local host name and come from ecplane's own page, on HTTP and WebSocket routes alike.
+- A content policy allows only ecplane's own scripts. Images in messages and documents load from ecplane and GitHub only; others are shown as links.
 - Database credentials configured for SQL MCP are encrypted at rest with AES-256-GCM using a `0o600` master key (`master.key`, or `ENGINEER_MASTER_KEY`).
 - Uploaded attachments are served with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forced `attachment` disposition for non-raster/SVG content.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and scope.

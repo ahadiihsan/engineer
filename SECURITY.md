@@ -20,12 +20,12 @@ Only the latest release and `main` branch are supported.
 
 In scope:
 
-- `engineer-server` HTTP/WebSocket control plane, origin guard, and attachment serving;
+- `engineer-server` HTTP/WebSocket control plane: sign-in with the access key, host and origin checks, content policy, and attachment serving;
 - `engineer-core` AES-256-GCM database credential storage (`sql_mcp`), work item/session path handling, and verification runner;
 - `engineer-mcp` stdio MCP server and SQL MCP bridge;
 - `web/` frontend Markdown/Mermaid sanitization and UI behavior.
 
 Out of scope:
 
-- Localhost-only trust boundary assumptions (`127.0.0.1` binding without multi-user authentication; the control plane is designed for single-user local execution);
+- Programs running as the same user. They can read the access key file (`ui.key`) and everything else the user can. Other users on the machine, sandboxed programs without access to that file, and websites are in scope;
 - Vulnerabilities in third-party CLI tools invoked by the user (`claude`, `codex`, `opencode`, `agy`, `gcloud`, `gh`).

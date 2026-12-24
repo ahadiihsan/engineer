@@ -31,6 +31,8 @@ For iterative frontend development, run the Vite dev server alongside `engineer 
 cd web && npm run dev
 ```
 
+Open the link that `engineer ui` printed first, then `http://127.0.0.1:5173`. The dev server uses the same sign-in.
+
 ## Checks Before Opening a Pull Request
 
 1. **Web build & audit:**
