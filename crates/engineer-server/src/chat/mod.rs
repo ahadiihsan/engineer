@@ -597,6 +597,8 @@ fn prepend_system_instruction(
 #[derive(Default)]
 pub struct ChatHub {
     sessions: StdMutex<HashMap<String, Arc<RunningChat>>>,
+    /// Held while a chat is looked up and started, so one session never gets two agents.
+    starting: StdMutex<()>,
 }
 
 impl ChatHub {
@@ -610,6 +612,16 @@ impl ChatHub {
             .get(key)
             .filter(|s| s.alive.load(Ordering::SeqCst))
             .cloned()
+    }
+
+    /// Returns the live chat for `key`, or the one `start` creates and adds to this hub.
+    pub(crate) fn get_or_start(
+        &self,
+        key: &str,
+        start: impl FnOnce() -> Arc<RunningChat>,
+    ) -> Arc<RunningChat> {
+        let _starting = crate::http::lock_unpoisoned(&self.starting);
+        self.get(key).unwrap_or_else(start)
     }
 
     pub fn is_alive(&self, key: &str) -> bool {
@@ -740,6 +752,12 @@ pub fn supports_chat_mode(runner: &str) -> bool {
         runner,
         "claude" | "codex" | "agy" | "opencode" | "commandcode"
     )
+}
+
+/// Whether the runner reopens its own earlier session. The others start a new one, so they need
+/// the saved transcript with the next prompt or they forget the conversation.
+fn can_resume_natively(runner: &str, agent_session_id: Option<&str>) -> bool {
+    runner == "claude" && agent_session_id.is_some_and(|id| !id.is_empty())
 }
 
 /// Reads persisted chat messages from `<item_dir>/sessions/<sid>.chat.jsonl`.
@@ -1330,9 +1348,7 @@ fn launch_chat_with_turns(
     };
 
     let system_instruction = cfg.system_instruction.take();
-    let pending_system_instruction = if cfg.seed_prompt.is_some()
-        || (cfg.resume && cfg.runner != "claude" && !initial_messages.is_empty())
-    {
+    let pending_system_instruction = if cfg.seed_prompt.is_some() {
         None
     } else {
         system_instruction.clone()
@@ -1340,10 +1356,9 @@ fn launch_chat_with_turns(
 
     let cold_handoff_from = if cfg.resume || replay_task_history {
         handoff::should_handoff_on_cold_resume(&initial_messages).or_else(|| {
-            let claude_without_session_id =
-                cfg.runner == "claude" && cfg.agent_session_id.as_deref().is_none_or(str::is_empty);
-            ((replay_task_history || claude_without_session_id) && !initial_messages.is_empty())
-                .then(|| cfg.runner.clone())
+            let resumes_itself = !replay_task_history
+                && can_resume_natively(&cfg.runner, cfg.agent_session_id.as_deref());
+            (!resumes_itself && !initial_messages.is_empty()).then(|| cfg.runner.clone())
         })
     } else {
         None
@@ -1995,6 +2010,74 @@ read -r end
             load_persisted_chat_messages(tmp.path(), &rec.id)[0].id,
             message.id
         );
+    }
+
+    #[test]
+    fn only_claude_with_a_saved_session_resumes_without_a_handoff() {
+        assert!(can_resume_natively("claude", Some("agent-1")));
+        assert!(!can_resume_natively("claude", None));
+        assert!(!can_resume_natively("claude", Some("")));
+        assert!(!can_resume_natively("codex", Some("thread-1")));
+        assert!(!can_resume_natively("opencode", Some("acp-1")));
+    }
+
+    /// Uses an agent that does not exist, so no real one is started.
+    #[tokio::test]
+    async fn resuming_hands_over_the_saved_transcript_and_starts_the_chat_once() {
+        let tmp = TempDir::new().unwrap();
+        let rec =
+            create_session_with_mode(tmp.path(), None, None, "other", SessionMode::Chat).unwrap();
+        let previous = test_running_chat(tmp.path(), &rec.id, "other");
+        let emitter = ChatEmitter {
+            running: Arc::clone(&previous),
+        };
+        emitter.persist_message(&ChatMessage {
+            id: "assistant-1".into(),
+            role: "assistant".into(),
+            blocks: vec![ChatBlock::Text {
+                text: "Earlier answer".into(),
+                citations: Vec::new(),
+            }],
+            created_at: now_timestamp(),
+        });
+        let cfg = ChatLaunchConfig {
+            resume: true,
+            agent_session_id: Some("thread-1".into()),
+            ..previous.base_cfg.clone()
+        };
+
+        let hub = Arc::new(ChatHub::default());
+        let key = ChatHub::key(&cfg.workspace, &cfg.item_id, &cfg.session_id);
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        let open = || {
+            hub.get_or_start(&key, || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                // Give the other sockets time to look for a running chat.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                start_chat(cfg.clone(), Arc::clone(&hub))
+            })
+        };
+
+        let runtime = tokio::runtime::Handle::current();
+        let chats: Vec<_> = std::thread::scope(|scope| {
+            let sockets: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _runtime = runtime.enter();
+                        open()
+                    })
+                })
+                .collect();
+            sockets.into_iter().map(|s| s.join().unwrap()).collect()
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(chats.iter().all(|chat| Arc::ptr_eq(chat, &chats[0])));
+
+        let resumed = &chats[0];
+        let state = resumed.state.lock().await;
+        assert_eq!(state.messages.len(), 1);
+        assert!(state.pending_handoff);
+        assert_eq!(state.handoff_from.as_deref(), Some("other"));
     }
 
     #[tokio::test]
