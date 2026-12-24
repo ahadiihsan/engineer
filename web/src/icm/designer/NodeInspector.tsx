@@ -17,31 +17,17 @@ import {
   RiGitBranchLine,
   RiGitForkLine,
   RiGitMergeLine,
-  RiInformationLine,
   RiLightbulbLine,
   RiLinksLine,
   RiSearchLine,
   RiSettings4Line,
   RiShieldCheckLine,
   RiStackLine,
-  RiTeamLine,
-} from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { CloseButton } from "@/components/base/buttons/close-button";
-import { Input } from "@/components/base/input/input";
-import { Popover, PopoverFooter, PopoverHeader, PopoverTrigger } from "@/components/base/popover/popover";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Switch } from "@/components/base/switch/switch";
-import { Tab, TabList, Tabs } from "@/components/base/tabs/tabs";
-import { Textarea } from "@/components/base/textarea/textarea";
-import { Tooltip, TooltipTrigger } from "@/components/base/tooltip/tooltip";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
+  RiTeamLine, RiCloseLine } from "@remixicon/react";
 import { AgentSelector, DEFAULT_CHAT_RUNNERS } from "../../components/AgentSelector";
 import { useAgentModels } from "../../components/AgentSettings";
 import { ModelSelector } from "../../components/ModelSelector";
-import { Choice, Lines, readable, Rows } from "../fields";
+import { Choice, InfoTip, Lines, readable, Rows, TipLabel } from "../fields";
 import type {
   ActorProfile,
   ConditionExpr,
@@ -60,6 +46,15 @@ import type {
 } from "../types";
 import { KindIcon, kindTileClass, nodeLabels, nodeSubtitles, participantLabels } from "./CustomNodes";
 import { isUngroupedColumn, UNGROUPED_COLUMN } from "./boardColumns";
+import { Button, IconButton } from "@/ds/Button";
+import { Popover } from "@/ds/Popover";
+import { Select } from "@/ds/Select";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Switch } from "@/ds/Switch";
+import { Tabs } from "@/ds/Tabs";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 const sourceKinds: Array<readonly [ContextSource["kind"], string, string]> = [
   ["workspace_file", "Workspace file", "File inside the workspace directory."],
@@ -84,44 +79,11 @@ const initialManaged: ManagedTaskPolicy = {
   completion_rule: { mode: "all_done" },
 };
 
-const fieldClass = "border border-border-button-default bg-background-primary-default shadow-none ring-1";
-const textareaFieldClass = cx(fieldClass, "py-2");
-
 const instructionExamples = {
   task: `Review the incoming brief and draft an implementation plan.\n\n1. Inspect the affected modules and current conventions.\n2. Break the change into small, testable steps.\n3. List risks, open questions, and verification commands.\n4. Write the plan to the declared output artifact.`,
   approval: `Check that the spec covers scope, acceptance criteria, and edge cases.\n\n- Confirm no unresolved blockers remain.\n- Verify security and migration impacts are called out.\n- Approve to continue, or reject with specific revision notes.`,
   default: `Describe the goal for this step, what to inspect, and the expected output artifact.`,
 } as const;
-
-function InfoTip({ text, label = "More information" }: { text: string; label?: string }) {
-  return (
-    <TooltipTrigger delay={100}>
-      <AriaButton
-        type="button"
-        aria-label={label}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-        }}
-        className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors duration-150 hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-      >
-        <RiInformationLine aria-hidden className="size-3.5" />
-      </AriaButton>
-      <Tooltip showArrow placement="top" className="max-w-[290px] leading-relaxed">
-        {text}
-      </Tooltip>
-    </TooltipTrigger>
-  );
-}
-
-function TipLabel({ text, tip }: { text: string; tip: string }) {
-  return (
-    <span className="inline-flex items-center gap-1">
-      <span>{text}</span>
-      <InfoTip text={tip} label={`About ${text}`} />
-    </span>
-  );
-}
 
 function SwitchWithTip({
   isSelected,
@@ -139,13 +101,13 @@ function SwitchWithTip({
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex items-center gap-1.5">
-        <Switch size="sm" isSelected={isSelected} onChange={onChange}>
+        <Switch isSelected={isSelected} onChange={onChange}>
           {label}
         </Switch>
         {tip && <InfoTip text={tip} label={`About ${label}`} />}
       </div>
       {description && (
-        <p className="ps-9 text-caption-2-regular text-text-tertiary">{description}</p>
+        <p className="ps-9 text-micro font-normal text-ink-soft">{description}</p>
       )}
     </div>
   );
@@ -168,39 +130,38 @@ function InstructionExampleButton({
       : instructionExamples.default;
 
   return (
-    <PopoverTrigger isOpen={open} onOpenChange={setOpen}>
-      <AriaButton
-        type="button"
-        className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-caption-1-medium text-accent-600 transition-colors duration-150 hover:bg-accent-50 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-      >
-        <RiLightbulbLine aria-hidden className="size-3.5 shrink-0" />
-        Example
-      </AriaButton>
-      <Popover showArrow placement="top end" className="w-[360px]" aria-label="Instruction example">
-        <PopoverHeader
-          title="Example instruction"
-          description="Instructions explain what to do at this step. Put hard rules or do-nots in Instruction constraints below."
-        />
-        <pre className="whitespace-pre-wrap rounded-xl border border-separator-border bg-background-secondary-default/70 p-3 font-sans text-caption-1-regular leading-relaxed text-text-primary">
+    <Popover
+      title="Example instruction"
+      placement="top end"
+      isOpen={open}
+      onOpenChange={setOpen}
+      className="w-90"
+      trigger={<Button size="tiny" variant="quiet" icon={RiLightbulbLine}>Example</Button>}
+    >
+      <div className="flex flex-col gap-3">
+        <p className="text-caption font-normal text-pretty text-ink-soft">
+          Instructions explain what to do at this step. Put hard rules or do-nots in Instruction constraints below.
+        </p>
+        <pre className="whitespace-pre-wrap rounded-card border border-line bg-ground/70 p-3 font-sans text-caption font-normal leading-relaxed text-ink">
           {example}
         </pre>
-        <PopoverFooter>
-          <Button size="xs" variant="ghost" onClick={() => setOpen(false)}>
+        <div className="flex justify-end gap-2">
+          <Button size="tiny" variant="quiet" onPress={() => setOpen(false)}>
             Close
           </Button>
           <Button
-            size="xs"
+            size="tiny"
             variant="secondary"
-            onClick={() => {
+            onPress={() => {
               onInsert(currentValue.trim() ? `${currentValue.trimEnd()}\n\n${example}` : example);
               setOpen(false);
             }}
           >
             {currentValue.trim() ? "Append example" : "Use example"}
           </Button>
-        </PopoverFooter>
-      </Popover>
-    </PopoverTrigger>
+        </div>
+      </div>
+    </Popover>
   );
 }
 
@@ -225,11 +186,10 @@ function NumberField({ label, tip, value, min, onChange }: {
   label: string; tip?: string; value: number; min: number; onChange: (value: number) => void;
 }) {
   return (
-    <Input
+    <TextField
       label={tip ? <TipLabel text={label} tip={tip} /> : label}
       size="small"
       type="number"
-      fieldClassName={fieldClass}
       value={String(value)}
       onChange={(text) => {
         const number = Number.parseInt(text, 10);
@@ -268,7 +228,7 @@ function Section({
       className="flex flex-col gap-3.5 px-5 py-4"
     >
       {description && (
-        <p className="text-caption-1-regular leading-relaxed text-text-secondary">
+        <p className="text-caption font-normal leading-relaxed text-ink-soft">
           {description}
         </p>
       )}
@@ -350,7 +310,7 @@ export function UpstreamArtifactPicker({
 
   if (upstreamWithOutputs.length === 0 && !nodeId) {
     return (
-      <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary sm:col-span-2">
+      <p className="rounded-card border border-dashed border-line px-3 py-2.5 text-caption font-normal text-ink-soft sm:col-span-2">
         {emptyMessage ?? (upstreamNodes.length === 0
           ? "Connect a previous step with outputs first. External files belong under Context → Mount or Reference."
           : "None of the previous steps declare outputs yet. Add an Output on an earlier step, or load external files under Context → Mount or Reference.")}
@@ -361,12 +321,8 @@ export function UpstreamArtifactPicker({
   return (
     <>
       <Choice
-        label={
-          <TipLabel
-            text="Source node"
-            tip="Only previous steps connected by forward edges that declare Outputs are selectable."
-          />
-        }
+        label="Source node"
+        tip="Only previous steps connected by forward edges that declare Outputs are selectable."
         value={nodeId || null}
         placeholder="Select previous step"
         options={nodeOptions}
@@ -382,12 +338,8 @@ export function UpstreamArtifactPicker({
         }}
       />
       <Choice
-        label={
-          <TipLabel
-            text={pathLabel}
-            tip="Derived strictly from the selected previous step's declared Outputs. For files outside the workflow, use Context → Mount or Reference."
-          />
-        }
+        label={pathLabel}
+        tip="Derived strictly from the selected previous step's declared Outputs. For files outside the workflow, use Context → Mount or Reference."
         value={path || null}
         placeholder={nodeId ? (pathOptions.length ? "Select declared output" : "No outputs declared on this step") : "Select a source node first"}
         disabled={!nodeId || pathOptions.length === 0}
@@ -453,19 +405,19 @@ function UpstreamInputsField({
     <div className="flex flex-col gap-2">
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
-          <h4 className="text-body-2-medium text-text-primary">Inputs</h4>
+          <h4 className="text-compact text-ink">Inputs</h4>
           <InfoTip
             label="About Inputs"
             text="Check outputs declared on previous steps to require or consume them here. For external files outside the workflow, use Context → Mount or Reference."
           />
         </div>
-        <p className="mt-0.5 text-caption-1-regular text-text-tertiary">
+        <p className="mt-0.5 text-caption font-normal text-ink-soft">
           Toggle outputs from previous steps. Use Context for external files outside the workflow.
         </p>
       </div>
 
       {upstreamWithOutputs.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+        <p className="rounded-card border border-dashed border-line px-3 py-2.5 text-caption font-normal text-ink-soft">
           {upstreamNodes.length === 0
             ? "No previous steps connected yet. Connect an earlier step with declared Outputs, or add external files under Context → Mount or Reference."
             : "None of the previous steps declare Outputs yet. Add an Output on an earlier step so it appears here, or add external files under Context → Mount or Reference."}
@@ -475,11 +427,11 @@ function UpstreamInputsField({
           {upstreamWithOutputs.map((producer) => {
             const outputs = producer.outputs.filter((o) => o.path.trim());
             return (
-              <div key={producer.id} className="overflow-hidden rounded-xl border border-separator-border bg-background-primary-default">
-                <div className="border-b border-separator-border bg-background-secondary-default/45 px-3 py-1.5 text-caption-2-semibold uppercase tracking-wide text-text-tertiary">
+              <div key={producer.id} className="overflow-hidden rounded-card border border-line bg-surface">
+                <div className="border-b border-line bg-ground/45 px-3 py-1.5 text-micro font-semibold uppercase tracking-wide text-ink-soft">
                   From {producer.name}
                 </div>
-                <div className="flex flex-col divide-y divide-separator-border">
+                <div className="flex flex-col divide-y divide-line">
                   {outputs.map((out) => {
                     const outPath = out.path.trim();
                     const key = `${producer.id}::${outPath}`;
@@ -495,10 +447,10 @@ function UpstreamInputsField({
                             aria-label={`Use ${outPath} from ${producer.name}`}
                             onClick={() => toggleArtifact(producer.id, outPath, !selected)}
                             className={cx(
-                              "mt-0.5 grid size-4 shrink-0 cursor-pointer place-items-center rounded border transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                              "mt-0.5 grid size-4 shrink-0 cursor-pointer place-items-center rounded border transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
                               selected
-                                ? "border-accent-600 bg-accent-600 text-surface"
-                                : "border-border-button-default bg-background-primary-default hover:border-border-button-hover",
+                                ? "border-ink bg-ink text-surface"
+                                : "border-line-strong bg-surface hover:border-ink/35",
                             )}
                           >
                             {selected && <RiCheckLine aria-hidden className="size-3" />}
@@ -509,17 +461,17 @@ function UpstreamInputsField({
                             className="min-w-0 flex-1 cursor-pointer text-start outline-none"
                           >
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate font-mono text-caption-1-semibold text-text-primary">
+                              <span className="truncate font-mono text-caption font-semibold text-ink">
                                 {outPath}
                               </span>
                               {selected && (
-                                <Chip variant="caption" color={selected.required ? "neutral" : "soft"} className="rounded-full px-1.5 py-0">
+                                <Tag tone={selected.required ? "outline" : "soft"} className="rounded-full px-1.5 py-0">
                                   {selected.required ? "Required" : "Optional"}
-                                </Chip>
+                                </Tag>
                               )}
                             </div>
                             {out.description.trim() && (
-                              <span className="mt-0.5 block text-caption-1-regular text-text-secondary">
+                              <span className="mt-0.5 block text-caption font-normal text-ink-soft">
                                 {out.description.trim()}
                               </span>
                             )}
@@ -529,14 +481,14 @@ function UpstreamInputsField({
                               type="button"
                               aria-expanded={expanded}
                               onClick={() => toggleKey(key)}
-                              className="shrink-0 cursor-pointer rounded-md px-1.5 py-1 text-caption-2-medium text-text-secondary hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                              className="shrink-0 cursor-pointer rounded-md px-1.5 py-1 text-micro text-ink-soft hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
                             >
                               {expanded ? "Hide" : "Options"}
                             </button>
                           )}
                         </div>
                         {selected && expanded && (
-                          <div className="flex flex-col gap-2 border-t border-separator-border bg-background-secondary-default/35 px-3 py-2.5 ps-9">
+                          <div className="flex flex-col gap-2 border-t border-line bg-ground/35 px-3 py-2.5 ps-9">
                             <SwitchWithTip
                               isSelected={selected.required}
                               onChange={(required) => updateArtifact(producer.id, outPath, { required })}
@@ -580,13 +532,13 @@ function UpstreamInputsField({
             return (
               <div
                 key={`stale-${inp.node_id}-${inp.path}-${index}`}
-                className="flex items-center justify-between gap-2 rounded-xl border border-border-error-default/40 bg-notification-error-background/40 px-3 py-2"
+                className="flex items-center justify-between gap-2 rounded-card border border-fail/40 bg-fail/3 px-3 py-2"
               >
                 <div className="min-w-0">
-                  <span className="block truncate font-mono text-caption-1-semibold text-text-primary">
+                  <span className="block truncate font-mono text-caption font-semibold text-ink">
                     {inp.path || "(empty path)"}
                   </span>
-                  <span className="block truncate text-caption-2-regular text-text-secondary">
+                  <span className="block truncate text-micro font-normal text-ink-soft">
                     {producerName} · no longer declared upstream
                   </span>
                 </div>
@@ -594,7 +546,7 @@ function UpstreamInputsField({
                   type="button"
                   aria-label={`Remove stale input ${inp.path}`}
                   onClick={() => onChange(inputs.filter((candidate) => candidate !== inp))}
-                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary hover:bg-notification-error-background hover:text-text-error-primary"
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft hover:bg-fail/8 hover:text-fail"
                 >
                   <RiDeleteBinLine aria-hidden className="size-3.5" />
                 </button>
@@ -644,7 +596,8 @@ function Sources({
       {(source, update) => (
         <>
           <Choice
-            label={<TipLabel text="Source" tip="Where Engineer loads this file or note from: workspace, work item, an upstream node's artifact, a target repo, or inline text." />}
+            label="Source"
+            tip="Where Engineer loads this file or note from: workspace, work item, an upstream node's artifact, a target repo, or inline text."
             value={source.kind}
             options={sourceKinds}
             onChange={(kind) => update(newSource(kind, source.resolution_mode ?? "live_with_hash_check"))}
@@ -661,36 +614,33 @@ function Sources({
           ) : (
             <>
               {source.kind === "repo_file" && (
-                <Input
+                <TextField
                   label="Repository"
                   size="small"
-                  fieldClassName={fieldClass}
                   value={source.repo}
                   onChange={(repo) => update({ ...source, repo })}
                 />
               )}
               {source.kind === "inline_note" ? (
                 <>
-                  <Input
+                  <TextField
                     label="Note name"
                     size="small"
-                    fieldClassName={fieldClass}
                     value={source.name}
                     onChange={(name) => update({ ...source, name })}
                   />
-                  <Textarea
+                  <TextField
                     label="Content"
                     size="small"
-                    fieldClassName={textareaFieldClass}
                     value={source.content}
                     onChange={(content) => update({ ...source, content })}
+                    rows={3}
                   />
                 </>
               ) : (
-                <Input
+                <TextField
                   label="Path"
                   size="small"
-                  fieldClassName={fieldClass}
                   value={source.path}
                   onChange={(path) => update({ ...source, path })}
                 />
@@ -698,7 +648,8 @@ function Sources({
             </>
           )}
           <Choice<ResourceResolutionMode>
-            label={<TipLabel text="Resolution" tip="Controls whether this source tracks live edits or freezes a copy when the step begins." />}
+            label="Resolution"
+            tip="Controls whether this source tracks live edits or freezes a copy when the step begins."
             value={source.resolution_mode ?? "live_with_hash_check"}
             options={[
               ["live_with_hash_check", "Live with hash check", "Tracks the file hash so Drift policy detects changes mid-step."],
@@ -810,9 +761,9 @@ function PolicyReferences({ policies, refs, onChange }: {
     <div className="flex flex-col gap-2">
       <div>
         <div className="flex items-center gap-1.5">
-          <h4 className="text-body-2-medium text-text-primary">Context policies</h4>
+          <h4 className="text-compact text-ink">Context policies</h4>
           {refs.length > 0 && (
-            <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-background-secondary-default px-1.5 text-caption-2-semibold text-text-secondary tabular-nums">
+            <span className="inline-flex h-4.5 min-w-4.5 items-center justify-center rounded-full bg-ground px-1.5 text-micro font-semibold text-ink-soft tabular-nums">
               {refs.length}
             </span>
           )}
@@ -821,13 +772,13 @@ function PolicyReferences({ policies, refs, onChange }: {
             text="Reusable bundles of mounts, references, excludes, hard-excludes, target rules, and instruction constraints. When attached, they merge automatically with this step's own settings below (Mount wins over Reference for the same path; policy hard-excludes cannot be overridden)."
           />
         </div>
-        <p className="mt-0.5 text-caption-1-regular text-text-tertiary">
+        <p className="mt-0.5 text-caption font-normal text-ink-soft">
           Reusable bundles merged with this step’s local mounts, references, excludes, target rules, and constraints.
         </p>
       </div>
 
       {refs.length === 0 && available.length > 0 && (
-        <p className="text-caption-1-regular text-text-tertiary">
+        <p className="text-caption font-normal text-ink-soft">
           No policies attached. This step uses only its local context rules below.
         </p>
       )}
@@ -845,44 +796,40 @@ function PolicyReferences({ policies, refs, onChange }: {
             return (
               <div
                 key={key}
-                className="flex flex-col gap-2 rounded-xl border border-separator-border bg-background-secondary-default/40 px-3 py-2.5"
+                className="flex flex-col gap-2 rounded-card border border-line bg-ground/40 px-3 py-2.5"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-body-2-medium text-text-primary">{displayName}</span>
-                      <Chip
-                        variant="caption"
-                        color={ref.scope === "global" ? "blue" : "neutral"}
+                      <span className="truncate text-compact text-ink">{displayName}</span>
+                      <Tag
+                        tone="outline"
                         className="rounded-full px-1.5 py-0"
                       >
                         {readable(ref.scope)}
-                      </Chip>
+                      </Tag>
                       {!policy && (
-                        <Chip variant="caption" color="yellow" className="rounded-full px-1.5 py-0">
+                        <Tag tone="strong" className="rounded-full px-1.5 py-0">
                           Unavailable
-                        </Chip>
+                        </Tag>
                       )}
                     </div>
                     {!policy && (
-                      <p className="mt-0.5 text-caption-2-regular text-status-yellow-text">
+                      <p className="mt-0.5 text-micro font-normal text-ink">
                         No longer published or accessible. Remove it or re-publish the policy.
                       </p>
                     )}
                   </div>
-                  <CloseButton
-                    size="2xs"
-                    aria-label={`Remove ${displayName}`}
-                    onClick={() => onChange(refs.filter((entry) => `${entry.scope}:${entry.id}` !== key))}
+                  <IconButton
+                    icon={RiCloseLine}
+                    size="tiny"
+                    label={`Remove ${displayName}`}
+                    onPress={() => onChange(refs.filter((entry) => `${entry.scope}:${entry.id}` !== key))}
                   />
                 </div>
                 <Choice
-                  label={
-                    <TipLabel
-                      text="Version"
-                      tip="Latest at run start picks the newest published version when a run begins. Pin a version for reproducible runs."
-                    />
-                  }
+                  label="Version"
+                  tip="Latest at run start picks the newest published version when a run begins. Pin a version for reproducible runs."
                   value={ref.version == null ? "latest" : String(ref.version)}
                   options={[
                     ["latest", latestVersion != null ? `Latest at run start (v${latestVersion})` : "Latest at run start"],
@@ -901,190 +848,187 @@ function PolicyReferences({ policies, refs, onChange }: {
       )}
 
       {available.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+        <p className="rounded-card border border-dashed border-line px-3 py-2.5 text-caption font-normal text-ink-soft">
           No published context policies yet.
         </p>
       ) : (
-        <PopoverTrigger isOpen={open} onOpenChange={handleOpenChange}>
-          <AriaButton
-            type="button"
-            className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-border-button-default bg-background-secondary-default/40 px-3 text-body-2-medium text-text-secondary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-          >
-            <RiAddLine aria-hidden className="size-4 shrink-0" />
-            <span>Attach policy</span>
-          </AriaButton>
-          <Popover
-            placement="bottom end"
-            shouldFlip
-            containerPadding={16}
-            className="w-[380px] max-w-[calc(100vw-32px)] overflow-hidden"
-            dialogClassName="p-0"
-            aria-label="Attach context policy"
-          >
-            <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
-              <div className="min-w-0">
-                <div className="text-body-2-semibold text-text-primary">Attach context policy</div>
-                <p className="mt-0.5 text-caption-1-regular text-text-tertiary tabular-nums">
-                  {refs.length} attached · {available.length} available
-                </p>
-              </div>
-              <CloseButton size="2xs" aria-label="Close policy picker" onClick={() => handleOpenChange(false)} />
+        <Popover
+          label="Attach context policy"
+          placement="bottom end"
+          isOpen={open}
+          onOpenChange={handleOpenChange}
+          className="w-95 overflow-hidden"
+          trigger={
+            <AriaButton
+              className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-card border border-dashed border-line-strong bg-ground/40 px-3 text-compact text-ink-soft outline-none transition-colors duration-150 data-hovered:border-ink/35 data-hovered:bg-ground data-hovered:text-ink data-focus-visible:ring-2 data-focus-visible:ring-ink"
+            >
+              <RiAddLine aria-hidden className="size-4 shrink-0" />
+              <span>Attach policy</span>
+            </AriaButton>
+          }
+        >
+          <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
+            <div className="min-w-0">
+              <div className="text-compact font-semibold text-ink">Attach context policy</div>
+              <p className="mt-0.5 text-caption font-normal text-ink-soft tabular-nums">
+                {refs.length} attached · {available.length} available
+              </p>
             </div>
+            <IconButton icon={RiCloseLine} size="tiny" label="Close policy picker" onPress={() => handleOpenChange(false)} />
+          </div>
 
-            <div className="flex flex-col gap-2 px-3 pb-2.5">
-              <div className="flex h-8 items-center gap-2 rounded-lg border border-border-button-default bg-background-secondary-default/60 px-2.5 transition-colors duration-150 focus-within:border-border-button-active focus-within:bg-background-primary-default">
-                <RiSearchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-                <input
-                  ref={searchRef}
-                  type="text"
-                  value={query}
-                  aria-label="Search context policies"
-                  placeholder="Search policies…"
-                  onChange={(event) => {
-                    setQuery(event.target.value);
+          <div className="flex flex-col gap-2 px-3 pb-2.5">
+            <div className="flex h-8 items-center gap-2 rounded-control border border-line-strong bg-ground/60 px-2.5 transition-colors duration-150 focus-within:border-ink/50 focus-within:bg-surface">
+              <RiSearchLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+              <input
+                ref={searchRef}
+                type="text"
+                value={query}
+                aria-label="Search context policies"
+                placeholder="Search policies…"
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
+                }}
+                className="min-w-0 flex-1 bg-transparent text-compact font-normal text-ink outline-none placeholder:text-ink-soft"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
                     setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
+                    searchRef.current?.focus();
                   }}
-                  className="min-w-0 flex-1 bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-tertiary"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuery("");
-                      setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
-                      searchRef.current?.focus();
-                    }}
-                    className="cursor-pointer rounded px-1 text-caption-2-medium text-text-tertiary hover:text-text-primary"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-
-              <div role="group" aria-label="Filter policies by scope" className="flex items-center gap-1.5">
-                {scopeOptions.map((option) => {
-                  const active = scopeFilter === option.id;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setScopeFilter(option.id);
-                        setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
-                      }}
-                      className={cx(
-                        "inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md border px-2 text-caption-1-medium whitespace-nowrap transition-[background-color,border-color,color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                        active
-                          ? "border-text-primary bg-text-primary text-background-primary-default"
-                          : "border-border-button-default bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:bg-background-primary-hover hover:text-text-primary",
-                      )}
-                    >
-                      <span>{option.label}</span>
-                      <span
-                        className={cx(
-                          "text-caption-2-regular tabular-nums",
-                          active ? "text-background-primary-default/75" : "text-text-tertiary",
-                        )}
-                      >
-                        {option.count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="max-h-64 overflow-y-auto border-t border-separator-border p-1.5">
-              {shownPolicies.length > 0 ? (
-                <div className="flex flex-col gap-0.5">
-                  {shownPolicies.map((policy) => {
-                    const key = `${policy.scope}:${policy.id}`;
-                    const attached = attachedKeys.has(key);
-                    const latest = policy.latest_version ?? policy.versions[policy.versions.length - 1] ?? null;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={attached}
-                        onClick={() => togglePolicy(policy)}
-                        className={cx(
-                          "flex w-full cursor-pointer items-start gap-2.5 rounded-xl px-2.5 py-2 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                          attached ? "bg-background-secondary-default/80 hover:bg-background-secondary-default" : "hover:bg-background-secondary-default/60",
-                        )}
-                      >
-                        <span
-                          aria-hidden
-                          className={cx(
-                            "mt-0.5 grid size-4 shrink-0 place-items-center rounded border transition-colors duration-150",
-                            attached
-                              ? "border-accent-600 bg-accent-600 text-surface"
-                              : "border-border-button-default bg-background-primary-default",
-                          )}
-                        >
-                          {attached && <RiCheckLine className="size-3" />}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate text-body-2-medium text-text-primary">{policy.name}</span>
-                            <Chip
-                              variant="caption"
-                              color={policy.scope === "global" ? "blue" : "neutral"}
-                              className="shrink-0 rounded-full px-1.5 py-0"
-                            >
-                              {readable(policy.scope)}
-                            </Chip>
-                            {latest != null && (
-                              <span className="shrink-0 text-caption-2-medium text-text-tertiary tabular-nums">
-                                v{latest}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 truncate text-caption-1-regular text-text-secondary">
-                            {policy.description.trim() || policy.id}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
-                  {remainingCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setVisibleLimit((prev) => prev + POLICY_PICKER_PAGE_SIZE)}
-                      className="mt-0.5 w-full cursor-pointer rounded-lg px-2.5 py-1.5 text-center text-caption-1-medium text-accent-600 transition-colors duration-150 hover:bg-accent-50 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                    >
-                      Show {Math.min(remainingCount, POLICY_PICKER_PAGE_SIZE)} more ({remainingCount} remaining)
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <div className="flex flex-col items-center gap-2 px-3 py-6 text-center">
-                  <p className="text-body-2-regular text-text-secondary">No matching policies</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuery("");
-                      setScopeFilter("all");
-                      setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
-                      searchRef.current?.focus();
-                    }}
-                    className="cursor-pointer rounded-md px-2 py-1 text-caption-1-medium text-accent-600 transition-colors duration-150 hover:bg-accent-50 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                  >
-                    Clear filters
-                  </button>
-                </div>
+                  className="cursor-pointer rounded px-1 text-micro text-ink-soft hover:text-ink"
+                >
+                  Clear
+                </button>
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-2 border-t border-separator-border px-3.5 py-2.5">
-              <span className="text-caption-2-regular text-text-tertiary">Changes apply immediately</span>
-              <Button size="small" variant="secondary" onClick={() => handleOpenChange(false)}>
-                Done
-              </Button>
+            <div role="group" aria-label="Filter policies by scope" className="flex items-center gap-1.5">
+              {scopeOptions.map((option) => {
+                const active = scopeFilter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setScopeFilter(option.id);
+                      setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
+                    }}
+                    className={cx(
+                      "inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md border px-2 text-caption whitespace-nowrap transition-[background-color,border-color,color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
+                      active
+                        ? "border-ink bg-ink text-surface"
+                        : "border-line-strong bg-surface text-ink-soft hover:border-ink/35 hover:bg-ground hover:text-ink",
+                    )}
+                  >
+                    <span>{option.label}</span>
+                    <span
+                      className={cx(
+                        "text-micro font-normal tabular-nums",
+                        active ? "text-surface/75" : "text-ink-soft",
+                      )}
+                    >
+                      {option.count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          </Popover>
-        </PopoverTrigger>
+          </div>
+
+          <div className="max-h-64 overflow-y-auto border-t border-line p-1.5">
+            {shownPolicies.length > 0 ? (
+              <div className="flex flex-col gap-0.5">
+                {shownPolicies.map((policy) => {
+                  const key = `${policy.scope}:${policy.id}`;
+                  const attached = attachedKeys.has(key);
+                  const latest = policy.latest_version ?? policy.versions[policy.versions.length - 1] ?? null;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={attached}
+                      onClick={() => togglePolicy(policy)}
+                      className={cx(
+                        "flex w-full cursor-pointer items-start gap-2.5 rounded-card px-2.5 py-2 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
+                        attached ? "bg-ground/80 hover:bg-ground" : "hover:bg-ground/60",
+                      )}
+                    >
+                      <span
+                        aria-hidden
+                        className={cx(
+                          "mt-0.5 grid size-4 shrink-0 place-items-center rounded border transition-colors duration-150",
+                          attached
+                            ? "border-ink bg-ink text-surface"
+                            : "border-line-strong bg-surface",
+                        )}
+                      >
+                        {attached && <RiCheckLine className="size-3" />}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-compact text-ink">{policy.name}</span>
+                          <Tag
+                            tone="outline"
+                            className="shrink-0 rounded-full px-1.5 py-0"
+                          >
+                            {readable(policy.scope)}
+                          </Tag>
+                          {latest != null && (
+                            <span className="shrink-0 text-micro text-ink-soft tabular-nums">
+                              v{latest}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 truncate text-caption font-normal text-ink-soft">
+                          {policy.description.trim() || policy.id}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+                {remainingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((prev) => prev + POLICY_PICKER_PAGE_SIZE)}
+                    className="mt-0.5 w-full cursor-pointer rounded-control px-2.5 py-1.5 text-center text-caption text-ink transition-colors duration-150 hover:bg-ink/4 outline-none focus-visible:ring-2 focus-visible:ring-ink"
+                  >
+                    Show {Math.min(remainingCount, POLICY_PICKER_PAGE_SIZE)} more ({remainingCount} remaining)
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-col items-center gap-2 px-3 py-6 text-center">
+                <p className="text-compact font-normal text-ink-soft">No matching policies</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery("");
+                    setScopeFilter("all");
+                    setVisibleLimit(POLICY_PICKER_PAGE_SIZE);
+                    searchRef.current?.focus();
+                  }}
+                  className="cursor-pointer rounded-md px-2 py-1 text-caption text-ink transition-colors duration-150 hover:bg-ink/4 outline-none focus-visible:ring-2 focus-visible:ring-ink"
+                >
+                  Clear filters
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-line px-3.5 py-2.5">
+            <span className="text-micro font-normal text-ink-soft">Changes apply immediately</span>
+            <Button size="small" variant="secondary" onPress={() => handleOpenChange(false)}>
+              Done
+            </Button>
+          </div>
+        </Popover>
       )}
     </div>
   );
@@ -1155,43 +1099,43 @@ function EdgeRow({
     <button
       type="button"
       onClick={onClick}
-      className="group/conn flex w-full cursor-pointer items-center gap-2.5 rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-start transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      className="group/conn flex w-full cursor-pointer items-center gap-2.5 rounded-card border border-line bg-surface px-3 py-2 text-start transition-colors duration-150 hover:border-ink/35 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink"
     >
       <span
         aria-hidden
-        className="grid size-6 shrink-0 place-items-center rounded-md bg-background-secondary-default text-foreground-icon-secondary"
+        className="grid size-6 shrink-0 place-items-center rounded-md bg-ground text-ink-soft"
       >
         <DirectionIcon className="size-3.5" />
       </span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-1.5">
           {orderBadge && (
-            <span className="inline-flex h-4.5 min-w-5 shrink-0 items-center justify-center rounded-md bg-background-secondary-default px-1.5 text-caption-2-semibold text-text-secondary tabular-nums">
+            <span className="inline-flex h-4.5 min-w-5 shrink-0 items-center justify-center rounded-md bg-ground px-1.5 text-micro font-semibold text-ink-soft tabular-nums">
               {orderBadge}
             </span>
           )}
-          <span className="text-caption-1-medium text-text-tertiary">
+          <span className="text-caption text-ink-soft">
             {outgoing ? "To" : "From"}
           </span>
-          <span className="truncate text-body-2-medium text-text-primary">{name}</span>
+          <span className="truncate text-compact text-ink">{name}</span>
           {edge.kind === "revision" && (
-            <Chip variant="caption" color="orange" className="rounded-full px-1.5 py-0.5">
+            <Tag tone="strong" className="rounded-full px-1.5 py-0.5">
               Revision
-            </Chip>
+            </Tag>
           )}
           {edge.is_default && edge.kind === "forward" && (
-            <Chip variant="caption" color="neutral" className="rounded-full px-1.5 py-0.5">
+            <Tag tone="outline" className="rounded-full px-1.5 py-0.5">
               Default
-            </Chip>
+            </Tag>
           )}
         </div>
         {(edge.label || conditionText) && (
-          <span className="mt-0.5 block truncate text-caption-1-regular text-text-secondary">
+          <span className="mt-0.5 block truncate text-caption font-normal text-ink-soft">
             {edge.label ? (conditionText ? `${edge.label} · ${conditionText}` : edge.label) : conditionText}
           </span>
         )}
       </div>
-      <RiArrowRightSLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary opacity-60 transition-opacity duration-150 group-hover/conn:opacity-100" />
+      <RiArrowRightSLine aria-hidden className="size-4 shrink-0 text-ink-soft opacity-60 transition-opacity duration-150 group-hover/conn:opacity-100" />
     </button>
   );
 }
@@ -1248,59 +1192,50 @@ function BoardColumnField({
 
   return (
     <div className="flex flex-col gap-2">
-      <Select
-        label={
+      <div className="flex min-w-0 flex-col gap-1.5">
+        <span className="text-label text-ink">
           <TipLabel
             text="Board column"
             tip="Groups this step into a column on the editor canvas and the Runs board. Choose No group to keep it ungrouped (marked not visible)."
           />
-        }
-        size="sm"
-        className="min-w-0"
-        triggerClassName="w-full"
-        selectedKey={currentGroup || UNGROUPED_VALUE}
-        onSelectionChange={(key) => {
-          if (key === NEW_COLUMN_VALUE) {
-            setCreating(true);
-            setNewName("");
-            setError("");
-            return;
-          }
-          onChange(key === UNGROUPED_VALUE ? null : String(key));
-        }}
-      >
-        <SelectItem id={UNGROUPED_VALUE} textValue={`${UNGROUPED_COLUMN} (not visible)`}>
-          <span className="inline-flex items-center gap-1.5">
-            <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-            {UNGROUPED_COLUMN} (not visible)
-          </span>
-        </SelectItem>
-        {namedGroups.map((group) => (
-          <SelectItem key={group} id={group} textValue={group}>
-            {group}
-          </SelectItem>
-        ))}
-        {onAddBoardGroup && (
-          <SelectItem id={NEW_COLUMN_VALUE} textValue="New column" className="text-accent-600">
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <RiAddLine aria-hidden className="size-3.5 shrink-0" />
-              New column…
-            </span>
-          </SelectItem>
-        )}
-      </Select>
+        </span>
+        <Select
+          label="Board column"
+          isLabelHidden
+          size="small"
+          value={currentGroup || UNGROUPED_VALUE}
+          options={[
+            {
+              id: UNGROUPED_VALUE,
+              label: `${UNGROUPED_COLUMN} (not visible)`,
+              icon: <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />,
+            },
+            ...namedGroups.map((group) => ({ id: group, label: group })),
+            ...(onAddBoardGroup
+              ? [{ id: NEW_COLUMN_VALUE, label: "New column…", icon: <RiAddLine aria-hidden className="size-3.5 shrink-0" /> }]
+              : []),
+          ]}
+          onChange={(key) => {
+            if (key === NEW_COLUMN_VALUE) {
+              setCreating(true);
+              setNewName("");
+              setError("");
+              return;
+            }
+            onChange(key === UNGROUPED_VALUE ? null : key);
+          }}
+        />
+      </div>
       {creating && (
-        <div className="flex items-start gap-2 rounded-xl border border-separator-border bg-background-secondary-default/65 p-2.5">
-          <Input
+        <div className="flex items-start gap-2 rounded-card border border-line bg-ground/65 p-2.5">
+          <TextField
             autoFocus
             size="small"
             className="min-w-0 flex-1"
-            fieldClassName={fieldClass}
             aria-label="New column name"
             placeholder="e.g., Discovery"
             value={newName}
-            isInvalid={Boolean(error)}
-            errorMessage={error || undefined}
+            error={error || undefined}
             onChange={(next) => {
               setNewName(next);
               if (error) setError("");
@@ -1315,10 +1250,10 @@ function BoardColumnField({
               }
             }}
           />
-          <Button size="small" onClick={commitCreate}>
+          <Button variant="primary" size="small" onPress={commitCreate}>
             Add
           </Button>
-          <Button size="small" variant="ghost" onClick={cancelCreate}>
+          <Button size="small" variant="quiet" onPress={cancelCreate}>
             Cancel
           </Button>
         </div>
@@ -1422,7 +1357,7 @@ function ApproverRolesField({
           tip="Only actors holding one of these roles can approve or reject this gate. Leave empty to allow any reviewer."
         />
         {value.length > 0 && (
-          <span className="text-caption-2-medium text-text-tertiary tabular-nums">
+          <span className="text-micro text-ink-soft tabular-nums">
             {value.length} {value.length === 1 ? "role" : "roles"}
           </span>
         )}
@@ -1436,11 +1371,11 @@ function ApproverRolesField({
             return (
               <li
                 key={role}
-                className="flex items-center justify-between gap-2 rounded-xl border border-separator-border bg-background-primary-default px-3 py-2"
+                className="flex items-center justify-between gap-2 rounded-card border border-line bg-surface px-3 py-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="truncate text-body-2-medium text-text-primary">{role}</span>
-                  <span className="shrink-0 text-caption-2-regular text-text-tertiary">
+                  <span className="truncate text-compact text-ink">{role}</span>
+                  <span className="shrink-0 text-micro font-normal text-ink-soft">
                     {actorCount > 0
                       ? `${actorCount} ${actorCount === 1 ? "actor" : "actors"}`
                       : meta?.source ?? "Custom role"}
@@ -1450,7 +1385,7 @@ function ApproverRolesField({
                   type="button"
                   aria-label={`Remove role ${role}`}
                   onClick={() => removeRole(role)}
-                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary transition-colors duration-150 hover:bg-notification-error-background hover:text-text-error-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft transition-colors duration-150 hover:bg-fail/8 hover:text-fail outline-none focus-visible:ring-2 focus-visible:ring-ink"
                 >
                   <RiDeleteBinLine aria-hidden className="size-3.5" />
                 </button>
@@ -1459,60 +1394,48 @@ function ApproverRolesField({
           })}
         </ul>
       ) : (
-        <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+        <p className="rounded-card border border-dashed border-line px-3 py-2.5 text-caption font-normal text-ink-soft">
           No role restriction yet. Any authorized reviewer can approve this step.
         </p>
       )}
 
       <Select
-        aria-label="Add approver role"
+        label="Add approver role"
+        isLabelHidden
         placeholder="Add role from list…"
-        size="sm"
-        className="min-w-0"
-        triggerClassName="w-full"
-        selectedKey={null}
-        onSelectionChange={(key) => {
+        size="small"
+        value={null}
+        options={[
+          ...availableRoles.map(([role, meta]) => ({
+            id: role,
+            label: role,
+            description: meta.actorCount > 0
+              ? `${meta.actorCount} ${meta.actorCount === 1 ? "actor" : "actors"}`
+              : meta.source,
+          })),
+          { id: NEW_ROLE_VALUE, label: "New role…", icon: <RiAddLine aria-hidden className="size-3.5 shrink-0" /> },
+        ]}
+        onChange={(key) => {
           if (key === NEW_ROLE_VALUE) {
             setCreating(true);
             setNewRole("");
             setError("");
             return;
           }
-          addRole(String(key));
+          addRole(key);
         }}
-      >
-        {availableRoles.map(([role, meta]) => (
-          <SelectItem key={role} id={role} textValue={role}>
-            <div className="flex w-full items-center justify-between gap-3">
-              <span className="truncate">{role}</span>
-              <span className="shrink-0 text-caption-2-regular text-text-tertiary">
-                {meta.actorCount > 0
-                  ? `${meta.actorCount} ${meta.actorCount === 1 ? "actor" : "actors"}`
-                  : meta.source}
-              </span>
-            </div>
-          </SelectItem>
-        ))}
-        <SelectItem id={NEW_ROLE_VALUE} textValue="New role" className="text-accent-600">
-          <span className="inline-flex items-center gap-1.5 font-medium">
-            <RiAddLine aria-hidden className="size-3.5 shrink-0" />
-            New role…
-          </span>
-        </SelectItem>
-      </Select>
+      />
 
       {creating && (
-        <div className="flex items-start gap-2 rounded-xl border border-separator-border bg-background-secondary-default/65 p-2.5">
-          <Input
+        <div className="flex items-start gap-2 rounded-card border border-line bg-ground/65 p-2.5">
+          <TextField
             autoFocus
             size="small"
             className="min-w-0 flex-1"
-            fieldClassName={fieldClass}
             aria-label="New approver role name"
             placeholder="e.g., security_lead"
             value={newRole}
-            isInvalid={Boolean(error)}
-            errorMessage={error || undefined}
+            error={error || undefined}
             onChange={(next) => {
               setNewRole(next);
               if (error) setError("");
@@ -1527,10 +1450,10 @@ function ApproverRolesField({
               }
             }}
           />
-          <Button size="small" onClick={commitCreate}>
+          <Button variant="primary" size="small" onPress={commitCreate}>
             Add
           </Button>
-          <Button size="small" variant="ghost" onClick={cancelCreate}>
+          <Button size="small" variant="quiet" onPress={cancelCreate}>
             Cancel
           </Button>
         </div>
@@ -1567,13 +1490,13 @@ function AgentAndModelField({
 
   return (
     <div className="flex flex-col gap-1.5">
-      <span className="text-body-2-medium text-text-primary">
+      <span className="text-compact text-ink">
         <TipLabel
           text="Agent & model"
           tip="Select the coding agent runner and optional model override using the same selector as the chat composer."
         />
       </span>
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-separator-border bg-background-secondary-default/45 p-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-card border border-line bg-ground/45 p-2">
         <AgentSelector
           currentRunner={effectiveRunner}
           availableRunners={availableRunners}
@@ -1592,7 +1515,7 @@ function AgentAndModelField({
           onSelectDefault={() => onChange({ ...participant, model: null, thinking_level: null })}
         />
       </div>
-      <p className="text-caption-2-regular text-text-tertiary">
+      <p className="text-micro font-normal text-ink-soft">
         {isDefaultRunner
           ? `Using workspace default runner (${effectiveRunner}). Pick an agent or model to override.`
           : participant.model
@@ -1661,10 +1584,9 @@ function InternalTaskRow({
   const [editingId, setEditingId] = useState(false);
   return (
     <div className="flex flex-col gap-2.5">
-      <Input
+      <TextField
         label="Title"
         size="small"
-        fieldClassName={fieldClass}
         placeholder="e.g., Verify rollback steps"
         value={task.title}
         onChange={(title) => update({ ...task, title })}
@@ -1685,25 +1607,25 @@ function InternalTaskRow({
       </div>
       {editingId ? (
         <div className="flex items-end gap-2 pt-0.5">
-          <Input
+          <TextField
             label="Task ID"
             size="small"
             className="min-w-0 flex-1"
-            fieldClassName={cx(fieldClass, "font-mono")}
+            isMono
             value={task.id}
             onChange={(id) => update({ ...task, id })}
           />
-          <Button size="xs" variant="ghost" onClick={() => setEditingId(false)}>
+          <Button size="tiny" variant="quiet" onPress={() => setEditingId(false)}>
             Done
           </Button>
         </div>
       ) : (
-        <div className="flex items-center justify-between gap-2 pt-0.5 text-caption-2-regular text-text-tertiary">
+        <div className="flex items-center justify-between gap-2 pt-0.5 text-micro font-normal text-ink-soft">
           <span className="truncate font-mono">ID: {task.id}</span>
           <button
             type="button"
             onClick={() => setEditingId(true)}
-            className="shrink-0 cursor-pointer text-caption-2-medium text-text-secondary hover:text-text-primary hover:underline outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="shrink-0 cursor-pointer text-micro text-ink-soft hover:text-ink hover:underline outline-none focus-visible:ring-2 focus-visible:ring-ink"
           >
             Edit ID
           </button>
@@ -1799,16 +1721,16 @@ function TasksSection({
       badge={badge}
     >
       {/* 1. Dynamic sub-tasks (Managed tasks) */}
-      <div className="flex flex-col gap-2.5 rounded-xl border border-separator-border bg-background-secondary-default/30 p-3.5">
+      <div className="flex flex-col gap-2.5 rounded-card border border-line bg-ground/30 p-3.5">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
-            <h4 className="text-body-2-medium text-text-primary">Sub-tasks (Managed tasks)</h4>
+            <h4 className="text-compact text-ink">Sub-tasks (Managed tasks)</h4>
             <InfoTip
               label="About Sub-tasks"
               text="Use this when one step breaks work into multiple tickets (Creates tasks) and another step executes them in isolated worktrees (Runs tasks)."
             />
           </div>
-          <p className="mt-0.5 text-caption-1-regular text-text-tertiary">
+          <p className="mt-0.5 text-caption font-normal text-ink-soft">
             Choose whether this step breaks work into sub-tasks, executes them, or both.
           </p>
         </div>
@@ -1824,19 +1746,19 @@ function TasksSection({
                 aria-checked={active}
                 onClick={() => setRole(option.id)}
                 className={cx(
-                  "flex cursor-pointer flex-col gap-0.5 rounded-xl border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                  "flex cursor-pointer flex-col gap-0.5 rounded-card border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
                   active
-                    ? "border-accent-600 bg-accent-50/60"
-                    : "border-separator-border bg-background-primary-default hover:border-border-button-hover",
+                    ? "border-ink bg-ink/2"
+                    : "border-line bg-surface hover:border-ink/35",
                 )}
               >
                 <div className="flex items-center justify-between gap-1.5">
-                  <span className={cx("text-caption-1-semibold", active ? "text-text-primary" : "text-text-secondary")}>
+                  <span className={cx("text-caption font-semibold", active ? "text-ink" : "text-ink-soft")}>
                     {option.title}
                   </span>
-                  {active && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />}
+                  {active && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />}
                 </div>
-                <span className="text-caption-2-regular leading-snug text-text-tertiary">
+                <span className="text-micro font-normal leading-snug text-ink-soft">
                   {option.description}
                 </span>
               </button>
@@ -1845,9 +1767,9 @@ function TasksSection({
         </div>
 
         {managed && (
-          <div className="flex flex-col gap-3 border-t border-separator-border pt-3">
+          <div className="flex flex-col gap-3 border-t border-line pt-3">
             <div className="flex flex-col gap-1.5">
-              <Input
+              <TextField
                 label={
                   <TipLabel
                     text="Task group (optional)"
@@ -1855,14 +1777,13 @@ function TasksSection({
                   />
                 }
                 size="small"
-                fieldClassName={fieldClass}
                 placeholder="All tasks (or e.g., backend)"
                 value={managed.task_group ?? ""}
                 onChange={(task_group) => updateManaged({ task_group: task_group.trim() || null })}
               />
               {existingGroups.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-caption-2-regular text-text-tertiary">Existing:</span>
+                  <span className="text-micro font-normal text-ink-soft">Existing:</span>
                   {existingGroups.map((group) => {
                     const selected = managed.task_group?.trim() === group;
                     return (
@@ -1871,10 +1792,10 @@ function TasksSection({
                         type="button"
                         onClick={() => updateManaged({ task_group: selected ? null : group })}
                         className={cx(
-                          "cursor-pointer rounded-full border px-2 py-0.5 text-caption-2-medium transition-colors duration-150",
+                          "cursor-pointer rounded-full border px-2 py-0.5 text-micro transition-colors duration-150",
                           selected
-                            ? "border-accent-600 bg-accent-50 text-accent-600"
-                            : "border-separator-border bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:text-text-primary",
+                            ? "border-ink bg-ink/4 text-ink"
+                            : "border-line bg-surface text-ink-soft hover:border-ink/35 hover:text-ink",
                         )}
                       >
                         {group}
@@ -1907,7 +1828,8 @@ function TasksSection({
             </div>
 
             <Choice<ManagedTaskPolicy["completion_rule"]["mode"]>
-              label={<TipLabel text="When is this step done?" tip="Controls how this step decides its managed task work is complete." />}
+              label="When is this step done?"
+              tip="Controls how this step decides its managed task work is complete."
               value={managed.completion_rule.mode}
               options={[
                 ["all_done", "All done", "Completes automatically once every task in scope finishes."],
@@ -2072,7 +1994,6 @@ export function NodeInspector({
                 { id: "Governance", label: "Review", count: governance.approval_required ? "Gate" : undefined },
               ];
 
-  const scrollBodyRef = useRef<HTMLDivElement>(null);
   const [openSection, setOpenSection] = useState<string>("Details");
   const activeTab = tabs.some((tab) => tab.id === openSection) ? openSection : "Details";
   const accordionValue = useMemo(
@@ -2096,7 +2017,7 @@ export function NodeInspector({
     <>
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1 text-body-2-medium text-text-primary">
+          <span className="inline-flex items-center gap-1 text-compact text-ink">
             Instructions
             <InfoTip
               label="About Instructions"
@@ -2109,11 +2030,10 @@ export function NodeInspector({
             onInsert={(instructions) => onChange({ instructions })}
           />
         </div>
-        <Textarea
+        <TextField
           aria-label="Instructions"
           size="small"
           rows={6}
-          fieldClassName={textareaFieldClass}
           placeholder="Describe what should happen at this step…"
           value={node.instructions}
           onChange={(instructions) => onChange({ instructions })}
@@ -2127,15 +2047,13 @@ export function NodeInspector({
           />
         }
         hint="One guardrail per line · Merged with attached context policies"
-        fieldClassName={textareaFieldClass}
         value={node.instruction_constraints}
         onChange={(instruction_constraints) => onChange({ instruction_constraints })}
       />
       {!help && (boardColumnSelect ?? (
-        <Input
+        <TextField
           label="Board group"
           size="small"
-          fieldClassName={fieldClass}
           value={node.board_group ?? ""}
           onChange={(board_group) => onChange({ board_group: board_group.trim() || null })}
         />
@@ -2163,12 +2081,8 @@ export function NodeInspector({
           }
         />
         <Choice<NodeDef["context"]["drift_policy"]>
-          label={
-            <TipLabel
-              text="Drift policy"
-              tip="Applies to sources using 'Live with hash check'. Determines what happens if a mounted or referenced file changes after this step begins."
-            />
-          }
+          label="Drift policy"
+          tip="Applies to sources using 'Live with hash check'. Determines what happens if a mounted or referenced file changes after this step begins."
           value={context.drift_policy}
           options={[
             ["warn_and_continue", "Warn and continue", "Logs a warning and keeps running if a live source file changes mid-step."],
@@ -2205,7 +2119,6 @@ export function NodeInspector({
             />
           }
           hint="One glob pattern per line (e.g., secrets/**)"
-          fieldClassName={textareaFieldClass}
           value={context.exclude}
           onChange={(exclude) => setContext({ exclude })}
         />
@@ -2235,16 +2148,16 @@ export function NodeInspector({
                   onChange={(repo) => update({ ...target, repo })}
                 />
               ) : (
-                <Input
+                <TextField
                   label="Target repository"
                   size="small"
-                  fieldClassName={fieldClass}
                   value={target.repo}
                   onChange={(repo) => update({ ...target, repo })}
                 />
               )}
               <Choice<TargetAccessRule["mode"]>
-                label={<TipLabel text="Access mode" tip="Read only always wins if another matching rule is read-only. Cognitive profile clamps all targets to read-only." />}
+                label="Access mode"
+                tip="Read only always wins if another matching rule is read-only. Cognitive profile clamps all targets to read-only."
                 value={target.mode}
                 options={[
                   ["read_only", "Read only", "Inspect files only; always wins over read/write across matching rules."],
@@ -2252,12 +2165,12 @@ export function NodeInspector({
                 ]}
                 onChange={(mode) => update({ ...target, mode })}
               />
-              <Lines label="Allowed paths" fieldClassName={textareaFieldClass} value={target.allowed_paths} onChange={(allowed_paths) => update({ ...target, allowed_paths })} />
-              <Lines label="Excluded paths" fieldClassName={textareaFieldClass} value={target.excluded_paths} onChange={(excluded_paths) => update({ ...target, excluded_paths })} />
+              <Lines label="Allowed paths" value={target.allowed_paths} onChange={(allowed_paths) => update({ ...target, allowed_paths })} />
+              <Lines label="Excluded paths" value={target.excluded_paths} onChange={(excluded_paths) => update({ ...target, excluded_paths })} />
             </>
           )}
         </Rows>
-        <Button size="small" variant="secondary" onClick={onPreview}>Preview Context</Button>
+        <Button size="small" variant="secondary" onPress={onPreview}>Preview Context</Button>
       </Section>
 
       <Section
@@ -2267,12 +2180,8 @@ export function NodeInspector({
         badge={participantLabels[participant.kind]}
       >
         <Choice
-          label={
-            <TipLabel
-              text="Participant"
-              tip="Who owns and runs this step. Structural routing nodes should stay on System."
-            />
-          }
+          label="Participant"
+          tip="Who owns and runs this step. Structural routing nodes should stay on System."
           value={participant.kind}
           options={participantOptions}
           onChange={(nextKind) => onChange({
@@ -2281,30 +2190,29 @@ export function NodeInspector({
           })}
         />
         {participant.kind === "human" && (
-          <Input
+          <TextField
             label={<TipLabel text="Role" tip="Optional role label for who should handle this step (e.g., reviewer, product owner)." />}
             size="small"
-            fieldClassName={fieldClass}
             value={participant.role ?? ""}
             onChange={(role) => onChange({ participant: { ...participant, role: role || null } })}
           />
         )}
         {participant.kind === "human_agent" && (
-          <Input
+          <TextField
             label={<TipLabel text="Human role" tip="Optional role label for the human collaborating with or supervising the agent." />}
             size="small"
-            fieldClassName={fieldClass}
             value={participant.human_role ?? ""}
             onChange={(human_role) => onChange({ participant: { ...participant, human_role: human_role || null } })}
           />
         )}
         {canAssign && (
           <>
-            <Chip color="yellow" variant="caption" className="self-start rounded-full px-2 py-0.5">
+            <Tag tone="strong" className="self-start rounded-full px-2 py-0.5">
               Advisory · Local
-            </Chip>
+            </Tag>
             <Choice
-              label={<TipLabel text="Suggested assignee" tip="Advisory local hint for who usually owns this step; does not enforce hard permissions." />}
+              label="Suggested assignee"
+              tip="Advisory local hint for who usually owns this step; does not enforce hard permissions."
               value={node.assignee ? `actor:${node.assignee}` : "unassigned"}
               options={assignees}
               onChange={(id) => onChange({ assignee: id === "unassigned" ? null : id.slice("actor:".length) })}
@@ -2327,12 +2235,8 @@ export function NodeInspector({
         badge={readable(node.profile)}
       >
         <Choice<NodeDef["profile"]>
-          label={
-            <TipLabel
-              text="Profile"
-              tip="Controls repository write permissions and execution behavior for this step."
-            />
-          }
+          label="Profile"
+          tip="Controls repository write permissions and execution behavior for this step."
           value={node.profile}
           options={[
             ["cognitive", "Cognitive", "Read-only on repositories; writes step artifacts only (planning, specs, reviews)."],
@@ -2350,12 +2254,8 @@ export function NodeInspector({
         {node.profile === "automation" && (
           <>
             <Choice<"none" | "verify_target" | "allowed_command">
-              label={
-                <TipLabel
-                  text="Automation capability"
-                  tip="Select which deterministic capability runs for this Automation step."
-                />
-              }
+              label="Automation capability"
+              tip="Select which deterministic capability runs for this Automation step."
               value={automation?.kind ?? "none"}
               options={[
                 ["none", "None", "No built-in automation command attached."],
@@ -2371,24 +2271,22 @@ export function NodeInspector({
               })}
             />
             {automation?.kind === "verify_target" && (
-              <Input
+              <TextField
                 label="Verify repository"
                 size="small"
-                fieldClassName={fieldClass}
                 value={automation.repo}
                 onChange={(repo) => onChange({ automation: { ...automation, repo } })}
               />
             )}
             {automation?.kind === "allowed_command" && (
               <>
-                <Input
+                <TextField
                   label="Command ID"
                   size="small"
-                  fieldClassName={fieldClass}
                   value={automation.command_id}
                   onChange={(command_id) => onChange({ automation: { ...automation, command_id } })}
                 />
-                <Lines label="Arguments" fieldClassName={textareaFieldClass} value={automation.args ?? []} onChange={(args) => onChange({ automation: { ...automation, args } })} />
+                <Lines label="Arguments" value={automation.args ?? []} onChange={(args) => onChange({ automation: { ...automation, args } })} />
               </>
             )}
           </>
@@ -2424,18 +2322,16 @@ export function NodeInspector({
         >
           {(output, update) => (
             <>
-              <Input
+              <TextField
                 label="Output path"
                 size="small"
-                fieldClassName={fieldClass}
                 value={output.path}
                 onChange={(path) => update({ ...output, path })}
               />
-              <Textarea
+              <TextField
                 label="Description"
                 size="small"
                 rows={2}
-                fieldClassName={textareaFieldClass}
                 value={output.description}
                 onChange={(description) => update({ ...output, description })}
               />
@@ -2478,22 +2374,22 @@ export function NodeInspector({
                 label="Requires approval"
                 tip="Turns this step into an approval gate. The run pauses here until a reviewer approves, requests revisions, or rejects."
               />
-              <p className="mt-1 ps-11 text-caption-1-regular text-text-tertiary">
+              <p className="mt-1 ps-11 text-caption font-normal text-ink-soft">
                 {governance.approval_required
                   ? "Paused until approved. Downstream steps requiring approved inputs wait at this gate."
                   : "Continues automatically when this step finishes. Turn on to pause for human sign-off."}
               </p>
             </div>
             {governance.approval_required && (
-              <Chip variant="caption" color="yellow" className="shrink-0 rounded-full px-2 py-0.5">
+              <Tag tone="strong" className="shrink-0 rounded-full px-2 py-0.5">
                 Gate active
-              </Chip>
+              </Tag>
             )}
           </div>
         </div>
 
         {(governance.approval_required || governance.approver_roles.length > 0) && (
-          <div className="border-t border-separator-border pt-4">
+          <div className="border-t border-line pt-4">
             <ApproverRolesField
               value={governance.approver_roles}
               actors={actors}
@@ -2503,10 +2399,10 @@ export function NodeInspector({
           </div>
         )}
 
-        <div className="flex flex-col gap-3 border-t border-separator-border pt-4">
+        <div className="flex flex-col gap-3 border-t border-line pt-4">
           <div className="flex flex-col gap-0.5">
-            <span className="text-body-2-semibold text-text-primary">Revision & rewind rules</span>
-            <p className="text-caption-1-regular text-text-tertiary">
+            <span className="text-compact font-semibold text-ink">Revision & rewind rules</span>
+            <p className="text-caption font-normal text-ink-soft">
               Choose which earlier steps a reviewer can send work back to when requesting changes.
             </p>
           </div>
@@ -2515,14 +2411,14 @@ export function NodeInspector({
             const revisionEdges = edges.filter((edge) => edge.from === node.id && edge.kind === "revision");
             if (revisionEdges.length === 0) {
               return (
-                <p className="rounded-xl border border-dashed border-separator-border px-3 py-2.5 text-caption-1-regular text-text-secondary">
+                <p className="rounded-card border border-dashed border-line px-3 py-2.5 text-caption font-normal text-ink-soft">
                   No explicit Revision connections drawn from this step yet.
                 </p>
               );
             }
             return (
               <div className="flex flex-col gap-1.5">
-                <span className="text-caption-1-medium text-text-secondary">
+                <span className="text-caption text-ink-soft">
                   Explicit rewind targets ({revisionEdges.length})
                 </span>
                 {revisionEdges.map((edge) => (
@@ -2546,7 +2442,7 @@ export function NodeInspector({
               label="Allow sending back to any earlier step"
               tip="Technical flag: allow_unlisted_ancestor_revision. When on, reviewers can request revisions to any earlier forward ancestor even if no dashed Revision edge is drawn."
             />
-            <p className="mt-1 ps-11 text-caption-1-regular text-text-tertiary">
+            <p className="mt-1 ps-11 text-caption font-normal text-ink-soft">
               {governance.allow_unlisted_ancestor_revision
                 ? "Reviewers can rewind to any earlier step in the flow, with or without a Revision line."
                 : "Reviewers can only rewind along Revision connections drawn on the canvas."}
@@ -2557,375 +2453,356 @@ export function NodeInspector({
     </>
   );
 
-  return (
-    <aside aria-label="Node inspector" className="flex min-h-0 w-full flex-col bg-background-primary-default">
-      <header className="flex flex-col gap-3 px-5 pt-4 pb-3">
-        <div className="flex items-start gap-3">
-        <span
-          aria-hidden
-          className={cx("mt-0.5 grid size-9 shrink-0 place-items-center rounded-xl", kindTileClass(kind, node.profile))}
+  const sections = (
+    <div className="relative min-h-0 flex-1 bg-surface">
+      <AccordionContext.Provider value={accordionValue}>
+        <div onScroll={fade.onScroll} className="flex h-full flex-col overflow-y-auto">
+
+        <Section
+          title="Details"
+          description={detailsDescriptions[kind]}
+          icon={RiFileTextLine}
+          initialOpen
         >
-          <KindIcon kind={kind} profile={node.profile} className="size-[18px]" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-start justify-between gap-2">
-            <h3 className="break-words text-title-3-semibold text-text-primary leading-snug">
-              {node.name || nodeLabels[kind]}
-            </h3>
-            <CloseButton size="sm" aria-label="Close node inspector" onClick={onClose} />
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <Chip variant="caption" color="neutral" className="rounded-full px-2 py-0.5">
-              {typeLabel}
-            </Chip>
-            {columnName ? (
-              <Chip variant="caption" color="soft" className="rounded-full px-2 py-0.5">
-                {columnName}
-              </Chip>
-            ) : (
-              <Chip variant="caption" color="neutral" className="gap-1 rounded-full px-2 py-0.5 text-text-tertiary">
-                <RiEyeOffLine aria-hidden className="size-3" />
-                {UNGROUPED_COLUMN}
-              </Chip>
-            )}
-            {governance.approval_required && (
-              <Chip variant="caption" color="yellow" className="rounded-full px-2 py-0.5">
-                Gate
-              </Chip>
-            )}
-          </div>
-        </div>
-        </div>
-        {help && (
-          <p className="text-caption-1-regular leading-relaxed text-text-secondary">
-            {help}
-          </p>
-        )}
-      </header>
+          <TextField
+            label="Name"
+            size="small"
+            value={node.name}
+            onChange={(name) => onChange({ name })}
+          />
+          <TextField
+            label="Description (optional)"
+            size="small"
+            rows={isRouting ? 2 : 3}
+            placeholder={isStart ? "Optional note about when this workflow is used…" : "Short summary shown to reviewers and operators…"}
+            value={node.description}
+            onChange={(description) => onChange({ description })}
+          />
+          {!isRouting && behaviorFields}
+          {isRouting && (
+            <div className="flex flex-col gap-1.5">
+              {boardColumnSelect}
+              {isStart && (
+                <p className="text-micro font-normal text-ink-soft">
+                  Optional. Keep as {UNGROUPED_COLUMN} to hide Start from the Runs board, or place it in a column for layout.
+                </p>
+              )}
+            </div>
+          )}
+        </Section>
 
-      <Tabs
-        aria-label="Node settings"
-        selectedKey={activeTab}
-        onSelectionChange={(key) => {
-          setOpenSection(String(key));
-          scrollBodyRef.current?.scrollTo({ top: 0 });
-        }}
-        className="shrink-0 gap-0"
-      >
-        <div className="overflow-x-auto bg-background-primary-default px-3">
-          <TabList aria-label="Inspector sections">
-            {tabs.map((tab) => (
-              <Tab
-                key={tab.id}
-                id={tab.id}
-                count={tab.count}
-                className="gap-1.5 px-2 py-2"
-              >
-                {tab.label}
-              </Tab>
-            ))}
-          </TabList>
-        </div>
-      </Tabs>
-
-      <div className="relative min-h-0 flex-1 bg-background-primary-default">
-        <AccordionContext.Provider value={accordionValue}>
-          <div ref={scrollBodyRef} onScroll={fade.onScroll} className="flex h-full flex-col overflow-y-auto">
-
+        {join && (
           <Section
-            title="Details"
-            description={detailsDescriptions[kind]}
-            icon={RiFileTextLine}
+            title="Merge rule"
+            description="Choose how many incoming parallel branches must finish before continuing."
+            icon={RiGitMergeLine}
             initialOpen
           >
-            <Input
-              label="Name"
-              size="small"
-              fieldClassName={fieldClass}
-              value={node.name}
-              onChange={(name) => onChange({ name })}
+            <Choice<JoinPolicy["mode"]>
+              label="Join mode"
+              tip="Controls how many incoming parallel branches must finish before continuing."
+              value={join.mode}
+              options={[
+                ["all_activated", "All activated", "Waits for every parallel branch that was started."],
+                ["any", "Any", "Continues as soon as the first branch finishes."],
+                ["quorum", "Quorum", "Continues once at least N branches finish."],
+              ]}
+              onChange={(mode) => setJoin(mode === "quorum" ? { mode, count: 1 } : { mode })}
             />
-            <Textarea
-              label="Description (optional)"
-              size="small"
-              rows={isRouting ? 2 : 3}
-              fieldClassName={textareaFieldClass}
-              placeholder={isStart ? "Optional note about when this workflow is used…" : "Short summary shown to reviewers and operators…"}
-              value={node.description}
-              onChange={(description) => onChange({ description })}
-            />
-            {!isRouting && behaviorFields}
-            {isRouting && (
-              <div className="flex flex-col gap-1.5">
-                {boardColumnSelect}
-                {isStart && (
-                  <p className="text-caption-2-regular text-text-tertiary">
-                    Optional. Keep as {UNGROUPED_COLUMN} to hide Start from the Runs board, or place it in a column for layout.
-                  </p>
-                )}
-              </div>
+            {join.mode === "quorum" && (
+              <NumberField
+                label="Quorum count"
+                tip="Number of parallel branches that must finish before continuing."
+                value={join.count}
+                min={1}
+                onChange={(count) => setJoin({ ...join, count })}
+              />
             )}
+            {join.mode !== "all_activated" && (
+              <SwitchWithTip
+                isSelected={!!join.cancel_remaining}
+                onChange={(cancel_remaining) => setJoin({ ...join, cancel_remaining })}
+                label="Cancel remaining"
+                tip="Cancels branches that are still running once this join releases."
+              />
+            )}
+            <p className="rounded-card border border-line bg-ground/65 px-3 py-2 text-caption font-normal text-ink-soft">
+              {join.mode === "all_activated"
+                ? `Waits for all started incoming branches${incomingForwardCount > 0 ? ` (currently ${incomingForwardCount} connected)` : ""} before moving forward.`
+                : join.mode === "any"
+                  ? `Continues as soon as the first incoming branch finishes${join.cancel_remaining ? ", and cancels the rest." : "."}`
+                  : `Continues once ${join.count} ${join.count === 1 ? "branch finishes" : "branches finish"}${join.cancel_remaining ? ", and cancels the rest." : "."}`}
+            </p>
           </Section>
+        )}
 
-          {join && (
+        {isDecision ? (
+          <>
             <Section
-              title="Merge rule"
-              description="Choose how many incoming parallel branches must finish before continuing."
-              icon={RiGitMergeLine}
+              title="Branches"
+              description="Evaluated top to bottom by priority. Only the first matching branch runs — click any branch to edit its condition, priority, or Default fallback."
+              icon={RiGitBranchLine}
+              badge={orderedDecisionBranches.length}
               initialOpen
             >
-              <Choice<JoinPolicy["mode"]>
-                label={
-                  <TipLabel
-                    text="Join mode"
-                    tip="Controls how many incoming parallel branches must finish before continuing."
-                  />
-                }
-                value={join.mode}
-                options={[
-                  ["all_activated", "All activated", "Waits for every parallel branch that was started."],
-                  ["any", "Any", "Continues as soon as the first branch finishes."],
-                  ["quorum", "Quorum", "Continues once at least N branches finish."],
-                ]}
-                onChange={(mode) => setJoin(mode === "quorum" ? { mode, count: 1 } : { mode })}
-              />
-              {join.mode === "quorum" && (
-                <NumberField
-                  label="Quorum count"
-                  tip="Number of parallel branches that must finish before continuing."
-                  value={join.count}
-                  min={1}
-                  onChange={(count) => setJoin({ ...join, count })}
-                />
-              )}
-              {join.mode !== "all_activated" && (
-                <SwitchWithTip
-                  isSelected={!!join.cancel_remaining}
-                  onChange={(cancel_remaining) => setJoin({ ...join, cancel_remaining })}
-                  label="Cancel remaining"
-                  tip="Cancels branches that are still running once this join releases."
-                />
-              )}
-              <p className="rounded-xl border border-separator-border bg-background-secondary-default/65 px-3 py-2 text-caption-1-regular text-text-secondary">
-                {join.mode === "all_activated"
-                  ? `Waits for all started incoming branches${incomingForwardCount > 0 ? ` (currently ${incomingForwardCount} connected)` : ""} before moving forward.`
-                  : join.mode === "any"
-                    ? `Continues as soon as the first incoming branch finishes${join.cancel_remaining ? ", and cancels the rest." : "."}`
-                    : `Continues once ${join.count} ${join.count === 1 ? "branch finishes" : "branches finish"}${join.cancel_remaining ? ", and cancels the rest." : "."}`}
-              </p>
-            </Section>
-          )}
-
-          {isDecision ? (
-            <>
-              <Section
-                title="Branches"
-                description="Evaluated top to bottom by priority. Only the first matching branch runs — click any branch to edit its condition, priority, or Default fallback."
-                icon={RiGitBranchLine}
-                badge={orderedDecisionBranches.length}
-                initialOpen
-              >
-                {!orderedDecisionBranches.length ? (
-                  <div className="flex items-start gap-2.5 rounded-xl border border-dashed border-border-error-default/60 bg-notification-error-background/40 px-3.5 py-3 text-caption-1-regular text-notification-error-foreground">
-                    <RiErrorWarningLine aria-hidden className="mt-0.5 size-4 shrink-0" />
-                    <span>Connect 2 or more outgoing branches from this Decision, then click each one to set its condition or mark a Default fallback.</span>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {!decisionHasDefault && (
-                      <div className="mb-1 flex items-start gap-2 rounded-xl border border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-regular text-status-yellow-text">
-                        <RiErrorWarningLine aria-hidden className="mt-0.5 size-4 shrink-0" />
-                        <span>No Default fallback set. If none of these branches match at runtime, this Decision will fail.</span>
-                      </div>
-                    )}
-                    {orderedDecisionBranches.map((edge, index) => (
-                      <EdgeRow
-                        key={edge.id}
-                        edge={edge}
-                        outgoing
-                        nodes={nodes}
-                        orderBadge={edge.is_default ? "Else" : `#${index + 1}`}
-                        showCondition
-                        onClick={() => onEditEdge(edge)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </Section>
-              <Section
-                title="Incoming"
-                description="Steps that route into this Decision."
-                icon={RiLinksLine}
-                badge={incomingEdges.length}
-                initialOpen={false}
-              >
-                {!incomingEdges.length ? (
-                  <p className="rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                    Drag from an earlier node's bottom handle to connect it here.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {incomingEdges.map((edge) => (
-                      <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
-                    ))}
-                  </div>
-                )}
-              </Section>
-            </>
-          ) : isSplit ? (
-            <>
-              <Section
-                title="Parallel branches"
-                description="Every matching branch starts at the same time. Click a branch to add a condition, or leave it as Always runs."
-                icon={RiGitForkLine}
-                badge={outgoingEdges.length}
-                initialOpen
-              >
-                {!outgoingEdges.length ? (
-                  <div className="flex items-start gap-2.5 rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                    <RiGitForkLine aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-tertiary" />
-                    <span>Use the + button below Split or drag its bottom handle to 2+ steps to run them in parallel. Add a Join later if you need to wait for them.</span>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {outgoingEdges.length === 1 && (
-                      <p className="mb-1 rounded-xl border border-separator-border bg-background-secondary-default/65 px-3 py-2 text-caption-1-regular text-text-secondary">
-                        Only 1 branch connected so far. Connect another outgoing branch to run steps in parallel.
-                      </p>
-                    )}
-                    {outgoingEdges.map((edge) => (
-                      <EdgeRow
-                        key={edge.id}
-                        edge={edge}
-                        outgoing
-                        nodes={nodes}
-                        showCondition
-                        onClick={() => onEditEdge(edge)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </Section>
-              <Section
-                title="Incoming"
-                description="Steps that trigger this Split."
-                icon={RiLinksLine}
-                badge={incomingEdges.length}
-                initialOpen={false}
-              >
-                {!incomingEdges.length ? (
-                  <p className="rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                    Drag from an earlier node's bottom handle to connect it here.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {incomingEdges.map((edge) => (
-                      <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
-                    ))}
-                  </div>
-                )}
-              </Section>
-            </>
-          ) : isJoin ? (
-            <>
-              <Section
-                title="Waiting for"
-                description="Parallel branches feeding into this Join."
-                icon={RiLinksLine}
-                badge={incomingEdges.length}
-                initialOpen
-              >
-                {!incomingEdges.length ? (
-                  <p className="rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                    Connect 2+ parallel branches into the top of this Join.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {incomingEdges.map((edge) => (
-                      <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
-                    ))}
-                  </div>
-                )}
-              </Section>
-              <Section
-                title="After merge"
-                description="Where the run continues once the Merge rule is satisfied."
-                icon={RiArrowRightLine}
-                badge={outgoingEdges.length}
-                initialOpen={outgoingEdges.length > 0}
-              >
-                {!outgoingEdges.length ? (
-                  <p className="rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                    Use the + button below Join to add the next step after merging.
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1.5">
-                    {outgoingEdges.map((edge) => (
-                      <EdgeRow key={edge.id} edge={edge} outgoing nodes={nodes} showCondition onClick={() => onEditEdge(edge)} />
-                    ))}
-                  </div>
-                )}
-              </Section>
-            </>
-          ) : (
-            <Section
-              title={isStart ? "Next steps" : isEnd ? "Incoming" : "Connections"}
-              description={
-                isStart
-                  ? "Where runs go immediately after starting. Click a connection to edit its label or condition."
-                  : isEnd
-                    ? "Paths that finish at this End node."
-                    : "Incoming and outgoing edges. Click any connection to edit its condition, label, or priority."
-              }
-              icon={RiLinksLine}
-              badge={connections.length}
-              initialOpen={isRouting}
-            >
-              {!connections.length ? (
-                <div className="flex items-center gap-2.5 rounded-xl border border-dashed border-separator-border px-3.5 py-3 text-caption-1-regular text-text-secondary">
-                  <RiLinksLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
-                  <span>
-                    {isStart
-                      ? "Use the + button below Start or drag its handle to connect the first step."
-                      : isEnd
-                        ? "Connect a step's bottom handle into End to finish that path."
-                        : "Drag between node handles on the canvas to connect this node."}
-                  </span>
+              {!orderedDecisionBranches.length ? (
+                <div className="flex items-start gap-2.5 rounded-card border border-dashed border-fail/60 bg-fail/3 px-3.5 py-3 text-caption font-normal text-fail">
+                  <RiErrorWarningLine aria-hidden className="mt-0.5 size-4 shrink-0" />
+                  <span>Connect 2 or more outgoing branches from this Decision, then click each one to set its condition or mark a Default fallback.</span>
                 </div>
               ) : (
                 <div className="flex flex-col gap-1.5">
-                  {connections.map((edge) => (
+                  {!decisionHasDefault && (
+                    <div className="mb-1 flex items-start gap-2 rounded-card border border-line bg-ink/6 px-3 py-2 text-caption font-normal text-ink">
+                      <RiErrorWarningLine aria-hidden className="mt-0.5 size-4 shrink-0" />
+                      <span>No Default fallback set. If none of these branches match at runtime, this Decision will fail.</span>
+                    </div>
+                  )}
+                  {orderedDecisionBranches.map((edge, index) => (
                     <EdgeRow
                       key={edge.id}
                       edge={edge}
-                      outgoing={edge.from === node.id}
+                      outgoing
                       nodes={nodes}
-                      showCondition={edge.from === node.id}
+                      orderBadge={edge.is_default ? "Else" : `#${index + 1}`}
+                      showCondition
                       onClick={() => onEditEdge(edge)}
                     />
                   ))}
                 </div>
               )}
             </Section>
-          )}
+            <Section
+              title="Incoming"
+              description="Steps that route into this Decision."
+              icon={RiLinksLine}
+              badge={incomingEdges.length}
+              initialOpen={false}
+            >
+              {!incomingEdges.length ? (
+                <p className="rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                  Drag from an earlier node's bottom handle to connect it here.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {incomingEdges.map((edge) => (
+                    <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
+                  ))}
+                </div>
+              )}
+            </Section>
+          </>
+        ) : isSplit ? (
+          <>
+            <Section
+              title="Parallel branches"
+              description="Every matching branch starts at the same time. Click a branch to add a condition, or leave it as Always runs."
+              icon={RiGitForkLine}
+              badge={outgoingEdges.length}
+              initialOpen
+            >
+              {!outgoingEdges.length ? (
+                <div className="flex items-start gap-2.5 rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                  <RiGitForkLine aria-hidden className="mt-0.5 size-4 shrink-0 text-ink-soft" />
+                  <span>Use the + button below Split or drag its bottom handle to 2+ steps to run them in parallel. Add a Join later if you need to wait for them.</span>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {outgoingEdges.length === 1 && (
+                    <p className="mb-1 rounded-card border border-line bg-ground/65 px-3 py-2 text-caption font-normal text-ink-soft">
+                      Only 1 branch connected so far. Connect another outgoing branch to run steps in parallel.
+                    </p>
+                  )}
+                  {outgoingEdges.map((edge) => (
+                    <EdgeRow
+                      key={edge.id}
+                      edge={edge}
+                      outgoing
+                      nodes={nodes}
+                      showCondition
+                      onClick={() => onEditEdge(edge)}
+                    />
+                  ))}
+                </div>
+              )}
+            </Section>
+            <Section
+              title="Incoming"
+              description="Steps that trigger this Split."
+              icon={RiLinksLine}
+              badge={incomingEdges.length}
+              initialOpen={false}
+            >
+              {!incomingEdges.length ? (
+                <p className="rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                  Drag from an earlier node's bottom handle to connect it here.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {incomingEdges.map((edge) => (
+                    <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
+                  ))}
+                </div>
+              )}
+            </Section>
+          </>
+        ) : isJoin ? (
+          <>
+            <Section
+              title="Waiting for"
+              description="Parallel branches feeding into this Join."
+              icon={RiLinksLine}
+              badge={incomingEdges.length}
+              initialOpen
+            >
+              {!incomingEdges.length ? (
+                <p className="rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                  Connect 2+ parallel branches into the top of this Join.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {incomingEdges.map((edge) => (
+                    <EdgeRow key={edge.id} edge={edge} outgoing={false} nodes={nodes} onClick={() => onEditEdge(edge)} />
+                  ))}
+                </div>
+              )}
+            </Section>
+            <Section
+              title="After merge"
+              description="Where the run continues once the Merge rule is satisfied."
+              icon={RiArrowRightLine}
+              badge={outgoingEdges.length}
+              initialOpen={outgoingEdges.length > 0}
+            >
+              {!outgoingEdges.length ? (
+                <p className="rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                  Use the + button below Join to add the next step after merging.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {outgoingEdges.map((edge) => (
+                    <EdgeRow key={edge.id} edge={edge} outgoing nodes={nodes} showCondition onClick={() => onEditEdge(edge)} />
+                  ))}
+                </div>
+              )}
+            </Section>
+          </>
+        ) : (
+          <Section
+            title={isStart ? "Next steps" : isEnd ? "Incoming" : "Connections"}
+            description={
+              isStart
+                ? "Where runs go immediately after starting. Click a connection to edit its label or condition."
+                : isEnd
+                  ? "Paths that finish at this End node."
+                  : "Incoming and outgoing edges. Click any connection to edit its condition, label, or priority."
+            }
+            icon={RiLinksLine}
+            badge={connections.length}
+            initialOpen={isRouting}
+          >
+            {!connections.length ? (
+              <div className="flex items-center gap-2.5 rounded-card border border-dashed border-line px-3.5 py-3 text-caption font-normal text-ink-soft">
+                <RiLinksLine aria-hidden className="size-4 shrink-0 text-ink-soft" />
+                <span>
+                  {isStart
+                    ? "Use the + button below Start or drag its handle to connect the first step."
+                    : isEnd
+                      ? "Connect a step's bottom handle into End to finish that path."
+                      : "Drag between node handles on the canvas to connect this node."}
+                </span>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {connections.map((edge) => (
+                  <EdgeRow
+                    key={edge.id}
+                    edge={edge}
+                    outgoing={edge.from === node.id}
+                    nodes={nodes}
+                    showCondition={edge.from === node.id}
+                    onClick={() => onEditEdge(edge)}
+                  />
+                ))}
+              </div>
+            )}
+          </Section>
+        )}
 
-          {!isRouting && executionSettings}
+        {!isRouting && executionSettings}
+        </div>
+      </AccordionContext.Provider>
+      <ScrollFade progress={fade.progress} />
+    </div>
+  );
+
+  return (
+    <aside aria-label="Node inspector" className="flex min-h-0 w-full flex-col bg-surface">
+      <header className="flex flex-col gap-3 px-5 pt-4 pb-3">
+        <div className="flex items-start gap-3">
+        <span
+          aria-hidden
+          className={cx("mt-0.5 grid size-9 shrink-0 place-items-center rounded-card", kindTileClass(kind, node.profile))}
+        >
+          <KindIcon kind={kind} profile={node.profile} className="size-[18px]" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="break-words text-title text-ink leading-snug">
+              {node.name || nodeLabels[kind]}
+            </h3>
+            <IconButton icon={RiCloseLine} size="small" label="Close node inspector" onPress={onClose} />
           </div>
-        </AccordionContext.Provider>
-        <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
-      </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <Tag tone="outline" className="rounded-full px-2 py-0.5">
+              {typeLabel}
+            </Tag>
+            {columnName ? (
+              <Tag className="rounded-full px-2 py-0.5">
+                {columnName}
+              </Tag>
+            ) : (
+              <Tag tone="outline" className="gap-1 rounded-full px-2 py-0.5 text-ink-soft">
+                <RiEyeOffLine aria-hidden className="size-3" />
+                {UNGROUPED_COLUMN}
+              </Tag>
+            )}
+            {governance.approval_required && (
+              <Tag tone="strong" className="rounded-full px-2 py-0.5">
+                Gate
+              </Tag>
+            )}
+          </div>
+        </div>
+        </div>
+        {help && (
+          <p className="text-caption font-normal leading-relaxed text-ink-soft">
+            {help}
+          </p>
+        )}
+      </header>
 
-      <footer className="flex shrink-0 items-center justify-between border-t border-separator-border bg-background-primary-default px-5 py-3">
+      <Tabs
+        label="Inspector sections"
+        tabs={tabs.map((tab) => ({ ...tab, content: sections }))}
+        value={activeTab}
+        onChange={(id) => {
+          setOpenSection(id);
+          fade.reset();
+        }}
+      />
+
+      <footer className="flex shrink-0 items-center justify-between border-t border-line bg-surface px-5 py-3">
         <Button
           size="small"
-          variant="ghost"
-          leadingIcon={RiDeleteBinLine}
-          className="text-text-secondary hover:bg-notification-error-background hover:text-text-error-primary"
-          onClick={onRemove}
+          variant="quiet"
+          icon={RiDeleteBinLine}
+          className="text-ink-soft hover:bg-fail/8 hover:text-fail"
+          onPress={onRemove}
         >
           Remove node
         </Button>
-        <Button size="small" variant="secondary" onClick={onClose}>
+        <Button size="small" variant="secondary" onPress={onClose}>
           Done
         </Button>
       </footer>

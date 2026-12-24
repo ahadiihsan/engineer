@@ -1,121 +1,16 @@
+/* The app's stylesheet: Tailwind without its palette, our design system, then the
+ * few things that are not components (markdown, code, the console, page moves). */
+@import "tailwindcss";
+@import "../ds/no-default-palette.css";
+@import "../ds/theme.css";
+@import "../ds/base.css";
+
 :root {
-  --font-inter: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono-source: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-
   /* The console is dark in both themes. */
-  --color-terminal-bg:     #121316;
-  --color-terminal-bar:    #1C1E22;
-  --color-terminal-border: #26292E;
-  --color-terminal-text:   #9CA0A8;
-}
-
-/* Screens that still use BoardUI get their greys from our design system (ds/theme.css).
- * This block goes away with the last of them. */
-:root,
-.dark {
-  --color-background-full: var(--color-ground);
-  --color-background-primary-default: var(--color-surface);
-  --color-background-inner-default: var(--color-surface);
-  --color-background-secondary-default: var(--color-ground);
-  --color-background-secondary-hover: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-background-tertiary-default: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-background-tertiary-hover: color-mix(in srgb, var(--color-ink) 10%, var(--color-surface));
-  --color-text-primary: var(--color-ink);
-  --color-text-secondary: var(--color-ink-soft);
-  --color-text-tertiary: var(--color-ink-soft);
-  --color-text-placeholder: var(--color-ink-soft);
-  --color-foreground-icon-primary: var(--color-ink);
-  --color-foreground-icon-secondary: var(--color-ink-soft);
-  --color-foreground-icon-tertiary: var(--color-ink-soft);
-  --color-separator-border: var(--color-line);
-  --color-separator-border-strong: var(--color-line-strong);
-  --color-border-button-default: var(--color-line-strong);
-  --color-border-button-hover: var(--color-ink-soft);
-  --color-border-table: var(--color-line);
-  --color-border-button-group: var(--color-line-strong);
-  --color-button-ghost-disabled: var(--color-background-secondary-default);
-  --color-button-ghost-disabled-foreground: color-mix(in srgb, var(--color-ink-soft) 65%, transparent);
-
-  /* Ink is the accent: BoardUI's blue-to-orange ramp becomes steps of ink on the surface,
-   * so the same classes read right in both themes. */
-  --color-accent-50:  color-mix(in srgb, var(--color-ink) 4%, var(--color-surface));
-  --color-accent-100: color-mix(in srgb, var(--color-ink) 8%, var(--color-surface));
-  --color-accent-200: color-mix(in srgb, var(--color-ink) 14%, var(--color-surface));
-  --color-accent-300: color-mix(in srgb, var(--color-ink) 26%, var(--color-surface));
-  --color-accent-400: color-mix(in srgb, var(--color-ink) 62%, var(--color-surface));
-  --color-accent-500: color-mix(in srgb, var(--color-ink) 90%, var(--color-surface));
-  --color-accent-600: var(--color-ink);
-  --color-accent-700: var(--color-ink);
-  --color-accent-800: var(--color-ink);
-  --color-accent-900: var(--color-ink);
-  --color-accent-950: var(--color-ink);
-  --color-border-focus-ring: var(--color-ink);
-  --color-text-white: var(--color-surface);
-
-  --color-button-ghost-background: color-mix(in srgb, var(--color-ink) 6%, transparent);
-  --color-button-ghost-hover:      color-mix(in srgb, var(--color-ink) 10%, transparent);
-  --color-button-ghost-active:     color-mix(in srgb, var(--color-ink) 15%, transparent);
-  --color-button-ghost-foreground: var(--color-ink);
-
-  --gradient-button-primary-default: var(--sheen-ink), linear-gradient(var(--color-ink), var(--color-ink));
-  --gradient-button-primary-hover: var(--sheen-ink),
-    linear-gradient(color-mix(in srgb, var(--color-ink) 86%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 86%, var(--color-surface)));
-  --gradient-button-primary-active:
-    linear-gradient(color-mix(in srgb, var(--color-ink) 78%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 78%, var(--color-surface)));
-  --gradient-button-primary-disabled:
-    linear-gradient(color-mix(in srgb, var(--color-ink) 12%, var(--color-surface)), color-mix(in srgb, var(--color-ink) 12%, var(--color-surface)));
-  --color-button-primary-disabled-foreground: var(--color-ink-soft);
-
-  /* Red is the one colour: failures and deleting. */
-  --color-text-error-primary: var(--color-fail);
-  --color-text-error-placeholder: color-mix(in srgb, var(--color-fail) 70%, var(--color-surface));
-  --color-border-error-default: var(--color-fail);
-  --color-notification-error-background: color-mix(in srgb, var(--color-fail) 9%, var(--color-surface));
-  --color-notification-error-foreground: var(--color-fail);
-  --color-status-rose-background: color-mix(in srgb, var(--color-fail) 10%, var(--color-surface));
-  --color-status-rose-text: var(--color-fail);
-  --gradient-button-danger-default: linear-gradient(var(--color-fail), var(--color-fail));
-  --gradient-button-danger-hover:
-    linear-gradient(color-mix(in srgb, var(--color-fail) 88%, var(--color-ink)), color-mix(in srgb, var(--color-fail) 88%, var(--color-ink)));
-  --gradient-button-danger-active:
-    linear-gradient(color-mix(in srgb, var(--color-fail) 78%, var(--color-ink)), color-mix(in srgb, var(--color-fail) 78%, var(--color-ink)));
-
-  /* Every other state is a step of ink. What needs the reader is the darkest. */
-  --color-notification-success-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-notification-success-foreground: var(--color-ink);
-  --color-notification-information-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-notification-information-foreground: var(--color-ink);
-  --color-status-yellow-background: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
-  --color-status-yellow-text: var(--color-ink);
-  --color-status-orange-background: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
-  --color-status-orange-text: var(--color-ink);
-  --color-status-lime-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-status-lime-text: var(--color-ink);
-  --color-status-cyan-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-status-cyan-text: var(--color-ink-soft);
-  --color-status-blue-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-status-blue-text: var(--color-ink-soft);
-  --color-status-purple-background: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
-  --color-status-purple-text: var(--color-ink-soft);
-  --color-status-dot-green-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
-  --color-status-dot-yellow-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
-  --color-status-dot-indigo-halo: color-mix(in srgb, var(--color-ink) 12%, transparent);
-
-  /* Depth comes from the design system's shadows. */
-  --shadow-2xs: var(--shadow-rest);
-  --shadow-xs: var(--shadow-rest);
-  --shadow-sm: var(--shadow-rest);
-  --shadow-card: var(--shadow-rest);
-  --shadow-md: var(--shadow-lift);
-  --shadow-lg: var(--shadow-float);
-  --shadow-dropdown: var(--shadow-float);
-  --shadow-xl: var(--shadow-modal);
-}
-
-/* In the dark, raised parts are lighter than the panel they sit on, not darker. */
-.dark {
-  --color-background-secondary-default: color-mix(in srgb, var(--color-ink) 7%, var(--color-surface));
-  --color-background-secondary-hover: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
+  --color-terminal-bg: #121316;
+  --color-terminal-bar: #1c1e22;
+  --color-terminal-border: #26292e;
+  --color-terminal-text: #9ca0a8;
 }
 
 @layer base {
@@ -126,9 +21,6 @@
     overflow: hidden;
     margin: 0;
     padding: 0;
-    font-family: var(--font-sans);
-    background-color: var(--color-background-full);
-    color: var(--color-text-primary);
   }
 }
 
@@ -145,9 +37,9 @@
   min-height: 240px;
 }
 
-/* GitHub-style Rich Markdown + Mermaid on BoardUI semantic tokens */
+/* Markdown and diagrams written by agents and people. */
 .rich-md {
-  color: var(--color-text-primary);
+  color: var(--color-ink);
   font-size: 0.875rem;
   line-height: 1.65;
   word-wrap: break-word;
@@ -168,19 +60,19 @@
   margin: 18px 0 8px;
   font-weight: 600;
   letter-spacing: -0.015em;
-  color: var(--color-text-primary);
+  color: var(--color-ink);
 }
 
 .rich-md h1 {
   font-size: 1.125rem;
   padding-bottom: 6px;
-  border-bottom: 1px solid var(--color-separator-border);
+  border-bottom: 1px solid var(--color-line);
 }
 
 .rich-md h2 {
   font-size: 0.975rem;
   padding-bottom: 4px;
-  border-bottom: 1px solid var(--color-separator-border);
+  border-bottom: 1px solid var(--color-line);
 }
 
 .rich-md h3 {
@@ -214,16 +106,16 @@
   font-size: 0.8125rem;
   padding: 2px 6px;
   border-radius: 6px;
-  background: var(--color-background-tertiary-default);
-  color: var(--color-text-primary);
+  background: color-mix(in srgb, var(--color-ink) 9%, transparent);
+  color: var(--color-ink);
 }
 
 .rich-md pre {
   margin: 10px 0;
   padding: 12px 14px;
   border-radius: 10px;
-  background: var(--color-background-secondary-default);
-  border: 1px solid var(--color-separator-border);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
+  border: 1px solid var(--color-line);
   overflow-x: auto;
 }
 
@@ -237,9 +129,9 @@
 .rich-md blockquote {
   margin: 10px 0;
   padding: 6px 14px;
-  border-left: 3px solid var(--color-accent-500);
-  background: var(--color-background-secondary-default);
-  color: var(--color-text-secondary);
+  border-left: 3px solid var(--color-line-strong);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
+  color: var(--color-ink-soft);
   border-radius: 0 8px 8px 0;
 }
 
@@ -252,18 +144,18 @@
 
 .rich-md th,
 .rich-md td {
-  border: 1px solid var(--color-separator-border);
+  border: 1px solid var(--color-line);
   padding: 7px 10px;
   text-align: left;
 }
 
 .rich-md th {
-  background: var(--color-background-secondary-default);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
   font-weight: 600;
 }
 
 .rich-md a {
-  color: var(--color-accent-600);
+  color: var(--color-ink);
   text-decoration: underline;
 }
 
@@ -303,7 +195,7 @@
   font-size: 0.875em;
   padding: 1px 4px;
   border-radius: 4px;
-  background: var(--color-background-secondary-default);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
 }
 
 .chat-prose .rich-md pre {
@@ -322,8 +214,8 @@
   margin: 12px 0;
   padding: 14px;
   border-radius: 12px;
-  background: var(--color-background-secondary-default);
-  border: 1px solid var(--color-separator-border);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
+  border: 1px solid var(--color-line);
   overflow-x: auto;
   display: flex;
   flex-direction: column;
@@ -338,15 +230,15 @@
   padding: 24px 16px;
   text-align: center;
   font-size: 0.8125rem;
-  color: var(--color-text-tertiary);
-  border: 1px dashed var(--color-separator-border);
+  color: var(--color-ink-soft);
+  border: 1px dashed var(--color-line);
   border-radius: 12px;
-  background: var(--color-background-secondary-default);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
 }
 
 .md-search-hit {
-  background: var(--color-status-yellow-background);
-  color: var(--color-status-yellow-text);
+  background: color-mix(in srgb, var(--color-ink) 16%, transparent);
+  color: var(--color-ink);
   border-radius: 2px;
   padding: 0;
 }
@@ -359,8 +251,8 @@
 }
 
 .brief-section {
-  background: var(--color-background-secondary-default);
-  border: 1px solid var(--color-separator-border);
+  background: color-mix(in srgb, var(--color-ink) 5%, transparent);
+  border: 1px solid var(--color-line);
   border-radius: 12px;
   padding: 14px 16px;
   display: flex;
@@ -369,11 +261,11 @@
 }
 
 .brief-section.scope-in {
-  border-left: 3px solid var(--color-notification-success-foreground);
+  border-left: 3px solid var(--color-ink);
 }
 
 .brief-section.scope-out {
-  border-left: 3px solid var(--color-text-tertiary);
+  border-left: 3px solid var(--color-ink-soft);
 }
 
 .brief-card-label {
@@ -382,7 +274,7 @@
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--color-text-tertiary);
+  color: var(--color-ink-soft);
 }
 
 .brief-scope-list {
@@ -407,101 +299,53 @@
 }
 
 .scope-marker.in {
-  color: var(--color-notification-success-foreground);
+  color: var(--color-ink);
 }
 
 .scope-marker.out {
-  color: var(--color-text-tertiary);
+  color: var(--color-ink-soft);
 }
 
-/* Syntax highlighting (light & dark) for FilePreviewPane, FileText & DiffReviewPane */
+/* Code is read in ink too: what a word is shows in its weight and slope, not in a colour. */
 .code-hljs .hljs-comment,
 .code-hljs .hljs-quote {
-  color: #6a737d;
+  color: var(--color-ink-soft);
   font-style: italic;
 }
+
 .code-hljs .hljs-keyword,
 .code-hljs .hljs-selector-tag,
-.code-hljs .hljs-subst {
-  color: #cf222e;
-}
-.code-hljs .hljs-string,
-.code-hljs .hljs-doctag,
-.code-hljs .hljs-addition {
-  color: #0a3069;
-}
+.code-hljs .hljs-subst,
 .code-hljs .hljs-title,
 .code-hljs .hljs-section,
-.code-hljs .hljs-title\.function_ {
-  color: #8250df;
+.code-hljs .hljs-title.function_ {
+  color: var(--color-ink);
+  font-weight: 600;
 }
-.code-hljs .hljs-type,
-.code-hljs .hljs-title\.class_,
-.code-hljs .hljs-built_in {
-  color: #953800;
-}
+
+.code-hljs .hljs-string,
+.code-hljs .hljs-doctag,
 .code-hljs .hljs-number,
 .code-hljs .hljs-literal,
-.code-hljs .hljs-variable,
-.code-hljs .hljs-template-variable,
-.code-hljs .hljs-attr,
-.code-hljs .hljs-attribute {
-  color: #0550ae;
-}
 .code-hljs .hljs-meta,
 .code-hljs .hljs-symbol {
-  color: #116329;
+  color: var(--color-ink-soft);
 }
 
-.dark .code-hljs .hljs-comment,
-.dark .code-hljs .hljs-quote {
-  color: #8b949e;
-}
-.dark .code-hljs .hljs-keyword,
-.dark .code-hljs .hljs-selector-tag,
-.dark .code-hljs .hljs-subst {
-  color: #ff7b72;
-}
-.dark .code-hljs .hljs-string,
-.dark .code-hljs .hljs-doctag,
-.dark .code-hljs .hljs-addition {
-  color: #a5d6ff;
-}
-.dark .code-hljs .hljs-title,
-.dark .code-hljs .hljs-section,
-.dark .code-hljs .hljs-title\.function_ {
-  color: #d2a8ff;
-}
-.dark .code-hljs .hljs-type,
-.dark .code-hljs .hljs-title\.class_,
-.dark .code-hljs .hljs-built_in {
-  color: #ffa657;
-}
-.dark .code-hljs .hljs-number,
-.dark .code-hljs .hljs-literal,
-.dark .code-hljs .hljs-variable,
-.dark .code-hljs .hljs-template-variable,
-.dark .code-hljs .hljs-attr,
-.dark .code-hljs .hljs-attribute {
-  color: #79c0ff;
-}
-.dark .code-hljs .hljs-meta,
-.dark .code-hljs .hljs-symbol {
-  color: #7ee787;
+.code-hljs .hljs-type,
+.code-hljs .hljs-title.class_,
+.code-hljs .hljs-built_in {
+  color: var(--color-ink);
+  font-style: italic;
 }
 
-/* Diff line semantic tints */
+/* A changed line: added is a tint of ink, removed is the one red. */
 .diff-line-add {
-  background-color: rgba(34, 197, 94, 0.12);
+  background-color: color-mix(in srgb, var(--color-ink) 7%, transparent);
 }
+
 .diff-line-del {
-  background-color: rgba(239, 68, 68, 0.12);
-}
-.dark .diff-line-add {
-  background-color: rgba(34, 197, 94, 0.16);
-}
-.dark .diff-line-del {
-  background-color: rgba(239, 68, 68, 0.16);
+  background-color: color-mix(in srgb, var(--color-fail) 10%, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {

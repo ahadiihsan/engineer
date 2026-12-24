@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent, type RefObject } from "react";
 import { RiAttachment2, RiCloseLine, RiFileLine, RiUploadCloud2Line } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { Switch } from "@/components/base/switch/switch";
-import { cx } from "@/utils/cx";
 import { MarkdownEditor } from "./MarkdownEditor";
 import { TagInput } from "./TagInput";
 import { ATTACHMENT_MAX_BYTES, formatBytes } from "../utils/attachments";
 import type { WorkType, WorkspaceSummary } from "../types";
+import { Button, IconButton } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Select } from "@/ds/Select";
+import { Switch } from "@/ds/Switch";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
+
+const WORK_TYPE_OPTIONS: readonly { id: WorkType; label: string }[] = [
+  { id: "FEATURE", label: "FEATURE" },
+  { id: "ISSUE", label: "ISSUE" },
+];
 
 const WORK_ITEM_TEMPLATES: Record<WorkType, string> = {
   FEATURE: [
@@ -155,52 +160,34 @@ export function NewWorkItemModal({
   };
 
   return (
-    <Modal isOpen={isOpen} onOpenChange={onOpenChange} size="full" className="h-full">
-      <ModalHeader title="New Work Item" description="Creates inquiry.md and README.md in the active workspace." />
+    <DialogFrame isOpen={isOpen} onOpenChange={onOpenChange} size="full" className="h-full">
+      <DialogHeader title="New Work Item" description="Creates inquiry.md and README.md in the active workspace." />
       <form noValidate onSubmit={onSubmit} aria-busy={creating} className="flex min-h-0 flex-1 flex-col">
-        <ModalBody className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
+        <DialogBody className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
           <div className={cx("grid shrink-0 grid-cols-1 gap-3", workspaces.length > 1 ? "sm:grid-cols-[180px_140px_180px_1fr]" : "sm:grid-cols-[160px_200px_1fr]")}>
             {workspaces.length > 1 && setNewWorkspace && (
               <Select
                 label="Workspace"
-                selectedKey={newWorkspace || workspaces[0]?.id || null}
-                onSelectionChange={(k) => {
-                  if (k) setNewWorkspace(String(k));
-                }}
-              >
-                {workspaces.map((ws) => (
-                  <SelectItem key={ws.id} id={ws.id} textValue={ws.id}>
-                    {ws.id}
-                  </SelectItem>
-                ))}
-              </Select>
+                options={workspaces.map((ws) => ({ id: ws.id, label: ws.id }))}
+                value={newWorkspace || workspaces[0]?.id || null}
+                onChange={setNewWorkspace}
+              />
             )}
-            <Select
-              label="Type"
-              selectedKey={newKind}
-              onSelectionChange={(k) => {
-                if (k) setNewKind(String(k) as WorkType);
-              }}
-            >
-              <SelectItem id="FEATURE" textValue="FEATURE">FEATURE</SelectItem>
-              <SelectItem id="ISSUE" textValue="ISSUE">ISSUE</SelectItem>
-            </Select>
-            <Input
-              ref={newIdRef}
+            <Select label="Type" options={WORK_TYPE_OPTIONS} value={newKind} onChange={setNewKind} />
+            <TextField
+              inputRef={newIdRef}
               label="ID"
               isRequired
-              isInvalid={createAttempted && !newId.trim()}
-              errorMessage="Enter a work item ID."
+              error={createAttempted && !newId.trim() ? "Enter a work item ID." : undefined}
               placeholder="e.g. FEAT-204"
               value={newId}
               onChange={setNewId}
             />
-            <Input
-              ref={newTitleRef}
+            <TextField
+              inputRef={newTitleRef}
               label="Title"
               isRequired
-              isInvalid={createAttempted && !newTitle.trim()}
-              errorMessage="Enter a title."
+              error={createAttempted && !newTitle.trim() ? "Enter a title." : undefined}
               placeholder="Short descriptive title"
               value={newTitle}
               onChange={setNewTitle}
@@ -219,7 +206,7 @@ export function NewWorkItemModal({
           />
           <div className="flex shrink-0 flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-caption-1-medium text-text-secondary">
+              <span className="text-caption text-ink-soft">
                 Support files / attachments
               </span>
               <input
@@ -236,9 +223,9 @@ export function NewWorkItemModal({
               <Button
                 variant="secondary"
                 size="small"
-                leadingIcon={RiAttachment2}
-                disabled={creating}
-                onClick={() => fileInputRef.current?.click()}
+                icon={RiAttachment2}
+                isDisabled={creating}
+                onPress={() => fileInputRef.current?.click()}
               >
                 Attach files
               </Button>
@@ -251,10 +238,10 @@ export function NewWorkItemModal({
               onDragLeave={() => setDragging(false)}
               onDrop={handleDrop}
               className={cx(
-                "rounded-xl border border-dashed p-3 transition-colors duration-150",
+                "rounded-card border border-dashed p-3 transition-colors duration-150",
                 dragging
-                  ? "border-accent-500 bg-accent-50/40"
-                  : "border-border-button-default bg-background-secondary-default",
+                  ? "border-ink bg-ink/2"
+                  : "border-line-strong bg-ground",
               )}
             >
               {pendingFiles.length === 0 ? (
@@ -262,9 +249,9 @@ export function NewWorkItemModal({
                   type="button"
                   disabled={creating}
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 py-1 text-caption-1-regular text-text-secondary outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                  className="flex w-full cursor-pointer items-center justify-center gap-2 py-1 text-caption font-normal text-ink-soft outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
                 >
-                  <RiUploadCloud2Line aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                  <RiUploadCloud2Line aria-hidden className="size-4 shrink-0 text-ink-soft" />
                   <span>Drop support files here or click Attach files (up to 20 MB each). Files are copied into the workspace.</span>
                 </button>
               ) : (
@@ -272,7 +259,7 @@ export function NewWorkItemModal({
                   {pendingFiles.map((item) => (
                     <li
                       key={item.localId}
-                      className="flex max-w-xs items-center gap-2 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 py-1.5"
+                      className="flex max-w-xs items-center gap-2 rounded-control border border-line-strong bg-surface px-2.5 py-1.5"
                     >
                       {item.previewUrl ? (
                         <img
@@ -281,27 +268,26 @@ export function NewWorkItemModal({
                           className="size-7 shrink-0 rounded object-cover"
                         />
                       ) : (
-                        <RiFileLine aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
+                        <RiFileLine aria-hidden className="size-4 shrink-0 text-ink-soft" />
                       )}
                       <div className="flex min-w-0 flex-col">
-                        <span className="truncate text-caption-1-medium text-text-primary">{item.file.name}</span>
-                        <span className="text-caption-2-regular text-text-tertiary">{formatBytes(item.file.size)}</span>
+                        <span className="truncate text-caption text-ink">{item.file.name}</span>
+                        <span className="text-micro font-normal text-ink-soft">{formatBytes(item.file.size)}</span>
                       </div>
-                      <Button
-                        variant="ghost"
+                      <IconButton
+                        variant="quiet"
                         size="small"
-                        iconOnly
-                        leadingIcon={RiCloseLine}
-                        aria-label={`Remove ${item.file.name}`}
-                        disabled={creating}
-                        onClick={() => removeFile(item.localId)}
+                        icon={RiCloseLine}
+                        label={`Remove ${item.file.name}`}
+                        isDisabled={creating}
+                        onPress={() => removeFile(item.localId)}
                       />
                     </li>
                   ))}
                 </ul>
               )}
             </div>
-            {fileError && <p role="alert" className="text-caption-1-regular text-text-error-primary">{fileError}</p>}
+            {fileError && <p role="alert" className="text-caption font-normal text-fail">{fileError}</p>}
           </div>
           <TagInput
             label="Tags (optional)"
@@ -312,17 +298,17 @@ export function NewWorkItemModal({
             disabled={creating}
           />
           <Switch isSelected={newDraft} isDisabled={creating} onChange={setNewDraft}>Mark as draft</Switch>
-          {createError && <p role="alert" className="text-body-regular text-text-error-primary">{createError}</p>}
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" disabled={creating} onClick={() => onOpenChange(false)}>
+          {createError && <p role="alert" className="text-body text-fail">{createError}</p>}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" isDisabled={creating} onPress={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button variant="primary" type="submit" disabled={creating || workspaces.length === 0}>
+          <Button variant="primary" type="submit" isDisabled={creating || workspaces.length === 0}>
             {creating ? "Creating…" : "Create"}
           </Button>
-        </ModalFooter>
+        </DialogFooter>
       </form>
-    </Modal>
+    </DialogFrame>
   );
 }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -28,21 +29,7 @@ import {
   RiSearchLine,
   RiShieldCheckLine,
   RiSparklingLine,
-  RiStopCircleLine,
-} from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
-import { CloseButton } from "@/components/base/buttons/close-button";
-import {
-  Modal,
-} from "@/components/base/modal/modal";
-import { Popover, PopoverHeader, PopoverTrigger } from "@/components/base/popover/popover";
-import { SearchField } from "@/components/base/search-field/search-field";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Tab, TabList, TabPanel, Tabs } from "@/components/base/tabs/tabs";
-import { Switch } from "@/components/base/switch/switch";
-import { Textarea } from "@/components/base/textarea/textarea";
-import { cx } from "@/utils/cx";
+  RiStopCircleLine, RiCloseLine } from "@remixicon/react";
 import { AgentIcon, agentLabel } from "../components/AgentIcon";
 import { AgentChat } from "../components/AgentChat";
 import type { AgentChatSuggestion } from "../components/AgentChatView";
@@ -86,12 +73,36 @@ import {
   WorkItemSummary,
   WorkType,
 } from "../types";
+import { Button, IconButton } from "@/ds/Button";
+import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
+import { DialogFrame } from "@/ds/Dialog";
+import { FilterGroup } from "@/ds/FilterGroup";
+import { Popover } from "@/ds/Popover";
+import { Select } from "@/ds/Select";
+import { Switch } from "@/ds/Switch";
+import { SearchField, TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
+import { focusRing } from "@/ds/styles";
 
 type WorkTab = "overview" | "inquiry" | "brief" | "spec" | "design" | "tasks" | "verify";
 
 type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file: string };
 
 const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
+
+type ClosingPopoverProps = Omit<ComponentProps<typeof Popover>, "children" | "isOpen" | "onOpenChange"> & {
+  children: (close: () => void) => ReactNode;
+};
+
+/** A popover whose content can close it, such as a list of places to jump to. */
+function ClosingPopover({ children, ...props }: ClosingPopoverProps) {
+  const [isOpen, setIsOpen] = useState(false);
+  return (
+    <Popover {...props} isOpen={isOpen} onOpenChange={setIsOpen}>
+      {children(() => setIsOpen(false))}
+    </Popover>
+  );
+}
 
 const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode", "commandcode"]);
 const supportsChatMode = (r: string) => CHAT_CAPABLE_RUNNERS.has(r);
@@ -117,13 +128,13 @@ const cacheRunnerModels = (r: string, models: ChatModelOption[]) => {
     // ignore storage quota errors
   }
 };
-const actionFocus = "text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring";
+const actionFocus = "text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink";
 
 function WorkTypeIcon({ type, className }: { type: WorkType; className?: string }) {
   return type === "FEATURE" ? (
-    <RiSparklingLine aria-hidden className={cx("size-3.5 shrink-0 text-accent-500", className)} />
+    <RiSparklingLine aria-hidden className={cx("size-3.5 shrink-0 text-ink", className)} />
   ) : (
-    <RiBugLine aria-hidden className={cx("size-3.5 shrink-0 text-foreground-icon-secondary", className)} />
+    <RiBugLine aria-hidden className={cx("size-3.5 shrink-0 text-ink-soft", className)} />
   );
 }
 
@@ -135,14 +146,14 @@ function GitHubIssueTypeBadge({ type }: { type: string }) {
   const normalized = type.trim().toLowerCase();
   const tone =
     normalized === "bug" || normalized === "error"
-      ? "bg-status-rose-background text-status-rose-text"
+      ? "bg-fail/8 text-fail"
       : normalized === "feature" || normalized === "enhancement"
-        ? "bg-accent-50 text-accent-600"
+        ? "bg-ink/4 text-ink"
         : normalized === "task"
-          ? "bg-status-yellow-background text-status-yellow-text"
-          : "bg-background-tertiary-default text-text-secondary";
+          ? "bg-ink/6 text-ink"
+          : "bg-ink/6 text-ink-soft";
   return (
-    <span className={cx("inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-caption-2-medium", tone)}>
+    <span className={cx("inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-micro", tone)}>
       {type}
     </span>
   );
@@ -167,7 +178,7 @@ function GitHubAssigneeStack({
         {shown.map((assignee) => (
           <span
             key={assignee.login}
-            className="relative inline-flex size-5 items-center justify-center overflow-hidden rounded-full border border-background-primary-default bg-background-tertiary-default text-caption-2-medium uppercase text-text-secondary"
+            className="relative inline-flex size-5 items-center justify-center overflow-hidden rounded-full border border-surface bg-ink/6 text-micro uppercase text-ink-soft"
           >
             {assignee.login.slice(0, 1)}
             {assignee.avatar_url && (
@@ -182,7 +193,7 @@ function GitHubAssigneeStack({
           </span>
         ))}
         {extra > 0 && (
-          <span className="inline-flex size-5 items-center justify-center rounded-full border border-background-primary-default bg-background-tertiary-default text-caption-2-medium text-text-tertiary">
+          <span className="inline-flex size-5 items-center justify-center rounded-full border border-surface bg-ink/6 text-micro text-ink-soft">
             +{extra}
           </span>
         )}
@@ -1856,10 +1867,10 @@ export function BoardPage({
   const stageRevealKey = `${selectedItem?.workspace ?? activeWs}:${selectedItem?.id ?? ""}:${workTab}:${activeFile}`;
 
   const renderStageEmptyState = (title: string) => {
-    if (artifactLoading) return <p role="status" className="text-body-regular text-text-secondary">Loading artifact…</p>;
+    if (artifactLoading) return <p role="status" className="text-body text-ink-soft">Loading artifact…</p>;
     if (artifactStatus === "error" && !fileContent.trim()) {
       return (
-        <p role="alert" className="px-4 py-8 text-center text-body-regular text-text-error-primary">
+        <p role="alert" className="px-4 py-8 text-center text-body text-fail">
           {artifactError || "Could not load stage artifact."}
         </p>
       );
@@ -1867,17 +1878,20 @@ export function BoardPage({
     return (
       <div className="stage-enter mx-auto flex max-w-xl flex-col items-center gap-4 px-4 py-12 text-center">
         <div className="flex flex-col items-center gap-2">
-          <RiTerminalBoxLine aria-hidden="true" className="size-7 text-foreground-icon-secondary" />
-          <h3 className="text-title-3-semibold text-text-primary">{title}</h3>
-          {canOpenStageSessions && <p className="text-body-regular text-text-secondary">{stageGuidance(currentStage)}</p>}
+          <RiTerminalBoxLine aria-hidden="true" className="size-7 text-ink-soft" />
+          <h3 className="text-title text-ink">{title}</h3>
+          {canOpenStageSessions && <p className="text-body text-ink-soft">{stageGuidance(currentStage)}</p>}
         </div>
         {canOpenStageSessions && (
           <div className="flex flex-wrap justify-center gap-2">
-            <Button variant="primary" size="medium" onClick={() => chooseAgent({ kind: "stage" })}>
+            <Button variant="primary" size="medium" onPress={() => chooseAgent({ kind: "stage" })}>
               Start agent session
             </Button>
-            <Button variant="secondary" size="medium" leadingIcon={RiHistoryLine}
-              onClick={() => showAgentHistory({ kind: "stage" })}
+            <Button
+              variant="secondary"
+              size="medium"
+              icon={RiHistoryLine}
+              onPress={() => showAgentHistory({ kind: "stage" })}
             >
               Session history
             </Button>
@@ -2013,22 +2027,22 @@ export function BoardPage({
     });
     if (t.exec_state === "running") {
       return (
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-50 px-2 py-0.5 text-caption-1-medium text-accent-600">
-          <span aria-hidden className="inline-block size-2 animate-spin rounded-full border-2 border-accent-500 border-t-transparent" />
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-ink/4 px-2 py-0.5 text-caption text-ink">
+          <span aria-hidden className="inline-block size-2 animate-spin rounded-full border-2 border-ink border-t-transparent" />
           Running
         </span>
       );
     }
     if (t.exec_state === "queued") {
       return (
-        <span className="rounded-full bg-background-secondary-default border border-separator-border px-2 py-0.5 text-caption-1-medium text-text-secondary">
+        <span className="rounded-full bg-ground border border-line px-2 py-0.5 text-caption text-ink-soft">
           {unmetDeps.length > 0 ? `Waiting on ${unmetDeps[0]}` : "Queued"}
         </span>
       );
     }
     if (t.exec_state === "awaiting_review" || t.exec_state === "needs_commit") {
       return (
-        <span className="rounded-full bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+        <span className="rounded-full bg-ink/6 px-2 py-0.5 text-caption text-ink">
           {t.exec_state === "needs_commit" ? "Needs Commit" : "Ready for Review"}
           {t.diff_stats ? ` (+${t.diff_stats.additions} -${t.diff_stats.deletions})` : ""}
         </span>
@@ -2036,14 +2050,14 @@ export function BoardPage({
     }
     if (t.exec_state === "conflict") {
       return (
-        <span className="rounded-full bg-notification-error-background px-2 py-0.5 text-caption-1-medium text-notification-error-foreground">
+        <span className="rounded-full bg-fail/8 px-2 py-0.5 text-caption text-fail">
           Merge Conflict
         </span>
       );
     }
     if (t.exec_state === "interrupted" || t.exec_state === "failed") {
       return (
-        <span className="rounded-full bg-notification-error-background px-2 py-0.5 text-caption-1-medium text-notification-error-foreground">
+        <span className="rounded-full bg-fail/8 px-2 py-0.5 text-caption text-fail">
           {t.exec_state === "interrupted" ? "Interrupted" : "Failed"}
         </span>
       );
@@ -2051,7 +2065,7 @@ export function BoardPage({
     if (options?.compact) {
       if (t.board_stage === "verification") {
         return (
-          <span className="rounded-md bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+          <span className="rounded-md bg-ink/6 px-2 py-0.5 text-caption text-ink">
             In Review
           </span>
         );
@@ -2059,7 +2073,7 @@ export function BoardPage({
       return null;
     }
     return (
-      <span className="rounded-full bg-background-primary-default border border-separator-border px-2 py-0.5 text-caption-1-medium font-mono text-text-secondary">
+      <span className="rounded-full bg-surface border border-line px-2 py-0.5 text-caption font-mono text-ink-soft">
         {t.status.replaceAll("_", " ")}
       </span>
     );
@@ -2188,7 +2202,6 @@ export function BoardPage({
   ] as const;
   const usesMacShortcuts = /Mac|iPhone|iPad/.test(navigator.platform);
   const searchShortcut = usesMacShortcuts ? "⌘K" : "Ctrl K";
-  const filledControl = "bg-text-primary text-background-primary-default hover:bg-text-primary active:bg-text-primary";
 
   const title = activeView === "review" ? "Review Board" : "Board";
 
@@ -2196,7 +2209,7 @@ export function BoardPage({
     <>
       {isVisible && (
       <>
-        <div className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default">
+        <div className="@container/topbar shrink-0 border-b border-line bg-surface">
           <div className={cx(
             "grid min-h-14 items-start gap-x-3 gap-y-2 p-3 @lg/topbar:px-4",
             showBoardSearch && "@min-[74rem]/topbar:grid-cols-[auto_minmax(0,1fr)]",
@@ -2205,38 +2218,43 @@ export function BoardPage({
                   <h1
                     id="engineer-page-title"
                     tabIndex={-1}
-                    className={showBoardSearch ? "sr-only" : "shrink-0 text-title-3-semibold text-text-primary focus-visible:outline-border-focus-ring"}
+                    className={showBoardSearch ? "sr-only" : "shrink-0 text-title text-ink focus-visible:outline-ink"}
                   >
                     {title}
                   </h1>
-                  <PopoverTrigger>
-                    <Button
-                      variant="ghost"
-                      size="small"
-                      disabled={workspaces.length === 0}
-                      aria-label="Select workspaces"
-                      leadingIcon={RiFolder3Line}
-                      trailingIcon={RiArrowDownSLine}
-                      className="h-10 justify-start rounded-lg bg-background-secondary-default px-2.5 text-body-2-medium text-text-primary hover:bg-background-secondary-hover active:bg-background-primary-active"
-                    >
-                      <span className="block max-w-36 truncate">
-                        {selectedWorkspaces.length === 0
-                          ? "Workspaces"
-                          : selectedWorkspaces.length === workspaces.length && workspaces.length > 1
-                            ? `All workspaces (${workspaces.length})`
-                            : selectedWorkspaces.length === 1
-                              ? selectedWorkspaces[0]
-                              : `${selectedWorkspaces.length} workspaces`}
-                      </span>
-                    </Button>
-                    <Popover placement="bottom start" className="w-64 p-2">
+                  <Popover
+                    label="Select workspaces"
+                    placement="bottom start"
+                    className="w-64 p-2"
+                    trigger={
+                      <Button
+                        variant="quiet"
+                        size="small"
+                        isDisabled={workspaces.length === 0}
+                        aria-label="Select workspaces"
+                        icon={RiFolder3Line}
+                        trailingIcon={RiArrowDownSLine}
+                        className="h-10 justify-start rounded-control bg-ground px-2.5 text-compact text-ink data-hovered:bg-ink/6 data-pressed:bg-ink/6"
+                      >
+                        <span className="block max-w-36 truncate">
+                          {selectedWorkspaces.length === 0
+                            ? "Workspaces"
+                            : selectedWorkspaces.length === workspaces.length && workspaces.length > 1
+                              ? `All workspaces (${workspaces.length})`
+                              : selectedWorkspaces.length === 1
+                                ? selectedWorkspaces[0]
+                                : `${selectedWorkspaces.length} workspaces`}
+                        </span>
+                      </Button>
+                    }
+                  >
                       <div className="flex items-center justify-between px-2 py-1.5">
-                        <span className="text-caption-1-semibold text-text-secondary">Workspaces</span>
+                        <span className="text-caption font-semibold text-ink-soft">Workspaces</span>
                         {workspaces.length > 1 && (
                           <button
                             type="button"
                             onClick={selection.selectAll}
-                            className="cursor-pointer text-caption-1-medium text-accent-600 hover:underline outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring rounded"
+                            className="cursor-pointer text-caption text-ink hover:underline outline-none focus-visible:ring-2 focus-visible:ring-ink rounded"
                           >
                             Select all
                           </button>
@@ -2251,55 +2269,41 @@ export function BoardPage({
                                 type="button"
                                 onClick={() => selection.toggle(workspace.id)}
                                 className={cx(
-                                  "flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-start text-body-regular transition-colors outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                                  "flex w-full cursor-pointer items-center justify-between gap-3 rounded-control px-2.5 py-2 text-start text-body transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ink",
                                   checked
-                                    ? "bg-accent-50 text-accent-600"
-                                    : "text-text-primary hover:bg-background-secondary-hover",
+                                    ? "bg-ink/4 text-ink"
+                                    : "text-ink hover:bg-ink/6",
                                 )}
                               >
-                                <span className="truncate font-mono text-caption-1-medium">{workspace.id}</span>
-                                {checked && <RiCheckLine aria-hidden className="size-4 shrink-0 text-accent-600" />}
+                                <span className="truncate font-mono text-caption">{workspace.id}</span>
+                                {checked && <RiCheckLine aria-hidden className="size-4 shrink-0 text-ink" />}
                               </button>
                             </li>
                           );
                         })}
                       </ul>
-                      <div className="mt-1.5 border-t border-separator-border pt-1.5">
+                      <div className="mt-1.5 border-t border-line pt-1.5">
                         <button
                           type="button"
                           onClick={onAddWorkspace}
-                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-start text-caption-1-medium text-text-secondary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-1.5 text-start text-caption text-ink-soft outline-none transition-colors hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
                         >
                           <RiAddLine aria-hidden className="size-3.5 shrink-0" />
                           <span>Add workspace</span>
                         </button>
                       </div>
-                    </Popover>
-                  </PopoverTrigger>
+                  </Popover>
                   {showBoardSearch && (
                     <>
-                      <span aria-hidden className="hidden h-6 border-s border-separator-border @min-[44rem]/topbar:mx-2 @min-[44rem]/topbar:block" />
-                      <div role="group" aria-label="Filter work items" className="flex flex-wrap gap-2">
-                        {boardFilters.map(({ id, label }) => (
-                          <Button
-                            key={id}
-                            variant="secondary"
-                            size="small"
-                            aria-pressed={boardFilter === id}
-                            className={cx("h-10 rounded-lg px-2.5 text-body-2-medium", boardFilter === id && filledControl)}
-                            onClick={() => setBoardFilter(id)}
-                          >
-                            {label}
-                          </Button>
-                        ))}
-                      </div>
+                      <span aria-hidden className="hidden h-6 border-s border-line @min-[44rem]/topbar:mx-2 @min-[44rem]/topbar:block" />
+                      <FilterGroup label="Filter work items" options={boardFilters} value={boardFilter} onChange={setBoardFilter} />
                       <Button
                         ref={reviewBoardTriggerRef}
-                        variant="ghost"
+                        variant="quiet"
                         size="small"
                         trailingIcon={RiArrowRightLine}
-                        className="h-10 rounded-lg bg-transparent px-2.5 text-body-2-medium text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary active:bg-background-primary-active"
-                        onClick={() => {
+                        className="h-10 px-2.5"
+                        onPress={() => {
                           setActiveView("review");
                           setStatusMsg("");
                           focusPageHeading();
@@ -2313,8 +2317,8 @@ export function BoardPage({
 
             {showBoardSearch && (
               <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-2 @min-[34rem]/topbar:flex @min-[34rem]/topbar:justify-end">
-                <div className="col-span-2 flex h-10 min-w-0 items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-1.5 transition-colors focus-within:border-border-focus-ring @min-[34rem]/topbar:flex-1 @min-[74rem]/topbar:max-w-80">
-                  <span aria-hidden className="inline-flex size-8 shrink-0 items-center justify-center text-foreground-icon-tertiary">
+                <div className="col-span-2 flex h-10 min-w-0 items-center gap-1.5 rounded-control border border-line-strong bg-ground px-1.5 transition-colors focus-within:border-ink @min-[34rem]/topbar:flex-1 @min-[74rem]/topbar:max-w-80">
+                  <span aria-hidden className="inline-flex size-8 shrink-0 items-center justify-center text-ink-soft">
                     <RiSearchLine className="size-4" />
                   </span>
                   <input
@@ -2331,13 +2335,16 @@ export function BoardPage({
                         setSearchQuery("");
                       }
                     }}
-                    className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body-regular text-text-primary placeholder:text-text-placeholder outline-none"
+                    className="h-8 min-w-0 flex-1 bg-transparent px-0.5 text-body text-ink placeholder:text-ink-soft outline-none"
                   />
-                  <kbd aria-hidden className="hidden shrink-0 rounded-md border border-separator-border bg-background-primary-default px-1.5 text-caption-1-medium text-text-tertiary @min-[30rem]/topbar:inline-flex">
+                  <kbd aria-hidden className="hidden shrink-0 rounded-md border border-line bg-surface px-1.5 text-caption text-ink-soft @min-[30rem]/topbar:inline-flex">
                     {searchShortcut}
                   </kbd>
                 </div>
-                <PopoverTrigger
+                <Popover
+                  label="New work item"
+                  placement="bottom end"
+                  className="w-64 p-1.5"
                   isOpen={newMenuOpen}
                   onOpenChange={(open) => {
                     setNewMenuOpen(open);
@@ -2346,20 +2353,18 @@ export function BoardPage({
                       setNewMenuWsQuery("");
                     }
                   }}
+                  trigger={
+                    <Button
+                      variant="primary"
+                      size="small"
+                      icon={RiAddLine}
+                      aria-label="New Work Item"
+                      className="col-start-2 h-10 justify-self-end px-2.5"
+                    >
+                      New Work Item
+                    </Button>
+                  }
                 >
-                  <Button
-                    variant="secondary"
-                    size="small"
-                    leadingIcon={RiAddLine}
-                    aria-label="New Work Item"
-                    className={cx(
-                      "col-start-2 h-10 justify-self-end rounded-lg px-2.5 text-body-2-medium",
-                      filledControl,
-                    )}
-                  >
-                    New Work Item
-                  </Button>
-                  <Popover placement="bottom end" className="w-64 p-1.5">
                     {newMenuStep === "root" ? (
                       <div className="flex flex-col gap-0.5">
                         <button
@@ -2369,12 +2374,12 @@ export function BoardPage({
                             setNewMenuOpen(false);
                             changeNewModal(true);
                           }}
-                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink"
                         >
-                          <RiAddLine aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" />
+                          <RiAddLine aria-hidden className="mt-0.5 size-4 shrink-0 text-ink-soft" />
                           <span className="flex flex-col">
-                            <span className="text-body-2-medium text-text-primary">Manual input</span>
-                            <span className="text-caption-2-regular text-text-secondary">Create one work item directly</span>
+                            <span className="text-compact text-ink">Manual input</span>
+                            <span className="text-micro font-normal text-ink-soft">Create one work item directly</span>
                           </span>
                         </button>
                         <button
@@ -2388,15 +2393,15 @@ export function BoardPage({
                               launchIntakeChat(selectedWorkspaces[0] || activeWs || primaryWs);
                             }
                           }}
-                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
+                          className="flex w-full cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink disabled:opacity-50"
                         >
-                          <RiChat3Line aria-hidden className="mt-0.5 size-4 shrink-0 text-accent-600" />
+                          <RiChat3Line aria-hidden className="mt-0.5 size-4 shrink-0 text-ink" />
                           <span className="flex min-w-0 flex-1 flex-col">
-                            <span className="text-body-2-medium text-text-primary">Assisted by agent</span>
-                            <span className="text-caption-2-regular text-text-secondary">Break down a PRD into atomic items</span>
+                            <span className="text-compact text-ink">Assisted by agent</span>
+                            <span className="text-micro font-normal text-ink-soft">Break down a PRD into atomic items</span>
                           </span>
                           {selectedWorkspaces.length > 1 && (
-                            <RiArrowRightLine aria-hidden className="mt-1 size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                            <RiArrowRightLine aria-hidden className="mt-1 size-3.5 shrink-0 text-ink-soft" />
                           )}
                         </button>
                       </div>
@@ -2407,16 +2412,15 @@ export function BoardPage({
                             type="button"
                             aria-label="Back"
                             onClick={() => setNewMenuStep("root")}
-                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-ink-soft outline-none hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
                           >
                             <RiArrowLeftLine aria-hidden className="size-3.5" />
                           </button>
-                          <span className="text-caption-1-semibold text-text-secondary">Choose workspace</span>
+                          <span className="text-caption font-semibold text-ink-soft">Choose workspace</span>
                         </div>
                         <SearchField
                           size="small"
-                          shape="rounded"
-                          aria-label="Filter workspaces"
+                          label="Filter workspaces"
                           placeholder="Filter workspaces…"
                           value={newMenuWsQuery}
                           onChange={setNewMenuWsQuery}
@@ -2435,9 +2439,9 @@ export function BoardPage({
                                     setNewMenuWsQuery("");
                                     launchIntakeChat(wsId);
                                   }}
-                                  className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-2 text-start text-compact text-ink outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink"
                                 >
-                                  <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                                  <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                                   <span className="truncate">{wsId}</span>
                                 </button>
                               </li>
@@ -2445,8 +2449,7 @@ export function BoardPage({
                         </ul>
                       </div>
                     )}
-                  </Popover>
-                </PopoverTrigger>
+                </Popover>
               </div>
             )}
           </div>
@@ -2454,8 +2457,8 @@ export function BoardPage({
 
         <div
           className={cx(
-            "flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full",
-            activeView === "board" && "bg-background-primary-default dark:bg-background-full",
+            "flex min-h-0 flex-1 flex-col overflow-hidden bg-ground",
+            activeView === "board" && "bg-surface dark:bg-ground",
           )}
         >
         {emptyState ? (
@@ -2463,7 +2466,7 @@ export function BoardPage({
         ) : activeView === "board" ? (
           <>
             {boardProblems.length > 0 && (
-              <div role="alert" className="border-b border-notification-error-background bg-notification-error-background/15 px-4 py-2 whitespace-pre-line wrap-anywhere text-caption-1-medium text-text-error-primary">
+              <div role="alert" className="border-b border-fail/8 bg-fail/2 px-4 py-2 whitespace-pre-line wrap-anywhere text-caption text-fail">
                 {boardProblems.join("\n")}
               </div>
             )}
@@ -2490,12 +2493,12 @@ export function BoardPage({
                       : colItems.length;
 
                 const dot = col.kind === "delivery"
-                  ? "bg-notification-success-foreground"
+                  ? "bg-ink"
                   : col.id === "in_progress"
-                    ? "bg-accent-500"
+                    ? "bg-ink"
                     : col.id === "verification"
-                      ? "bg-status-yellow-text"
-                      : "bg-text-tertiary";
+                      ? "bg-ink"
+                      : "bg-ink-soft";
                 const pairedColumn = col.id === "draft" || col.id === "planning"
                   ? activeIntakeCol : activeExecCol;
 
@@ -2507,22 +2510,22 @@ export function BoardPage({
                       onClick={() => expandBoardColumn(columnId)}
                       title={`Expand ${col.title} column`}
                       className={cx(
-                        "flex min-h-11 shrink-0 cursor-pointer items-center gap-2.5 rounded-2xl border border-separator-border bg-background-secondary-default px-3 py-2 transition-colors hover:border-border-button-hover hover:bg-background-secondary-hover @min-[57rem]/shell:w-12 @min-[57rem]/shell:flex-col @min-[57rem]/shell:justify-start @min-[57rem]/shell:gap-3 @min-[57rem]/shell:px-0 @min-[57rem]/shell:py-3.5",
+                        "flex min-h-11 shrink-0 cursor-pointer items-center gap-2.5 rounded-panel border border-line bg-ground px-3 py-2 transition-colors hover:border-ink/35 hover:bg-ink/6 @min-[57rem]/shell:w-12 @min-[57rem]/shell:flex-col @min-[57rem]/shell:justify-start @min-[57rem]/shell:gap-3 @min-[57rem]/shell:px-0 @min-[57rem]/shell:py-3.5",
                         actionFocus
                       )}
                     >
                       <span
                         className={cx(
-                          "block rounded-md px-1.5 py-0.5 text-caption-1-semibold font-mono",
+                          "block rounded-md px-1.5 py-0.5 text-caption font-semibold font-mono",
                           col.kind === "delivery" && colCount > 0
-                            ? "bg-notification-success-background text-notification-success-foreground"
-                            : "border border-separator-border bg-background-primary-default text-text-secondary"
+                            ? "bg-ink/6 text-ink"
+                            : "border border-line bg-surface text-ink-soft"
                         )}
                       >
                         {colCount}
                       </span>
                       <span aria-hidden className={cx("block size-2 shrink-0 rounded-full", dot)} />
-                      <span className="block delivery-rail-label text-body-semibold text-text-secondary">
+                      <span className="block delivery-rail-label text-label font-semibold text-ink-soft">
                         {col.title}
                       </span>
                     </button>
@@ -2532,12 +2535,12 @@ export function BoardPage({
                 return (
                   <div
                     key={col.id}
-                    className="flex shrink-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-secondary-default @min-[57rem]/shell:min-w-56 @min-[57rem]/shell:flex-1"
+                    className="flex shrink-0 flex-col overflow-hidden rounded-panel border border-line bg-ground @min-[57rem]/shell:min-w-56 @min-[57rem]/shell:flex-1"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
                       <div className="flex items-center gap-2">
                         <span aria-hidden className={cx("size-2 rounded-full", dot)} />
-                        <h2 tabIndex={-1} id={`board-column-${col.id}`} className="text-headline-semibold text-text-primary">
+                        <h2 tabIndex={-1} id={`board-column-${col.id}`} className="text-heading text-ink">
                           {col.title}
                         </h2>
                       </div>
@@ -2546,15 +2549,15 @@ export function BoardPage({
                           <Button
                             variant="secondary"
                             size="small"
-                            leadingIcon={RiRefreshLine}
+                            icon={RiRefreshLine}
                             aria-label="Refresh drafts from GitHub"
-                            disabled={!activeWs || draftRefresh?.busy}
-                            onClick={() => void refreshDrafts()}
+                            isDisabled={!activeWs || draftRefresh?.busy}
+                            onPress={() => void refreshDrafts()}
                           >
                             Refresh
                           </Button>
                         )}
-                        <span className="rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-1-medium font-mono text-text-secondary">
+                        <span className="rounded-md border border-line bg-surface px-2 py-0.5 text-caption font-mono text-ink-soft">
                           {colCount}
                         </span>
                       </div>
@@ -2563,8 +2566,8 @@ export function BoardPage({
                       <p
                         role="status"
                         className={cx(
-                          "border-b border-separator-border px-3.5 py-2 whitespace-pre-line wrap-anywhere text-caption-1-regular",
-                          currentDraftRefresh.error ? "text-text-error-primary" : "text-text-secondary"
+                          "border-b border-line px-3.5 py-2 whitespace-pre-line wrap-anywhere text-caption font-normal",
+                          currentDraftRefresh.error ? "text-fail" : "text-ink-soft"
                         )}
                       >
                         {currentDraftRefresh.message}
@@ -2592,28 +2595,28 @@ export function BoardPage({
                                 }
                               }}
                               className={cx(
-                                "group flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
+                                "group flex flex-col gap-2 rounded-card border border-line bg-surface p-3.5 shadow-rest cursor-pointer transition-colors hover:border-ink/35",
                                 actionFocus
                               )}
                             >
                               <span className="flex w-full min-w-0 items-center justify-between gap-2">
                                 <span className="flex min-w-0 items-center gap-1.5">
                                   <WorkTypeIcon type={item.type} />
-                                  <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                  <span className="truncate text-caption font-mono text-ink-soft">
                                     {item.id}
                                   </span>
                                 </span>
                                 {g ? (
-                                  <span className="shrink-0 rounded-md bg-status-yellow-background px-2 py-0.5 text-caption-1-medium text-status-yellow-text">
+                                  <span className="shrink-0 rounded-md bg-ink/6 px-2 py-0.5 text-caption text-ink">
                                     {g.label}
                                   </span>
                                 ) : col.kind !== "epic" ? (
-                                  <span className="shrink-0 rounded-md bg-background-secondary-default px-2 py-0.5 text-caption-1-medium text-text-secondary">
+                                  <span className="shrink-0 rounded-md bg-ground px-2 py-0.5 text-caption text-ink-soft">
                                     {item.draft ? "Draft" : stageBadgeLabel(item.stage)}
                                   </span>
                                 ) : null}
                               </span>
-                              <span className="block text-body-medium text-text-primary">{item.title}</span>
+                              <span className="block text-label text-ink">{item.title}</span>
                               {((item.tags && item.tags.length > 0) ||
                                 item.github_issue_type ||
                                 (item.github_assignees && item.github_assignees.length > 0) ||
@@ -2624,7 +2627,7 @@ export function BoardPage({
                                       <TagChip key={tag} tag={tag} />
                                     ))}
                                     {(item.tags?.length ?? 0) > 3 && (
-                                      <span className="text-caption-2-regular text-text-tertiary">+{item.tags!.length - 3}</span>
+                                      <span className="text-micro font-normal text-ink-soft">+{item.tags!.length - 3}</span>
                                     )}
                                   </span>
                                   <span className="ms-auto flex shrink-0 items-center gap-1.5">
@@ -2644,12 +2647,12 @@ export function BoardPage({
                                         key={st}
                                         className={cx(
                                           "size-1.5 rounded-full",
-                                          idx <= activeStageIdx ? "bg-accent-500" : "bg-separator-border-strong"
+                                          idx <= activeStageIdx ? "bg-ink" : "bg-line-strong"
                                         )}
                                       />
                                     ))}
                                   </span>
-                                  <span className="text-caption-1-medium text-text-tertiary">
+                                  <span className="text-caption text-ink-soft">
                                     {stageBadgeLabel(item.stage)}
                                   </span>
                                 </span>
@@ -2677,7 +2680,7 @@ export function BoardPage({
                               return (
                                 <div
                                   key={groupKey}
-                                  className="flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-tertiary-default/45 p-1.5"
+                                  className="flex flex-col gap-1.5 rounded-card border border-line bg-ink/3 p-1.5"
                                 >
                                   <div
                                     role="button"
@@ -2693,22 +2696,22 @@ export function BoardPage({
                                       }
                                     }}
                                     className={cx(
-                                      "flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 cursor-pointer transition-colors hover:bg-background-primary-default/70 disabled:cursor-default",
+                                      "flex items-center justify-between gap-2 rounded-control px-2 py-1.5 cursor-pointer transition-colors hover:bg-surface/70 disabled:cursor-default",
                                       actionFocus
                                     )}
                                   >
                                     <span className="flex min-w-0 items-center gap-1.5">
                                       <WorkTypeIcon type={parent?.type ?? "ISSUE"} />
-                                      <span className="shrink-0 text-caption-1-medium font-mono text-text-secondary">
+                                      <span className="shrink-0 text-caption font-mono text-ink-soft">
                                         {parentId}
                                       </span>
-                                      <span aria-hidden className="text-caption-1-medium text-text-tertiary">·</span>
-                                      <span className="truncate text-body-2-semibold text-text-primary">
+                                      <span aria-hidden className="text-caption text-ink-soft">·</span>
+                                      <span className="truncate text-compact font-semibold text-ink">
                                         {parent?.title ?? childTickets[0]?.parent_title}
                                       </span>
                                       <PullRequestLinks pullRequests={parent?.pull_requests} />
                                     </span>
-                                    <span className="shrink-0 rounded-md bg-background-primary-default/80 px-2 py-0.5 text-caption-1-medium font-mono text-text-tertiary">
+                                    <span className="shrink-0 rounded-md bg-surface/80 px-2 py-0.5 text-caption font-mono text-ink-soft">
                                       {childTickets.length}/{totalTickets}
                                     </span>
                                   </div>
@@ -2723,19 +2726,19 @@ export function BoardPage({
                                           key={`${t.workspace ?? ""}\0${t.parent_id}/${t.file}`}
                                           onClick={() => openTicketCard(t)}
                                           className={cx(
-                                            "flex flex-col gap-2 rounded-lg border border-separator-border bg-background-primary-default p-3 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover text-start",
+                                            "flex flex-col gap-2 rounded-control border border-line bg-surface p-3 shadow-rest cursor-pointer transition-colors hover:border-ink/35 text-start",
                                             actionFocus
                                           )}
                                         >
                                           <span className="flex w-full min-w-0 items-center justify-between gap-2">
-                                            <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                            <span className="truncate text-caption font-mono text-ink-soft">
                                               {t.id}
                                             </span>
                                             {stateBadge}
                                           </span>
-                                          <span className="block text-body-medium text-text-primary">{t.title}</span>
-                                          <span className="flex items-center gap-1.5 text-caption-1-medium text-text-tertiary">
-                                            <RiGitRepositoryLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                                          <span className="block text-label text-ink">{t.title}</span>
+                                          <span className="flex items-center gap-1.5 text-caption text-ink-soft">
+                                            <RiGitRepositoryLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                                             <span className="truncate">{t.target_repo}</span>
                                           </span>
                                         </button>
@@ -2761,22 +2764,22 @@ export function BoardPage({
                                 }
                               }}
                               className={cx(
-                                "flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 shadow-2xs cursor-pointer transition-colors hover:border-border-button-hover",
+                                "flex flex-col gap-2 rounded-card border border-line bg-surface p-3.5 shadow-rest cursor-pointer transition-colors hover:border-ink/35",
                                 actionFocus
                               )}
                             >
                               <span className="flex w-full min-w-0 items-center justify-between gap-2">
                                 <span className="flex min-w-0 items-center gap-1.5">
                                   <WorkTypeIcon type={item.type} />
-                                  <span className="truncate text-caption-1-medium font-mono text-text-secondary">
+                                  <span className="truncate text-caption font-mono text-ink-soft">
                                     {item.id}
                                   </span>
                                 </span>
-                                <span className="shrink-0 rounded-md bg-background-secondary-default px-2 py-0.5 text-caption-1-medium text-text-secondary">
+                                <span className="shrink-0 rounded-md bg-ground px-2 py-0.5 text-caption text-ink-soft">
                                   {stageBadgeLabel(item.stage)}
                                 </span>
                               </span>
-                              <span className="block text-body-medium text-text-primary">{item.title}</span>
+                              <span className="block text-label text-ink">{item.title}</span>
                               {((item.tags && item.tags.length > 0) ||
                                 item.github_issue_type ||
                                 (item.github_assignees && item.github_assignees.length > 0) ||
@@ -2787,7 +2790,7 @@ export function BoardPage({
                                       <TagChip key={tag} tag={tag} />
                                     ))}
                                     {(item.tags?.length ?? 0) > 3 && (
-                                      <span className="text-caption-2-regular text-text-tertiary">+{item.tags!.length - 3}</span>
+                                      <span className="text-micro font-normal text-ink-soft">+{item.tags!.length - 3}</span>
                                     )}
                                   </span>
                                   <span className="ms-auto flex shrink-0 items-center gap-1.5">
@@ -2805,9 +2808,9 @@ export function BoardPage({
                       )}
 
                       {colCount === 0 && (
-                        <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-separator-border-strong px-4 py-8 text-center">
-                          <RiFileList3Line aria-hidden className="size-5 text-foreground-icon-tertiary" />
-                          <p className="text-caption-1-medium text-text-tertiary">
+                        <div className="flex flex-col items-center justify-center gap-2 rounded-card border border-dashed border-line-strong px-4 py-8 text-center">
+                          <RiFileList3Line aria-hidden className="size-5 text-ink-soft" />
+                          <p className="text-caption text-ink-soft">
                             {col.id === "ready_to_dev" ? "No tickets ready" : "No work items"}
                           </p>
                         </div>
@@ -2847,31 +2850,31 @@ export function BoardPage({
       )}
 
       {/* Work Item Modal (BoardUI Modal) */}
-      <Modal
+      <DialogFrame
         isOpen={drawerOpen && Boolean(selectedItem)}
         onOpenChange={(open) => {
           if (!open && !movingDraft) closeWorkspaceDrawer();
         }}
         size="full"
-        aria-label={selectedItem ? `${selectedItem.id} ${selectedItem.title}` : "Work item workspace"}
+        label={selectedItem ? `${selectedItem.id} ${selectedItem.title}` : "Work item workspace"}
         className={cx("h-full gap-0 p-0", agentPanelOpen && agentPanelExpanded && "max-w-[min(1680px,98vw)] h-[96vh]")}
       >
         {selectedItem && (
           <div className="flex h-full flex-col overflow-hidden">
             {/* Modal Header */}
-            <div className="flex shrink-0 items-start justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-5">
+            <div className="flex shrink-0 items-start justify-between gap-2 border-b border-line bg-surface px-3 py-2.5 sm:px-5">
               <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-                <span className="text-body-medium font-mono text-text-secondary shrink-0">
+                <span className="text-label font-mono text-ink-soft shrink-0">
                   {selectedItem.id}
                 </span>
                 {selectedItem.github_issue_type && <GitHubIssueTypeBadge type={selectedItem.github_issue_type} />}
-                <span className="text-text-tertiary">/</span>
-                <h2 className="text-title-3-semibold text-text-primary truncate">
+                <span className="text-ink-soft">/</span>
+                <h2 className="text-title text-ink truncate">
                   {selectedItem.title}
                 </h2>
                 <span className={cx(
-                  "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-caption-1-semibold",
-                  selectedDraft ? "bg-background-tertiary-default text-text-secondary" : "bg-status-yellow-background text-status-yellow-text"
+                  "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-caption font-semibold",
+                  selectedDraft ? "bg-ink/6 text-ink-soft" : "bg-ink/6 text-ink"
                 )}>
                   <span aria-hidden className="size-1.5 rounded-full bg-current" />
                   {selectedDraft ? "Draft" : stageBadgeLabel(selectedItem.stage)}
@@ -2880,7 +2883,7 @@ export function BoardPage({
                   const g = gateBadgeInfo(selectedItem.gate);
                   if (selectedDraft || !g) return null;
                   return (
-                    <span className="rounded-full border border-separator-border bg-background-secondary-default px-2.5 py-0.5 text-caption-1-semibold text-text-secondary shrink-0">
+                    <span className="rounded-full border border-line bg-ground px-2.5 py-0.5 text-caption font-semibold text-ink-soft shrink-0">
                       {g.label}
                     </span>
                   );
@@ -2890,7 +2893,7 @@ export function BoardPage({
                   <GitHubAssigneeStack assignees={selectedItem.github_assignees} />
                 )}
                 {statusMsg && (
-                  <span role="status" className="basis-full text-caption-1-medium text-text-secondary">{statusMsg}</span>
+                  <span role="status" className="basis-full text-caption text-ink-soft">{statusMsg}</span>
                 )}
                 <div className="basis-full pt-1">
                   <TagInput
@@ -2923,7 +2926,7 @@ export function BoardPage({
                       <Button
                         variant={selectedItem.sequence_active ? "secondary" : "primary"}
                         size="small"
-                        onClick={() => void toggleSequence(selectedItem.id, Boolean(selectedItem.sequence_active), selectedItem.workspace ?? activeWs)}
+                        onPress={() => void toggleSequence(selectedItem.id, Boolean(selectedItem.sequence_active), selectedItem.workspace ?? activeWs)}
                       >
                         {selectedItem.sequence_active
                           ? "Pause Sequence"
@@ -2935,41 +2938,42 @@ export function BoardPage({
                   })()}
                 {!selectedDraft && (
                   <>
-                    <Button
+                    <IconButton
                       id="work-agent-history"
-                      variant="ghost"
+                      variant="quiet"
                       size="small"
-                      leadingIcon={RiHistoryLine}
-                      iconOnly
-                      aria-label="Work session history"
-                      title="Work session history"
-                      onClick={() =>
+                      icon={RiHistoryLine}
+                      label="Work session history"
+                      onPress={() =>
                         showAgentHistory(
                           selectedItem.stage === "delivery" ? { kind: "work" } : { kind: "stage" },
                           "all"
                         )
                       }
                     />
-                    <Button variant="secondary" size="small" leadingIcon={RiTerminalBoxLine}
+                    <Button
+                      variant="secondary"
+                      size="small"
+                      icon={RiTerminalBoxLine}
                       aria-label="Start a work-wide agent session"
-                      onClick={() => chooseAgent({ kind: "work" })}
+                      onPress={() => chooseAgent({ kind: "work" })}
                     >
                       Work agent
                     </Button>
                   </>
                 )}
-                <CloseButton size="md" aria-label="Close modal" disabled={movingDraft} onClick={closeWorkspaceDrawer} />
+                <IconButton icon={RiCloseLine} size="small" label="Close modal" isDisabled={movingDraft} onPress={closeWorkspaceDrawer} />
               </div>
             </div>
 
             {Boolean(selectedItem.ticket_errors?.length) && (
-              <ul className="shrink-0 space-y-1 border-b border-separator-border px-3 py-2 text-caption-1-medium text-text-error-primary sm:px-5">
+              <ul className="shrink-0 space-y-1 border-b border-line px-3 py-2 text-caption text-fail sm:px-5">
                 {selectedItem.ticket_errors?.map((error) => <li key={error} className="wrap-anywhere">{error}</li>)}
               </ul>
             )}
 
             {!selectedDraft && selectedItem.gate === "rewind_required" && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2.5 text-body-regular text-status-yellow-text sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-ink/6 px-3 py-2.5 text-body text-ink sm:px-5">
                 <span>
                   Upstream rewind requested → <strong>{selectedItem.rewind_target}</strong>
                 </span>
@@ -2977,7 +2981,7 @@ export function BoardPage({
                   <Button
                     variant="primary"
                     size="small"
-                    onClick={async () => {
+                    onPress={async () => {
                       const target = selectedItem.rewind_target;
                       await triggerAction("rewind-resolve", { apply: true });
                       if (target) {
@@ -2990,7 +2994,7 @@ export function BoardPage({
                   <Button
                     variant="secondary"
                     size="small"
-                    onClick={() => triggerAction("rewind-resolve", { apply: false })}
+                    onPress={() => triggerAction("rewind-resolve", { apply: false })}
                   >
                     Override
                   </Button>
@@ -3004,13 +3008,13 @@ export function BoardPage({
                 onSelectionChange={(key) => selectWorkTab(key as WorkTab)}
                 keyboardActivation="manual"
                 className={cx(
-                  "min-h-0 min-w-0 gap-0 bg-background-primary-default",
+                  "flex min-h-0 w-full min-w-0 flex-col bg-surface",
                   agentPanelOpen && agentPanelExpanded ? "hidden" : "lg:flex",
-                  agentPanelOpen && !agentPanelExpanded && "hidden lg:border-e lg:border-separator-border"
+                  agentPanelOpen && !agentPanelExpanded && "hidden lg:border-e lg:border-line"
                 )}
               >
                 <div className="shrink-0">
-                  <TabList wrap aria-label="Work stages" className="gap-0 px-1">
+                  <TabList aria-label="Work stages" className="flex w-full flex-wrap items-center border-b border-line px-1">
                     {([
                       { id: "overview", label: "Overview" },
                       { id: "inquiry", label: "Inquiry" },
@@ -3034,13 +3038,18 @@ export function BoardPage({
                               selectWorkTab("brief");
                             }
                           }}
-                          className="min-h-11 shrink-0 border-b-2 border-transparent px-2 data-selected:border-accent-600 focus-visible:ring-inset"
+                          className={cx(
+                            "relative -mb-px inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-1.5 border-b-2 border-transparent px-2 text-label whitespace-nowrap text-ink-soft transition-colors duration-150",
+                            "data-hovered:text-ink data-selected:border-ink data-selected:text-ink data-disabled:cursor-not-allowed data-disabled:opacity-50",
+                            focusRing,
+                            "data-focus-visible:ring-inset data-focus-visible:ring-offset-0",
+                          )}
                         >
-                          {completed && <RiCheckLine aria-hidden className="size-3.5 text-notification-success-foreground" />}
-                          {!completed && current && <span aria-hidden className="size-1.5 rounded-full bg-accent-500" />}
+                          {completed && <RiCheckLine aria-hidden className="size-3.5 text-ink" />}
+                          {!completed && current && <span aria-hidden className="size-1.5 rounded-full bg-ink" />}
                           {label}
-                          {skipped && <span className="text-caption-2-medium text-text-tertiary">Skipped</span>}
-                          {disabled && !skipped && <RiLockLine aria-hidden className="size-3 text-text-tertiary" />}
+                          {skipped && <span className="text-micro text-ink-soft">Skipped</span>}
+                          {disabled && !skipped && <RiLockLine aria-hidden className="size-3 text-ink-soft" />}
                           {current && <span className="sr-only">, current stage</span>}
                         </Tab>
                       );
@@ -3048,18 +3057,22 @@ export function BoardPage({
                   </TabList>
                 </div>
 
-                <TabPanel key={workTab} id={workTab} className="relative flex min-h-0 min-w-0 flex-1 flex-col focus-visible:ring-inset">
+                <TabPanel
+                  key={workTab}
+                  id={workTab}
+                  className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", focusRing, "data-focus-visible:ring-inset data-focus-visible:ring-offset-0")}
+                >
                 {workTab !== "overview" && (workTab !== "tasks" || (workTickets.length > 0 && (Boolean(selectedTask) || showStageSessionsInToolbar))) && (
-                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-3 py-2">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-ground px-3 py-2">
                     {workTab === "tasks" ? (
                       selectedTask ? (
                         <div className="flex min-w-0 items-center gap-1.5">
                           <Button
-                            variant="ghost"
+                            variant="quiet"
                             size="small"
-                            leadingIcon={RiArrowLeftLine}
+                            icon={RiArrowLeftLine}
                             aria-label="Back to task list"
-                            onClick={() => {
+                            onPress={() => {
                               setSelectedTicketFile(null);
                               setStageVisit((v) => v + 1);
                               setArtifactMode("hybrid");
@@ -3068,80 +3081,80 @@ export function BoardPage({
                           >
                             Tasks
                           </Button>
-                          <span aria-hidden className="text-text-tertiary">/</span>
-                          <span className="truncate font-mono text-caption-2-medium text-text-secondary">
+                          <span aria-hidden className="text-ink-soft">/</span>
+                          <span className="truncate font-mono text-micro text-ink-soft">
                             {selectedTask.id}
                           </span>
                         </div>
                       ) : (
-                        <span className="truncate font-mono text-caption-2-medium text-text-tertiary">
+                        <span className="truncate font-mono text-micro text-ink-soft">
                           {workTickets.length} {workTickets.length === 1 ? "task" : "tasks"}
                         </span>
                       )
                     ) : workTab === "brief" && activeFile.startsWith("evidence/") ? (
-                      <nav aria-label="Brief breadcrumb" className="flex min-w-0 items-center gap-1.5 font-mono text-caption-2-medium">
+                      <nav aria-label="Brief breadcrumb" className="flex min-w-0 items-center gap-1.5 font-mono text-micro">
                         <button
                           type="button"
                           onClick={() => selectWorkTab("brief")}
-                          className="cursor-pointer rounded px-1 py-0.5 text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
+                          className="cursor-pointer rounded px-1 py-0.5 text-ink-soft hover:bg-ink/6 hover:text-ink focus-visible:outline-2 focus-visible:outline-ink"
                         >
                           brief.md
                         </button>
-                        <span aria-hidden className="text-text-tertiary">&gt;</span>
-                        <span className="truncate text-text-primary">{activeFile.replace(/^evidence\//, "")}</span>
+                        <span aria-hidden className="text-ink-soft">&gt;</span>
+                        <span className="truncate text-ink">{activeFile.replace(/^evidence\//, "")}</span>
                       </nav>
                     ) : (
-                      <span className="truncate font-mono text-caption-2-medium text-text-tertiary">{activeFile}</span>
+                      <span className="truncate font-mono text-micro text-ink-soft">{activeFile}</span>
                     )}
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       {(workTab === "spec" || workTab === "design") && artifactMode === "hybrid" && (
                         <>
-                          <PopoverTrigger>
-                            <Button variant="secondary" size="small" leadingIcon={RiListCheck2}>
-                              Outline
-                            </Button>
-                            <Popover placement="bottom end" className="w-68" aria-label="Document outline">
-                              {({ close }) => {
-                                const headings = extractMarkdownHeadings(fileContent, true);
-                                return (
-                                  <>
-                                    <PopoverHeader title="Outline" />
-                                    <div className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
-                                      {headings.length === 0 ? (
-                                        <div className="py-2 text-caption-1-regular text-text-tertiary">
-                                          No headings in document
-                                        </div>
-                                      ) : (
-                                        headings.map((h) => (
-                                          <button
-                                            key={h.index}
-                                            type="button"
-                                            onClick={() => {
-                                              document
-                                                .getElementById(`md-heading-${h.index}`)
-                                                ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                                              close();
-                                            }}
-                                            className={cx(
-                                              "w-full text-left truncate rounded-lg px-2 py-1.5 text-caption-1-medium text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary cursor-pointer",
-                                              h.level === 3 && "pl-5 text-caption-2-medium"
-                                            )}
-                                          >
-                                            {h.text}
-                                          </button>
-                                        ))
-                                      )}
+                          <ClosingPopover
+                            title="Outline"
+                            placement="bottom end"
+                            className="max-h-96 w-68"
+                            trigger={
+                              <Button variant="secondary" size="small" icon={RiListCheck2}>
+                                Outline
+                              </Button>
+                            }
+                          >
+                            {(close) => {
+                              const headings = extractMarkdownHeadings(fileContent, true);
+                              return (
+                                <div className="-m-2 flex flex-col gap-0.5">
+                                  {headings.length === 0 ? (
+                                    <div className="px-2 py-2 text-caption font-normal text-ink-soft">
+                                      No headings in document
                                     </div>
-                                  </>
-                                );
-                              }}
-                            </Popover>
-                          </PopoverTrigger>
+                                  ) : (
+                                    headings.map((h) => (
+                                      <button
+                                        key={h.index}
+                                        type="button"
+                                        onClick={() => {
+                                          document
+                                            .getElementById(`md-heading-${h.index}`)
+                                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                                          close();
+                                        }}
+                                        className={cx(
+                                          "w-full cursor-pointer truncate rounded-control px-2 py-1.5 text-start text-caption text-ink-soft outline-none transition-[background-color,color] duration-100 hover:bg-ink/6 hover:text-ink focus-visible:bg-ink/6 focus-visible:text-ink",
+                                          h.level === 3 && "ps-5 text-micro"
+                                        )}
+                                      >
+                                        {h.text}
+                                      </button>
+                                    ))
+                                  )}
+                                </div>
+                              );
+                            }}
+                          </ClosingPopover>
 
                           <SearchField
                             size="small"
-                            shape="rounded"
-                            aria-label="Search in document"
+                            label="Search in document"
                             placeholder="Search in document"
                             value={docSearchQuery}
                             onChange={setDocSearchQuery}
@@ -3154,8 +3167,8 @@ export function BoardPage({
                         <Button
                           variant="secondary"
                           size="small"
-                          leadingIcon={RiHistoryLine}
-                          onClick={() =>
+                          icon={RiHistoryLine}
+                          onPress={() =>
                             showAgentHistory(
                               workTab === "tasks" && selectedTask
                                 ? { kind: "ticket", file: selectedTask.file }
@@ -3167,43 +3180,35 @@ export function BoardPage({
                         </Button>
                       )}
                       {(workTab !== "tasks" || selectedTask) && (
-                        <ButtonGroup size="small">
-                          <ButtonGroupItem
-                            size="small"
-                            iconOnly
-                            selected={artifactMode === "hybrid"}
-                            leadingIcon={RiEyeLine}
-                            aria-label="App View"
-                            title="App View"
-                            onClick={() => {
+                        <ButtonGroup>
+                          <GroupButton
+                            isSelected={artifactMode === "hybrid"}
+                            icon={RiEyeLine}
+                            label="App View"
+                            onPress={() => {
                               setArtifactMode("hybrid");
                               setRawEditing(false);
                             }}
                           />
-                          <ButtonGroupItem
-                            size="small"
-                            iconOnly
-                            selected={artifactMode === "raw"}
-                            leadingIcon={RiCodeSSlashLine}
-                            aria-label="Raw Markdown"
-                            title="Raw Markdown"
-                            onClick={() => {
+                          <GroupButton
+                            isSelected={artifactMode === "raw"}
+                            icon={RiCodeSSlashLine}
+                            label="Raw Markdown"
+                            onPress={() => {
                               setArtifactMode("raw");
                             }}
                           />
                         </ButtonGroup>
                       )}
                       {workTab === "inquiry" && selectedItem.github_linked && (
-                        <Button
+                        <IconButton
                           variant="secondary"
                           size="small"
-                          leadingIcon={RiRefreshLine}
-                          iconOnly
-                          aria-label="Refresh inquiry from GitHub"
-                          title="Refresh inquiry from GitHub"
+                          icon={RiRefreshLine}
+                          label="Refresh inquiry from GitHub"
                           aria-busy={githubIssueRefreshing}
-                          disabled={githubIssueRefreshing || rawEditing}
-                          onClick={() => void refreshGithubIssue()}
+                          isDisabled={githubIssueRefreshing || rawEditing}
+                          onPress={() => void refreshGithubIssue()}
                         />
                       )}
                     </div>
@@ -3211,12 +3216,12 @@ export function BoardPage({
                 )}
 
                 {parityWarnings.length > 0 && (
-                  <div className="border-b border-separator-border bg-status-yellow-background px-4 py-2 text-caption-1-medium text-status-yellow-text">
+                  <div className="border-b border-line bg-ink/6 px-4 py-2 text-caption text-ink">
                     <strong>Parity Check:</strong> {parityWarnings.join(" · ")}
                   </div>
                 )}
                 {artifactStatus === "error" && workTab !== "overview" && (Boolean(fileContent.trim()) || (workTab !== "brief" && workTab !== "spec" && workTab !== "design" && workTab !== "verify")) && (
-                  <div role="alert" className="border-b border-notification-error-background bg-notification-error-background/15 px-4 py-2 text-caption-1-medium text-text-error-primary">
+                  <div role="alert" className="border-b border-fail/8 bg-fail/2 px-4 py-2 text-caption text-fail">
                     {artifactError || "Could not refresh artifact. Showing last loaded content."}
                   </div>
                 )}
@@ -3224,7 +3229,7 @@ export function BoardPage({
                 {/* Main Scrollable Content */}
                 {workTab === "overview" && readmeView ? (
                   <div className="flex-1 min-h-0 overflow-y-auto p-5 pb-5 flex flex-col gap-4">
-                    <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2">
+                    <div className="rounded-card border border-line bg-ground p-4 flex flex-col gap-2">
                       <span className="brief-card-label">Summary</span>
                       {readmeView.description || readmeView.explanation ? (
                         <RichMarkdown
@@ -3238,7 +3243,7 @@ export function BoardPage({
                       )}
                     </div>
 
-                    {!selectedDraft && <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2.5">
+                    {!selectedDraft && <div className="rounded-card border border-line bg-ground p-4 flex flex-col gap-2.5">
                       <span className="brief-card-label">Artifacts</span>
                       <div className="flex flex-col gap-1.5">
                         {readmeView.artifact_index.map((line, i) => {
@@ -3263,26 +3268,26 @@ export function BoardPage({
                                 if (canOpen && targetTab) selectWorkTab(targetTab);
                               }}
                               className={cx(
-                                "flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular",
-                                canOpen && "cursor-pointer hover:border-accent-400"
+                                "flex items-center justify-between rounded-card border border-line bg-surface px-3 py-2 text-body",
+                                canOpen && "cursor-pointer hover:border-ink/45"
                               )}
                             >
-                              <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary">
+                              <span className="flex items-center gap-2 font-mono text-caption font-semibold text-ink">
                                 <span
                                   className={cx(
-                                    "inline-flex size-5 items-center justify-center rounded-md text-caption-2-medium",
+                                    "inline-flex size-5 items-center justify-center rounded-md text-micro",
                                     parsed.kind === "done"
-                                      ? "bg-notification-success-background text-notification-success-foreground"
+                                      ? "bg-ink/6 text-ink"
                                       : parsed.kind === "warn"
-                                        ? "bg-status-yellow-background text-status-yellow-text"
-                                        : "bg-background-secondary-default text-text-tertiary"
+                                        ? "bg-ink/6 text-ink"
+                                        : "bg-ground text-ink-soft"
                                   )}
                                 >
                                   {parsed.icon}
                                 </span>
                                 <span>{parsed.file.replace(/\.md$/, "").replace(/\/$/, "")}</span>
                               </span>
-                              <span className="block text-caption-1-medium text-text-secondary">{parsed.status}</span>
+                              <span className="block text-caption text-ink-soft">{parsed.status}</span>
                             </button>
                           );
                         })}
@@ -3291,15 +3296,15 @@ export function BoardPage({
                             type="button"
                             key={file}
                             onClick={() => openEvidenceFile(file)}
-                            className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular cursor-pointer hover:border-accent-400"
+                            className="flex items-center justify-between rounded-card border border-line bg-surface px-3 py-2 text-body cursor-pointer hover:border-ink/45"
                           >
-                            <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary">
-                              <span className="inline-flex size-5 items-center justify-center rounded-md bg-notification-success-background text-caption-2-medium text-notification-success-foreground">
+                            <span className="flex items-center gap-2 font-mono text-caption font-semibold text-ink">
+                              <span className="inline-flex size-5 items-center justify-center rounded-md bg-ink/6 text-micro text-ink">
                                 ✓
                               </span>
                               <span>{file}</span>
                             </span>
-                            <span className="block text-caption-1-medium text-text-secondary">Evidence</span>
+                            <span className="block text-caption text-ink-soft">Evidence</span>
                           </button>
                         ))}
                         {extraArtifactFiles.map((file) => (
@@ -3307,22 +3312,22 @@ export function BoardPage({
                             type="button"
                             key={file}
                             onClick={() => openEvidenceFile(file)}
-                            className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular cursor-pointer hover:border-accent-400"
+                            className="flex items-center justify-between rounded-card border border-line bg-surface px-3 py-2 text-body cursor-pointer hover:border-ink/45"
                           >
-                            <span className="flex items-center gap-2 font-mono text-caption-1-semibold text-text-primary truncate">
-                              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-notification-success-background text-caption-2-medium text-notification-success-foreground">
+                            <span className="flex items-center gap-2 font-mono text-caption font-semibold text-ink truncate">
+                              <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-md bg-ink/6 text-micro text-ink">
                                 ✓
                               </span>
                               <span className="truncate">{file}</span>
                             </span>
-                            <span className="ml-2 shrink-0 block text-caption-1-medium text-text-secondary">Output</span>
+                            <span className="ml-2 shrink-0 block text-caption text-ink-soft">Output</span>
                           </button>
                         ))}
                       </div>
                     </div>}
 
                     {(selectedItem.attachments?.length ?? 0) > 0 && (
-                      <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2.5">
+                      <div className="rounded-card border border-line bg-ground p-4 flex flex-col gap-2.5">
                         <span className="brief-card-label">Support Files</span>
                         <div className="flex flex-col gap-1.5">
                           {(selectedItem.attachments ?? []).map((att) => {
@@ -3333,12 +3338,12 @@ export function BoardPage({
                                 href={attUrl}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-body-regular hover:border-accent-400"
+                                className="flex items-center justify-between rounded-card border border-line bg-surface px-3 py-2 text-body hover:border-ink/45"
                               >
-                                <span className="truncate font-mono text-caption-1-semibold text-text-primary">
+                                <span className="truncate font-mono text-caption font-semibold text-ink">
                                   {att.filename}
                                 </span>
-                                <span className="shrink-0 text-caption-1-medium text-text-secondary">
+                                <span className="shrink-0 text-caption text-ink-soft">
                                   {formatBytes(att.size)}
                                 </span>
                               </a>
@@ -3348,7 +3353,7 @@ export function BoardPage({
                       </div>
                     )}
 
-                    <div className="rounded-2xl border border-separator-border bg-background-secondary-default p-4 flex flex-col gap-2">
+                    <div className="rounded-card border border-line bg-ground p-4 flex flex-col gap-2">
                       <span className="brief-card-label">Change Log</span>
                       <div className="flex flex-col gap-1.5">
                         {readmeView.revision_log.map((line, i) => {
@@ -3356,19 +3361,19 @@ export function BoardPage({
                           return (
                             <div
                               key={i}
-                              className="flex items-baseline gap-2.5 rounded-lg bg-background-primary-default px-3 py-1.5 text-caption-1-regular"
+                              className="flex items-baseline gap-2.5 rounded-control bg-surface px-3 py-1.5 text-caption font-normal"
                             >
                               {rev.time && (
-                                <span className="font-mono text-caption-2-medium text-text-tertiary whitespace-nowrap">
+                                <span className="font-mono text-micro text-ink-soft whitespace-nowrap">
                                   {rev.time}
                                 </span>
                               )}
                               {rev.tag && (
-                                <span className="rounded bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-medium text-text-primary whitespace-nowrap">
+                                <span className="rounded bg-ground px-1.5 py-0.5 font-mono text-micro text-ink whitespace-nowrap">
                                   {rev.tag}
                                 </span>
                               )}
-                              <span className="text-text-primary">{rev.message}</span>
+                              <span className="text-ink">{rev.message}</span>
                             </div>
                           );
                         })}
@@ -3381,26 +3386,26 @@ export function BoardPage({
                       key={`${selectedTask.workspace ?? ""}\0${selectedTask.parent_id}/${selectedTask.file}`}
                       aria-label="Task content"
                       tabIndex={0}
-                      className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
+                      className="min-h-0 flex-1 overflow-y-auto px-4 py-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink sm:px-6"
                     >
                       <article className="mx-auto max-w-3xl">
-                        <header className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-separator-border pb-4">
+                        <header className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
                           <div className="min-w-0 flex-1 basis-64">
                             <div className="mb-1.5 flex flex-wrap items-center gap-2">
                               {selectedTask.exec_state && selectedTask.exec_state !== "idle" && (
-                                <span className="font-mono text-caption-1-medium text-text-secondary">
+                                <span className="font-mono text-caption text-ink-soft">
                                   {selectedTask.status.replaceAll("_", " ")}
                                 </span>
                               )}
                               {renderTicketStateBadge(selectedTask, workTickets)}
                             </div>
-                            <h3 className="wrap-anywhere text-title-3-semibold text-text-primary">{selectedTask.title}</h3>
-                            <p className="mt-2 wrap-anywhere font-mono text-caption-1-regular text-text-secondary">
+                            <h3 className="wrap-anywhere text-title text-ink">{selectedTask.title}</h3>
+                            <p className="mt-2 wrap-anywhere font-mono text-caption font-normal text-ink-soft">
                               {selectedTask.target_repo} · {selectedTask.target_paths.join(", ") || "all paths"}
                             </p>
                             {selectedTask.depends_on && selectedTask.depends_on.length > 0 && (
                               <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                <span className="text-caption-2-medium text-text-tertiary">Depends on:</span>
+                                <span className="text-micro text-ink-soft">Depends on:</span>
                                 {selectedTask.depends_on.map((depId) => {
                                   const depTask = workTickets.find((t) => t.id === depId);
                                   const satisfied =
@@ -3421,11 +3426,11 @@ export function BoardPage({
                                       }}
                                       disabled={!depTask}
                                       className={cx(
-                                        "inline-flex items-center gap-1 rounded-full border border-separator-border px-2 py-0.5 font-mono text-caption-2-medium",
+                                        "inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 font-mono text-micro",
                                         satisfied
-                                          ? "bg-notification-success-background text-notification-success-foreground"
-                                          : "bg-status-yellow-background text-status-yellow-text",
-                                        depTask && "cursor-pointer hover:border-accent-400"
+                                          ? "bg-ink/6 text-ink"
+                                          : "bg-ink/6 text-ink",
+                                        depTask && "cursor-pointer hover:border-ink/45"
                                       )}
                                     >
                                       {depId}
@@ -3440,8 +3445,8 @@ export function BoardPage({
                               <Button
                                 variant="secondary"
                                 size="small"
-                                leadingIcon={RiTerminalBoxLine}
-                                onClick={() => {
+                                icon={RiTerminalBoxLine}
+                                onPress={() => {
                                   const sid = selectedTask.session_id!;
                                   const sess = sessions.find((s) => s.id === sid);
                                   if (sess) {
@@ -3466,8 +3471,11 @@ export function BoardPage({
                               selectedTask.status === "in_progress" &&
                               (!selectedTask.exec_state || selectedTask.exec_state === "idle") &&
                               !selectedTask.work_branch && (
-                                <Button variant="secondary" size="small" leadingIcon={RiTerminalBoxLine}
-                                  onClick={() => chooseAgent({ kind: "ticket", file: selectedTask.file })}
+                                <Button
+                                  variant="secondary"
+                                  size="small"
+                                  icon={RiTerminalBoxLine}
+                                  onPress={() => chooseAgent({ kind: "ticket", file: selectedTask.file })}
                                 >
                                   Work with agent
                                 </Button>
@@ -3477,15 +3485,15 @@ export function BoardPage({
                                 <Button
                                   variant="secondary"
                                   size="small"
-                                  disabled={itemVerification?.status === "running"}
-                                  onClick={() => void startVerification()}
+                                  isDisabled={itemVerification?.status === "running"}
+                                  onPress={() => void startVerification()}
                                 >
                                   {itemVerification?.status === "running" ? "Verifying…" : "Run Verify"}
                                 </Button>
                                 <Button
                                   variant="secondary"
                                   size="small"
-                                  onClick={() => setVerifyFailOpen((open) => !open)}
+                                  onPress={() => setVerifyFailOpen((open) => !open)}
                                 >
                                   Fail Verification
                                 </Button>
@@ -3499,7 +3507,7 @@ export function BoardPage({
                                 <Button
                                   variant="primary"
                                   size="small"
-                                  onClick={() => void resumeInterruptedTask(selectedItem.id, selectedTask.file)}
+                                  onPress={() => void resumeInterruptedTask(selectedItem.id, selectedTask.file)}
                                 >
                                   Resume Task
                                 </Button>
@@ -3510,7 +3518,7 @@ export function BoardPage({
                               <Button
                                 variant="primary"
                                 size="small"
-                                onClick={() => transitionTicketStatus(selectedTask.file, taskAction.status)}
+                                onPress={() => transitionTicketStatus(selectedTask.file, taskAction.status)}
                               >
                                 {taskAction.label}
                               </Button>
@@ -3518,11 +3526,11 @@ export function BoardPage({
                           </div>
                         </header>
                         {!selectedItem.archived && selectedTask.status === "verification" && verifyFailOpen && (
-                          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-notification-error-background bg-notification-error-background/15 p-3.5">
-                            <p className="text-caption-1-semibold text-text-error-primary">
+                          <div className="mb-4 flex flex-col gap-3 rounded-card border border-fail/8 bg-fail/2 p-3.5">
+                            <p className="text-caption font-semibold text-fail">
                               Report Verification Failure
                             </p>
-                            <Textarea
+                            <TextField
                               aria-label="Verification failure details"
                               placeholder="Describe what failed verification or what needs to be redesigned…"
                               rows={3}
@@ -3534,8 +3542,8 @@ export function BoardPage({
                               <Button
                                 variant="primary"
                                 size="small"
-                                disabled={verifyFailBusy || !verifyFailReason.trim()}
-                                onClick={() => void submitFailVerification(selectedItem.id, selectedTask.file)}
+                                isDisabled={verifyFailBusy || !verifyFailReason.trim()}
+                                onPress={() => void submitFailVerification(selectedItem.id, selectedTask.file)}
                               >
                                 {verifyFailBusy ? "Submitting…" : "Re-implement Task"}
                               </Button>
@@ -3545,7 +3553,7 @@ export function BoardPage({
                                   value={verifyRewindStage}
                                   disabled={verifyFailBusy}
                                   onChange={(e) => setVerifyRewindStage(e.target.value as Stage)}
-                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                 >
                                   <option value="design">Redesign (design)</option>
                                   <option value="spec">Re-spec (spec)</option>
@@ -3555,8 +3563,8 @@ export function BoardPage({
                                 <Button
                                   variant="secondary"
                                   size="small"
-                                  disabled={verifyFailBusy || !verifyFailReason.trim()}
-                                  onClick={() => void submitRewindRequest(selectedItem.id)}
+                                  isDisabled={verifyFailBusy || !verifyFailReason.trim()}
+                                  onPress={() => void submitRewindRequest(selectedItem.id)}
                                 >
                                   Request Redesign
                                 </Button>
@@ -3565,14 +3573,14 @@ export function BoardPage({
                           </div>
                         )}
                         {!selectedItem.archived && selectedTask.status === "ready" ? (
-                          <div className="mb-4 flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5">
+                          <div className="mb-4 flex flex-col gap-3 rounded-card border border-line bg-ground p-3.5">
                             <div className="flex flex-wrap items-center gap-3">
-                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                              <label className="flex items-center gap-1.5 text-caption text-ink-soft">
                                 Priority
                                 <select
                                   value={selectedTask.priority ?? "medium"}
                                   onChange={(e) => void updateTicketMeta(selectedTask.file, { priority: e.target.value as TicketPriority })}
-                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                 >
                                   <option value="urgent">Urgent</option>
                                   <option value="high">High</option>
@@ -3580,12 +3588,12 @@ export function BoardPage({
                                   <option value="low">Low</option>
                                 </select>
                               </label>
-                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                              <label className="flex items-center gap-1.5 text-caption text-ink-soft">
                                 Severity
                                 <select
                                   value={selectedTask.severity ?? "minor"}
                                   onChange={(e) => void updateTicketMeta(selectedTask.file, { severity: e.target.value as TicketSeverity })}
-                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                 >
                                   <option value="critical">Critical</option>
                                   <option value="major">Major</option>
@@ -3593,7 +3601,7 @@ export function BoardPage({
                                   <option value="trivial">Trivial</option>
                                 </select>
                               </label>
-                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                              <label className="flex items-center gap-1.5 text-caption text-ink-soft">
                                 Order
                                 <input
                                   key={`order-${selectedTask.file}-${selectedTask.order ?? 0}`}
@@ -3609,11 +3617,11 @@ export function BoardPage({
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
                                   }}
-                                  className="h-8 w-16 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  className="h-8 w-16 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                 />
                               </label>
                               <div className="ms-auto flex items-center gap-2">
-                                <span className="text-caption-1-medium text-text-secondary">Auto-work</span>
+                                <span className="text-caption text-ink-soft">Auto-work</span>
                                 <Switch
                                   aria-label="Toggle auto-work for this task"
                                   isSelected={selectedTask.auto_work ?? true}
@@ -3621,8 +3629,8 @@ export function BoardPage({
                                 />
                               </div>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 border-t border-separator-border pt-2.5">
-                              <label className="flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
+                            <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2.5">
+                              <label className="flex items-center gap-1.5 text-caption text-ink-soft">
                                 Agent
                                 <select
                                   value={selectedTask.agent_config?.mode ?? "default"}
@@ -3637,7 +3645,7 @@ export function BoardPage({
                                       },
                                     });
                                   }}
-                                  className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                  className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                 >
                                   <option value="default">Default (Workspace)</option>
                                   <option value="custom">Custom</option>
@@ -3651,7 +3659,7 @@ export function BoardPage({
                                     onChange={(e) => void updateTicketMeta(selectedTask.file, {
                                       agent_config: { ...selectedTask.agent_config!, mode: "custom", agent: e.target.value },
                                     })}
-                                    className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                    className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                   >
                                     <option value="claude">Claude</option>
                                     <option value="codex">Codex</option>
@@ -3675,7 +3683,7 @@ export function BoardPage({
                                     onKeyDown={(e) => {
                                       if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
                                     }}
-                                    className="h-8 w-36 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-regular text-text-primary outline-none focus:border-border-focus-ring"
+                                    className="h-8 w-36 rounded-control border border-line-strong bg-surface px-2 text-caption font-normal text-ink outline-none focus:border-ink"
                                   />
                                   <select
                                     aria-label="Custom thinking level"
@@ -3683,7 +3691,7 @@ export function BoardPage({
                                     onChange={(e) => void updateTicketMeta(selectedTask.file, {
                                       agent_config: { ...selectedTask.agent_config!, mode: "custom", thinking_level: e.target.value || null },
                                     })}
-                                    className="h-8 rounded-lg border border-border-button-default bg-background-primary-default px-2 text-caption-1-medium text-text-primary outline-none focus:border-border-focus-ring"
+                                    className="h-8 rounded-control border border-line-strong bg-surface px-2 text-caption text-ink outline-none focus:border-ink"
                                   >
                                     <option value="">Default thinking</option>
                                     <option value="minimal">Minimal</option>
@@ -3706,22 +3714,22 @@ export function BoardPage({
                             </div>
                           </div>
                         ) : (
-                          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-caption-1-medium text-text-secondary">
-                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 capitalize text-text-primary">
+                          <div className="mb-4 flex flex-wrap items-center gap-2 rounded-card border border-line bg-ground px-3.5 py-2.5 text-caption text-ink-soft">
+                            <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 capitalize text-ink">
                               Priority: {selectedTask.priority ?? "medium"}
                             </span>
-                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 capitalize text-text-primary">
+                            <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 capitalize text-ink">
                               Severity: {selectedTask.severity ?? "minor"}
                             </span>
                             {selectedTask.order !== undefined && selectedTask.order !== null && (
-                              <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 font-mono text-text-primary">
+                              <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 font-mono text-ink">
                                 Order: {selectedTask.order}
                               </span>
                             )}
-                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 text-text-primary">
+                            <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 text-ink">
                               Auto-work: {(selectedTask.auto_work ?? true) ? "On" : "Off"}
                             </span>
-                            <span className="rounded-full border border-separator-border bg-background-primary-default px-2.5 py-0.5 text-text-primary">
+                            <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 text-ink">
                               Agent: {selectedTask.agent_config?.mode === "custom" ? (selectedTask.agent_config.agent || "custom") : "Default"}
                             </span>
                           </div>
@@ -3798,13 +3806,13 @@ export function BoardPage({
                             });
                           }
                         }}
-                        className="flex-1 w-full h-full resize-none border-none bg-background-primary-default p-5 pb-5 font-mono text-body-regular text-text-primary outline-none"
+                        className="flex-1 w-full h-full resize-none border-none bg-surface p-5 pb-5 font-mono text-body text-ink outline-none"
                       />
                     </div>
                   ) : (
                     <div tabIndex={0} aria-label="Raw Markdown source" role="region"
-                    className="flex-1 min-h-0 overflow-auto p-3 focus-visible:outline-2 focus-visible:outline-border-focus-ring sm:p-5">
-                      <pre className="m-0 rounded-2xl border border-separator-border bg-background-secondary-default p-4 font-mono text-caption-1-regular leading-relaxed text-text-primary whitespace-pre-wrap break-words">
+                    className="flex-1 min-h-0 overflow-auto p-3 focus-visible:outline-2 focus-visible:outline-ink sm:p-5">
+                      <pre className="m-0 rounded-card border border-line bg-ground p-4 font-mono text-caption font-normal leading-relaxed text-ink whitespace-pre-wrap break-words">
                         <code>{fileContent || "(empty file)"}</code>
                       </pre>
                     </div>
@@ -3842,10 +3850,10 @@ export function BoardPage({
                 ) : workTab === "verify" ? (
                   <div className="stage-pane flex-1 min-h-0 flex flex-col">
                     <div className="shrink-0 p-5 pb-0 flex flex-col gap-4">
-                      <div className="flex items-center justify-between gap-4 rounded-2xl border border-separator-border bg-background-secondary-default p-4">
+                      <div className="flex items-center justify-between gap-4 rounded-card border border-line bg-ground p-4">
                         <div>
-                          <div className="text-body-medium text-text-primary">Layer 1 Verification</div>
-                          <div className="text-caption-1-regular text-text-secondary">
+                          <div className="text-label text-ink">Layer 1 Verification</div>
+                          <div className="text-caption font-normal text-ink-soft">
                             {selectedItem.archived
                               ? "Verification report captured before delivery."
                               : "Runs each repository's verification command on this item's branch and captures git diff into the report."}
@@ -3854,15 +3862,15 @@ export function BoardPage({
                         {!selectedItem.archived && (
                           <div className="flex flex-wrap items-center gap-2">
                             {itemVerification && (
-                              <Button variant="secondary" size="small" onClick={showVerificationOutput}>
+                              <Button variant="secondary" size="small" onPress={showVerificationOutput}>
                                 View output
                               </Button>
                             )}
                             <Button
                               variant="primary"
                               size="small"
-                              disabled={verificationRun?.status === "running"}
-                              onClick={startVerification}
+                              isDisabled={verificationRun?.status === "running"}
+                              onPress={startVerification}
                             >
                               {itemVerification?.status === "running" ? "Layer 1 running…" : "Run Layer 1 Verify"}
                             </Button>
@@ -3870,7 +3878,7 @@ export function BoardPage({
                         )}
                       </div>
                       {itemVerification?.status === "running" && fileContent.trim() && (
-                        <p className="text-caption-1-semibold text-text-secondary">Previous verification report</p>
+                        <p className="text-caption font-semibold text-ink-soft">Previous verification report</p>
                       )}
                     </div>
                     <StageArtifactReveal
@@ -3956,10 +3964,10 @@ export function BoardPage({
                   };
 
                   return (
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-separator-border bg-background-primary-default p-2">
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-surface p-2">
                       <div>
                         {savedFlash && (
-                          <span className="pointer-events-auto rounded-full bg-notification-success-background px-3 py-1 text-caption-1-semibold text-notification-success-foreground shadow-sm">
+                          <span className="pointer-events-auto rounded-full bg-ink/6 px-3 py-1 text-caption font-semibold text-ink shadow-rest">
                             {savedFlash}
                           </span>
                         )}
@@ -3970,14 +3978,14 @@ export function BoardPage({
                           <Button
                             variant="secondary"
                             size="small"
-                            onClick={() => {
+                            onPress={() => {
                               setRawEditing(false);
                               loadArtifact(selectedItem.workspace ?? activeWs, selectedItem.id, activeFile);
                             }}
                           >
                             Cancel
                           </Button>
-                          <Button variant="primary" size="small" onClick={saveArtifact}>
+                          <Button variant="primary" size="small" onPress={saveArtifact}>
                             Save {activeFile}
                           </Button>
                         </div>
@@ -3986,7 +3994,7 @@ export function BoardPage({
                           {showStageAction &&
                             selectedItem.stage === "triage" &&
                             selectedItem.gate === "bypassed" && (
-                              <Button variant="secondary" size="small" onClick={() => triggerAction("bypass")}>
+                              <Button variant="secondary" size="small" onPress={() => triggerAction("bypass")}>
                                 Fast-Track →
                               </Button>
                             )}
@@ -3994,14 +4002,14 @@ export function BoardPage({
                             <Button
                               variant={selectedTask ? "secondary" : "primary"}
                               size="small"
-                              disabled={selectedItem.gate === "rewind_required" || itemVerification?.status === "running"}
-                              onClick={() => triggerAction("approve-advance")}
+                              isDisabled={selectedItem.gate === "rewind_required" || itemVerification?.status === "running"}
+                              onPress={() => triggerAction("approve-advance")}
                             >
                               {stageActionLabel()}
                             </Button>
                           )}
                           {selectedDraft && (
-                            <Button variant="primary" size="small" disabled={movingDraft} onClick={() => void moveDraftToPlanning()}>
+                            <Button variant="primary" size="small" isDisabled={movingDraft} onPress={() => void moveDraftToPlanning()}>
                               {movingDraft ? "Moving…" : "Move to Planning"}
                             </Button>
                           )}
@@ -4009,8 +4017,8 @@ export function BoardPage({
                             <Button
                               variant="secondary"
                               size="small"
-                              leadingIcon={RiEditLine}
-                              onClick={() => {
+                              icon={RiEditLine}
+                              onPress={() => {
                                 setArtifactMode("raw");
                                 setRawEditing(true);
                               }}
@@ -4028,24 +4036,22 @@ export function BoardPage({
 
               {!selectedDraft && agentPanelOpen && <section
                 aria-labelledby="work-agent-panel-heading"
-                className="@container/session flex min-h-0 min-w-0 flex-col bg-background-secondary-default"
+                className="@container/session flex min-h-0 min-w-0 flex-col bg-ground"
               >
-                <header className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2">
-                  <h3 id="work-agent-panel-heading" ref={panelHeadingRef} tabIndex={-1} className="text-headline-medium text-text-primary outline-none">
+                <header className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2">
+                  <h3 id="work-agent-panel-heading" ref={panelHeadingRef} tabIndex={-1} className="text-heading font-medium text-ink outline-none">
                     {showVerification ? "Verification output" : "Working agent"}
                   </h3>
                   <div className="flex items-center gap-1">
-                    <Button
-                      variant="ghost"
+                    <IconButton
+                      variant="quiet"
                       size="small"
-                      iconOnly
-                      leadingIcon={agentPanelExpanded ? RiCollapseDiagonalLine : RiExpandDiagonalLine}
-                      aria-label={agentPanelExpanded ? "Restore split view" : "Expand panel"}
-                      title={agentPanelExpanded ? "Restore split view" : "Expand panel"}
+                      icon={agentPanelExpanded ? RiCollapseDiagonalLine : RiExpandDiagonalLine}
+                      label={agentPanelExpanded ? "Restore split view" : "Expand panel"}
                       className="hidden lg:inline-flex"
-                      onClick={() => setAgentPanelExpanded((v) => !v)}
+                      onPress={() => setAgentPanelExpanded((v) => !v)}
                     />
-                    <CloseButton size="sm" aria-label={showVerification ? "Close verification output" : "Close agent panel"} onClick={closeAgentPanel} />
+                    <IconButton icon={RiCloseLine} size="small" label={showVerification ? "Close verification output" : "Close agent panel"} onPress={closeAgentPanel} />
                   </div>
                 </header>
                 {showVerification && itemVerification && (
@@ -4127,11 +4133,10 @@ export function BoardPage({
                       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4 sm:p-5">
                         <div className="flex min-w-0 flex-col gap-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <h4 className="text-body-medium text-text-primary">Session history</h4>
+                            <h4 className="text-label text-ink">Session history</h4>
                             <SearchField
                               size="small"
-                              shape="rounded"
-                              aria-label="Search sessions"
+                              label="Search sessions"
                               placeholder="Search sessions..."
                               value={sessionSearchQuery}
                               onChange={setSessionSearchQuery}
@@ -4140,33 +4145,30 @@ export function BoardPage({
                           </div>
 
                           <div>
-                            <ButtonGroup size="small" aria-label="Filter session history" className="max-w-full flex-wrap">
-                              <ButtonGroupItem
-                                size="small"
-                                selected={sessionReopenFilter === "stage"}
-                                onClick={() => setSessionReopenFilter("stage")}
+                            <ButtonGroup label="Filter session history" className="max-w-full flex-wrap">
+                              <GroupButton
+                                isSelected={sessionReopenFilter === "stage"}
+                                onPress={() => setSessionReopenFilter("stage")}
                               >
                                 {scopeLabel} ({scopedSessions.length})
-                              </ButtonGroupItem>
-                              <ButtonGroupItem
-                                size="small"
-                                selected={sessionReopenFilter === "all"}
-                                onClick={() => setSessionReopenFilter("all")}
+                              </GroupButton>
+                              <GroupButton
+                                isSelected={sessionReopenFilter === "all"}
+                                onPress={() => setSessionReopenFilter("all")}
                               >
                                 All ({sessions.length})
-                              </ButtonGroupItem>
-                              <ButtonGroupItem
-                                size="small"
-                                selected={sessionReopenFilter === "active"}
-                                onClick={() => setSessionReopenFilter("active")}
+                              </GroupButton>
+                              <GroupButton
+                                isSelected={sessionReopenFilter === "active"}
+                                onPress={() => setSessionReopenFilter("active")}
                               >
                                 Active ({activeSessions.length})
-                              </ButtonGroupItem>
+                              </GroupButton>
                             </ButtonGroup>
                           </div>
 
                           {visibleSessions.length === 0 ? (
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-separator-border bg-background-secondary-default px-3.5 py-3 text-caption-1-regular text-text-tertiary">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-card border border-dashed border-line bg-ground px-3.5 py-3 text-caption font-normal text-ink-soft">
                               <span>
                                 {sessionReopenFilter === "stage"
                                   ? "No sessions for this scope yet."
@@ -4175,13 +4177,13 @@ export function BoardPage({
                                     : "No matching sessions found."}
                               </span>
                               {sessionReopenFilter === "stage" && sessions.length > 0 && (
-                                <Button variant="secondary" size="small" onClick={() => setSessionReopenFilter("all")}>
+                                <Button variant="secondary" size="small" onPress={() => setSessionReopenFilter("all")}>
                                   Show all ({sessions.length})
                                 </Button>
                               )}
                             </div>
                           ) : (
-                            <div className="max-h-56 overflow-y-auto rounded-xl border border-separator-border bg-background-secondary-default divide-y divide-separator-border">
+                            <div className="max-h-56 overflow-y-auto rounded-card border border-line bg-ground divide-y divide-line">
                               {visibleSessions.map((s) => (
                                 <div key={s.id} className="flex items-center">
                                   <button type="button" aria-label={`${canReattachSession(s) ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
@@ -4189,33 +4191,33 @@ export function BoardPage({
                                       if (canReattachSession(s)) attachPtySession(s);
                                       else inspectPastSession(s);
                                     }}
-                                    className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-accent-50/40 transition-colors", actionFocus)}
+                                    className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-ink/2 transition-colors", actionFocus)}
                                   >
                                     <span className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                                       <span
                                         className={cx(
                                           "size-2 rounded-full shrink-0",
                                           s.status === "running"
-                                            ? "bg-notification-success-foreground"
-                                            : "bg-text-tertiary"
+                                            ? "bg-ink"
+                                            : "bg-ink-soft"
                                         )}
                                       />
-                                      <span className="block font-mono text-caption-1-semibold text-text-primary">
+                                      <span className="block font-mono text-caption font-semibold text-ink">
                                         {s.id}
                                       </span>
-                                      <span className="block rounded bg-background-primary-default border border-separator-border px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                                      <span className="block rounded bg-surface border border-line px-1.5 py-0.5 font-mono text-micro text-ink-soft">
                                         {sessionScopeLabel(s)}
                                       </span>
-                                      <span className="block font-mono text-caption-2-medium text-text-tertiary truncate">
+                                      <span className="block font-mono text-micro text-ink-soft truncate">
                                         {s.created_at}
                                       </span>
                                     </span>
                                     <span className="flex items-end gap-1.5 shrink-0 flex-col @min-[27rem]/session:flex-row @min-[27rem]/session:items-center">
-                                      <span className="inline-flex items-center gap-1 text-caption-1-medium text-text-secondary">
+                                      <span className="inline-flex items-center gap-1 text-caption text-ink-soft">
                                         <AgentIcon runner={s.runner} size={14} />
                                         <span>{agentLabel(s.runner)}</span>
                                       </span>
-                                      <span className="block rounded-md border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-2-medium text-accent-600">
+                                      <span className="block rounded-md border border-line bg-surface px-2 py-0.5 text-micro text-ink">
                                         {canReattachSession(s) ? "Reattach →" : "View Logs"}
                                       </span>
                                     </span>
@@ -4223,10 +4225,10 @@ export function BoardPage({
                                   {canResumeSession(s) && (
                                     <Button
                                       variant="secondary"
-                                      size="xs"
+                                      size="tiny"
                                       className="me-2 shrink-0"
                                       aria-label={`Resume session ${s.id}`}
-                                      onClick={() => resumeSession(s)}
+                                      onPress={() => resumeSession(s)}
                                     >
                                       Resume
                                     </Button>
@@ -4241,21 +4243,21 @@ export function BoardPage({
                           <Button
                             variant="secondary"
                             size="small"
-                            leadingIcon={RiAddLine}
+                            icon={RiAddLine}
                             className="self-start"
                             aria-haspopup="dialog"
-                            onClick={() => chooseAgent(agentScope)}
+                            onPress={() => chooseAgent(agentScope)}
                           >
                             New session
                           </Button>
                         )}
 
                         {manifest && agentScope.kind === "stage" && (
-                          <div className="flex min-w-0 flex-col gap-3 border-t border-separator-border pt-4">
+                          <div className="flex min-w-0 flex-col gap-3 border-t border-line pt-4">
                             <span className="brief-card-label">Stage Context Scope</span>
                             <div className="grid grid-cols-2 gap-3.5">
                               <div className="flex flex-col gap-2">
-                                <span className="inline-flex items-center gap-1.5 text-caption-1-semibold text-notification-success-foreground">
+                                <span className="inline-flex items-center gap-1.5 text-caption font-semibold text-ink">
                                   <RiEyeLine className="size-3.5" />
                                   Visible to Agent
                                 </span>
@@ -4265,7 +4267,7 @@ export function BoardPage({
                                       key={f}
                                       type="button"
                                       onClick={() => openMountedFile(f)}
-                                      className="rounded-md border border-separator-border bg-notification-success-background px-2 py-1 font-mono text-caption-2-medium text-notification-success-foreground hover:opacity-85 cursor-pointer"
+                                      className="rounded-md border border-line bg-ink/6 px-2 py-1 font-mono text-micro text-ink hover:opacity-85 cursor-pointer"
                                     >
                                       {f.split("/").slice(-2).join("/")}
                                     </button>
@@ -4273,7 +4275,7 @@ export function BoardPage({
                                 </div>
                               </div>
                               <div className="flex flex-col gap-2">
-                                <span className="inline-flex items-center gap-1.5 text-caption-1-semibold text-text-tertiary">
+                                <span className="inline-flex items-center gap-1.5 text-caption font-semibold text-ink-soft">
                                   <RiEyeOffLine className="size-3.5" />
                                   Isolated / Restricted
                                 </span>
@@ -4281,7 +4283,7 @@ export function BoardPage({
                                   {manifest.excluded_contexts.map((ex) => (
                                     <span
                                       key={ex}
-                                      className="rounded-md border border-separator-border bg-background-secondary-default px-2 py-1 font-mono text-caption-2-medium text-text-secondary"
+                                      className="rounded-md border border-line bg-ground px-2 py-1 font-mono text-micro text-ink-soft"
                                     >
                                       {ex}
                                     </span>
@@ -4289,7 +4291,7 @@ export function BoardPage({
                                 </div>
                               </div>
                             </div>
-                            <div className="text-caption-2-medium text-text-tertiary">
+                            <div className="text-micro text-ink-soft">
                               Click mounted files to inspect context scope
                             </div>
                           </div>
@@ -4300,16 +4302,16 @@ export function BoardPage({
 
                   return (
                     <>
-                      <div role="group" aria-label="Session controls" className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-separator-border bg-background-primary-default px-3 py-2">
+                      <div role="group" aria-label="Session controls" className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line bg-surface px-3 py-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <Button
-                            variant="ghost"
+                            variant="quiet"
                             size="small"
-                            leadingIcon={RiArrowLeftLine}
+                            icon={RiArrowLeftLine}
                             aria-label="Back to sessions"
-                            title="Back to sessions"
+                            tip="Back to sessions"
                             className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
-                            onClick={() => {
+                            onPress={() => {
                               detachPtySocket();
                               setSelectedSessionId("home");
                             }}
@@ -4317,61 +4319,53 @@ export function BoardPage({
                             <span className="hidden @min-[34rem]/session:inline">Sessions</span>
                           </Button>
                           <Select
-                            size="sm"
-                            aria-label="Switch session"
-                            selectedKey={inspectedSess?.id ?? null}
+                            size="small"
+                            label="Switch session"
+                            isLabelHidden
+                            options={sessions.map((s) => ({
+                              id: s.id,
+                              label: s.id,
+                              description: sessionScopeLabel(s),
+                              icon: <AgentIcon runner={s.runner} size={13} />,
+                            }))}
+                            value={inspectedSess?.id ?? null}
                             placeholder="Current session"
                             isDisabled={sessions.length === 0}
                             className="min-w-0"
-                            triggerClassName="min-h-8"
-                            renderValue={() => (
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                {inspectedSess && <AgentIcon runner={inspectedSess.runner} size={13} />}
-                                <span className="truncate font-mono">{inspectedSess?.id ?? "Current session"}</span>
-                                {inspectedSess && (
-                                  <span className="hidden text-text-secondary @min-[34rem]/session:inline">{sessionScopeLabel(inspectedSess)}</span>
-                                )}
-                              </span>
-                            )}
-                            onSelectionChange={(k) => {
-                              const found = sessions.find((x) => x.id === String(k));
+                            onChange={(id) => {
+                              const found = sessions.find((x) => x.id === id);
                               if (!found) return;
                               if (canReattachSession(found)) attachPtySession(found);
                               else inspectPastSession(found);
                             }}
-                          >
-                            {sessions.map((s) => (
-                              <SelectItem key={s.id} id={s.id} textValue={`${s.id} ${sessionScopeLabel(s)}`}>
-                                <span className="inline-flex items-center gap-2">
-                                  <AgentIcon runner={s.runner} size={13} />
-                                  <span className="font-mono">{s.id}</span>
-                                  <span className="text-text-tertiary">{sessionScopeLabel(s)}</span>
-                                </span>
-                              </SelectItem>
-                            ))}
-                          </Select>
+                          />
                         </div>
 
                         <div className="flex min-w-0 items-center gap-1.5">
                           {manifest && agentScope.kind === "stage" &&
                             (!inspectedSess || (inspectedSess.stage === selectedItem.stage && !inspectedSess.ticket)) && (
-                            <PopoverTrigger>
-                              <Button
-                                variant="ghost"
-                                size="small"
-                                leadingIcon={RiShieldCheckLine}
-                                aria-label={`Stage context scope, ${manifest.mounted_files.length} mounted files`}
-                                title="Stage context scope"
-                                className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
-                              >
-                                <span className="hidden @min-[40rem]/session:inline">Scope</span>
-                              </Button>
-                              <Popover placement="bottom end" className="w-72 max-w-[calc(100vw-2rem)]" aria-label="Stage context scope">
-                                {({ close }) => (
-                                  <>
-                                    <PopoverHeader title="Stage Context Scope" description="Click mounted files to inspect" />
+                            <ClosingPopover
+                              title="Stage Context Scope"
+                              placement="bottom end"
+                              className="w-72"
+                              trigger={
+                                <Button
+                                  variant="quiet"
+                                  size="small"
+                                  icon={RiShieldCheckLine}
+                                  aria-label={`Stage context scope, ${manifest.mounted_files.length} mounted files`}
+                                  tip="Stage context scope"
+                                  className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
+                                >
+                                  <span className="hidden @min-[40rem]/session:inline">Scope</span>
+                                </Button>
+                              }
+                            >
+                                {(close) => (
+                                  <div className="flex flex-col gap-3">
+                                    <p className="text-caption font-normal text-ink-soft">Click mounted files to inspect</p>
                                     <div className="flex flex-col gap-1.5">
-                                      <span className="text-caption-1-semibold text-notification-success-foreground">
+                                      <span className="text-caption font-semibold text-ink">
                                         Visible to Agent
                                       </span>
                                       <div className="flex flex-wrap gap-1.5">
@@ -4383,7 +4377,7 @@ export function BoardPage({
                                               openMountedFile(f);
                                               close();
                                             }}
-                                            className="rounded-md bg-notification-success-background px-2 py-0.5 font-mono text-caption-2-medium text-notification-success-foreground cursor-pointer"
+                                            className="rounded-md bg-ink/6 px-2 py-0.5 font-mono text-micro text-ink cursor-pointer"
                                           >
                                             {f.split("/").slice(-2).join("/")}
                                           </button>
@@ -4391,49 +4385,46 @@ export function BoardPage({
                                       </div>
                                     </div>
                                     <div className="flex flex-col gap-1.5">
-                                      <span className="text-caption-1-semibold text-text-tertiary">
+                                      <span className="text-caption font-semibold text-ink-soft">
                                         Isolated / Restricted
                                       </span>
                                       <div className="flex flex-wrap gap-1.5">
                                         {manifest.excluded_contexts.map((ex) => (
                                           <span
                                             key={ex}
-                                            className="rounded-md border border-separator-border bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-secondary"
+                                            className="rounded-md border border-line bg-ground px-2 py-0.5 font-mono text-micro text-ink-soft"
                                           >
                                             {ex}
                                           </span>
                                         ))}
                                       </div>
                                     </div>
-                                  </>
+                                  </div>
                                 )}
-                              </Popover>
-                            </PopoverTrigger>
+                            </ClosingPopover>
                           )}
 
                           {canStartAgent && (
                             <Button
                               variant="primary"
                               size="small"
-                              leadingIcon={RiAddLine}
+                              icon={RiAddLine}
                               aria-label="New session"
                               aria-haspopup="dialog"
                               className="min-h-8 shrink-0"
-                              onClick={() => chooseAgent(agentScope)}
+                              onPress={() => chooseAgent(agentScope)}
                             >
                               New
                             </Button>
                           )}
                           {(ptyConnected || (sessionViewMode === "chat" && chatConnected)) && (
-                            <Button
-                              variant="secondary"
+                            <IconButton
+                              variant="danger"
                               size="small"
-                              leadingIcon={RiStopCircleLine}
-                              iconOnly
-                              aria-label="Stop session"
-                              title="Stop session"
-                              className="ms-1 min-h-8 min-w-8 shrink-0 text-text-error-primary"
-                              onClick={stopPtySession}
+                              icon={RiStopCircleLine}
+                              label="Stop session"
+                              className="ms-1 shrink-0"
+                              onPress={stopPtySession}
                             />
                           )}
                         </div>
@@ -4441,14 +4432,14 @@ export function BoardPage({
 
                       {inspectedSess && canResumeSession(inspectedSess) &&
                         (selectedSessionId !== "live" || (!chatConnected && !ptyConnected && !chatConnecting)) && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-caption-1-medium text-status-yellow-text">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-ink/6 px-3 py-2 text-caption text-ink">
                           <span>
                             Closed session (<code>{inspectedSess.id}</code>).
                           </span>
                           <Button
                             variant="secondary"
                             size="small"
-                            onClick={() => resumeSession(inspectedSess)}
+                            onPress={() => resumeSession(inspectedSess)}
                           >
                             Resume Session
                           </Button>
@@ -4457,9 +4448,9 @@ export function BoardPage({
 
                       {sessionViewMode === "chat" ? (
                         <div className="flex flex-1 min-h-0 flex-col p-2">
-                          <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-sm">
+                          <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
                             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                            <div className="flex items-center justify-between border-b border-separator-border bg-background-secondary-default px-3.5 py-2 text-caption-1-medium text-text-secondary">
+                            <div className="flex items-center justify-between border-b border-line bg-ground px-3.5 py-2 text-caption text-ink-soft">
                               <div className="flex items-center gap-2 min-w-0 truncate">
                                 <AgentIcon
                                   runner={
@@ -4478,16 +4469,16 @@ export function BoardPage({
                               <div className="ms-2 flex shrink-0 items-center gap-1.5">
                                 <span
                                   className={cx(
-                                    "shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
+                                    "shrink-0 rounded-full px-2 py-0.5 text-micro font-semibold",
                                     chatConnected
-                                      ? "bg-notification-success-background text-notification-success-foreground"
-                                      : "bg-background-tertiary-default text-text-tertiary"
+                                      ? "bg-ink/6 text-ink"
+                                      : "bg-ink/6 text-ink-soft"
                                   )}
                                 >
                                   {chatStatus}
                                 </span>
                                 {selectedSessionId === "live" && chatConnectionState === "disconnected" && chatStatus !== "closed" && (
-                                  <Button variant="secondary" size="small" onClick={() => boardChat.retry()}>
+                                  <Button variant="secondary" size="small" onPress={() => boardChat.retry()}>
                                     Reconnect
                                   </Button>
                                 )}
@@ -4499,10 +4490,10 @@ export function BoardPage({
                                   disabled={!activeWs}
                                   onClick={() => setChatRightPanelOpen((open) => !open)}
                                   className={cx(
-                                    "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-40",
+                                    "inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ink disabled:opacity-40",
                                     chatRightPanelOpen
-                                      ? "bg-background-primary-default text-text-primary"
-                                      : "text-foreground-icon-tertiary hover:bg-background-secondary-hover hover:text-text-primary"
+                                      ? "bg-surface text-ink"
+                                      : "text-ink-soft hover:bg-ink/6 hover:text-ink"
                                   )}
                                 >
                                   <RiLayoutRightLine aria-hidden className="size-4" />
@@ -4551,8 +4542,8 @@ export function BoardPage({
                         </div>
                       ) : (
                       <div className="flex flex-1 min-h-0 flex-col p-2">
-                        <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-(--color-terminal-border) bg-(--color-terminal-bg) shadow-sm">
-                          <div className="flex items-center justify-between border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption-1-medium text-(--color-terminal-text)">
+                        <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-panel border border-(--color-terminal-border) bg-(--color-terminal-bg) shadow-rest">
+                          <div className="flex items-center justify-between border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption text-(--color-terminal-text)">
                             <div className="flex items-center gap-2 min-w-0 truncate">
                               <AgentIcon
                                 runner={
@@ -4570,10 +4561,10 @@ export function BoardPage({
                             </div>
                             <span
                               className={cx(
-                                "ms-2 shrink-0 rounded-full px-2 py-0.5 text-caption-2-semibold",
+                                "ms-2 shrink-0 rounded-full px-2 py-0.5 text-micro font-semibold",
                                 ptyConnected
-                                  ? "bg-notification-success-background text-notification-success-foreground"
-                                  : "bg-background-tertiary-default text-text-tertiary"
+                                  ? "bg-ink/6 text-ink"
+                                  : "bg-ink/6 text-ink-soft"
                               )}
                             >
                               {ptyConnected ? "connected" : "idle"}
@@ -4597,7 +4588,7 @@ export function BoardPage({
             </div>
           </div>
         )}
-      </Modal>
+      </DialogFrame>
 
       <AgentPickerModal
         isOpen={drawerOpen && pendingAgentScope !== null}

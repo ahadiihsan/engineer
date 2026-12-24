@@ -1,12 +1,11 @@
 import { useId, useState, type ReactNode } from "react";
 import { RiArrowLeftLine, RiArrowRightLine, RiCheckboxCircleFill, RiCircleLine, RiNodeTree } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { directionalIconClass } from "@/utils/directional-icon";
-import { cx } from "@/utils/cx";
 import { RichMarkdown } from "./RichMarkdown";
 import type { TicketCard } from "../types";
+import { Button } from "@/ds/Button";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 interface TaskListProps {
   tickets: TicketCard[];
@@ -15,7 +14,7 @@ interface TaskListProps {
   onOpen: (ticket: TicketCard) => void;
 }
 
-const pillClass = "max-w-full gap-1.5 rounded-full border border-separator-border-strong px-2.5 py-0.5 whitespace-normal wrap-anywhere";
+const pillClass = "max-w-full gap-1.5 rounded-full border border-line-strong px-2.5 py-0.5 whitespace-normal wrap-anywhere";
 const nodeId = (id: string) => id.replace(/[^a-zA-Z0-9_]/g, "_");
 
 function dependencyGraph(tickets: TicketCard[]) {
@@ -40,22 +39,20 @@ export function TaskList({ tickets, theme, renderState, onOpen }: TaskListProps)
   return (
     <div className="stage-enter @container flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-6 sm:py-5">
-        <Chip
-          variant="caption"
-          color="soft"
-          className={cx(pillClass, "tabular-nums", allDone && "bg-notification-success-background text-notification-success-foreground")}
+        <Tag
+          className={cx(pillClass, "tabular-nums", allDone && "bg-ink/6 text-ink")}
         >
           {allDone && <RiCheckboxCircleFill aria-hidden className="size-3.5 shrink-0" />}
           {doneCount}/{tickets.length} Done
-        </Chip>
+        </Tag>
         {hasDependencies && (
           <Button
             variant="secondary"
             size="small"
-            leadingIcon={RiNodeTree}
+            icon={RiNodeTree}
             aria-controls={mapId}
             aria-expanded={mapOpen}
-            onClick={() => setMapOpen((open) => !open)}
+            onPress={() => setMapOpen((open) => !open)}
           >
             Dependency map
           </Button>
@@ -66,10 +63,10 @@ export function TaskList({ tickets, theme, renderState, onOpen }: TaskListProps)
           aria-label="Task content"
           tabIndex={0}
           onScroll={fade.onScroll}
-          className="h-full overflow-y-auto px-4 pb-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring sm:px-6"
+          className="h-full overflow-y-auto px-4 pb-5 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink sm:px-6"
         >
           {hasDependencies && (
-            <div id={mapId} hidden={!mapOpen} className="mb-3 rounded-xl border border-separator-border-strong bg-background-secondary-default p-4">
+            <div id={mapId} hidden={!mapOpen} className="mb-3 rounded-card border border-line-strong bg-ground p-4">
               {mapOpen && <RichMarkdown content={dependencyGraph(tickets)} theme={theme} stripLeadingH1={false} />}
             </div>
           )}
@@ -87,39 +84,39 @@ export function TaskList({ tickets, theme, renderState, onOpen }: TaskListProps)
                   <button
                     type="button"
                     onClick={() => onOpen(ticket)}
-                    className="grid min-h-16 w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 rounded-xl border border-separator-border-strong bg-background-secondary-default px-4 py-3 text-start transition-colors hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring @3xl:grid-cols-[auto_minmax(0,1fr)_minmax(0,auto)_auto] @3xl:gap-x-4"
+                    className="grid min-h-16 w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 rounded-card border border-line-strong bg-ground px-4 py-3 text-start transition-colors hover:border-ink/35 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink @3xl:grid-cols-[auto_minmax(0,1fr)_minmax(0,auto)_auto] @3xl:gap-x-4"
                   >
                     <span className="col-start-1 row-start-1 inline-flex min-w-0 items-center gap-2.5">
                       {ticket.status === "done" ? (
                         <>
-                          <RiCheckboxCircleFill aria-hidden className="size-5 shrink-0 text-notification-success-foreground" />
+                          <RiCheckboxCircleFill aria-hidden className="size-5 shrink-0 text-ink" />
                           <span className="sr-only">Done</span>
                         </>
                       ) : (
-                        <RiCircleLine aria-hidden className="size-5 shrink-0 text-foreground-icon-tertiary" />
+                        <RiCircleLine aria-hidden className="size-5 shrink-0 text-ink-soft" />
                       )}
-                      <span className="wrap-anywhere font-mono text-caption-1-medium text-text-tertiary">{ticket.id}</span>
+                      <span className="wrap-anywhere font-mono text-caption text-ink-soft">{ticket.id}</span>
                     </span>
-                    <span className="col-start-1 row-start-2 min-w-0 wrap-anywhere text-body-medium text-text-primary @3xl:col-start-2 @3xl:row-start-1">
+                    <span className="col-start-1 row-start-2 min-w-0 wrap-anywhere text-label text-ink @3xl:col-start-2 @3xl:row-start-1">
                       {title}
                     </span>
                     <span className="col-start-1 row-start-3 flex min-w-0 flex-wrap items-center gap-1.5 @3xl:col-start-3 @3xl:row-start-1 @3xl:max-w-72 @3xl:justify-end @5xl:max-w-96">
                       {ticket.status !== "done" && renderState(ticket)}
-                      {ticket.target_repo && <Chip variant="caption" color="soft" className={pillClass}>{ticket.target_repo}</Chip>}
-                      <Chip variant="caption" color="soft" className={pillClass} title={ticket.target_paths.join(", ") || undefined}>
+                      {ticket.target_repo && <Tag className={pillClass}>{ticket.target_repo}</Tag>}
+                      <Tag className={pillClass} title={ticket.target_paths.join(", ") || undefined}>
                         {pathCount ? `${pathCount} ${pathCount === 1 ? "path" : "paths"}` : "All paths"}
-                      </Chip>
+                      </Tag>
                       {dependencies.length > 0 && (
-                        <Chip variant="caption" color="purple" className={cx(pillClass, "bg-status-purple-background/40")} title={dependencies.join(", ")}>
-                          <RiArrowLeftLine aria-hidden className={cx("size-3.5 shrink-0", directionalIconClass(RiArrowLeftLine))} />
+                        <Tag tone="outline" className={cx(pillClass, "bg-ink/2")} title={dependencies.join(", ")}>
+                          <RiArrowLeftLine aria-hidden className="size-3.5 shrink-0 rtl:-scale-x-100" />
                           <span className="sr-only">Depends on {dependencies.join(", ")}</span>
                           <span aria-hidden>{dependencyLabel}</span>
-                        </Chip>
+                        </Tag>
                       )}
                     </span>
                     <RiArrowRightLine
                       aria-hidden
-                      className={cx("col-start-2 row-span-3 row-start-1 size-4 text-foreground-icon-tertiary @3xl:col-start-4 @3xl:row-span-1", directionalIconClass(RiArrowRightLine))}
+                      className="col-start-2 row-span-3 row-start-1 size-4 text-ink-soft @3xl:col-start-4 @3xl:row-span-1 rtl:-scale-x-100"
                     />
                   </button>
                 </li>

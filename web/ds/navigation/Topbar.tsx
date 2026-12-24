@@ -1,44 +1,64 @@
 import { Button as AriaButton } from "react-aria-components";
 import { cx } from "../cx";
+import { Icon } from "../Icon";
 import { Logo } from "../Logo";
 import { withShortcut } from "../shortcut";
 import { focusRing, inkFill, press, stateMotion } from "../styles";
 import { Tooltip } from "../Tooltip";
 import type { NavigationProps } from "./types";
 
-/** One row on a wide screen. On a narrow one the pages move to a second row. */
+/**
+ * The pages as a dock above the page panel: icons, and the name of the one that is open.
+ * It sits on the ground like the sidebar does, so both ways of navigating look like one app.
+ */
 export function Topbar<Id extends string>({ items, current, onSelect, tools, navRef }: NavigationProps<Id>) {
   return (
-    <header className="app-topbar grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 border-b border-line bg-surface px-3 py-2 sm:px-5 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:py-3 xl:px-6">
-      <div className="flex items-center gap-4 ps-1">
-        <Logo className="text-[2.25rem] md:text-[2.5625rem]" />
-        <span aria-hidden className="hidden h-6 border-s border-line md:block" />
+    <header className="app-topbar grid grid-cols-[auto_minmax(0,1fr)_auto] items-center sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-x-1.5 px-2 pt-2 sm:gap-x-4 sm:px-5 sm:pt-3">
+      <div className="flex items-center sm:ps-1">
+        <Logo className="text-[2rem] max-sm:hidden" />
+        {/* On a phone only the symbol, and on the narrowest none: the menu and tools need the whole row. */}
+        <Logo isMarkOnly className="text-[1.775rem] max-[374px]:hidden sm:hidden [&>span]:hidden" />
       </div>
       <nav
         ref={navRef}
         aria-label="Main navigation"
-        className="col-span-2 row-start-2 flex flex-wrap items-center justify-center gap-0.5 p-1 md:col-span-1 md:col-start-2 md:row-start-1"
+        className="flex min-w-0 items-center max-w-full gap-0.5 justify-self-center overflow-x-auto rounded-full border border-line bg-surface p-1 shadow-rest [scrollbar-width:none]"
       >
-        {items.map(({ id, label, shortcut }) => (
-          <Tooltip key={id} text={label} shortcut={shortcut?.label} placement="bottom" isDisabled={!shortcut}>
-            <AriaButton
-              aria-current={id === current ? "page" : undefined}
-              render={withShortcut(shortcut?.keys)}
-              onPress={() => onSelect(id)}
-              className={cx(
-                "h-11 flex-1 cursor-pointer rounded-control px-1.5 text-compact sm:flex-none sm:px-4 md:h-10",
-                stateMotion,
-                press,
-                id === current ? inkFill : "font-normal text-ink-soft data-hovered:bg-ink/6 data-hovered:text-ink",
-                focusRing,
-              )}
-            >
-              {label}
-            </AriaButton>
-          </Tooltip>
-        ))}
+        {items.map(({ id, label, icon, shortcut }) => {
+          const isCurrent = id === current;
+          return (
+            <Tooltip key={id} text={label} shortcut={shortcut?.label} placement="bottom">
+              <AriaButton
+                aria-label={label}
+                aria-current={isCurrent ? "page" : undefined}
+                render={withShortcut(shortcut?.keys)}
+                onPress={() => onSelect(id)}
+                className={cx(
+                  "flex h-9 min-w-9 shrink-0 cursor-pointer items-center justify-center rounded-full px-2.25",
+                  stateMotion,
+                  press,
+                  isCurrent ? inkFill : "text-ink-soft data-hovered:bg-ink/6 data-hovered:text-ink",
+                  focusRing,
+                  "data-focus-visible:ring-offset-0",
+                )}
+              >
+                <Icon name={icon} />
+                {/* The name opens beside the icon of the page that is shown, and closes on the one that was left. */}
+                <span
+                  aria-hidden
+                  className={cx(
+                    "grid max-sm:hidden motion-safe:transition-[grid-template-columns,opacity,margin] motion-safe:duration-300 motion-safe:ease-swift",
+                    isCurrent ? "ms-2 me-1 grid-cols-[1fr] opacity-100" : "grid-cols-[0fr] opacity-0",
+                  )}
+                >
+                  <span className="overflow-hidden text-compact whitespace-nowrap">{label}</span>
+                </span>
+              </AriaButton>
+            </Tooltip>
+          );
+        })}
       </nav>
-      <div className="col-start-2 row-start-1 flex items-center gap-2 justify-self-end md:col-start-3">{tools}</div>
+      <div className="flex items-center justify-end gap-1 sm:gap-2">{tools}</div>
     </header>
   );
 }

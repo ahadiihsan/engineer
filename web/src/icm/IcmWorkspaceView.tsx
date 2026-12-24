@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { AlertDialog } from "@/components/base/modal/modal";
+import { ConfirmDialog } from "@/ds/Dialog";
 import type { WorkspaceSummary } from "../types";
 import { Welcome } from "../workspaces/Welcome";
 import { WorkflowDesigner } from "./designer/WorkflowDesigner";
@@ -89,9 +89,9 @@ export default function IcmWorkspaceView({
       )}
 
       {pendingBack && (
-        <AlertDialog
+        <ConfirmDialog
           isOpen
-          variant="danger"
+          isDanger
           title="Discard unsaved changes?"
           description="Your unsaved edits to this workflow draft will be lost."
           confirmLabel="Discard changes"
@@ -102,7 +102,7 @@ export default function IcmWorkspaceView({
             handleDirtyChange(false);
             switchMode("runs");
           }}
-          onOpenChange={(open) => { if (!open) setPendingBack(false); }}
+          onClose={() => setPendingBack(false)}
         />
       )}
     </div>

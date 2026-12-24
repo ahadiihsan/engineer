@@ -5,18 +5,20 @@ import {
   RiArrowLeftLine,
   RiArrowRightLine,
   RiCheckLine,
+  RiCloseLine,
   RiFlowChart,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { SegmentedControl, SegmentedControlItem } from "@/components/base/segmented-control/segmented-control";
-import { Textarea } from "@/components/base/textarea/textarea";
-import { cx } from "@/utils/cx";
+import { Heading } from "react-aria-components";
 import type { WorkspaceSummary } from "../../types";
 import * as icmApi from "../api";
-import { Choice, ErrorNotice } from "../fields";
+import { ErrorNotice } from "../fields";
 import type { PolicyScope, WorkflowDef } from "../types";
+import { Button, IconButton } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Segmented } from "@/ds/Segmented";
+import { Select } from "@/ds/Select";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 const startingPoints = [
   ["blank", "Blank workflow", "Build your own workflow from an empty canvas."],
@@ -27,40 +29,26 @@ const startingPoints = [
 
 type StartingPoint = (typeof startingPoints)[number][0];
 
-function fieldSurfaceClass(isInvalid = false) {
-  return cx(
-    "border shadow-none ring-1",
-    isInvalid
-      ? "border-border-error-default"
-      : "border-border-button-default bg-background-primary-default",
-  );
-}
+const DESCRIPTION_ROWS = 4;
 
-function WorkflowDetailsFields({ name, description, onNameChange, onDescriptionChange, autoFocus, bordered }: {
+function WorkflowDetailsFields({ name, description, onNameChange, onDescriptionChange, autoFocus }: {
   name: string; description: string;
   onNameChange: (value: string) => void; onDescriptionChange: (value: string) => void;
   autoFocus?: boolean;
-  bordered?: boolean;
 }) {
-  const fieldClassName = bordered
-    ? cx(fieldSurfaceClass(), "[&:has(input)]:min-h-11 px-3 py-2.5")
-    : undefined;
-
   return (
     <>
-      <Input
+      <TextField
         label="Workflow name"
         placeholder="e.g., Incident Triage Flow"
-        fieldClassName={fieldClassName}
         value={name}
         onChange={onNameChange}
         autoFocus={autoFocus}
       />
-      <Textarea
+      <TextField
         label="Description (optional)"
         placeholder="Provide brief context for what this workflow accomplishes..."
-        rows={bordered ? 4 : 3}
-        fieldClassName={fieldClassName}
+        rows={DESCRIPTION_ROWS}
         value={description}
         onChange={onDescriptionChange}
       />
@@ -136,24 +124,24 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
   }
 
   return (
-    <Modal
+    <DialogFrame
       isOpen
-      size="lg"
-      isDismissable={!busy}
-      isKeyboardDismissDisabled={busy}
+      size="medium"
+      placement="end"
+      isBusy={busy}
       onOpenChange={(open) => { if (!open && !busy) onClose(); }}
-      overlayClassName="items-stretch justify-end p-2 sm:p-4 [&>div:first-child]:bg-black/45"
-      className="flex-1 gap-0 rounded-2xl bg-background-primary-default py-0 shadow-lg sm:rounded-3xl"
+      className="max-w-160"
     >
-      <ModalHeader
-        title="New workflow"
-        description="Configure details and scope before building steps"
-        showCloseButton={!busy}
-        className="px-6 pt-6 pb-2 sm:px-8 sm:pt-7 [&_h2]:py-0 [&_h2]:text-title-2-semibold [&_p]:mt-1 [&_p]:text-body-regular"
-      />
+      <div className="flex shrink-0 items-start gap-3 pt-6 pb-2 ps-6 pe-4 sm:pt-7 sm:ps-8 sm:pe-6">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <Heading slot="title" className="text-title text-balance text-ink">New workflow</Heading>
+          <p className="text-body text-pretty text-ink-soft">Configure details and scope before building steps</p>
+        </div>
+        <IconButton icon={RiCloseLine} label="Close" size="small" isDisabled={busy} onPress={onClose} />
+      </div>
 
-      <ModalBody className="flex flex-col gap-6 px-6 py-5 sm:px-8 sm:py-6">
-        <ol aria-label="Creation steps" className="flex items-center gap-3 text-body-medium">
+      <DialogBody className="flex flex-col gap-6 px-6 py-5 sm:px-8 sm:py-6">
+        <ol aria-label="Creation steps" className="flex items-center gap-3 text-label">
           {(["Details", "Starting point"] as const).map((label, index) => {
             const number = (index + 1) as 1 | 2;
             const isCurrent = step === number;
@@ -162,27 +150,27 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
               <>
                 <span
                   className={cx(
-                    "grid size-6 shrink-0 place-items-center rounded-full text-caption-1-semibold transition-colors duration-150",
+                    "grid size-6 shrink-0 place-items-center rounded-full text-caption font-semibold transition-colors duration-150",
                     isCurrent || isComplete
-                      ? "bg-text-primary text-background-primary-default"
-                      : "bg-background-tertiary-default text-text-tertiary",
+                      ? "bg-ink text-surface"
+                      : "bg-ink/6 text-ink-soft",
                   )}
                 >
                   {isComplete ? <RiCheckLine aria-hidden className="size-3.5" /> : number}
                 </span>
-                <span className={cx(isCurrent || isComplete ? "text-text-primary" : "text-text-tertiary")}>
+                <span className={cx(isCurrent || isComplete ? "text-ink" : "text-ink-soft")}>
                   {label}
                 </span>
               </>
             );
             return (
               <li key={label} aria-current={isCurrent ? "step" : undefined} className="flex items-center gap-3">
-                {index === 1 && <span aria-hidden className="h-px w-8 bg-separator-border" />}
+                {index === 1 && <span aria-hidden className="h-px w-8 bg-line" />}
                 {isComplete && !busy ? (
                   <button
                     type="button"
                     onClick={() => { setError(""); setStep(1); }}
-                    className="flex cursor-pointer items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                    className="flex cursor-pointer items-center gap-2 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ink"
                   >
                     {content}
                   </button>
@@ -204,60 +192,59 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
               onNameChange={setName}
               onDescriptionChange={setDescription}
               autoFocus
-              bordered
             />
 
             <div className="grid items-end gap-4 sm:grid-cols-2">
               <div className="flex min-w-0 flex-col gap-1.5">
-                <span id="new-workflow-scope" className="text-body-2-medium text-text-primary">
+                <span aria-hidden className="text-label text-ink">
                   Scope
                 </span>
-                <SegmentedControl
-                  aria-labelledby="new-workflow-scope"
-                  className="h-10 items-stretch bg-background-secondary-default"
-                  selectedKeys={[scope]}
-                  onSelectionChange={(keys) => setScope(keys.has("global") ? "global" : "workspace")}
-                >
-                  <SegmentedControlItem id="global" className="flex-1">Global</SegmentedControlItem>
-                  <SegmentedControlItem id="workspace" className="flex-1" isDisabled={!hasWorkspaces}>Workspace</SegmentedControlItem>
-                </SegmentedControl>
+                <Segmented<PolicyScope>
+                  label="Scope"
+                  isWide
+                  options={[
+                    { id: "global", label: "Global" },
+                    { id: "workspace", label: "Workspace", isDisabled: !hasWorkspaces },
+                  ]}
+                  value={scope}
+                  onChange={setScope}
+                />
               </div>
 
               {scope === "workspace" ? (
-                <Choice
+                <Select
                   label="Workspace"
-                  value={selectedWorkspace}
-                  options={workspaces.map(({ id }) => [id, id])}
+                  value={selectedWorkspace || null}
+                  options={workspaces.map(({ id }) => ({ id, label: id }))}
                   onChange={setSelectedWorkspace}
-                  triggerClassName="min-h-10 shadow-none"
                 />
               ) : (
                 <div className="flex min-h-10 items-center">
-                  <p className="text-body-2-regular text-text-tertiary">
+                  <p className="text-compact font-normal text-ink-soft">
                     Available in every workspace.
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="border-t border-separator-border pt-4">
+            <div className="border-t border-line pt-4">
               <button
                 type="button"
                 aria-expanded={advancedOpen || idInvalid}
                 aria-controls="new-workflow-advanced"
                 onClick={() => setAdvancedOpen((prev) => !prev)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-body-2-semibold text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md text-compact font-semibold text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
               >
                 <RiArrowDownSLine
                   aria-hidden
                   className={cx(
-                    "size-4 text-foreground-icon-secondary transition-transform duration-150",
+                    "size-4 text-ink-soft transition-transform duration-150",
                     !(advancedOpen || idInvalid) && "-rotate-90 rtl:rotate-90",
                   )}
                 />
                 Advanced
                 {!(advancedOpen || idInvalid) && slug && (
-                  <code dir="ltr" className="ms-2 rounded bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-regular text-text-tertiary">
+                  <code dir="ltr" className="ms-2 rounded bg-ground px-1.5 py-0.5 font-mono text-micro font-normal text-ink-soft">
                     {slug}
                   </code>
                 )}
@@ -265,16 +252,14 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
 
               {(advancedOpen || idInvalid) && (
                 <div id="new-workflow-advanced" className="mt-3">
-                  <Input
+                  <TextField
                     label="Workflow ID"
                     value={id}
                     placeholder={defaultId || "incident-triage-flow"}
                     onChange={setId}
-                    inputDir="ltr"
-                    fieldClassName={cx(fieldSurfaceClass(idInvalid), "min-h-10 px-3")}
-                    inputClassName="font-mono text-body-2-regular"
-                    isInvalid={idInvalid}
-                    errorMessage="Start with a letter or number. Use up to 128 letters, numbers, hyphens, or underscores."
+                    isMono
+                    inputClassName="[direction:ltr]"
+                    error={idInvalid ? "Start with a letter or number. Use up to 128 letters, numbers, hyphens, or underscores." : undefined}
                     hint="Use letters, numbers, hyphens, or underscores."
                   />
                 </div>
@@ -284,10 +269,10 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
         ) : (
           <section aria-labelledby="workflow-starting-point" className="flex flex-col gap-3">
             <div className="flex flex-col gap-0.5">
-              <h3 id="workflow-starting-point" className="text-headline-semibold text-text-primary">
+              <h3 id="workflow-starting-point" className="text-heading text-ink">
                 Choose a starting point
               </h3>
-              <p className="text-body-2-regular text-text-secondary">
+              <p className="text-compact font-normal text-ink-soft">
                 Start with an empty canvas or install a prebuilt template.
               </p>
             </div>
@@ -305,35 +290,35 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
                     disabled={busy}
                     onClick={() => setStartingPoint(value)}
                     className={cx(
-                      "flex w-full cursor-pointer items-start gap-3.5 rounded-xl border p-4 text-start transition-[border-color,background-color] duration-150 ease",
-                      "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                      "flex w-full cursor-pointer items-start gap-3.5 rounded-card border p-4 text-start transition-[border-color,background-color] duration-150 ease",
+                      "outline-none focus-visible:ring-2 focus-visible:ring-ink",
                       "disabled:cursor-not-allowed disabled:opacity-60",
                       selected
-                        ? "border-text-primary bg-background-secondary-default"
-                        : "border-separator-border bg-background-primary-default hover:border-border-button-hover hover:bg-background-secondary-default/50",
+                        ? "border-ink bg-ground"
+                        : "border-line bg-surface hover:border-ink/35 hover:bg-ground/50",
                     )}
                   >
                     <span
                       className={cx(
-                        "grid size-9 shrink-0 place-items-center rounded-lg transition-colors duration-150",
+                        "grid size-9 shrink-0 place-items-center rounded-control transition-colors duration-150",
                         selected
-                          ? "bg-text-primary text-background-primary-default"
-                          : "bg-background-secondary-default text-foreground-icon-secondary",
+                          ? "bg-ink text-surface"
+                          : "bg-ground text-ink-soft",
                       )}
                     >
                       <Icon aria-hidden className="size-4.5" />
                     </span>
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="text-body-semibold text-text-primary">{title}</span>
-                      <span className="text-body-2-regular text-text-secondary">{explanation}</span>
+                      <span className="text-label font-semibold text-ink">{title}</span>
+                      <span className="text-compact font-normal text-ink-soft">{explanation}</span>
                     </span>
                     <span
                       aria-hidden
                       className={cx(
                         "mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border transition-colors duration-150",
                         selected
-                          ? "border-text-primary bg-text-primary text-background-primary-default"
-                          : "border-border-button-default bg-background-primary-default",
+                          ? "border-ink bg-ink text-surface"
+                          : "border-line-strong bg-surface",
                       )}
                     >
                       {selected && <RiCheckLine className="size-3.5" />}
@@ -344,39 +329,39 @@ export function NewWorkflowDialog({ workspaces, defaultWorkspaceId, onClose, onC
             </div>
 
             {!isBlank && (
-              <p className="rounded-xl bg-background-secondary-default px-3.5 py-2.5 text-caption-1-regular text-text-secondary">
+              <p className="rounded-card bg-ground px-3.5 py-2.5 text-caption font-normal text-ink-soft">
                 Template installation publishes version 1 and installs any required global context policies.
               </p>
             )}
           </section>
         )}
-      </ModalBody>
+      </DialogBody>
 
-      <ModalFooter className="mt-0 flex-row items-center justify-between border-t border-separator-border px-6 py-4 sm:px-8 sm:py-5">
-        <span className="text-body-2-regular text-text-tertiary tabular-nums">
+      <DialogFooter className="justify-between px-6 sm:px-8">
+        <span className="text-compact font-normal text-ink-soft tabular-nums">
           Step {step} of 2
         </span>
         <div className="flex items-center gap-2">
           {step === 1 ? (
             <>
-              <Button variant="secondary" onClick={onClose}>Cancel</Button>
-              <Button type="submit" form="new-workflow-form" trailingIcon={RiArrowRightLine} disabled={!canContinue}>
+              <Button variant="secondary" onPress={onClose}>Cancel</Button>
+              <Button variant="primary" type="submit" form="new-workflow-form" trailingIcon={RiArrowRightLine} isDisabled={!canContinue}>
                 Continue
               </Button>
             </>
           ) : (
             <>
-              <Button variant="secondary" leadingIcon={RiArrowLeftLine} disabled={busy} onClick={() => { setError(""); setStep(1); }}>
+              <Button variant="secondary" icon={RiArrowLeftLine} isDisabled={busy} onPress={() => { setError(""); setStep(1); }}>
                 Back
               </Button>
-              <Button disabled={busy} onClick={() => void create()}>
+              <Button variant="primary" isDisabled={busy} onPress={() => void create()}>
                 {busy ? "Creating…" : "Create workflow"}
               </Button>
             </>
           )}
         </div>
-      </ModalFooter>
-    </Modal>
+      </DialogFooter>
+    </DialogFrame>
   );
 }
 
@@ -387,27 +372,27 @@ export function EditWorkflowDetailsDialog({ draft, onClose, onApply }: {
   const [description, setDescription] = useState(draft.description);
 
   return (
-    <Modal isOpen onOpenChange={(open) => { if (!open) onClose(); }}>
-      <ModalHeader title="Edit workflow details" description="Changes are saved with your workflow draft." />
-      <ModalBody className="flex flex-col gap-4">
+    <DialogFrame isOpen onOpenChange={(open) => { if (!open) onClose(); }} size="small">
+      <DialogHeader title="Edit workflow details" description="Changes are saved with your workflow draft." />
+      <DialogBody className="flex flex-col gap-4">
         <WorkflowDetailsFields
           name={name}
           description={description}
           onNameChange={setName}
           onDescriptionChange={setDescription}
           autoFocus
-          bordered
         />
-      </ModalBody>
-      <ModalFooter>
-        <Button variant="secondary" onClick={onClose}>Cancel</Button>
+      </DialogBody>
+      <DialogFooter>
+        <Button variant="secondary" onPress={onClose}>Cancel</Button>
         <Button
-          disabled={!name.trim() || (name.trim() === draft.name && description.trim() === draft.description)}
-          onClick={() => onApply({ name: name.trim(), description: description.trim() })}
+          variant="primary"
+          isDisabled={!name.trim() || (name.trim() === draft.name && description.trim() === draft.description)}
+          onPress={() => onApply({ name: name.trim(), description: description.trim() })}
         >
           Apply changes
         </Button>
-      </ModalFooter>
-    </Modal>
+      </DialogFooter>
+    </DialogFrame>
   );
 }

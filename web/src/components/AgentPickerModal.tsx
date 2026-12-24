@@ -1,8 +1,8 @@
-import { Button } from "@/components/base/buttons/button";
-import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
-import { Modal, ModalBody, ModalHeader } from "@/components/base/modal/modal";
 import { AgentIcon } from "./AgentIcon";
 import type { AgentSetting, SessionMode } from "../types";
+import { Button } from "@/ds/Button";
+import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
+import { DialogBody, DialogFrame, DialogHeader } from "@/ds/Dialog";
 
 export function AgentPickerModal({
   isOpen,
@@ -28,26 +28,24 @@ export function AgentPickerModal({
   onSelectRunner: (runner: string) => void;
 }) {
   return (
-    <Modal isOpen={isOpen} size="sm" onOpenChange={(open) => { if (!open) onClose(); }}>
-      <ModalHeader title="Choose an agent" />
-      <ModalBody className="flex flex-col gap-3">
+    <DialogFrame isOpen={isOpen} size="small" onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogHeader title="Choose an agent" />
+      <DialogBody className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-caption-1-medium text-text-secondary">Mode</span>
-          <ButtonGroup size="small" aria-label="Session mode">
-            <ButtonGroupItem
-              size="small"
-              selected={preferredMode === "chat"}
-              onClick={() => setPreferredMode("chat")}
+          <span className="text-caption text-ink-soft">Mode</span>
+          <ButtonGroup label="Session mode">
+            <GroupButton
+              isSelected={preferredMode === "chat"}
+              onPress={() => setPreferredMode("chat")}
             >
               Chat
-            </ButtonGroupItem>
-            <ButtonGroupItem
-              size="small"
-              selected={preferredMode === "terminal"}
-              onClick={() => setPreferredMode("terminal")}
+            </GroupButton>
+            <GroupButton
+              isSelected={preferredMode === "terminal"}
+              onPress={() => setPreferredMode("terminal")}
             >
               Terminal
-            </ButtonGroupItem>
+            </GroupButton>
           </ButtonGroup>
         </div>
         <div className="grid grid-cols-2 gap-2">
@@ -62,13 +60,13 @@ export function AgentPickerModal({
                 variant="secondary"
                 size="medium"
                 className="min-h-11 justify-start"
-                onClick={() => onSelectRunner(option)}
+                onPress={() => onSelectRunner(option)}
               >
                 <AgentIcon runner={option} size={16} />
                 <span className="flex min-w-0 flex-col items-start">
                   <span>{agentLabel(option)}</span>
                   {savedModel && (
-                    <span className="max-w-28 truncate font-mono text-caption-2-medium text-text-tertiary">
+                    <span className="max-w-28 truncate font-mono text-micro text-ink-soft">
                       {savedModel}
                     </span>
                   )}
@@ -77,7 +75,7 @@ export function AgentPickerModal({
             );
           })}
         </div>
-      </ModalBody>
-    </Modal>
+      </DialogBody>
+    </DialogFrame>
   );
 }

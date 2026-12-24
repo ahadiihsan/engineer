@@ -3,11 +3,13 @@ import { cx } from "../cx";
 import { Icon } from "../Icon";
 import { Logo } from "../Logo";
 import { NavItem } from "../NavItem";
-import { focusRing } from "../styles";
+import { focusRing, inkFill } from "../styles";
 import { Tooltip } from "../Tooltip";
 import type { NavigationProps } from "./types";
 
 const SIDEBAR_ID = "app-sidebar";
+/** The height of an item plus the gap to the next one. */
+const ITEM_STEP_REM = 2.5;
 
 interface SidebarProps<Id extends string> extends NavigationProps<Id> {
   /** Icons only. */
@@ -61,6 +63,7 @@ export function Sidebar<Id extends string>({
   isRail = false,
   onToggle,
 }: SidebarProps<Id>) {
+  const currentIndex = items.findIndex(({ id }) => id === current);
   return (
     <aside
       id={SIDEBAR_ID}
@@ -74,10 +77,18 @@ export function Sidebar<Id extends string>({
       <nav
         ref={navRef}
         aria-label="Main navigation"
-        className="flex min-h-0 flex-col gap-1 overflow-x-hidden overflow-y-auto px-2 py-1"
+        className="relative flex min-h-0 flex-col gap-1 overflow-x-hidden overflow-y-auto px-2 py-1"
       >
+        {/* One mark for the whole list: it slides to the page that is opened. */}
+        {currentIndex >= 0 && (
+          <span
+            aria-hidden
+            style={{ translate: `0 ${currentIndex * ITEM_STEP_REM}rem` }}
+            className={cx("pointer-events-none absolute inset-x-2 top-1 h-9 rounded-control motion-safe:transition-[translate] motion-safe:duration-300 motion-safe:ease-swift", inkFill)}
+          />
+        )}
         {items.map(({ id, ...item }) => (
-          <NavItem key={id} {...item} isRail={isRail} isCurrent={id === current} onPress={() => onSelect(id)} />
+          <NavItem key={id} {...item} isRail={isRail} isCurrent={id === current} hasSharedMark onPress={() => onSelect(id)} />
         ))}
       </nav>
       {/* The empty part of a rail opens it too. The labelled button above does the same for keyboards. */}

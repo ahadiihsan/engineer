@@ -1,6 +1,6 @@
 import type { ComponentType, SyntheticEvent } from "react";
 import type { PullRequestSummary } from "../types";
-import { cx } from "@/utils/cx";
+import { cx } from "@/ds/cx";
 
 type IconProps = {
   className?: string;
@@ -89,18 +89,18 @@ export function pullRequestVisual(pr: Pick<PullRequestSummary, "state" | "confli
   tone: string;
 } {
   if (pr.state === "merged") {
-    return { Icon: MergeIcon, tone: "text-status-purple-text" };
+    return { Icon: MergeIcon, tone: "text-ink" };
   }
   if (pr.state === "closed") {
-    return { Icon: BranchIcon, tone: "text-foreground-icon-tertiary" };
+    return { Icon: BranchIcon, tone: "text-ink-soft" };
   }
   if (pr.conflict) {
-    return { Icon: ConflictIcon, tone: "text-status-rose-text" };
+    return { Icon: ConflictIcon, tone: "text-fail" };
   }
   if (pr.state === "draft") {
-    return { Icon: DraftIcon, tone: "text-foreground-icon-secondary" };
+    return { Icon: DraftIcon, tone: "text-ink-soft" };
   }
-  return { Icon: PullRequestIcon, tone: "text-notification-success-foreground" };
+  return { Icon: PullRequestIcon, tone: "text-ink" };
 }
 
 function stop(event: SyntheticEvent) {
@@ -128,7 +128,7 @@ export function PullRequestLinks({
             rel="noopener noreferrer"
             title={pr.title}
             className={cx(
-              "inline-flex items-center gap-1 font-mono text-caption-2-medium hover:underline",
+              "inline-flex items-center gap-1 font-mono text-micro hover:underline",
               tone,
             )}
             onClick={stop}

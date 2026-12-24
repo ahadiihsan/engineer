@@ -1,11 +1,16 @@
 import { useState } from "react";
 import { RiCheckLine, RiExternalLinkLine, RiSparklingLine, RiBugLine } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { SegmentedControl, SegmentedControlItem } from "@/components/base/segmented-control/segmented-control";
-import { cx } from "@/utils/cx";
 import { TagInput, normalizeTags } from "./TagInput";
 import type { ProposedWorkItem, WorkItemSummary } from "../types";
+import { Button } from "@/ds/Button";
+import { Segmented } from "@/ds/Segmented";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
+
+const DESTINATIONS: readonly { id: "draft" | "brief"; label: string }[] = [
+  { id: "draft", label: "Draft" },
+  { id: "brief", label: "Brief" },
+];
 
 interface EditableProposedItem extends ProposedWorkItem {
   selected: boolean;
@@ -217,9 +222,9 @@ export function ProposedWorkItemsCard({
 
   if (createdItems) {
     return (
-      <div className="rounded-2xl border border-border-button-default bg-background-primary-default p-4">
-        <div className="flex items-center gap-2 text-body-medium text-text-primary">
-          <span className="inline-flex size-5 items-center justify-center rounded-full bg-status-lime-background text-status-lime-text">
+      <div className="rounded-panel border border-line-strong bg-surface p-4">
+        <div className="flex items-center gap-2 text-label text-ink">
+          <span className="inline-flex size-5 items-center justify-center rounded-full bg-ink/6 text-ink">
             <RiCheckLine aria-hidden className="size-3.5" />
           </span>
           <span>
@@ -233,14 +238,14 @@ export function ProposedWorkItemsCard({
               key={item.id}
               type="button"
               onClick={() => onSelectWorkItem?.(item.id, workspace)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-2.5 py-1.5 text-caption-1-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+              className="inline-flex items-center gap-1.5 rounded-control border border-line-strong bg-ground px-2.5 py-1.5 text-caption text-ink outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink"
             >
-              <span className="font-mono text-text-secondary">{item.id}</span>
+              <span className="font-mono text-ink-soft">{item.id}</span>
               <span className="max-w-48 truncate">{item.title}</span>
-              <Chip variant="caption" color={item.draft ? "neutral" : "blue"}>
+              <Tag tone={item.draft ? "soft" : "outline"}>
                 {item.draft ? "Draft" : item.stage}
-              </Chip>
-              <RiExternalLinkLine aria-hidden className="size-3 text-foreground-icon-tertiary" />
+              </Tag>
+              <RiExternalLinkLine aria-hidden className="size-3 text-ink-soft" />
             </button>
           ))}
         </div>
@@ -249,30 +254,30 @@ export function ProposedWorkItemsCard({
   }
 
   return (
-    <div className="rounded-2xl border border-border-button-default bg-background-primary-default">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border px-4 py-3">
+    <div className="rounded-panel border border-line-strong bg-surface">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
         <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-body-medium text-text-primary">
+          <span className="text-label text-ink">
             Proposed work items ({selectedRows.length}/{rows.length} selected)
           </span>
           {sourceSummary && (
-            <span className="truncate text-caption-1-regular text-text-secondary">
+            <span className="truncate text-caption font-normal text-ink-soft">
               Source: {sourceSummary}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-caption-2-medium text-text-tertiary">Set selected to:</span>
-          <Button variant="secondary" size="small" disabled={submitting} onClick={() => applyModeToAll("draft")}>
+          <span className="text-micro text-ink-soft">Set selected to:</span>
+          <Button variant="secondary" size="small" isDisabled={submitting} onPress={() => applyModeToAll("draft")}>
             Draft
           </Button>
-          <Button variant="secondary" size="small" disabled={submitting} onClick={() => applyModeToAll("brief")}>
+          <Button variant="secondary" size="small" isDisabled={submitting} onPress={() => applyModeToAll("brief")}>
             Brief
           </Button>
         </div>
       </div>
 
-      <div className="flex flex-col divide-y divide-separator-border">
+      <div className="flex flex-col divide-y divide-line">
         {rows.map((row, idx) => (
           <div
             key={`${row.id}-${idx}`}
@@ -288,11 +293,10 @@ export function ProposedWorkItemsCard({
                 disabled={submitting}
                 onChange={(e) => updateRow(idx, { selected: e.target.checked })}
                 aria-label={`Include ${row.id}`}
-                className="size-4 rounded border-border-button-default accent-accent-600"
+                className="size-4 rounded border-line-strong accent-ink"
               />
-              <Chip
-                variant="caption"
-                color={row.kind === "FEATURE" ? "blue" : "neutral"}
+              <Tag
+                tone="outline"
                 className="gap-1 font-mono"
               >
                 {row.kind === "FEATURE" ? (
@@ -301,14 +305,14 @@ export function ProposedWorkItemsCard({
                   <RiBugLine aria-hidden className="size-3" />
                 )}
                 {row.kind}
-              </Chip>
+              </Tag>
               <input
                 type="text"
                 value={row.id}
                 disabled={submitting || !row.selected}
                 onChange={(e) => updateRow(idx, { id: e.target.value })}
                 aria-label={`Work item ID for item ${idx + 1}`}
-                className="w-28 rounded-md border border-border-button-default bg-background-secondary-default px-2 py-0.5 font-mono text-caption-1-medium text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                className="w-28 rounded-md border border-line-strong bg-ground px-2 py-0.5 font-mono text-caption text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
               />
               <input
                 type="text"
@@ -316,22 +320,18 @@ export function ProposedWorkItemsCard({
                 disabled={submitting || !row.selected}
                 onChange={(e) => updateRow(idx, { title: e.target.value })}
                 aria-label={`Title for ${row.id}`}
-                className="min-w-44 flex-1 rounded-md border border-border-button-default bg-background-secondary-default px-2 py-0.5 text-body-2-medium text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                className="min-w-44 flex-1 rounded-md border border-line-strong bg-ground px-2 py-0.5 text-compact text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
               />
-              <SegmentedControl
-                aria-label={`Destination for ${row.id}`}
-                selectedKeys={[row.mode]}
-                onSelectionChange={(keys) => {
-                  const first = Array.from(keys)[0];
-                  if (first === "draft" || first === "brief") updateRow(idx, { mode: first });
-                }}
-              >
-                <SegmentedControlItem id="draft">Draft</SegmentedControlItem>
-                <SegmentedControlItem id="brief">Brief</SegmentedControlItem>
-              </SegmentedControl>
+              <Segmented
+                label={`Destination for ${row.id}`}
+                options={DESTINATIONS}
+                value={row.mode}
+                onChange={(mode) => updateRow(idx, { mode })}
+                size="small"
+              />
             </div>
 
-            <p className="line-clamp-2 ps-6 text-caption-1-regular text-text-secondary">
+            <p className="line-clamp-2 ps-6 text-caption font-normal text-ink-soft">
               {row.description}
             </p>
 
@@ -346,7 +346,7 @@ export function ProposedWorkItemsCard({
                 className="min-w-52 flex-1"
               />
               {row.depends_on && row.depends_on.length > 0 && (
-                <span className="text-caption-2-regular text-text-tertiary">
+                <span className="text-micro font-normal text-ink-soft">
                   Depends on: {row.depends_on.join(", ")}
                 </span>
               )}
@@ -355,14 +355,14 @@ export function ProposedWorkItemsCard({
         ))}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-separator-border px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-3">
         <div className="min-w-0">
           {error ? (
-            <p role="alert" className="text-caption-1-regular text-text-error-primary">
+            <p role="alert" className="text-caption font-normal text-fail">
               {error}
             </p>
           ) : (
-            <span className="text-caption-1-regular text-text-tertiary">
+            <span className="text-caption font-normal text-ink-soft">
               Nothing is written to disk until you confirm.
             </span>
           )}
@@ -370,8 +370,8 @@ export function ProposedWorkItemsCard({
         <Button
           variant="primary"
           size="small"
-          disabled={submitting || selectedRows.length === 0}
-          onClick={() => void handleConfirm()}
+          isDisabled={submitting || selectedRows.length === 0}
+          onPress={() => void handleConfirm()}
         >
           {submitting
             ? "Creating…"

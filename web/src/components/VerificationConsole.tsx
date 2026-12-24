@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 import { RiArrowLeftLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { cx } from "@/utils/cx";
 import { AgentIcon } from "./AgentIcon";
+import { Button } from "@/ds/Button";
+import { cx } from "@/ds/cx";
 
 export type VerificationState = {
   workspace: string;
@@ -95,25 +95,25 @@ export function VerificationConsole({ run, onBack }: { run: VerificationState; o
 
   return (
     <section aria-label="Layer 1 verification output" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2">
-        <Button variant="ghost" size="small" leadingIcon={RiArrowLeftLine} onClick={onBack}>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2">
+        <Button variant="quiet" size="small" icon={RiArrowLeftLine} onPress={onBack}>
           Sessions
         </Button>
         <span
           role="status"
           className={cx(
-            "text-caption-1-semibold",
-            run.status === "passed" && "text-notification-success-foreground",
-            (run.status === "failed" || run.status === "error") && "text-text-error-primary",
-            (run.status === "running" || run.status === "skipped") && "text-text-secondary",
+            "text-caption font-semibold",
+            run.status === "passed" && "text-ink",
+            (run.status === "failed" || run.status === "error") && "text-fail",
+            (run.status === "running" || run.status === "skipped") && "text-ink-soft",
           )}
         >
           {run.message}
         </span>
       </div>
       <div className="flex min-h-0 flex-1 flex-col p-3.5">
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-(--color-terminal-border) bg-(--color-terminal-bg)">
-          <div className="flex shrink-0 items-center gap-2 border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption-1-medium text-(--color-terminal-text)">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-panel border border-(--color-terminal-border) bg-(--color-terminal-bg)">
+          <div className="flex shrink-0 items-center gap-2 border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption text-(--color-terminal-text)">
             <AgentIcon runner="shell" size={14} />
             <span>Shell · Layer 1 · {run.itemId}</span>
           </div>
@@ -125,7 +125,7 @@ export function VerificationConsole({ run, onBack }: { run: VerificationState; o
               const el = event.currentTarget;
               followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
             }}
-            className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap wrap-anywhere px-3.5 py-3 font-mono text-body-2-regular text-(--color-terminal-text) outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+            className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap wrap-anywhere px-3.5 py-3 font-mono text-compact font-normal text-(--color-terminal-text) outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink"
           >
             {run.output || "Waiting for command output…"}
           </pre>

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { RiCheckLine, RiGitBranchLine, RiRefreshLine, RiSendPlaneLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Textarea } from "@/components/base/textarea/textarea";
-import { cx } from "@/utils/cx";
 import type { ExecState, TaskDiffResponse } from "../types";
+import { Button } from "@/ds/Button";
+import { Notice } from "@/ds/Notice";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 const COMMIT_FEEDBACK = "Review the worktree and commit only the changes for this ticket, including relevant changes from previous agents. Leave unrelated changes untouched and report anything that still blocks merging.";
 
@@ -125,64 +126,64 @@ export function TaskDiffReview({
   const running = execState === "running";
 
   return (
-    <section className="mb-4 flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default p-3.5">
+    <section className="mb-4 flex flex-col gap-3 rounded-card border border-line bg-ground p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <RiGitBranchLine aria-hidden className="size-4 text-foreground-icon-secondary" />
-          <h4 className="text-body-medium text-text-primary">Diff Preview &amp; Review</h4>
+          <RiGitBranchLine aria-hidden className="size-4 text-ink-soft" />
+          <h4 className="text-label text-ink">Diff Preview &amp; Review</h4>
           {diff && (
-            <span className="font-mono text-caption-2-medium text-text-secondary">
-              {diff.files_changed} files · <span className="text-notification-success-foreground">+{diff.total_additions}</span>{" "}
-              <span className="text-text-error-primary">-{diff.total_deletions}</span>
+            <span className="font-mono text-micro text-ink-soft">
+              {diff.files_changed} files · <span className="text-ink">+{diff.total_additions}</span>{" "}
+              <span className="text-fail">-{diff.total_deletions}</span>
             </span>
           )}
         </div>
         <Button
-          variant="ghost"
+          variant="quiet"
           size="small"
-          leadingIcon={RiRefreshLine}
-          disabled={loading}
-          onClick={() => void loadDiff()}
+          icon={RiRefreshLine}
+          isDisabled={loading}
+          onPress={() => void loadDiff()}
         >
           {loading ? "Loading…" : "Refresh"}
         </Button>
       </div>
 
       {diff && (
-        <p className="font-mono text-caption-2-regular text-text-tertiary">
+        <p className="font-mono text-micro font-normal text-ink-soft">
           {diff.task_branch} → {diff.trunk_branch}
         </p>
       )}
 
       {(execState === "conflict" || conflictFiles.length > 0) && (
-        <div role="alert" className="rounded-lg border border-notification-error-background bg-notification-error-background/20 p-2.5 text-caption-1-medium text-text-error-primary">
+        <Notice tone="error">
           Merge conflict detected{conflictFiles.length > 0 ? ` in: ${conflictFiles.join(", ")}` : ""}. The background agent has been prompted to resolve conflicts — jump into Live Agent Session to supervise.
-        </div>
+        </Notice>
       )}
 
       {lastError && execState !== "conflict" && (
-        <p role="alert" className="text-caption-1-medium text-text-error-primary">{lastError}</p>
+        <p role="alert" className="text-caption text-fail">{lastError}</p>
       )}
       {error && (
-        <p role="alert" className="text-caption-1-medium text-text-error-primary">{error}</p>
+        <p role="alert" className="text-caption text-fail">{error}</p>
       )}
 
       {!hasWorktree && (
-        <p className="text-caption-1-medium text-status-yellow-text">
+        <p className="text-caption text-ink">
           No active worktree for this task. Click Resume Task or send feedback below to re-create it.
         </p>
       )}
 
       {hasWorktree && needsCommit && !running && execState !== "conflict" && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p role="status" className="text-caption-1-medium text-status-yellow-text">
+          <p role="status" className="text-caption text-ink">
             Commit the remaining worktree changes before merging. If you commit them locally, refresh the diff.
           </p>
           <Button
             variant="secondary"
             size="small"
-            disabled={busy !== null || loading}
-            onClick={() => void handleRequestChanges(COMMIT_FEEDBACK, "committing")}
+            isDisabled={busy !== null || loading}
+            onPress={() => void handleRequestChanges(COMMIT_FEEDBACK, "committing")}
           >
             {busy === "committing" ? "Sending…" : "Ask Agent to Commit"}
           </Button>
@@ -190,9 +191,9 @@ export function TaskDiffReview({
       )}
 
       {diff && diff.commits.length > 0 && (
-        <div className="rounded-lg border border-separator-border bg-background-primary-default p-2.5">
-          <p className="mb-1 text-caption-2-semibold text-text-secondary">Commits</p>
-          <ul className="space-y-0.5 font-mono text-caption-2-regular text-text-primary">
+        <div className="rounded-control border border-line bg-surface p-2.5">
+          <p className="mb-1 text-micro font-semibold text-ink-soft">Commits</p>
+          <ul className="space-y-0.5 font-mono text-micro font-normal text-ink">
             {diff.commits.map((c, idx) => (
               <li key={idx} className="truncate">{c}</li>
             ))}
@@ -203,27 +204,27 @@ export function TaskDiffReview({
       {diff && diff.files.length > 0 ? (
         <div className="flex flex-col gap-2">
           {diff.files.map((file) => (
-            <details key={file.path} open className="overflow-hidden rounded-lg border border-separator-border bg-background-primary-default">
-              <summary className="flex cursor-pointer items-center justify-between gap-2 bg-background-secondary-default px-3 py-2 font-mono text-caption-1-medium text-text-primary select-none">
+            <details key={file.path} open className="overflow-hidden rounded-control border border-line bg-surface">
+              <summary className="flex cursor-pointer items-center justify-between gap-2 bg-ground px-3 py-2 font-mono text-caption text-ink select-none">
                 <span className="truncate">{file.path}</span>
-                <span className="flex shrink-0 items-center gap-2 text-caption-2-medium">
-                  <span className="rounded bg-background-primary-default px-1.5 py-0.5 text-text-secondary">{file.status}</span>
-                  <span className="text-notification-success-foreground">+{file.additions}</span>
-                  <span className="text-text-error-primary">-{file.deletions}</span>
+                <span className="flex shrink-0 items-center gap-2 text-micro">
+                  <span className="rounded bg-surface px-1.5 py-0.5 text-ink-soft">{file.status}</span>
+                  <span className="text-ink">+{file.additions}</span>
+                  <span className="text-fail">-{file.deletions}</span>
                 </span>
               </summary>
-              <div className="overflow-x-auto p-2 font-mono text-caption-2-regular leading-relaxed">
+              <div className="overflow-x-auto p-2 font-mono text-micro font-normal leading-relaxed">
                 {file.hunks.map((hunk, hi) => (
                   <div key={hi} className="mb-2 last:mb-0">
-                    <div className="bg-background-secondary-default px-2 py-0.5 text-text-tertiary">{hunk.header}</div>
+                    <div className="bg-ground px-2 py-0.5 text-ink-soft">{hunk.header}</div>
                     {hunk.lines.map((line, li) => (
                       <div
                         key={li}
                         className={cx(
                           "whitespace-pre px-2",
-                          line.startsWith("+") && "bg-notification-success-background/30 text-notification-success-foreground",
-                          line.startsWith("-") && "bg-notification-error-background/25 text-text-error-primary",
-                          !line.startsWith("+") && !line.startsWith("-") && "text-text-primary"
+                          line.startsWith("+") && "bg-ink/6 text-ink",
+                          line.startsWith("-") && "bg-fail/8 text-fail",
+                          !line.startsWith("+") && !line.startsWith("-") && "text-ink"
                         )}
                       >
                         {line}
@@ -236,18 +237,18 @@ export function TaskDiffReview({
           ))}
         </div>
       ) : !loading && (
-        <p className="text-caption-1-regular text-text-tertiary">No diff changes yet.</p>
+        <p className="text-caption font-normal text-ink-soft">No diff changes yet.</p>
       )}
 
-      <div className="flex flex-col gap-2 border-t border-separator-border pt-3">
+      <div className="flex flex-col gap-2 border-t border-line pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           {hasWorktree && (
             <Button
               variant="primary"
               size="small"
-              leadingIcon={RiCheckLine}
-              disabled={busy !== null || running || loading || !diff || needsCommit}
-              onClick={() => void handleApproveMerge()}
+              icon={RiCheckLine}
+              isDisabled={busy !== null || running || loading || !diff || needsCommit}
+              onPress={() => void handleApproveMerge()}
             >
               {busy === "merging" ? "Merging…" : "Approve & Merge"}
             </Button>
@@ -255,7 +256,7 @@ export function TaskDiffReview({
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
           <div className="min-w-0 flex-1">
-            <Textarea
+            <TextField
               aria-label="Review feedback"
               placeholder="Request changes from the background agent…"
               rows={2}
@@ -267,9 +268,9 @@ export function TaskDiffReview({
           <Button
             variant="secondary"
             size="small"
-            leadingIcon={RiSendPlaneLine}
-            disabled={busy !== null || !feedback.trim()}
-            onClick={() => void handleRequestChanges(feedback, "requesting")}
+            icon={RiSendPlaneLine}
+            isDisabled={busy !== null || !feedback.trim()}
+            onPress={() => void handleRequestChanges(feedback, "requesting")}
           >
             {busy === "requesting" ? "Sending…" : "Request Changes"}
           </Button>

@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react";
 import { RiCloudLine, RiDatabase2Line, RiFileTextLine, RiGithubLine, RiLayoutLine, RiSparklingLine } from "@remixicon/react";
-import { Switch } from "@/components/base/switch/switch";
-import { cx } from "@/utils/cx";
 import { AgentSettings } from "../components/AgentSettings";
 import { AppearanceSettings } from "../components/AppearanceSettings";
 import { EmbeddingSettings } from "../components/EmbeddingSettings";
@@ -9,6 +7,9 @@ import { GcloudSettings } from "../components/GcloudSettings";
 import { SqlMcpSettings } from "../components/SqlMcpSettings";
 import type { AgentSetting, GcloudSettings as GcloudSettingsData, GcloudStatus, NavigationLayout, SqlMcpSettings as SqlMcpSettingsData, WorkspaceSummary } from "../types";
 import { messageOf, request } from "../utils/request";
+import { Notice } from "@/ds/Notice";
+import { Switch } from "@/ds/Switch";
+import { cx } from "@/ds/cx";
 
 type ListenerSettings = {
   github_issue_listener: boolean;
@@ -109,6 +110,8 @@ export function EngineerSettings({
     }
   };
 
+  const githubError = error || settings?.github_error;
+
   const navCategories: { id: SettingsTab; label: string; description: string; icon: typeof RiSparklingLine }[] = [
     { id: "agents", label: "AI Agents", description: "Runners & default models", icon: RiSparklingLine },
     { id: "appearance", label: "Appearance", description: "Navigation layout", icon: RiLayoutLine },
@@ -119,10 +122,10 @@ export function EngineerSettings({
   ];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-primary-default @min-[44rem]/shell:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface @min-[44rem]/shell:flex-row">
       <nav
         aria-label="Settings categories"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-separator-border bg-ground/60 p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-ground/60 p-2 @min-[44rem]/shell:w-64 @min-[44rem]/shell:flex-col @min-[44rem]/shell:overflow-x-hidden @min-[44rem]/shell:overflow-y-auto @min-[44rem]/shell:border-e @min-[44rem]/shell:border-b-0 @min-[44rem]/shell:p-4"
       >
         <span className="hidden px-2 pb-2 text-caption tracking-wide text-ink-soft uppercase @min-[44rem]/shell:block">
           Engineer settings
@@ -137,7 +140,7 @@ export function EngineerSettings({
               onClick={() => setActiveTab(cat.id)}
               aria-current={active ? "page" : undefined}
               className={cx(
-                "group flex shrink-0 cursor-pointer items-center gap-2.5 rounded-card p-1.5 pe-3 text-start outline-none transition-[background-color,box-shadow,color] duration-150 ease-out focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[44rem]/shell:w-full",
+                "group flex shrink-0 cursor-pointer items-center gap-2.5 rounded-card p-1.5 pe-3 text-start outline-none transition-[background-color,box-shadow,color] duration-150 ease-out focus-visible:ring-2 focus-visible:ring-ink @min-[44rem]/shell:w-full",
                 active
                   ? "bg-surface text-ink shadow-rest inset-ring inset-ring-line"
                   : "text-ink-soft hover:bg-ink/5 hover:text-ink",
@@ -153,8 +156,8 @@ export function EngineerSettings({
                 <Icon aria-hidden className="size-4 shrink-0" />
               </span>
               <span className="flex min-w-0 flex-col">
-                <span className="truncate text-body-2-medium">{cat.label}</span>
-                <span className="hidden truncate text-caption-2-regular text-text-tertiary @min-[44rem]/shell:block">
+                <span className="truncate text-compact">{cat.label}</span>
+                <span className="hidden truncate text-micro font-normal text-ink-soft @min-[44rem]/shell:block">
                   {cat.description}
                 </span>
               </span>
@@ -164,7 +167,7 @@ export function EngineerSettings({
       </nav>
 
       <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 sm:p-8">
-        <div key={activeTab} className={cx("flex max-w-3xl flex-col gap-6 motion-safe:animate-rise-in", activeTab !== "appearance" && "mx-auto")}>
+        <div key={activeTab} className="mx-auto flex w-full max-w-2xl flex-col gap-6 motion-safe:animate-rise-in">
           {activeTab === "agents" && (
             <AgentSettings
               agents={settings?.agents}
@@ -186,21 +189,31 @@ export function EngineerSettings({
           )}
 
           {activeTab === "github" && (
-            <section className="flex flex-col gap-4">
-              <h2 className="text-title-2-semibold tracking-tight text-text-primary">GitHub</h2>
-              <div className="flex max-w-2xl flex-col gap-3 rounded-panel border border-line bg-surface shadow-rest p-4">
-                <Switch
-                  isSelected={settings?.github_issue_listener ?? false}
-                  isDisabled={!settings || saving}
-                  onChange={(enabled) => void updateSettings({ github_issue_listener: enabled })}
-                  aria-describedby="github-listener-help"
-                >
-                  GitHub issue listener
-                </Switch>
-                <p id="github-listener-help" className="text-body-regular text-text-secondary">
-                  While Engineer is running, new issues in connected repositories, issues added to organization Projects, and matching issue references go to Draft. Sign in on the Engineer machine with <code>gh auth login</code>. For Project access, run <code>gh auth refresh -h github.com -s read:project</code>.
-                </p>
-                {(error || settings?.github_error) && <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">{error || settings?.github_error}</p>}
+            <section className="flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+              <header className="flex flex-col gap-0.5 border-b border-line px-4 py-3.5">
+                <h2 className="text-heading text-ink">GitHub</h2>
+              </header>
+              {githubError && (
+                <Notice tone="error" className="m-4">
+                  {githubError}
+                </Notice>
+              )}
+              <div className="divide-y divide-line">
+                <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <span id="github-listener-label" className="text-label text-ink">GitHub issue listener</span>
+                    <p id="github-listener-help" className="text-body text-pretty text-ink-soft">
+                      While Engineer is running, new issues in connected repositories, issues added to organization Projects, and matching issue references go to Draft. Sign in on the Engineer machine with <code>gh auth login</code>. For Project access, run <code>gh auth refresh -h github.com -s read:project</code>.
+                    </p>
+                  </div>
+                  <Switch
+                    aria-labelledby="github-listener-label"
+                    aria-describedby="github-listener-help"
+                    isSelected={settings?.github_issue_listener ?? false}
+                    isDisabled={!settings || saving}
+                    onChange={(enabled) => void updateSettings({ github_issue_listener: enabled })}
+                  />
+                </div>
               </div>
             </section>
           )}

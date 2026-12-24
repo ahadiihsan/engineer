@@ -16,5 +16,5 @@
       "@/*": ["./*"]
     }
   },
-  "include": ["src", "components", "utils", "ds", ".storybook"]
+  "include": ["src", "ds", ".storybook"]
 }

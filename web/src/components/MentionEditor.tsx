@@ -12,15 +12,15 @@ import {
   RiTableLine,
   RiVideoLine,
 } from "@remixicon/react";
-import { cx } from "@/utils/cx";
 import type { MentionFileItem } from "../types";
 import { mentionLabel, serializeMentions } from "../utils/mentions";
 import type { MentionKind, Segment } from "../utils/mentions";
+import { cx } from "@/ds/cx";
 
 export type { MentionKind, Segment };
 
 const CHIP_CLASS =
-  "mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-separator-border bg-background-tertiary-default px-1.5 py-px align-baseline text-caption-1-medium text-text-primary select-none";
+  "mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-ink/6 px-1.5 py-px align-baseline text-caption text-ink select-none";
 
 export function normalizeSegments(segments: Segment[]): Segment[] {
   const out: Segment[] = [];
@@ -89,24 +89,24 @@ function makeChip(seg: Extract<Segment, { type: "mention" }>): HTMLSpanElement {
   chip.title = mentionLabel(seg);
   const at = document.createElement("span");
   at.setAttribute("aria-hidden", "true");
-  at.className = "shrink-0 text-text-tertiary";
+  at.className = "shrink-0 text-ink-soft";
   at.textContent = "@";
   chip.appendChild(at);
   const iconSlot = document.createElement("span");
   iconSlot.dataset.mentionIcon = "";
-  iconSlot.className = "inline-flex shrink-0 items-center text-foreground-icon-tertiary";
+  iconSlot.className = "inline-flex shrink-0 items-center text-ink-soft";
   chip.appendChild(iconSlot);
   const outer = document.createElement("span");
   outer.className = "truncate";
   if (seg.kind === "gh-issue") {
     const kindSpan = document.createElement("span");
-    kindSpan.className = "text-text-tertiary";
+    kindSpan.className = "text-ink-soft";
     kindSpan.textContent = "gh-issue ";
     outer.appendChild(kindSpan);
     outer.appendChild(document.createTextNode(`${seg.target}/${seg.path}`));
   } else {
     const targetSpan = document.createElement("span");
-    targetSpan.className = "text-text-tertiary";
+    targetSpan.className = "text-ink-soft";
     targetSpan.textContent = `${seg.target}/`;
     outer.appendChild(targetSpan);
     outer.appendChild(document.createTextNode(seg.path));
@@ -586,7 +586,7 @@ export const MentionEditor = forwardRef<MentionEditorHandle, MentionEditorProps>
           }}
           onFocus={reportQuery}
           className={cx(
-            "max-h-40 w-full overflow-y-auto whitespace-pre-wrap wrap-anywhere break-words bg-transparent px-1 py-0.5 text-body-2-regular leading-relaxed text-text-primary outline-none empty:before:text-text-placeholder empty:before:content-[attr(data-placeholder)]"
+            "max-h-40 w-full overflow-y-auto whitespace-pre-wrap wrap-anywhere break-words bg-transparent px-1 py-0.5 text-compact font-normal leading-relaxed text-ink outline-none empty:before:text-ink-soft empty:before:content-[attr(data-placeholder)]"
           )}
         />
         <div aria-hidden className="hidden">

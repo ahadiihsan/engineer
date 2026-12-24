@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import type { ThemeMode } from "@/components/application/theme/theme-toggle";
-import { cx } from "@/utils/cx";
+import type { ThemeMode } from "../utils/theme";
+import { cx } from "@/ds/cx";
 
 export const stageArtifactLabels = {
   triage: "brief",
@@ -514,7 +514,7 @@ export function StageGeneration({
       role="status"
       aria-live="polite"
       className={cx(
-        "stage-enter relative flex h-full min-h-[300px] w-full flex-1 flex-col overflow-hidden bg-background-primary-default select-none",
+        "stage-enter relative flex h-full min-h-[300px] w-full flex-1 flex-col overflow-hidden bg-surface select-none",
         className,
       )}
     >
@@ -522,7 +522,7 @@ export function StageGeneration({
         aria-hidden="true"
         ref={canvasRef}
         className={cx(
-          "block h-full w-full text-text-primary transition-[opacity,filter] duration-700 ease-out",
+          "block h-full w-full text-ink transition-[opacity,filter] duration-700 ease-out",
           fadingOut ? "opacity-0 blur-[2px]" : "opacity-100 blur-0",
         )}
       />
@@ -532,8 +532,8 @@ export function StageGeneration({
           fadingOut ? "opacity-0" : "opacity-100",
         )}
       >
-        <div className="inline-flex items-center gap-2 rounded-full border border-separator-border bg-background-primary-default/85 px-3 py-1 text-caption-1-medium text-text-secondary backdrop-blur-sm">
-          <span ref={spinnerRef} aria-hidden="true" className="font-mono text-text-primary">
+        <div className="inline-flex items-center gap-2 rounded-full border border-line bg-surface/85 px-3 py-1 text-caption text-ink-soft backdrop-blur-sm">
+          <span ref={spinnerRef} aria-hidden="true" className="font-mono text-ink">
             ⠋
           </span>
           <span>{isMorphing ? `Rendering ${label}…` : `Generating ${label}…`}</span>

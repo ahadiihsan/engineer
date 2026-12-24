@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { RiRefreshLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Switch } from "@/components/base/switch/switch";
-import { cx } from "@/utils/cx";
 import { AgentIcon } from "./AgentIcon";
 import { ModelSelector } from "./ModelSelector";
 import type { AgentSetting, ChatModelOption } from "../types";
+import { Button } from "@/ds/Button";
+import { Notice } from "@/ds/Notice";
+import { Switch } from "@/ds/Switch";
+import { cx } from "@/ds/cx";
 
 function getCachedModels(id: string): ChatModelOption[] {
   try {
@@ -72,7 +73,7 @@ function AgentRow({
   const { models, loadingModels } = useAgentModels(agent.id, agent.available, refreshToken);
 
   return (
-    <li className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+    <li className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
       <div className="flex min-w-0 flex-1 items-center gap-3">
         <span className={cx("shrink-0", !agent.available && "opacity-45")}>
           <AgentIcon runner={agent.id} size={20} />
@@ -80,19 +81,13 @@ function AgentRow({
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span
             className={cx(
-              "text-body-medium",
-              agent.available ? "text-text-primary" : "text-text-tertiary"
+              "text-label",
+              agent.available ? "text-ink" : "text-ink-soft"
             )}
           >
             {agent.label}
           </span>
-          <p
-            className={cx(
-              "truncate text-caption-1-regular",
-              agent.available ? "text-text-secondary" : "text-text-tertiary"
-            )}
-            title={agent.path ?? undefined}
-          >
+          <p className="truncate text-caption font-normal text-ink-soft" title={agent.path ?? undefined}>
             {agent.available ? (agent.path ?? agent.binary) : `${agent.binary} not found on PATH`}
           </p>
         </div>
@@ -152,54 +147,50 @@ export function AgentSettings({
   const [refreshToken, setRefreshToken] = useState(0);
 
   return (
-    <section className="flex flex-col gap-4">
-      <div className="flex max-w-2xl items-center justify-between gap-3">
-        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Agents</h2>
+    <section className="flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h2 className="text-heading text-ink">Agents</h2>
+          <p className="text-body text-pretty text-ink-soft">
+            Only installed and enabled CLI binaries on the server <code>PATH</code> appear in agent selectors.
+          </p>
+        </div>
         <Button
           variant="secondary"
           size="small"
-          leadingIcon={RiRefreshLine}
-          disabled={!agents || saving || refreshing}
-          onClick={() => {
+          icon={RiRefreshLine}
+          isDisabled={!agents || saving || refreshing}
+          onPress={() => {
             setRefreshToken((n) => n + 1);
             void onRefresh();
           }}
         >
           {refreshing ? "Checking…" : "Recheck"}
         </Button>
-      </div>
+      </header>
 
-      <div className="flex max-w-2xl flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
-        {serverLoaded && !agents && (
-          <p
-            role="alert"
-            className="m-4 rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary"
-          >
-            This page is connected to an older Engineer server that does not support agent binary settings yet. Restart{" "}
-            <code>engineer ui</code> and reload the page.
-          </p>
-        )}
+      {serverLoaded && !agents && (
+        <Notice tone="error" className="m-4">
+          This page is connected to an older Engineer server that does not support agent binary settings yet. Restart{" "}
+          <code>engineer ui</code> and reload the page.
+        </Notice>
+      )}
 
-        <p className="border-b border-separator-border px-4 py-3 text-body-regular text-text-secondary">
-          Only installed and enabled CLI binaries on the server <code>PATH</code> appear in agent selectors.
-        </p>
-
-        {agents && (
-          <ul className="divide-y divide-separator-border">
-            {agents.map((agent) => (
-              <AgentRow
-                key={agent.id}
-                agent={agent}
-                saving={saving}
-                refreshToken={refreshToken}
-                onToggle={onToggle}
-                onChangeDefaultModel={onChangeDefaultModel}
-                onChangeDefaultThinkingLevel={onChangeDefaultThinkingLevel}
-              />
-            ))}
-          </ul>
-        )}
-      </div>
+      {agents && (
+        <ul className="divide-y divide-line">
+          {agents.map((agent) => (
+            <AgentRow
+              key={agent.id}
+              agent={agent}
+              saving={saving}
+              refreshToken={refreshToken}
+              onToggle={onToggle}
+              onChangeDefaultModel={onChangeDefaultModel}
+              onChangeDefaultThinkingLevel={onChangeDefaultThinkingLevel}
+            />
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

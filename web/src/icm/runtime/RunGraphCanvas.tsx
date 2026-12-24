@@ -1,7 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Background, BackgroundVariant, ReactFlow } from "@xyflow/react";
 import { RiArrowRightSLine } from "@remixicon/react";
-import { Chip, type ChipColor } from "@/components/base/badges/chip";
 import {
   computeVerticalColumnLayout,
   deriveBoardColumns,
@@ -16,24 +15,31 @@ import { computeVerticalEdgeRoutes, estimateNodeHeight } from "../designer/edgeR
 import { BoardColumnsLayer, CanvasDock } from "../designer/WorkflowEditor";
 import { readable } from "../fields";
 import type { NodeExecution, NodeExecStatus, RunDetailDto } from "../types";
+import { Status, type State } from "@/ds/Status";
+import { Tag } from "@/ds/Tag";
 
-const statusColors: Record<NodeExecStatus, ChipColor> = {
-  pending: "gray",
-  ready: "cyan",
-  blocked: "rose",
-  running: "blue",
-  waiting_human: "yellow",
-  awaiting_approval: "purple",
-  completed: "lime",
-  failed: "rose",
-  skipped: "neutral",
-  superseded: "orange",
-  cancelled: "soft",
+const NODE_STATES: Record<NodeExecStatus, State> = {
+  pending: "idle",
+  ready: "started",
+  blocked: "failed",
+  running: "live",
+  waiting_human: "attention",
+  awaiting_approval: "attention",
+  completed: "done",
+  failed: "failed",
+  skipped: "idle",
+  superseded: "idle",
+  cancelled: "idle",
 };
+
+/** The state mark that stands for how far a node has got. */
+export function nodeState(status: NodeExecStatus | undefined): State {
+  return NODE_STATES[status ?? "pending"];
+}
 
 export function NodeStatus({ execution }: { execution?: NodeExecution }) {
   const status = execution?.status ?? "pending";
-  return <Chip variant="caption" color={statusColors[status]}>{readable(status)}</Chip>;
+  return <Status state={nodeState(status)}>{readable(status)}</Status>;
 }
 
 /**
@@ -154,21 +160,21 @@ export function RunGraphCanvas({
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background-secondary-default">
+    <div className="flex min-h-0 flex-1 flex-col bg-ground">
       <div
         aria-label="Connection legend"
-        className="flex shrink-0 flex-wrap items-center gap-4 border-b border-separator-border bg-background-primary-default px-4 py-2 text-caption-1-regular text-text-secondary"
+        className="flex shrink-0 flex-wrap items-center gap-4 border-b border-line bg-surface px-4 py-2 text-caption font-normal text-ink-soft"
       >
         <span className="flex items-center gap-2">
-          <span aria-hidden className="w-5 border-t-2 border-status-blue-text" />
+          <span aria-hidden className="w-5 border-t-2 border-ink" />
           Activated
         </span>
         <span className="flex items-center gap-2">
-          <span aria-hidden className="w-5 border-t-2 border-dashed border-foreground-icon-tertiary" />
+          <span aria-hidden className="w-5 border-t-2 border-dashed border-ink-soft" />
           Not taken
         </span>
         <span className="flex items-center gap-2">
-          <span aria-hidden className="w-5 border-t-2 border-dashed border-accent-500" />
+          <span aria-hidden className="w-5 border-t-2 border-dashed border-ink" />
           Revision
         </span>
       </div>
@@ -180,14 +186,14 @@ export function RunGraphCanvas({
             onClick={() => setUngroupedCollapsed(false)}
             title={`Show ${UNGROUPED_COLUMN} column (${ungroupedCount})`}
             aria-label={`Expand ${UNGROUPED_COLUMN} column (${ungroupedCount})`}
-            className="flex w-9 shrink-0 cursor-pointer flex-col items-center gap-2 border-e border-separator-border bg-background-primary-default py-3 text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="flex w-9 shrink-0 cursor-pointer flex-col items-center gap-2 border-e border-line bg-surface py-3 text-ink-soft transition-colors duration-150 hover:bg-ink/6 hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
           >
             <RiArrowRightSLine aria-hidden className="size-4" />
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-background-secondary-default px-1 text-caption-2-semibold text-text-secondary tabular-nums">
+            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-ground px-1 text-micro font-semibold text-ink-soft tabular-nums">
               {ungroupedCount}
             </span>
             <span
-              className="select-none text-caption-1-semibold tracking-wide text-text-tertiary"
+              className="select-none text-caption font-semibold tracking-wide text-ink-soft"
               style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}
             >
               {UNGROUPED_COLUMN}
@@ -198,7 +204,7 @@ export function RunGraphCanvas({
         <div ref={canvasRef} className="relative min-w-0 flex-1">
           {canvasWidth !== null && (
             <ReactFlow<FlowNode>
-              className="!bg-background-secondary-default [&_.react-flow__attribution]:!bg-transparent [&_.react-flow__attribution]:!text-text-tertiary [&_.react-flow__attribution]:!opacity-55 [&_.react-flow__attribution_a]:!text-text-tertiary"
+              className="!bg-ground [&_.react-flow__attribution]:!bg-transparent [&_.react-flow__attribution]:!text-ink-soft [&_.react-flow__attribution]:!opacity-55 [&_.react-flow__attribution_a]:!text-ink-soft"
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               defaultViewport={{ x: 0, y: 0, zoom: Math.min(1, Math.max(minZoomByColumns, 0.85)) }}
@@ -219,9 +225,9 @@ export function RunGraphCanvas({
                         <div className="flex flex-wrap items-center gap-1 pt-0.5">
                           <NodeStatus execution={execution} />
                           {execution && (
-                            <Chip variant="caption" color="soft">
+                            <Tag>
                               A{execution.attempt} · E{execution.epoch}
-                            </Chip>
+                            </Tag>
                           )}
                         </div>
                       ),
@@ -248,8 +254,8 @@ export function RunGraphCanvas({
                 variant={BackgroundVariant.Dots}
                 gap={20}
                 size={1.25}
-                bgColor="var(--color-background-secondary-default)"
-                color="var(--color-separator-border-strong)"
+                bgColor="var(--color-ground)"
+                color="var(--color-line-strong)"
               />
 
               <BoardColumnsLayer

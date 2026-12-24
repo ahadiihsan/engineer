@@ -8,17 +8,15 @@ import {
   RiInformationLine,
   RiPlayCircleLine,
 } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { cx } from "@/utils/cx";
 import { Choice, ErrorNotice, Rows } from "../fields";
 import type { ConditionExpr, ConditionOp, EdgeDef, NodeDef } from "../types";
 import { KindIcon, kindTileClass, nodeLabels, nodeSubtitles } from "./CustomNodes";
 import { getUpstreamNodes, UpstreamArtifactPicker } from "./NodeInspector";
-
-const fieldClass = "border border-border-button-default bg-background-primary-default shadow-none ring-1";
+import { Button } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 type FieldValueType = "enum" | "string" | "number" | "boolean" | "array" | "custom";
 
@@ -389,7 +387,7 @@ function previewDraft(draft: ConditionDraft, nodes: NodeDef[]): string {
 function RouteNodePill({ node, fallbackId }: { node?: NodeDef; fallbackId: string }) {
   if (!node) {
     return (
-      <span className="inline-flex min-w-0 items-center rounded-lg border border-separator-border bg-background-secondary-default px-2.5 py-1.5 text-body-2-medium text-text-primary">
+      <span className="inline-flex min-w-0 items-center rounded-control border border-line bg-ground px-2.5 py-1.5 text-compact text-ink">
         <span className="truncate">{fallbackId}</span>
       </span>
     );
@@ -400,7 +398,7 @@ function RouteNodePill({ node, fallbackId }: { node?: NodeDef; fallbackId: strin
     : nodeSubtitles[kind];
 
   return (
-    <span className="inline-flex min-w-0 items-center gap-2 rounded-lg border border-separator-border bg-background-primary-default px-2.5 py-1.5">
+    <span className="inline-flex min-w-0 items-center gap-2 rounded-control border border-line bg-surface px-2.5 py-1.5">
       <span
         aria-hidden
         className={cx("grid size-6 shrink-0 place-items-center rounded-md", kindTileClass(kind, node.profile))}
@@ -408,10 +406,10 @@ function RouteNodePill({ node, fallbackId }: { node?: NodeDef; fallbackId: strin
         <KindIcon kind={kind} profile={node.profile} className="size-3.5" />
       </span>
       <span className="flex min-w-0 flex-col">
-        <span className="truncate text-body-2-semibold leading-tight text-text-primary">
+        <span className="truncate text-compact font-semibold leading-tight text-ink">
           {node.name || nodeLabels[kind]}
         </span>
-        <span className="truncate text-caption-2-regular text-text-tertiary">
+        <span className="truncate text-micro font-normal text-ink-soft">
           {sub}
         </span>
       </span>
@@ -439,10 +437,9 @@ function CompareValueInput({
   if (op === "in" || op === "not_in") {
     return (
       <div className="flex flex-col gap-1">
-        <Input
+        <TextField
           label="Values (comma-separated)"
           size="small"
-          fieldClassName={fieldClass}
           placeholder={
             valueType === "enum"
               ? "e.g. approved, revision_requested"
@@ -467,10 +464,10 @@ function CompareValueInput({
                     onChange(next.join(", "));
                   }}
                   className={cx(
-                    "cursor-pointer rounded-full border px-2 py-0.5 text-caption-2-medium transition-colors duration-150",
+                    "cursor-pointer rounded-full border px-2 py-0.5 text-micro transition-colors duration-150",
                     active
-                      ? "border-text-primary bg-text-primary text-background-primary-default"
-                      : "border-separator-border bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:text-text-primary",
+                      ? "border-ink bg-ink text-surface"
+                      : "border-line bg-surface text-ink-soft hover:border-ink/35 hover:text-ink",
                   )}
                 >
                   {label}
@@ -487,7 +484,7 @@ function CompareValueInput({
     const isTrue = raw !== "false";
     return (
       <div className="flex flex-col gap-1.5">
-        <span className="text-body-2-medium text-text-primary">Value</span>
+        <span className="text-compact text-ink">Value</span>
         <div className="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label="Boolean value">
           {([
             ["true", "True (yes)"],
@@ -502,10 +499,10 @@ function CompareValueInput({
                 aria-checked={active}
                 onClick={() => onChange(val)}
                 className={cx(
-                  "flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-3 text-body-2-medium transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                  "flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-control border px-3 text-compact transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
                   active
-                    ? "border-text-primary bg-background-primary-default text-text-primary shadow-xs"
-                    : "border-separator-border bg-background-primary-default/60 text-text-secondary hover:border-border-button-hover hover:text-text-primary",
+                    ? "border-ink bg-surface text-ink shadow-rest"
+                    : "border-line bg-surface/60 text-ink-soft hover:border-ink/35 hover:text-ink",
                 )}
               >
                 {active && <RiCheckLine aria-hidden className="size-3.5 shrink-0" />}
@@ -531,11 +528,10 @@ function CompareValueInput({
 
   if (valueType === "number") {
     return (
-      <Input
+      <TextField
         label="Number value"
         size="small"
         type="number"
-        fieldClassName={fieldClass}
         placeholder={spec?.placeholder ?? "e.g. 1"}
         value={raw}
         onChange={onChange}
@@ -545,17 +541,16 @@ function CompareValueInput({
 
   return (
     <div className="flex flex-col gap-1">
-      <Input
+      <TextField
         label="Value"
         size="small"
-        fieldClassName={fieldClass}
         placeholder={spec?.placeholder ?? "Enter value"}
         value={raw}
         onChange={onChange}
       />
       {spec?.suggestions && (
         <div className="flex flex-wrap items-center gap-1 pt-0.5">
-          <span className="me-0.5 text-caption-2-regular text-text-tertiary">Quick pick:</span>
+          <span className="me-0.5 text-micro font-normal text-ink-soft">Quick pick:</span>
           {spec.suggestions.map((suggestion) => {
             const active = raw.trim() === suggestion;
             return (
@@ -564,10 +559,10 @@ function CompareValueInput({
                 type="button"
                 onClick={() => onChange(suggestion)}
                 className={cx(
-                  "cursor-pointer rounded-full border px-2 py-0.5 text-caption-2-medium transition-colors duration-150",
+                  "cursor-pointer rounded-full border px-2 py-0.5 text-micro transition-colors duration-150",
                   active
-                    ? "border-text-primary bg-text-primary text-background-primary-default"
-                    : "border-separator-border bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:text-text-primary",
+                    ? "border-ink bg-ink text-surface"
+                    : "border-line bg-surface text-ink-soft hover:border-ink/35 hover:text-ink",
                 )}
               >
                 {suggestion}
@@ -602,7 +597,7 @@ function ConditionEditor({ draft, nodes, producerNodes, onChange, nested = false
   const opOptions = allowedOps.map((op) => [op, operatorLabels[op]] as const);
 
   return (
-    <div className={cx("flex flex-col gap-2.5", !nested && "rounded-xl border border-separator-border bg-background-secondary-default/45 p-3")}>
+    <div className={cx("flex flex-col gap-2.5", !nested && "rounded-card border border-line bg-ground/45 p-3")}>
       <Choice<Exclude<ConditionDraft["type"], "always">>
         label="Rule type"
         value={safeType}
@@ -640,10 +635,9 @@ function ConditionEditor({ draft, nodes, producerNodes, onChange, nested = false
           </div>
 
           {spec?.prefix && (
-            <Input
+            <TextField
               label="Key name"
               size="small"
-              fieldClassName={fieldClass}
               placeholder={spec.keyPlaceholder ?? "e.g. key"}
               value={field.slice(spec.prefix.length)}
               onChange={(key) => onChange({ ...draft, field: spec.prefix + key })}
@@ -685,7 +679,7 @@ function ConditionEditor({ draft, nodes, producerNodes, onChange, nested = false
       )}
 
       {draft.type === "not" && (
-        <div className="border-s-2 border-separator-border ps-3">
+        <div className="border-s-2 border-line ps-3">
           <ConditionEditor draft={draft.condition} nodes={nodes} producerNodes={producerNodes} onChange={(condition) => onChange({ ...draft, condition })} nested />
         </div>
       )}
@@ -786,25 +780,25 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
         : `Runs when ${previewDraft(condition, nodes)}.`;
 
   return (
-    <Modal isOpen onOpenChange={(open) => { if (!open) onClose(); }} size="lg">
-      <ModalHeader title="Edit connection">
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+    <DialogFrame isOpen onOpenChange={(open) => { if (!open) onClose(); }} size="medium" className="max-w-160">
+      <DialogHeader title="Edit connection">
+        <div className="mt-1 flex flex-wrap items-center gap-2">
           <RouteNodePill node={sourceNode} fallbackId={edge.from} />
-          <RiArrowRightLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+          <RiArrowRightLine aria-hidden className="size-4 shrink-0 text-ink-soft" />
           <RouteNodePill node={targetNode} fallbackId={edge.to} />
           {draft.kind === "revision" && (
-            <Chip variant="caption" color="orange" className="ms-1 rounded-full px-2 py-0.5">
+            <Tag tone="strong" className="ms-1 rounded-full px-2 py-0.5">
               Revision
-            </Chip>
+            </Tag>
           )}
         </div>
-      </ModalHeader>
+      </DialogHeader>
 
-      <ModalBody className="flex flex-col gap-3.5 border-t border-separator-border pt-3.5">
+      <DialogBody className="flex flex-col gap-3.5">
         {error && <ErrorNotice message={error} />}
 
         <div className="flex flex-col gap-1.5">
-          <span className="text-body-2-medium text-text-primary">Connection type</span>
+          <span className="text-compact text-ink">Connection type</span>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Connection type">
             {([
               {
@@ -830,10 +824,10 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
                   aria-checked={selected}
                   onClick={() => setDraft({ ...draft, kind: option.value })}
                   className={cx(
-                    "flex cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                    "flex cursor-pointer items-start gap-2.5 rounded-card border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
                     selected
-                      ? "border-text-primary bg-background-secondary-default/70"
-                      : "border-separator-border bg-background-primary-default hover:border-border-button-hover hover:bg-background-secondary-default/40",
+                      ? "border-ink bg-ground/70"
+                      : "border-line bg-surface hover:border-ink/35 hover:bg-ground/40",
                   )}
                 >
                   <span
@@ -841,18 +835,18 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
                     className={cx(
                       "mt-0.5 grid size-6 shrink-0 place-items-center rounded-md",
                       selected
-                        ? "bg-text-primary text-background-primary-default"
-                        : "bg-background-secondary-default text-foreground-icon-secondary",
+                        ? "bg-ink text-surface"
+                        : "bg-ground text-ink-soft",
                     )}
                   >
                     <Icon className="size-3.5" />
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="flex items-center justify-between gap-2 text-body-2-semibold text-text-primary">
+                    <span className="flex items-center justify-between gap-2 text-compact font-semibold text-ink">
                       {option.label}
-                      {selected && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-text-primary" />}
+                      {selected && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />}
                     </span>
-                    <span className="mt-0.5 block text-caption-1-regular text-text-secondary">
+                    <span className="mt-0.5 block text-caption font-normal text-ink-soft">
                       {option.description}
                     </span>
                   </span>
@@ -863,20 +857,18 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
         </div>
 
         <div className={cx("grid grid-cols-1 gap-3", showPriority && "sm:grid-cols-[1fr_164px]")}>
-          <Input
+          <TextField
             label="Label (optional)"
             size="small"
-            fieldClassName={fieldClass}
             placeholder={isDecisionSource ? "e.g. Approved, Needs work" : "Shown on the line between nodes"}
             value={draft.label ?? ""}
             onChange={(label) => setDraft({ ...draft, label })}
           />
           {showPriority && (
-            <Input
+            <TextField
               label={isDecisionSource ? "Priority (low first)" : "Priority"}
               size="small"
               type="number"
-              fieldClassName={fieldClass}
               value={priority}
               onChange={setPriority}
             />
@@ -884,11 +876,11 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
         </div>
 
         {draft.kind === "forward" ? (
-          <div className="flex flex-col gap-2.5 border-t border-separator-border pt-3.5">
+          <div className="flex flex-col gap-2.5 border-t border-line pt-3.5">
             <div className="flex flex-col gap-0.5">
-              <span className="text-body-2-medium text-text-primary">When should this connection run?</span>
+              <span className="text-compact text-ink">When should this connection run?</span>
               {sourceHint && (
-                <p className="text-caption-1-regular text-text-tertiary">{sourceHint}</p>
+                <p className="text-caption font-normal text-ink-soft">{sourceHint}</p>
               )}
             </div>
 
@@ -908,20 +900,20 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
                     aria-checked={selected}
                     onClick={() => setForwardMode(option.value)}
                     className={cx(
-                      "flex cursor-pointer flex-col gap-1 rounded-xl border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                      "flex cursor-pointer flex-col gap-1 rounded-card border p-2.5 text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ink",
                       selected
-                        ? "border-text-primary bg-background-secondary-default/70"
-                        : "border-separator-border bg-background-primary-default hover:border-border-button-hover hover:bg-background-secondary-default/40",
+                        ? "border-ink bg-ground/70"
+                        : "border-line bg-surface hover:border-ink/35 hover:bg-ground/40",
                     )}
                   >
                     <span className="flex items-center justify-between gap-1.5">
-                      <span className="inline-flex items-center gap-1.5 text-body-2-semibold text-text-primary">
-                        <Icon aria-hidden className={cx("size-3.5 shrink-0", selected ? "text-text-primary" : "text-foreground-icon-tertiary")} />
+                      <span className="inline-flex items-center gap-1.5 text-compact font-semibold text-ink">
+                        <Icon aria-hidden className={cx("size-3.5 shrink-0", selected ? "text-ink" : "text-ink-soft")} />
                         {option.label}
                       </span>
-                      {selected && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-text-primary" />}
+                      {selected && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />}
                     </span>
-                    <span className="text-caption-2-regular leading-snug text-text-secondary">
+                    <span className="text-micro font-normal leading-snug text-ink-soft">
                       {option.description}
                     </span>
                   </button>
@@ -933,33 +925,33 @@ export function EdgeConditionModal({ edge, nodes, edges = [], onSave, onRemove, 
               <ConditionEditor draft={condition} nodes={nodes} producerNodes={producerNodes} onChange={setCondition} />
             )}
 
-            <p className="rounded-xl border border-separator-border bg-background-secondary-default/55 px-3 py-2 text-caption-1-regular text-text-secondary">
-              <span className="font-medium text-text-primary">Summary:</span> {previewText}
+            <p className="rounded-card border border-line bg-ground/55 px-3 py-2 text-caption font-normal text-ink-soft">
+              <span className="font-medium text-ink">Summary:</span> {previewText}
             </p>
           </div>
         ) : (
-          <div className="rounded-xl border border-separator-border bg-status-orange-background/45 px-3.5 py-2.5 text-caption-1-regular text-text-secondary">
-            <span className="font-medium text-text-primary">Revision target:</span>{" "}
+          <div className="rounded-card border border-line bg-ink/3 px-3.5 py-2.5 text-caption font-normal text-ink-soft">
+            <span className="font-medium text-ink">Revision target:</span>{" "}
             {previewText} Make sure the target node is an earlier forward ancestor in this workflow.
           </div>
         )}
-      </ModalBody>
+      </DialogBody>
 
-      <ModalFooter className="border-t border-separator-border pt-3 sm:justify-between">
+      <DialogFooter className="sm:justify-between">
         <Button
-          variant="ghost"
+          variant="quiet"
           size="small"
-          leadingIcon={RiDeleteBinLine}
-          className="text-text-secondary hover:bg-notification-error-background hover:text-text-error-primary"
-          onClick={onRemove}
+          icon={RiDeleteBinLine}
+          className="text-ink-soft hover:bg-fail/8 hover:text-fail"
+          onPress={onRemove}
         >
           Remove connection
         </Button>
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
-          <Button variant="secondary" size="small" onClick={onClose}>Cancel</Button>
-          <Button size="small" onClick={save}>Apply</Button>
+          <Button variant="secondary" size="small" onPress={onClose}>Cancel</Button>
+          <Button variant="primary" size="small" onPress={save}>Apply</Button>
         </div>
-      </ModalFooter>
-    </Modal>
+      </DialogFooter>
+    </DialogFrame>
   );
 }

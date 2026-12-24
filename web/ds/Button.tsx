@@ -1,14 +1,14 @@
 import type { RemixiconComponentType } from "@remixicon/react";
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 import {
   Button as AriaButton,
   Link,
-  ProgressBar,
   type ButtonProps as AriaButtonProps,
   type LinkProps,
 } from "react-aria-components";
 import { cx } from "./cx";
 import { focusRing, inkFill, press, stateMotion } from "./styles";
+import { Spinner } from "./Spinner";
 import { Tooltip } from "./Tooltip";
 
 export type IconComponent = RemixiconComponentType;
@@ -32,28 +32,35 @@ const BASE = cx(
   press,
 );
 
-const SIZES = { small: "h-8 px-2.5 text-compact", medium: "h-10 px-3 text-label" } as const;
+const SIZES = {
+  /** Inside a dense row, such as a card on the board. */
+  tiny: "h-6 rounded-md px-2 text-caption",
+  small: "h-8 px-2.5 text-compact",
+  medium: "h-10 px-3 text-label",
+} as const;
+const SQUARES = { tiny: "size-6 rounded-md", small: "size-8", medium: "size-10" } as const;
+
+export type ButtonSize = keyof typeof SIZES;
 
 export type ButtonVariant = keyof typeof VARIANTS;
 
 interface SharedProps extends Omit<AriaButtonProps, "children" | "className" | "style"> {
   variant?: ButtonVariant;
-  size?: "small" | "medium";
+  size?: ButtonSize;
   className?: string;
+  ref?: Ref<HTMLButtonElement>;
 }
 
 export interface ButtonProps extends SharedProps {
   children: ReactNode;
   icon?: IconComponent;
   trailingIcon?: IconComponent;
+  /** Shown when pointing at it: why it is off, or what it will do. */
+  tip?: string;
 }
 
-function Spinner() {
-  return (
-    <ProgressBar aria-label="Working" isIndeterminate className="absolute inset-0 flex items-center justify-center motion-safe:animate-fade-in">
-      <span className="size-4 rounded-full border-2 border-current border-e-transparent motion-safe:animate-spin" />
-    </ProgressBar>
-  );
+function Working() {
+  return <Spinner label="Working" className="absolute inset-0 motion-safe:animate-fade-in" />;
 }
 
 export function Button({
@@ -61,11 +68,13 @@ export function Button({
   size = "medium",
   icon: Leading,
   trailingIcon: Trailing,
+  tip,
   className,
   children,
   ...props
 }: ButtonProps) {
-  return (
+  const iconSize = size === "tiny" ? "size-3.5 shrink-0" : "size-4 shrink-0";
+  const button = (
     <AriaButton
       {...props}
       className={cx(
@@ -80,15 +89,16 @@ export function Button({
         <>
           {/* The label keeps its place while working, so the button does not change width. */}
           <span className={cx("inline-flex items-center gap-1.5 transition-opacity duration-150", isPending && "opacity-0")}>
-            {Leading && <Leading aria-hidden className="size-4 shrink-0" />}
+            {Leading && <Leading aria-hidden className={iconSize} />}
             {children}
-            {Trailing && <Trailing aria-hidden className="size-4 shrink-0" />}
+            {Trailing && <Trailing aria-hidden className={iconSize} />}
           </span>
-          {isPending && <Spinner />}
+          {isPending && <Working />}
         </>
       )}
     </AriaButton>
   );
+  return tip ? <Tooltip text={tip}>{button}</Tooltip> : button;
 }
 
 export interface IconButtonProps extends SharedProps {
@@ -103,12 +113,12 @@ export function IconButton({ variant = "quiet", size = "medium", icon: Glyph, la
       <AriaButton
         {...props}
         aria-label={label}
-        className={cx(BASE, focusRing, size === "small" ? "size-8" : "size-10", VARIANTS[variant], className)}
+        className={cx(BASE, focusRing, SQUARES[size], VARIANTS[variant], className)}
       >
         {({ isPending }) => (
           <>
-            <Glyph aria-hidden className={cx("size-4.5 transition-opacity duration-150", isPending && "opacity-0")} />
-            {isPending && <Spinner />}
+            <Glyph aria-hidden className={cx("transition-opacity duration-150", size === "tiny" ? "size-3.5" : "size-4.5", isPending && "opacity-0")} />
+            {isPending && <Working />}
           </>
         )}
       </AriaButton>
@@ -118,7 +128,7 @@ export function IconButton({ variant = "quiet", size = "medium", icon: Glyph, la
 
 interface ButtonLinkProps extends Omit<LinkProps, "children" | "className" | "style"> {
   icon?: IconComponent;
-  size?: "small" | "medium";
+  size?: ButtonSize;
   children: ReactNode;
 }
 

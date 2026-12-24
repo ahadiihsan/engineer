@@ -1,10 +1,10 @@
 import { useRef, useState } from "react";
-import { Button } from "@/components/base/buttons/button";
-import { Chip } from "@/components/base/badges/chip";
-import { Input } from "@/components/base/input/input";
 import { isIcmApiError } from "../api";
 import { Choice, ErrorNotice } from "../fields";
 import type { ActorProfile, ManagedTask, NodeExecution, WorkflowRun, WorkflowDef } from "../types";
+import { Button } from "@/ds/Button";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
 
 export function latestExecutions(run: WorkflowRun) {
   const latest = new Map<string, NodeExecution>();
@@ -58,9 +58,9 @@ export function ActionError({ error, refresh, busy }: {
   const message = error instanceof Error ? error.message : String(error);
   if (!isIcmApiError(error) || !error.isConflict) return <ErrorNotice message={message} />;
   return (
-    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-status-yellow-background p-3 text-body-2-regular text-status-yellow-text">
+    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-card bg-ink/6 p-3 text-compact font-normal text-ink">
       <p>Conflict (409) · {message}</p>
-      <Button variant="secondary" size="xs" disabled={busy} onClick={refresh}>Refresh</Button>
+      <Button variant="secondary" size="tiny" isDisabled={busy} onPress={refresh}>Refresh</Button>
     </div>
   );
 }
@@ -117,7 +117,7 @@ export function ActorFields({ actors, actor, showRole, disabled, roles = [] }: {
   const roleOptions = roles.length ? roles : actors.find(({ id }) => id === actor.actorId)?.roles ?? [];
   return (
     <div className="flex flex-col gap-2">
-      <Chip variant="caption" color="yellow" className="self-start">AdvisoryLocal</Chip>
+      <Tag tone="strong" className="self-start">AdvisoryLocal</Tag>
       {!!actors.length && <Choice label="Local actor" value={actor.actorId && actors.some(({ id }) => id === actor.actorId) ? actor.actorId : null}
         placeholder="Choose from the actor directory" options={actors.map(({ id, name }) => [id, name || id])}
         disabled={disabled} onChange={(id) => {
@@ -125,11 +125,11 @@ export function ActorFields({ actors, actor, showRole, disabled, roles = [] }: {
           const firstRole = actors.find((entry) => entry.id === id)?.roles.find((role) => !roles.length || roles.includes(role));
           if (firstRole) actor.setRole(firstRole);
         }} />}
-      <Input label="Actor ID" value={actor.actorId} onChange={actor.setActorId} size="small" isDisabled={disabled} />
+      <TextField label="Actor ID" value={actor.actorId} onChange={actor.setActorId} size="small" isDisabled={disabled} />
       {showRole && <>
         {!!roleOptions.length && <Choice label="Local role" value={roleOptions.includes(actor.role) ? actor.role : null}
           placeholder="Choose a role" options={roleOptions.map((role) => [role, role])} disabled={disabled} onChange={actor.setRole} />}
-        {!roles.length && <Input label="Actor role" size="small" value={actor.role} onChange={actor.setRole} isDisabled={disabled} />}
+        {!roles.length && <TextField label="Actor role" size="small" value={actor.role} onChange={actor.setRole} isDisabled={disabled} />}
       </>}
     </div>
   );

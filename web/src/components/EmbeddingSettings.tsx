@@ -1,20 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  RiAddLine,
-  RiAlertLine,
-  RiDeleteBinLine,
-  RiDownloadLine,
-  RiEditLine,
-  RiRefreshLine,
-  RiSettings3Line,
-} from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Spinner } from "@/components/base/spinner/spinner";
-import { cx } from "@/utils/cx";
+import { RiAddLine, RiDeleteBinLine, RiDownloadLine, RiEditLine, RiRefreshLine, RiSettings3Line } from "@remixicon/react";
+import { Radio, RadioGroup } from "react-aria-components";
 import type {
   CloudEmbeddingEndpoint,
   EmbeddingDownloadState,
@@ -22,8 +8,29 @@ import type {
   EmbeddingSettingsResponse,
 } from "../types";
 import { formatBytes } from "../utils/attachments";
+import { Button } from "@/ds/Button";
+import { Notice } from "@/ds/Notice";
+import { Segmented, type SegmentOption } from "@/ds/Segmented";
+import { Select } from "@/ds/Select";
+import { Skeleton } from "@/ds/Skeleton";
+import { Spinner } from "@/ds/Spinner";
+import { StatusMark } from "@/ds/Status";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 type Provider = "fastembed" | "open_ai_compat";
+
+const SOURCE_OPTIONS: readonly SegmentOption<Provider>[] = [
+  { id: "fastembed", label: "Local" },
+  { id: "open_ai_compat", label: "Cloud" },
+];
+
+const DEFAULT_DIMENSIONS = 768;
+const FULL_PERCENT = 100;
+const CARD = "flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest";
+const ROW = "px-4 py-3.5";
+const QUIET_DANGER = "text-fail data-hovered:bg-fail/5 data-hovered:text-fail";
 
 type Draft = {
   backend: Provider;
@@ -476,140 +483,124 @@ export function EmbeddingSettings() {
 
   if (loading && !data) {
     return (
-      <section className="flex max-w-2xl flex-col gap-4">
-        <div className="flex items-center gap-2 text-body-regular text-text-tertiary">
-          <Spinner size="sm" />
-          Loading embedding settings…
-        </div>
+      <section className={CARD}>
+        <Skeleton label="Loading embedding settings" rows={4} className="p-4" />
       </section>
     );
   }
 
   if (!data || !draft) {
     return (
-      <section className="flex max-w-2xl flex-col gap-4">
-        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Embeddings</h2>
-        <p
-          role="alert"
-          className="rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary"
-        >
+      <section className={CARD}>
+        <header className="flex flex-col gap-0.5 border-b border-line px-4 py-3.5">
+          <h2 className="text-heading text-ink">Embeddings</h2>
+        </header>
+        <Notice tone="error" className="m-4">
           {error || "Could not load embedding settings."}
-        </p>
+        </Notice>
       </section>
     );
   }
 
+  const recommendedLabel =
+    data.presets.find((preset) => preset.id === data.device.recommended_preset_id)?.label ??
+    data.device.recommended_preset_id;
+  const setupMessage = data.ready ? null : data.setup_message;
+  const sortedPresets = [...data.presets].sort((a, b) => a.download_size_bytes - b.download_size_bytes);
+
   return (
-    <section className="flex max-w-2xl flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-title-2-semibold tracking-tight text-text-primary">Embeddings</h2>
-        <Chip variant="caption" color={data.ready ? "lime" : "neutral"}>
-          {data.config.backend === "open_ai_compat" ? "Cloud" : "Local"} ·{" "}
-          {data.ready ? "Ready" : "Not configured"}
-        </Chip>
-      </div>
-      <p className="text-body-regular text-text-secondary">
-        Used for Context Resources semantic search and vector retrieval across languages.
-      </p>
-      <p className="text-caption-1-regular text-text-tertiary">
-        Device: {data.device.summary} →{" "}
-        {data.presets.find((preset) => preset.id === data.device.recommended_preset_id)?.label ??
-          data.device.recommended_preset_id}
-      </p>
+    <div className="flex flex-col gap-6">
+      <section className={CARD}>
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <h2 className="text-heading text-ink">Embeddings</h2>
+            <p className="text-body text-pretty text-ink-soft">
+              Used for Context Resources semantic search and vector retrieval across languages.
+            </p>
+          </div>
+          <Tag tone={data.ready ? "soft" : "outline"}>
+            {data.config.backend === "open_ai_compat" ? "Cloud" : "Local"} ·{" "}
+            {data.ready ? "Ready" : "Not configured"}
+          </Tag>
+        </header>
 
-      {!data.ready && data.setup_message && (
-        <div className="flex items-start gap-2 rounded-xl border border-border-button-default bg-background-secondary-default px-4 py-3 text-body-2-regular text-text-secondary">
-          <RiAlertLine className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-          <span>{data.setup_message}</span>
-        </div>
-      )}
-
-      {error && (
-        <div
-          role="alert"
-          className="rounded-xl border border-border-error-default bg-background-secondary-default px-4 py-2.5 text-body-2-regular text-text-error-primary"
-        >
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div
-          role="status"
-          className="rounded-xl border border-border-button-default bg-background-secondary-default px-4 py-2.5 text-body-2-regular text-text-secondary"
-        >
-          {notice}
-        </div>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        {data.config.enabled && (
-          <Button
-            variant="secondary"
-            size="small"
-            disabled={busy}
-            onClick={() => void handleDisable()}
-          >
-            Disable embeddings
-          </Button>
+        {(setupMessage || error || notice) && (
+          <div className="flex flex-col gap-2 border-b border-line p-4">
+            {setupMessage && <Notice>{setupMessage}</Notice>}
+            {error && <Notice tone="error">{error}</Notice>}
+            {notice && <Notice>{notice}</Notice>}
+          </div>
         )}
-        {draft.backend === "fastembed" && (
-          <>
-            <Button
-              variant="secondary"
-              size="small"
-              leadingIcon={RiRefreshLine}
-              disabled={busy || !selectedPresetDownloaded}
-              title={selectedPresetDownloaded ? undefined : "Download the selected preset first"}
-              onClick={() => void handleTest()}
-            >
-              {testing ? "Testing…" : "Test embedding"}
-            </Button>
-            <Button
-              variant="primary"
-              size="small"
-              leadingIcon={RiSettings3Line}
-              disabled={busy || !selectedPresetDownloaded}
-              title={selectedPresetDownloaded ? undefined : "Download the selected preset first"}
-              onClick={() => void handleSave()}
-            >
-              {saving ? "Saving…" : "Save & enable"}
-            </Button>
-          </>
-        )}
-      </div>
 
-      <div className="flex flex-col gap-3 rounded-panel border border-line bg-surface shadow-rest p-4">
-        <div>
-          <p className="text-body-medium text-text-primary">Model source</p>
-          <div className="mt-2 flex flex-wrap gap-2">
-            <Button
-              size="small"
-              variant={draft.backend === "fastembed" ? "primary" : "secondary"}
-              disabled={busy}
-              onClick={() => updateDraft({ backend: "fastembed" })}
-            >
-              Local
-            </Button>
-            <Button
-              size="small"
-              variant={draft.backend === "open_ai_compat" ? "primary" : "secondary"}
-              disabled={busy}
-              onClick={() => updateDraft({ backend: "open_ai_compat" })}
-            >
-              Cloud
-            </Button>
+        <div className="divide-y divide-line">
+          <div className={cx(ROW, "flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1")}>
+            <span className="text-label text-ink">Device</span>
+            <span className="text-body text-ink-soft">
+              {data.device.summary} → {recommendedLabel}
+            </span>
+          </div>
+          <div className={cx(ROW, "flex flex-wrap items-center justify-end gap-2")}>
+            {data.config.enabled && (
+              <Button variant="secondary" size="small" isDisabled={busy} onPress={() => void handleDisable()}>
+                Disable embeddings
+              </Button>
+            )}
+            {draft.backend === "fastembed" && (
+              <>
+                <Button
+                  variant="secondary"
+                  size="small"
+                  icon={RiRefreshLine}
+                  isDisabled={busy || !selectedPresetDownloaded}
+                  tip={selectedPresetDownloaded ? undefined : "Download the selected preset first"}
+                  onPress={() => void handleTest()}
+                >
+                  {testing ? "Testing…" : "Test embedding"}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="small"
+                  icon={RiSettings3Line}
+                  isDisabled={busy || !selectedPresetDownloaded}
+                  tip={selectedPresetDownloaded ? undefined : "Download the selected preset first"}
+                  onPress={() => void handleSave()}
+                >
+                  {saving ? "Saving…" : "Save & enable"}
+                </Button>
+              </>
+            )}
           </div>
         </div>
+      </section>
+
+      <section className={CARD}>
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3.5">
+          <h3 className="text-heading text-ink">Model source</h3>
+          <Segmented
+            label="Model source"
+            options={SOURCE_OPTIONS}
+            value={draft.backend}
+            onChange={(backend) => updateDraft({ backend })}
+            isDisabled={busy}
+          />
+        </header>
 
         {draft.backend === "fastembed" ? (
-          <div className="flex flex-col gap-3 border-t border-separator-border pt-3">
-            <div className="flex flex-col gap-1 rounded-2xl border border-border-button-default p-1.5">
-              {[...data.presets]
-                .sort((a, b) => a.download_size_bytes - b.download_size_bytes)
-                .map((preset) => {
+          <div className="divide-y divide-line">
+            <RadioGroup
+              aria-label="Embedding model"
+              value={draft.presetId}
+              onChange={(presetId) => {
+                const preset = data.presets.find(({ id }) => id === presetId);
+                if (preset) selectPreset(preset);
+              }}
+              isDisabled={busy}
+              className="divide-y divide-line"
+            >
+              {sortedPresets.map((preset) => {
                 const selected = draft.presetId === preset.id;
                 const recommended = preset.id === data.device.recommended_preset_id;
-                const activeDownload =
-                  data.download.preset_id === preset.id ? data.download : null;
+                const activeDownload = data.download.preset_id === preset.id ? data.download : null;
                 const isDownloadingPreset =
                   (data.download.status === "downloading" && activeDownload !== null) ||
                   startingPresetId === preset.id;
@@ -619,81 +610,62 @@ export function EmbeddingSettings() {
                     ? activeDownload.total_bytes
                     : preset.download_size_bytes;
                 const percent =
-                  totalBytes > 0
-                    ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
-                    : 0;
+                  totalBytes > 0 ? Math.min(FULL_PERCENT, Math.round((downloadedBytes / totalBytes) * FULL_PERCENT)) : 0;
                 return (
                   <div
                     key={preset.id}
-                    className={cx(
-                      "flex flex-col gap-2 rounded-xl p-3 transition-colors",
-                      selected && "bg-background-secondary-default",
-                    )}
+                    className={cx(ROW, "flex flex-col gap-2 transition-[background-color] duration-150", selected && "bg-ink/3")}
                   >
-                    <label className="flex cursor-pointer items-start gap-3">
-                      <input
-                        type="radio"
-                        name="embedding-preset"
-                        className="mt-1 accent-accent-600"
-                        style={{ accentColor: "var(--color-accent-600)" }}
-                        checked={selected}
-                        disabled={Boolean(busy)}
-                        onChange={() => selectPreset(preset)}
-                      />
+                    <Radio value={preset.id} className="group flex cursor-pointer items-start gap-3 data-disabled:cursor-not-allowed">
+                      <span
+                        aria-hidden
+                        className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border border-line-strong bg-surface transition-[border-color,background-color,box-shadow] duration-150 group-data-hovered:border-ink/35 group-data-selected:border-ink group-data-selected:bg-ink group-data-focus-visible:ring-2 group-data-focus-visible:ring-ink group-data-focus-visible:ring-offset-2 group-data-focus-visible:ring-offset-surface"
+                      >
+                        <span className="size-1.5 rounded-full bg-surface opacity-0 transition-opacity duration-150 group-data-selected:opacity-100" />
+                      </span>
                       <span className="flex min-w-0 flex-col gap-1">
                         <span className="flex flex-wrap items-center gap-2">
-                          <span className="text-body-medium text-text-primary">{preset.label}</span>
-                          {recommended && (
-                            <Chip variant="caption" color="lime">
-                              Recommended
-                            </Chip>
-                          )}
+                          <span className="text-label text-ink">{preset.label}</span>
+                          {recommended && <Tag>Recommended</Tag>}
                         </span>
-                        <span className="text-caption-1-regular text-text-secondary">
-                          {preset.description}
-                        </span>
-                        <span className="text-caption-1-regular text-text-secondary">
+                        <span className="text-caption font-normal text-ink-soft">{preset.description}</span>
+                        <span className="text-caption font-normal text-ink-soft">
                           {preset.dimensions}d · {preset.language_note}
                         </span>
                       </span>
-                    </label>
-                    <div className="flex flex-wrap items-center justify-between gap-2 ps-6">
+                    </Radio>
+                    {/* The radio group moves its selection on arrow keys from anywhere inside it; the buttons here are not choices. */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 ps-7" onKeyDown={(event) => event.stopPropagation()}>
                       {isDownloadingPreset ? (
                         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                          <span className="inline-flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
-                            <Spinner size="sm" />
-                            Downloading {percent}% · {formatBytes(downloadedBytes)} /{" "}
-                            {formatBytes(totalBytes)}
+                          <span className="inline-flex items-center gap-1.5 text-caption text-ink-soft">
+                            <Spinner size="small" label={`Downloading ${preset.label}`} />
+                            Downloading {percent}% · {formatBytes(downloadedBytes)} / {formatBytes(totalBytes)}
                           </span>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-background-tertiary-default">
+                          <div aria-hidden className="h-1.5 w-full overflow-hidden rounded-full bg-ink/8">
                             <div
-                              className="h-full rounded-full bg-accent-600 transition-[width] duration-200"
+                              className="h-full rounded-full bg-ink transition-[width] duration-200"
                               style={{ width: `${percent}%` }}
                             />
                           </div>
                         </div>
                       ) : preset.downloaded ? (
                         <>
-                          <span className="inline-flex items-center gap-1.5 text-caption-1-medium text-text-primary">
-                            <StatusDot color="green" halo={false} />
+                          <span className="inline-flex items-center gap-1.5 text-caption text-ink">
+                            <StatusMark state="done" />
                             Ready · {formatBytes(preset.cache_bytes || preset.download_size_bytes)}
                           </span>
                           {confirmRemoveId === preset.id ? (
                             <div className="flex items-center gap-1.5">
-                              <Button
-                                size="small"
-                                variant="secondary"
-                                disabled={Boolean(busy)}
-                                onClick={() => setConfirmRemoveId(null)}
-                              >
+                              <Button size="small" variant="secondary" isDisabled={busy} onPress={() => setConfirmRemoveId(null)}>
                                 Cancel
                               </Button>
                               <Button
                                 size="small"
                                 variant="danger"
-                                disabled={Boolean(busy)}
+                                isDisabled={busy}
                                 aria-label={`Remove ${preset.label}`}
-                                onClick={() => void handleRemove(preset)}
+                                onPress={() => void handleRemove(preset)}
                               >
                                 {removingId === preset.id ? "Removing…" : "Remove"}
                               </Button>
@@ -701,12 +673,12 @@ export function EmbeddingSettings() {
                           ) : (
                             <Button
                               size="small"
-                              variant="ghost"
-                              className="text-text-destructive dark:text-text-error-primary"
-                              leadingIcon={RiDeleteBinLine}
-                              disabled={Boolean(busy)}
+                              variant="quiet"
+                              className={QUIET_DANGER}
+                              icon={RiDeleteBinLine}
+                              isDisabled={busy}
                               aria-label={`Remove ${preset.label}`}
-                              onClick={() => setConfirmRemoveId(preset.id)}
+                              onPress={() => setConfirmRemoveId(preset.id)}
                             >
                               Remove
                             </Button>
@@ -714,17 +686,17 @@ export function EmbeddingSettings() {
                         </>
                       ) : (
                         <>
-                          <span className="inline-flex items-center gap-1.5 text-caption-1-medium text-text-secondary">
-                            <StatusDot color="yellow" halo={false} />
+                          <span className="inline-flex items-center gap-1.5 text-caption text-ink-soft">
+                            <StatusMark state="idle" />
                             Not downloaded · {formatBytes(preset.download_size_bytes)}
                           </span>
                           <Button
                             size="small"
                             variant="secondary"
-                            leadingIcon={RiDownloadLine}
-                            disabled={Boolean(busy) || data.download.status === "downloading"}
+                            icon={RiDownloadLine}
+                            isDisabled={busy || data.download.status === "downloading"}
                             aria-label={`Download ${preset.label}`}
-                            onClick={() => void handleDownload(preset)}
+                            onPress={() => void handleDownload(preset)}
                           >
                             Download
                           </Button>
@@ -734,40 +706,35 @@ export function EmbeddingSettings() {
                   </div>
                 );
               })}
-            </div>
+            </RadioGroup>
 
             {selectedPreset && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className={cx(ROW, "grid grid-cols-1 gap-3 sm:grid-cols-2")}>
                 <Select
                   label="Output dimensions"
-                  selectedKey={draft.dimensions}
-                  onSelectionChange={(key) => {
-                    if (key) updateDraft({ dimensions: String(key) });
-                  }}
+                  options={dimensionOptions.map((dimensions) => ({
+                    id: String(dimensions),
+                    label: dimensions === selectedPreset.dimensions ? `${dimensions} (default)` : String(dimensions),
+                  }))}
+                  value={draft.dimensions}
+                  onChange={(dimensions) => updateDraft({ dimensions })}
                   isDisabled={busy}
-                >
-                  {dimensionOptions.map((dimensions) => (
-                    <SelectItem key={dimensions} id={String(dimensions)} textValue={`${dimensions} dimensions`}>
-                      {dimensions}
-                      {dimensions === selectedPreset.dimensions ? " (default)" : ""}
-                    </SelectItem>
-                  ))}
-                </Select>
+                />
               </div>
             )}
 
-            <p className="text-caption-1-regular text-text-tertiary">
+            <p className={cx(ROW, "text-caption font-normal text-pretty text-ink-soft")}>
               Models download only when you click Download. Files are stored in{" "}
               <code className="font-mono">{data.cache_dir}</code>. EmbeddingGemma ONNX builds come
               from the onnx-community mirror under the Gemma license.
             </p>
           </div>
         ) : (
-          <div className="flex flex-col gap-3 border-t border-separator-border pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <p className="text-body-medium text-text-primary">Cloud endpoints</p>
-                <p className="text-caption-1-regular text-text-tertiary">
+          <div className="divide-y divide-line">
+            <div className={cx(ROW, "flex flex-wrap items-center justify-between gap-3")}>
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <p className="text-label text-ink">Cloud endpoints</p>
+                <p className="text-body text-pretty text-ink-soft">
                   Add OpenAI-compatible API endpoints and pick which one to use.
                 </p>
               </div>
@@ -775,9 +742,9 @@ export function EmbeddingSettings() {
                 <Button
                   size="small"
                   variant="secondary"
-                  leadingIcon={RiAddLine}
-                  disabled={busy || cloudBusy}
-                  onClick={() => {
+                  icon={RiAddLine}
+                  isDisabled={busy || cloudBusy}
+                  onPress={() => {
                     setConfirmCloudDeleteId(null);
                     setCloudError("");
                     setCloudEditor(emptyCloudDraft());
@@ -789,112 +756,93 @@ export function EmbeddingSettings() {
             </div>
 
             {data.cloud_endpoints.length === 0 && !cloudEditor && (
-              <p className="rounded-xl border border-separator-border bg-background-secondary-default px-4 py-3 text-body-2-regular text-text-secondary">
-                No cloud endpoints yet.
-              </p>
+              <p className={cx(ROW, "text-body text-ink-soft")}>No cloud endpoints yet.</p>
             )}
-            {data.cloud_endpoints.length > 0 && (
-              <div className="flex flex-col gap-1 rounded-2xl border border-border-button-default p-1.5">
-                {data.cloud_endpoints.map((endpoint) => {
-                  const isActive =
-                    data.config.backend === "open_ai_compat" &&
-                    data.active_cloud_endpoint === endpoint.id;
-                  return (
-                    <div
-                      key={endpoint.id}
-                      className={cx(
-                        "flex flex-col gap-2 rounded-xl p-3 transition-colors",
-                        isActive && "bg-background-secondary-default",
-                      )}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-body-medium text-text-primary">
-                              {endpoint.label || endpoint.model}
-                            </span>
-                            {isActive && (
-                              <Chip variant="caption" color="lime">
-                                Active
-                              </Chip>
-                            )}
-                          </div>
-                          <p className="truncate font-mono text-caption-1-regular text-text-secondary">
-                            {endpoint.model} · {endpoint.base_url}
-                          </p>
-                          <p className="text-caption-1-regular text-text-secondary">
-                            {endpoint.dimensions ?? 768}d ·{" "}
-                            {endpoint.has_api_key || endpoint.api_key_env
-                              ? "API key configured"
-                              : "No API key"}
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {!isActive && (
-                            <Button
-                              size="small"
-                              variant="secondary"
-                              disabled={busy || cloudBusy}
-                              aria-label={`Use ${endpoint.label || endpoint.model}`}
-                              onClick={() => void activateCloudEndpoint(endpoint)}
-                            >
-                              Use
-                            </Button>
-                          )}
-                          <Button
-                            size="small"
-                            variant="ghost"
-                            leadingIcon={RiEditLine}
-                            disabled={busy || cloudBusy}
-                            aria-label={`Edit ${endpoint.label || endpoint.model}`}
-                            onClick={() => {
-                              setConfirmCloudDeleteId(null);
-                              setCloudError("");
-                              setCloudEditor(cloudDraftFromEndpoint(endpoint));
-                            }}
-                          >
-                            Edit
-                          </Button>
-                          {confirmCloudDeleteId === endpoint.id ? (
-                            <>
-                              <Button
-                                size="small"
-                                variant="secondary"
-                                disabled={busy || cloudBusy}
-                                onClick={() => setConfirmCloudDeleteId(null)}
-                              >
-                                Cancel
-                              </Button>
-                              <Button
-                                size="small"
-                                variant="danger"
-                                disabled={busy || cloudBusy}
-                                aria-label={`Remove ${endpoint.label || endpoint.model}`}
-                                onClick={() => void deleteCloudEndpoint(endpoint)}
-                              >
-                                Remove
-                              </Button>
-                            </>
-                          ) : (
-                            <Button
-                              size="small"
-                              variant="ghost"
-                              className="text-text-destructive dark:text-text-error-primary"
-                              leadingIcon={RiDeleteBinLine}
-                              disabled={busy || cloudBusy}
-                              aria-label={`Remove ${endpoint.label || endpoint.model}`}
-                              onClick={() => setConfirmCloudDeleteId(endpoint.id)}
-                            >
-                              Remove
-                            </Button>
-                          )}
-                        </div>
-                      </div>
+            {data.cloud_endpoints.map((endpoint) => {
+              const isActive =
+                data.config.backend === "open_ai_compat" && data.active_cloud_endpoint === endpoint.id;
+              const endpointName = endpoint.label || endpoint.model;
+              return (
+                <div
+                  key={endpoint.id}
+                  className={cx(ROW, "flex flex-wrap items-start justify-between gap-3", isActive && "bg-ink/3")}
+                >
+                  <div className="flex min-w-0 flex-col gap-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-label text-ink">{endpointName}</span>
+                      {isActive && <Tag>Active</Tag>}
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                    <p className="truncate font-mono text-caption font-normal text-ink-soft">
+                      {endpoint.model} · {endpoint.base_url}
+                    </p>
+                    <p className="text-caption font-normal text-ink-soft">
+                      {endpoint.dimensions ?? DEFAULT_DIMENSIONS}d ·{" "}
+                      {endpoint.has_api_key || endpoint.api_key_env ? "API key configured" : "No API key"}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!isActive && (
+                      <Button
+                        size="small"
+                        variant="secondary"
+                        isDisabled={busy || cloudBusy}
+                        aria-label={`Use ${endpointName}`}
+                        onPress={() => void activateCloudEndpoint(endpoint)}
+                      >
+                        Use
+                      </Button>
+                    )}
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      icon={RiEditLine}
+                      isDisabled={busy || cloudBusy}
+                      aria-label={`Edit ${endpointName}`}
+                      onPress={() => {
+                        setConfirmCloudDeleteId(null);
+                        setCloudError("");
+                        setCloudEditor(cloudDraftFromEndpoint(endpoint));
+                      }}
+                    >
+                      Edit
+                    </Button>
+                    {confirmCloudDeleteId === endpoint.id ? (
+                      <>
+                        <Button
+                          size="small"
+                          variant="secondary"
+                          isDisabled={busy || cloudBusy}
+                          onPress={() => setConfirmCloudDeleteId(null)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="danger"
+                          isDisabled={busy || cloudBusy}
+                          aria-label={`Remove ${endpointName}`}
+                          onPress={() => void deleteCloudEndpoint(endpoint)}
+                        >
+                          Remove
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="small"
+                        variant="quiet"
+                        className={QUIET_DANGER}
+                        icon={RiDeleteBinLine}
+                        isDisabled={busy || cloudBusy}
+                        aria-label={`Remove ${endpointName}`}
+                        onPress={() => setConfirmCloudDeleteId(endpoint.id)}
+                      >
+                        Remove
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
 
             {cloudEditor && (
               <form
@@ -902,18 +850,16 @@ export function EmbeddingSettings() {
                   event.preventDefault();
                   void saveCloudEndpoint();
                 }}
-                className="flex flex-col gap-3 border-t border-separator-border pt-3"
+                className={cx(ROW, "flex flex-col gap-3")}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-body-medium text-text-primary">
-                    {cloudEditor.id ? "Edit endpoint" : "Add endpoint"}
-                  </p>
+                  <p className="text-label text-ink">{cloudEditor.id ? "Edit endpoint" : "Add endpoint"}</p>
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       size="small"
                       variant="secondary"
-                      disabled={cloudBusy}
-                      onClick={() => {
+                      isDisabled={cloudBusy}
+                      onPress={() => {
                         setCloudError("");
                         setCloudEditor(null);
                       }}
@@ -923,26 +869,19 @@ export function EmbeddingSettings() {
                     <Button
                       size="small"
                       variant="secondary"
-                      leadingIcon={RiRefreshLine}
-                      disabled={cloudBusy || cloudTesting}
-                      onClick={() => void testCloudEndpoint()}
+                      icon={RiRefreshLine}
+                      isDisabled={cloudBusy || cloudTesting}
+                      onPress={() => void testCloudEndpoint()}
                     >
                       {cloudTesting ? "Testing…" : "Test connection"}
                     </Button>
-                    <Button type="submit" size="small" variant="primary" disabled={cloudBusy}>
+                    <Button type="submit" size="small" variant="primary" isDisabled={cloudBusy}>
                       {cloudBusy ? "Saving…" : cloudEditor.id ? "Update endpoint" : "Add endpoint"}
                     </Button>
                   </div>
                 </div>
-                {cloudError && (
-                  <p
-                    role="alert"
-                    className="rounded-xl border border-border-error-default bg-background-primary-default px-3.5 py-2.5 text-body-2-regular text-text-error-primary"
-                  >
-                    {cloudError}
-                  </p>
-                )}
-                <Input
+                {cloudError && <Notice tone="error">{cloudError}</Notice>}
+                <TextField
                   label="Label"
                   placeholder="Ollama local"
                   value={cloudEditor.label}
@@ -950,7 +889,7 @@ export function EmbeddingSettings() {
                   isDisabled={cloudBusy}
                   isRequired
                 />
-                <Input
+                <TextField
                   label="Base URL"
                   placeholder="http://localhost:11434/v1"
                   value={cloudEditor.baseUrl}
@@ -959,7 +898,7 @@ export function EmbeddingSettings() {
                   isRequired
                 />
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Input
+                  <TextField
                     label="Model"
                     placeholder="text-embedding-3-small"
                     value={cloudEditor.model}
@@ -967,7 +906,7 @@ export function EmbeddingSettings() {
                     isDisabled={cloudBusy}
                     isRequired
                   />
-                  <Input
+                  <TextField
                     label="Dimensions"
                     placeholder="768"
                     value={cloudEditor.dimensions}
@@ -976,7 +915,7 @@ export function EmbeddingSettings() {
                     isRequired
                   />
                 </div>
-                <Input
+                <TextField
                   label="Max tokens"
                   placeholder="2048"
                   value={cloudEditor.maxTokens}
@@ -984,14 +923,14 @@ export function EmbeddingSettings() {
                   isDisabled={cloudBusy}
                 />
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Input
+                  <TextField
                     label="Query prefix (optional)"
                     placeholder="search_query: "
                     value={cloudEditor.queryPrefix}
                     onChange={(value) => updateCloudEditor({ queryPrefix: value })}
                     isDisabled={cloudBusy}
                   />
-                  <Input
+                  <TextField
                     label="Document prefix (optional)"
                     placeholder="search_document: "
                     value={cloudEditor.documentPrefix}
@@ -999,52 +938,41 @@ export function EmbeddingSettings() {
                     isDisabled={cloudBusy}
                   />
                 </div>
-                <div className="border-t border-separator-border pt-3">
-                  <p className="text-body-medium text-text-primary">API key</p>
-                  <p className="mt-1 text-caption-1-regular text-text-tertiary">
-                    Provide an environment variable name or store a key encrypted in{" "}
-                    <code className="font-mono">config.yaml</code>. Never displayed after saving.
-                  </p>
-                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Input
+                <div className="flex flex-col gap-3 border-t border-line pt-3">
+                  <div className="flex flex-col gap-0.5">
+                    <p className="text-label text-ink">API key</p>
+                    <p className="text-body text-pretty text-ink-soft">
+                      Provide an environment variable name or store a key encrypted in{" "}
+                      <code className="font-mono">config.yaml</code>. Never displayed after saving.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <TextField
                       label="API key env var"
                       placeholder="OPENAI_API_KEY"
                       value={cloudEditor.apiKeyEnv}
                       onChange={(value) => updateCloudEditor({ apiKeyEnv: value })}
                       isDisabled={cloudBusy}
                     />
-                    <Input
+                    <TextField
                       label={cloudEditor.hasApiKey ? "Replace stored API key" : "Or enter API key"}
                       type="password"
-                      placeholder={
-                        cloudEditor.hasApiKey ? "Saved · enter a new key to replace" : "sk-..."
-                      }
+                      placeholder={cloudEditor.hasApiKey ? "Saved · enter a new key to replace" : "sk-..."}
                       value={cloudEditor.apiKey}
-                      onChange={(value) =>
-                        updateCloudEditor({ apiKey: value, clearApiKey: false })
-                      }
+                      onChange={(value) => updateCloudEditor({ apiKey: value, clearApiKey: false })}
                       isDisabled={cloudBusy}
                     />
                   </div>
                   {cloudEditor.hasApiKey && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      <Chip variant="caption" color="lime">
-                        API key saved
-                      </Chip>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Tag>API key saved</Tag>
                       <Button
-                        size="xs"
-                        variant="ghost"
-                        disabled={cloudBusy}
-                        onClick={() =>
-                          updateCloudEditor({
-                            apiKey: "",
-                            clearApiKey: !cloudEditor.clearApiKey,
-                          })
-                        }
+                        size="tiny"
+                        variant="quiet"
+                        isDisabled={cloudBusy}
+                        onPress={() => updateCloudEditor({ apiKey: "", clearApiKey: !cloudEditor.clearApiKey })}
                       >
-                        {cloudEditor.clearApiKey
-                          ? "Keep stored key on save"
-                          : "Clear stored key on save"}
+                        {cloudEditor.clearApiKey ? "Keep stored key on save" : "Clear stored key on save"}
                       </Button>
                     </div>
                   )}
@@ -1053,7 +981,7 @@ export function EmbeddingSettings() {
             )}
           </div>
         )}
-      </div>
-    </section>
+      </section>
+    </div>
   );
 }

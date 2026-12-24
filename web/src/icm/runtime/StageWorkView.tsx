@@ -15,16 +15,9 @@ import {
   RiPlayLine,
   RiRefreshLine,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
-import { Chip } from "@/components/base/badges/chip";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { Spinner } from "@/components/base/spinner/spinner";
-import { Textarea } from "@/components/base/textarea/textarea";
-import { useThemeMode } from "@/components/application/theme/theme-toggle";
+import { useThemeMode } from "@/src/utils/theme";
 import { MarkdownEditor } from "../../components/MarkdownEditor";
 import { RichMarkdown } from "../../components/RichMarkdown";
-import { cx } from "@/utils/cx";
 import * as icmApi from "../api";
 import { Choice, ErrorNotice, readable } from "../fields";
 import type {
@@ -44,6 +37,13 @@ import {
   ActionError, ActorFields, approverRole, latestExecutions, rememberActor, useActor, useRunAction,
 } from "./runActions";
 import { useArtifactBodies } from "./useArtifactBodies";
+import { Button } from "@/ds/Button";
+import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Spinner } from "@/ds/Spinner";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 export function findDownstreamActiveNode(
   run: RunDetailDto,
@@ -399,14 +399,14 @@ export function StageWorkView({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background-primary-default">
+    <div className="flex min-h-0 flex-1 flex-col bg-surface">
       {/* Pinned stage state header */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-separator-border bg-background-primary-default px-4 sm:px-5">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 sm:px-5">
         <div className="flex min-w-0 items-center gap-2">
-          <h3 className="truncate text-body-semibold text-text-primary">{node.name}</h3>
+          <h3 className="truncate text-label font-semibold text-ink">{node.name}</h3>
           <NodeStatus execution={execution} />
           {participantLabel && (
-            <span className="hidden truncate text-caption-2-regular text-text-tertiary sm:inline">
+            <span className="hidden truncate text-micro font-normal text-ink-soft sm:inline">
               {participantLabel}
             </span>
           )}
@@ -419,24 +419,24 @@ export function StageWorkView({
           <ActionError error={action.error ?? contextError} busy={action.busy} refresh={() => void action.reload()} />
 
           {execution.blocked_reason && (
-            <div className="rounded-xl bg-notification-error-background px-4 py-3 text-body-2-regular text-notification-error-foreground">
+            <div className="rounded-card bg-fail/8 px-4 py-3 text-compact font-normal text-fail">
               {execution.blocked_reason}
             </div>
           )}
 
           {isSkipped && (
-            <div className="rounded-xl border border-dashed border-separator-border-strong bg-background-secondary-default/60 px-5 py-8 text-center">
-              <p className="text-body-medium text-text-primary">This step was skipped</p>
-              <p className="mt-1 text-body-2-regular text-text-secondary">
+            <div className="rounded-card border border-dashed border-line-strong bg-ground/60 px-5 py-8 text-center">
+              <p className="text-label text-ink">This step was skipped</p>
+              <p className="mt-1 text-compact font-normal text-ink-soft">
                 The workflow took another path for this work item.
               </p>
             </div>
           )}
 
           {isShielded && !isSkipped && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-separator-border bg-background-secondary-default/70 px-4 py-3 text-body-2-regular text-text-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-ground/70 px-4 py-3 text-compact font-normal text-ink-soft">
               <div className="flex min-w-0 flex-1 items-start gap-2">
-                <RiLockLine aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" />
+                <RiLockLine aria-hidden className="mt-0.5 size-4 shrink-0 text-ink-soft" />
                 <p className="min-w-0">
                   {isWaitingApproval
                     ? "Artifact is shielded while awaiting approval. Send back or reject to make changes."
@@ -451,9 +451,9 @@ export function StageWorkView({
                 <Button
                   size="small"
                   variant="secondary"
-                  leadingIcon={RiRefreshLine}
-                  disabled={action.busy}
-                  onClick={() => void action.perform(() => icmApi.retryNode(
+                  icon={RiRefreshLine}
+                  isDisabled={action.busy}
+                  onPress={() => void action.perform(() => icmApi.retryNode(
                     workspaceId,
                     run.id,
                     node.id,
@@ -468,9 +468,9 @@ export function StageWorkView({
                 <Button
                   size="small"
                   variant="secondary"
-                  leadingIcon={RiRefreshLine}
-                  disabled={action.busy}
-                  onClick={() => void action.perform(() => icmApi.reopenNode(
+                  icon={RiRefreshLine}
+                  isDisabled={action.busy}
+                  onPress={() => void action.perform(() => icmApi.reopenNode(
                     workspaceId,
                     run.id,
                     node.id,
@@ -485,8 +485,8 @@ export function StageWorkView({
                 <Button
                   size="small"
                   variant="secondary"
-                  leadingIcon={RiArrowGoBackLine}
-                  onClick={() => onRequestRewindPrompt(downstreamActiveNode, node)}
+                  icon={RiArrowGoBackLine}
+                  onPress={() => onRequestRewindPrompt(downstreamActiveNode, node)}
                 >
                   Ask {downstreamActiveNode.name} to rewind
                 </Button>
@@ -511,57 +511,51 @@ export function StageWorkView({
                   return (
                     <section
                       key={path}
-                      className="flex flex-col overflow-hidden rounded-xl border border-separator-border bg-background-primary-default"
+                      className="flex flex-col overflow-hidden rounded-card border border-line bg-surface"
                     >
                       <div
                         className={cx(
-                          "flex flex-wrap items-center justify-between gap-2 bg-background-secondary-default/40 px-3 py-2",
-                          expanded && "border-b border-separator-border",
+                          "flex flex-wrap items-center justify-between gap-2 bg-ground/40 px-3 py-2",
+                          expanded && "border-b border-line",
                         )}
                       >
                         <button
                           type="button"
                           aria-expanded={expanded}
                           onClick={() => toggleExpanded(path)}
-                          className="group/art flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-0.5 text-start outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                          className="group/art flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-0.5 text-start outline-none focus-visible:ring-2 focus-visible:ring-ink"
                         >
                           <RiArrowDownSLine
                             aria-hidden
                             className={cx(
-                              "size-4 shrink-0 text-foreground-icon-tertiary transition-[transform,color] duration-150 group-hover/art:text-text-primary",
+                              "size-4 shrink-0 text-ink-soft transition-[transform,color] duration-150 group-hover/art:text-ink",
                               !expanded && "-rotate-90",
                             )}
                           />
-                          <RiFileTextLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
-                          <span className="truncate text-caption-1-semibold text-text-primary">{path}</span>
+                          <RiFileTextLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+                          <span className="truncate text-caption font-semibold text-ink">{path}</span>
                           {!exists && (
-                            <span className="shrink-0 text-caption-2-regular text-text-tertiary">(empty)</span>
+                            <span className="shrink-0 text-micro font-normal text-ink-soft">(empty)</span>
                           )}
                         </button>
 
                         {expanded && (
                           <div className="flex shrink-0 items-center gap-2">
-                            <ButtonGroup size="small">
-                              <ButtonGroupItem
-                                size="small"
-                                iconOnly
-                                selected={mode === "preview"}
-                                leadingIcon={RiEyeLine}
-                                aria-label={`Preview ${path}`}
-                                title="Preview"
-                                onClick={() => {
+                            <ButtonGroup>
+                              <GroupButton
+                                isSelected={mode === "preview"}
+                                icon={RiEyeLine}
+                                label={`Preview ${path}`}
+                                onPress={() => {
                                   setArtifactModes((prev) => ({ ...prev, [path]: "preview" }));
                                   if (isEditing) setEditingPath(null);
                                 }}
                               />
-                              <ButtonGroupItem
-                                size="small"
-                                iconOnly
-                                selected={mode === "raw"}
-                                leadingIcon={RiCodeSSlashLine}
-                                aria-label={`Raw Markdown ${path}`}
-                                title="Raw Markdown"
-                                onClick={() => {
+                              <GroupButton
+                                isSelected={mode === "raw"}
+                                icon={RiCodeSSlashLine}
+                                label={`Raw Markdown ${path}`}
+                                onPress={() => {
                                   setArtifactModes((prev) => ({ ...prev, [path]: "raw" }));
                                 }}
                               />
@@ -574,8 +568,8 @@ export function StageWorkView({
                                     <Button
                                       size="small"
                                       variant="secondary"
-                                      disabled={action.busy}
-                                      onClick={() => {
+                                      isDisabled={action.busy}
+                                      onPress={() => {
                                         setArtifactDraft(body);
                                         setEditingPath(null);
                                       }}
@@ -583,9 +577,10 @@ export function StageWorkView({
                                       Cancel
                                     </Button>
                                     <Button
+                                      variant="primary"
                                       size="small"
-                                      disabled={action.busy}
-                                      onClick={() => void saveArtifact(path, body)}
+                                      isDisabled={action.busy}
+                                      onPress={() => void saveArtifact(path, body)}
                                     >
                                       {canProposeEditForParity ? "Check parity" : "Save"}
                                     </Button>
@@ -594,9 +589,9 @@ export function StageWorkView({
                                   <Button
                                     size="small"
                                     variant="secondary"
-                                    leadingIcon={RiEditLine}
-                                    disabled={action.busy || loading || Boolean(loadError)}
-                                    onClick={() => void startEditing(path, body)}
+                                    icon={RiEditLine}
+                                    isDisabled={action.busy || loading || Boolean(loadError)}
+                                    onPress={() => void startEditing(path, body)}
                                   >
                                     {canReopenToEdit
                                       ? "Reopen & edit"
@@ -615,7 +610,7 @@ export function StageWorkView({
 
                       {expanded && (
                         isEditing ? (
-                          <div className="bg-background-primary-default">
+                          <div className="bg-surface">
                             <MarkdownEditor
                               value={artifactDraft}
                               onChange={setArtifactDraft}
@@ -625,7 +620,7 @@ export function StageWorkView({
                           </div>
                         ) : loading ? (
                           <div className="grid place-items-center py-10">
-                            <Spinner size="sm" aria-label={`Loading ${path}`} />
+                            <Spinner size="small" label={`Loading ${path}`} />
                           </div>
                         ) : loadError ? (
                           <div className="flex flex-col items-start gap-3 p-5">
@@ -633,16 +628,16 @@ export function StageWorkView({
                             <Button
                               size="small"
                               variant="secondary"
-                              leadingIcon={RiRefreshLine}
-                              disabled={action.busy}
-                              onClick={() => void action.reload()}
+                              icon={RiRefreshLine}
+                              isDisabled={action.busy}
+                              onPress={() => void action.reload()}
                             >
                               Try again
                             </Button>
                           </div>
                         ) : exists && body.trim() ? (
                           mode === "raw" ? (
-                            <pre className="overflow-x-auto whitespace-pre-wrap bg-background-secondary-default/25 p-5 font-mono text-body-2-regular text-text-primary">
+                            <pre className="overflow-x-auto whitespace-pre-wrap bg-ground/25 p-5 font-mono text-compact font-normal text-ink">
                               {body}
                             </pre>
                           ) : (
@@ -652,12 +647,12 @@ export function StageWorkView({
                           )
                         ) : (
                           <div className="flex flex-col items-center gap-3 px-6 py-8 text-center">
-                            <RiFileTextLine aria-hidden className="size-5 text-foreground-icon-tertiary" />
+                            <RiFileTextLine aria-hidden className="size-5 text-ink-soft" />
                             <div className="flex flex-col gap-1">
-                              <p className="text-body-2-medium text-text-primary">
+                              <p className="text-compact text-ink">
                                 {isReady ? "Ready to start" : "No deliverable yet"}
                               </p>
-                              <p className="max-w-sm text-caption-1-regular text-text-secondary">
+                              <p className="max-w-sm text-caption font-normal text-ink-soft">
                                 {node.description || (isReady
                                   ? "Start this step to begin drafting or open the session."
                                   : "Draft content directly or open the session to generate it.")}
@@ -666,10 +661,11 @@ export function StageWorkView({
                             <div className="flex flex-wrap justify-center gap-2">
                               {isReady && (
                                 <Button
+                                  variant="primary"
                                   size="small"
-                                  leadingIcon={RiPlayLine}
-                                  disabled={action.busy}
-                                  onClick={() => void action.perform(() => icmApi.startNode(
+                                  icon={RiPlayLine}
+                                  isDisabled={action.busy}
+                                  onPress={() => void action.perform(() => icmApi.startNode(
                                     workspaceId,
                                     run.id,
                                     node.id,
@@ -681,7 +677,7 @@ export function StageWorkView({
                                 </Button>
                               )}
                               {isRunning && onOpenAgent && (
-                                <Button size="small" variant="secondary" onClick={onOpenAgent}>
+                                <Button size="small" variant="secondary" onPress={onOpenAgent}>
                                   {isHumanOnly ? "Ask agent (Q&A)" : "Open session"}
                                 </Button>
                               )}
@@ -694,13 +690,13 @@ export function StageWorkView({
                 })}
               </div>
             ) : (
-              <section className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-separator-border-strong bg-background-secondary-default/40 px-6 py-10 text-center">
-                <RiFileTextLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
+              <section className="flex flex-col items-center gap-3 rounded-card border border-dashed border-line-strong bg-ground/40 px-6 py-10 text-center">
+                <RiFileTextLine aria-hidden className="size-6 text-ink-soft" />
                 <div className="flex flex-col gap-1">
-                  <p className="text-body-medium text-text-primary">
+                  <p className="text-label text-ink">
                     {isReady ? "Ready to start" : "No deliverables declared"}
                   </p>
-                  <p className="max-w-sm text-body-2-regular text-text-secondary">
+                  <p className="max-w-sm text-compact font-normal text-ink-soft">
                     {node.description || (isReady
                       ? "Start this step to begin or open the session."
                       : "This step has no declared output artifacts.")}
@@ -709,10 +705,11 @@ export function StageWorkView({
                 <div className="flex flex-wrap justify-center gap-2">
                   {isReady && (
                     <Button
+                      variant="primary"
                       size="small"
-                      leadingIcon={RiPlayLine}
-                      disabled={action.busy}
-                      onClick={() => void action.perform(() => icmApi.startNode(
+                      icon={RiPlayLine}
+                      isDisabled={action.busy}
+                      onPress={() => void action.perform(() => icmApi.startNode(
                         workspaceId,
                         run.id,
                         node.id,
@@ -724,7 +721,7 @@ export function StageWorkView({
                     </Button>
                   )}
                   {isRunning && onOpenAgent && (
-                    <Button size="small" variant="secondary" onClick={onOpenAgent}>
+                    <Button size="small" variant="secondary" onPress={onOpenAgent}>
                       {isHumanOnly ? "Ask agent (Q&A)" : "Open session"}
                     </Button>
                   )}
@@ -736,8 +733,8 @@ export function StageWorkView({
           {/* Internal checklist (only when node defines any) */}
           {!isSkipped && execution.internal_tasks.length > 0 && (
             <section className="flex flex-col gap-2">
-              <h3 className="text-body-2-semibold text-text-primary">Checklist</h3>
-              <ul className="flex flex-col divide-y divide-separator-border rounded-xl border border-separator-border bg-background-primary-default">
+              <h3 className="text-compact font-semibold text-ink">Checklist</h3>
+              <ul className="flex flex-col divide-y divide-line rounded-card border border-line bg-surface">
                 {execution.internal_tasks.map((task) => {
                   const done = task.status === "done";
                   return (
@@ -746,18 +743,18 @@ export function StageWorkView({
                         type="button"
                         disabled={!canToggleChecklist || action.busy}
                         onClick={() => void toggleInternalTask(task.id, task.status)}
-                        className="flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-start text-body-2-regular transition-colors hover:bg-background-secondary-default/60 disabled:cursor-default"
+                        className="flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-start text-compact font-normal transition-colors hover:bg-ground/60 disabled:cursor-default"
                       >
                         {done ? (
-                          <RiCheckboxFill aria-hidden className="size-4 shrink-0 text-notification-success-foreground" />
+                          <RiCheckboxFill aria-hidden className="size-4 shrink-0 text-ink" />
                         ) : (
-                          <RiCheckboxBlankLine aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                          <RiCheckboxBlankLine aria-hidden className="size-4 shrink-0 text-ink-soft" />
                         )}
-                        <span className={cx("flex-1", done ? "text-text-tertiary line-through" : "text-text-primary")}>
+                        <span className={cx("flex-1", done ? "text-ink-soft line-through" : "text-ink")}>
                           {task.title}
                         </span>
                         {task.status === "skipped" && (
-                          <Chip variant="caption" color="neutral">Skipped</Chip>
+                          <Tag tone="outline">Skipped</Tag>
                         )}
                       </button>
                     </li>
@@ -769,21 +766,21 @@ export function StageWorkView({
 
           {/* Human input / Q&A (only when waiting_human or decisions exist) */}
           {!isSkipped && (isWaitingHuman || (current?.decisions?.trim() ?? "").length > 0) && (
-            <section className="flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default/50 p-4">
+            <section className="flex flex-col gap-3 rounded-card border border-line bg-ground/50 p-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="text-body-2-semibold text-text-primary">
+                <h3 className="text-compact font-semibold text-ink">
                   {isWaitingHuman ? "Input requested" : "Notes & decisions"}
                 </h3>
-                {isWaitingHuman && <Chip variant="caption" color="yellow">Needs input</Chip>}
+                {isWaitingHuman && <Tag tone="strong">Needs input</Tag>}
               </div>
               {current?.decisions?.trim() && (
-                <div className="rounded-lg border border-separator-border bg-background-primary-default p-3.5 text-body-2-regular">
+                <div className="rounded-control border border-line bg-surface p-3.5 text-compact font-normal">
                   <RichMarkdown content={current.decisions} theme={theme} />
                 </div>
               )}
               {isWaitingHuman && (
                 <div className="flex flex-col gap-2">
-                  <Textarea
+                  <TextField
                     label=""
                     placeholder="Write your reply…"
                     size="small"
@@ -795,9 +792,10 @@ export function StageWorkView({
                   {askActor && <ActorFields actors={actors} actor={actor} disabled={action.busy} />}
                   <div className="flex justify-end">
                     <Button
+                      variant="primary"
                       size="small"
-                      disabled={action.busy || !reply.trim() || !actorId}
-                      onClick={async () => {
+                      isDisabled={action.busy || !reply.trim() || !actorId}
+                      onPress={async () => {
                         const ok = await action.perform(() => icmApi.submitHumanInput(
                           workspaceId,
                           run.id,
@@ -819,25 +817,25 @@ export function StageWorkView({
           {/* Trunk integration section on Delivery stage */}
           {!isSkipped && isDeliveryStage && trunks.length > 0 && (
             <section className="flex flex-col gap-2.5">
-              <h3 className="text-body-2-semibold text-text-primary">Trunk integration</h3>
+              <h3 className="text-compact font-semibold text-ink">Trunk integration</h3>
               <div className="flex flex-col gap-2">
                 {trunks.map((trunk) => (
                   <div
                     key={trunk.repo}
-                    className="flex flex-col gap-2.5 rounded-xl border border-separator-border bg-background-secondary-default/40 p-3.5"
+                    className="flex flex-col gap-2.5 rounded-card border border-line bg-ground/40 p-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="text-body-2-semibold text-text-primary">{trunk.repo}</span>
-                        <span className="truncate font-mono text-caption-1-regular text-text-secondary">
+                        <span className="text-compact font-semibold text-ink">{trunk.repo}</span>
+                        <span className="truncate font-mono text-caption font-normal text-ink-soft">
                           {trunk.trunk_branch} → {trunk.base_branch}
                         </span>
                       </div>
-                      <Chip variant="caption" color={trunk.integrated ? "lime" : "neutral"}>
+                      <Tag tone={trunk.integrated ? "soft" : "outline"}>
                         {trunk.integrated ? "Integrated" : "Pending integration"}
-                      </Chip>
+                      </Tag>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-caption-1-regular text-text-secondary">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-caption font-normal text-ink-soft">
                       <span>
                         Merged tasks: {trunk.merged_tasks.length > 0 ? trunk.merged_tasks.join(", ") : "None"}
                         {trunk.handoff_pr_url ? ` · PR: ${trunk.handoff_pr_url}` : ""}
@@ -846,16 +844,16 @@ export function StageWorkView({
                         <Button
                           size="small"
                           variant="secondary"
-                          disabled={action.busy || trunk.integrated}
-                          onClick={() => setDeliverySelection({ trunk, mode: "merge" })}
+                          isDisabled={action.busy || trunk.integrated}
+                          onPress={() => setDeliverySelection({ trunk, mode: "merge" })}
                         >
                           Integrate (Merge)
                         </Button>
                         <Button
                           size="small"
                           variant="secondary"
-                          disabled={action.busy}
-                          onClick={() => setDeliverySelection({ trunk, mode: "pr_export" })}
+                          isDisabled={action.busy}
+                          onPress={() => setDeliverySelection({ trunk, mode: "pr_export" })}
                         >
                           Record PR Handoff
                         </Button>
@@ -870,15 +868,15 @@ export function StageWorkView({
           {/* Approval history (only when past approvals exist) */}
           {execution.approvals.length > 0 && (
             <section className="flex flex-col gap-2">
-              <h3 className="text-body-2-semibold text-text-primary">Review history</h3>
+              <h3 className="text-compact font-semibold text-ink">Review history</h3>
               <ul className="flex flex-col gap-1.5">
                 {execution.approvals.map((item, idx) => (
-                  <li key={idx} className="flex flex-wrap items-center gap-2 rounded-lg border border-separator-border bg-background-secondary-default/40 px-3 py-2 text-caption-1-regular">
-                    <Chip variant="caption" color={item.decision.decision === "approved" ? "lime" : "rose"}>
+                  <li key={idx} className="flex flex-wrap items-center gap-2 rounded-control border border-line bg-ground/40 px-3 py-2 text-caption font-normal">
+                    <Tag tone={item.decision.decision === "approved" ? "soft" : "fail"}>
                       {readable(item.decision.decision)}
-                    </Chip>
-                    <span className="font-medium text-text-primary">{item.actor_id}</span>
-                    {item.comment && <span className="text-text-secondary">— {item.comment}</span>}
+                    </Tag>
+                    <span className="font-medium text-ink">{item.actor_id}</span>
+                    {item.comment && <span className="text-ink-soft">— {item.comment}</span>}
                   </li>
                 ))}
               </ul>
@@ -890,13 +888,13 @@ export function StageWorkView({
       {/* Dedicated Review & Approval footer when awaiting approval; compact bar otherwise */}
       {!isSkipped && (
         isWaitingApproval ? (
-          <footer className="flex shrink-0 flex-col gap-3 border-t border-separator-border bg-background-primary-default px-5 py-3.5">
+          <footer className="flex shrink-0 flex-col gap-3 border-t border-line bg-surface px-5 py-3.5">
             <div className="flex flex-col gap-0.5">
               <div className="flex items-center gap-2">
-                <h3 className="text-body-2-semibold text-text-primary">Review &amp; Approval</h3>
-                <Chip variant="caption" color="yellow">Action required</Chip>
+                <h3 className="text-compact font-semibold text-ink">Review &amp; Approval</h3>
+                <Tag tone="strong">Action required</Tag>
               </div>
-              <p className="text-caption-1-regular text-text-secondary">
+              <p className="text-caption font-normal text-ink-soft">
                 {submissionChanged
                   ? "A deliverable changed after it was submitted. Submit it again to review the new version."
                   : editingPath !== null
@@ -924,13 +922,13 @@ export function StageWorkView({
               value={comment}
               onChange={(e) => setComment(e.target.value)}
               disabled={action.busy}
-              className="w-full resize-none rounded-lg border border-border-button-default bg-background-primary-default px-3 py-2 text-body-2-regular text-text-primary placeholder:text-text-tertiary outline-none focus:border-border-button-active focus:ring-2 focus:ring-border-focus-ring"
+              className="w-full resize-none rounded-control border border-line-strong bg-surface px-3 py-2 text-compact font-normal text-ink placeholder:text-ink-soft outline-none focus:border-ink/50 focus:ring-2 focus:ring-ink"
             />
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setDetailsOpen(true)}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-caption-1-medium text-text-tertiary transition-colors hover:bg-background-secondary-default hover:text-text-secondary"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-control px-2 py-1 text-caption text-ink-soft transition-colors hover:bg-ground hover:text-ink-soft"
               >
                 <RiInformationLine aria-hidden className="size-3.5" />
                 <span>Technical details</span>
@@ -939,9 +937,9 @@ export function StageWorkView({
                 <Button
                   size="small"
                   variant="secondary"
-                  leadingIcon={RiCloseLine}
-                  disabled={action.busy || !digest || !approverKnown}
-                  onClick={() => void decide("rejected")}
+                  icon={RiCloseLine}
+                  isDisabled={action.busy || !digest || !approverKnown}
+                  onPress={() => void decide("rejected")}
                 >
                   Reject
                 </Button>
@@ -949,9 +947,9 @@ export function StageWorkView({
                   <Button
                     size="small"
                     variant="secondary"
-                    leadingIcon={RiArrowGoBackLine}
-                    disabled={action.busy}
-                    onClick={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
+                    icon={RiArrowGoBackLine}
+                    isDisabled={action.busy}
+                    onPress={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
                   >
                     Send back
                   </Button>
@@ -960,18 +958,19 @@ export function StageWorkView({
                   <Button
                     size="small"
                     variant="secondary"
-                    leadingIcon={RiRefreshLine}
-                    disabled={action.busy}
-                    onClick={() => void submitAgain()}
+                    icon={RiRefreshLine}
+                    isDisabled={action.busy}
+                    onPress={() => void submitAgain()}
                   >
                     Submit again
                   </Button>
                 )}
                 <Button
+                  variant="primary"
                   size="small"
-                  leadingIcon={RiCheckLine}
-                  disabled={action.busy || !reviewReady || !approverKnown}
-                  onClick={() => void decide("approved")}
+                  icon={RiCheckLine}
+                  isDisabled={action.busy || !reviewReady || !approverKnown}
+                  onPress={() => void decide("approved")}
                 >
                   Approve
                 </Button>
@@ -979,11 +978,11 @@ export function StageWorkView({
             </div>
           </footer>
         ) : (
-          <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-separator-border bg-background-primary-default px-5 py-3">
+          <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-5 py-3">
             <button
               type="button"
               onClick={() => setDetailsOpen(true)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-caption-1-medium text-text-tertiary transition-colors hover:bg-background-secondary-default hover:text-text-secondary"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-control px-2 py-1 text-caption text-ink-soft transition-colors hover:bg-ground hover:text-ink-soft"
             >
               <RiInformationLine aria-hidden className="size-3.5" />
               <span>Technical details</span>
@@ -1008,18 +1007,19 @@ export function StageWorkView({
                   <Button
                     size="small"
                     variant="secondary"
-                    leadingIcon={RiArrowGoBackLine}
-                    disabled={action.busy}
-                    onClick={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
+                    icon={RiArrowGoBackLine}
+                    isDisabled={action.busy}
+                    onPress={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
                   >
                     Send back
                   </Button>
                 )}
                 <Button
+                  variant="primary"
                   size="small"
-                  leadingIcon={RiCheckLine}
-                  disabled={action.busy}
-                  onClick={() => void action.perform(() => icmApi.completeNode(
+                  icon={RiCheckLine}
+                  isDisabled={action.busy}
+                  onPress={() => void action.perform(() => icmApi.completeNode(
                     workspaceId,
                     run.id,
                     node.id,
@@ -1041,10 +1041,11 @@ export function StageWorkView({
 
             {isReady && (
               <Button
+                variant="primary"
                 size="small"
-                leadingIcon={RiPlayLine}
-                disabled={action.busy}
-                onClick={() => void action.perform(() => icmApi.startNode(
+                icon={RiPlayLine}
+                isDisabled={action.busy}
+                onPress={() => void action.perform(() => icmApi.startNode(
                   workspaceId,
                   run.id,
                   node.id,
@@ -1058,7 +1059,7 @@ export function StageWorkView({
 
             {isCompleted && (
               <>
-                <span className="inline-flex items-center gap-1.5 text-body-2-medium text-notification-success-foreground">
+                <span className="inline-flex items-center gap-1.5 text-compact text-ink">
                   <RiCheckLine aria-hidden className="size-4" />
                   Completed
                 </span>
@@ -1066,9 +1067,9 @@ export function StageWorkView({
                   <Button
                     size="small"
                     variant="secondary"
-                    leadingIcon={RiArrowGoBackLine}
-                    disabled={action.busy}
-                    onClick={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
+                    icon={RiArrowGoBackLine}
+                    isDisabled={action.busy}
+                    onPress={() => { setReviseTargetId(revisionTargets[0]?.id ?? null); setReviseReason(""); setReviseOpen(true); }}
                   >
                     Send back
                   </Button>
@@ -1082,12 +1083,12 @@ export function StageWorkView({
 
       {/* Send back / Revision modal */}
       {reviseOpen && (
-        <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) setReviseOpen(false); }}>
-          <ModalHeader
+        <DialogFrame isOpen onOpenChange={(open) => { if (!open && !action.busy) setReviseOpen(false); }} size="small">
+          <DialogHeader
             title={`Send back from ${node.name}`}
             description="Choose an earlier step to revise. Downstream steps will rerun once updated."
           />
-          <ModalBody className="flex flex-col gap-3">
+          <DialogBody className="flex flex-col gap-3">
             <Choice
               label="Send back to"
               value={reviseTargetId}
@@ -1095,7 +1096,7 @@ export function StageWorkView({
               onChange={setReviseTargetId}
               disabled={action.busy}
             />
-            <Textarea
+            <TextField
               label="What needs to change?"
               size="small"
               rows={3}
@@ -1104,12 +1105,13 @@ export function StageWorkView({
               isDisabled={action.busy}
             />
             {askActor && <ActorFields actors={actors} actor={actor} disabled={action.busy} />}
-          </ModalBody>
-          <ModalFooter>
-            <Button variant="secondary" disabled={action.busy} onClick={() => setReviseOpen(false)}>Cancel</Button>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="secondary" isDisabled={action.busy} onPress={() => setReviseOpen(false)}>Cancel</Button>
             <Button
-              disabled={action.busy || !reviseTargetId || !reviseReason.trim() || !actorId}
-              onClick={async () => {
+              variant="primary"
+              isDisabled={action.busy || !reviseTargetId || !reviseReason.trim() || !actorId}
+              onPress={async () => {
                 if (!reviseTargetId) return;
                 const ok = await action.perform(() => icmApi.requestRevision(
                   workspaceId,
@@ -1128,8 +1130,8 @@ export function StageWorkView({
             >
               Send back
             </Button>
-          </ModalFooter>
-        </Modal>
+          </DialogFooter>
+        </DialogFrame>
       )}
 
       {/* Delivery trunk merge / PR handoff modal */}

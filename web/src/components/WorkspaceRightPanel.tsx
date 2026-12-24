@@ -6,10 +6,10 @@ import {
   RiLayoutRightLine,
   RiTerminalBoxLine,
 } from "@remixicon/react";
-import { cx } from "@/utils/cx";
 import { DiffReviewPane } from "./DiffReviewPane";
 import { FilePreviewPane } from "./FilePreviewPane";
 import { TerminalPane } from "./TerminalPane";
+import { cx } from "@/ds/cx";
 
 export type RightPanelTabKind = "terminal" | "file" | "diff";
 
@@ -48,9 +48,9 @@ export function WorkspaceRightPanel({
   onOpenInDirectory,
 }: WorkspaceRightPanelProps) {
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-s border-separator-border bg-background-primary-default">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-s border-line bg-surface">
       {/* Tab bar */}
-      <div className="flex h-[45px] shrink-0 items-center justify-between gap-1 border-b border-separator-border bg-background-secondary-default px-1.5">
+      <div className="flex h-[45px] shrink-0 items-center justify-between gap-1 border-b border-line bg-ground px-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
@@ -60,10 +60,10 @@ export function WorkspaceRightPanel({
                 role="tab"
                 aria-selected={isActive}
                 className={cx(
-                  "group/tab flex max-w-[200px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-caption-1-medium transition-colors duration-150",
+                  "group/tab flex max-w-[200px] shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2.5 py-1.5 text-caption transition-colors duration-150",
                   isActive
-                    ? "bg-background-primary-default text-text-primary shadow-2xs"
-                    : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+                    ? "bg-surface text-ink shadow-rest"
+                    : "text-ink-soft hover:bg-ink/6 hover:text-ink",
                 )}
                 onClick={() => onSelectTab(tab.id)}
               >
@@ -73,8 +73,8 @@ export function WorkspaceRightPanel({
                     className={cx(
                       "size-3.5 shrink-0",
                       isActive
-                        ? "text-foreground-icon-primary"
-                        : "text-foreground-icon-tertiary",
+                        ? "text-ink"
+                        : "text-ink-soft",
                     )}
                   />
                 ) : tab.kind === "diff" ? (
@@ -83,8 +83,8 @@ export function WorkspaceRightPanel({
                     className={cx(
                       "size-3.5 shrink-0",
                       isActive
-                        ? "text-foreground-icon-primary"
-                        : "text-foreground-icon-tertiary",
+                        ? "text-ink"
+                        : "text-ink-soft",
                     )}
                   />
                 ) : (
@@ -93,8 +93,8 @@ export function WorkspaceRightPanel({
                     className={cx(
                       "size-3.5 shrink-0",
                       isActive
-                        ? "text-foreground-icon-primary"
-                        : "text-foreground-icon-tertiary",
+                        ? "text-ink"
+                        : "text-ink-soft",
                     )}
                   />
                 )}
@@ -108,7 +108,7 @@ export function WorkspaceRightPanel({
                     onCloseTab(tab.id);
                   }}
                   className={cx(
-                    "inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                    "inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-ink-soft outline-none transition-colors duration-150 hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink",
                     isActive ? "opacity-80 hover:opacity-100" : "opacity-0 group-hover/tab:opacity-100 focus-visible:opacity-100",
                   )}
                 >
@@ -123,7 +123,7 @@ export function WorkspaceRightPanel({
               aria-label="New terminal tab"
               title="New terminal"
               onClick={onNewTerminal}
-              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control text-ink-soft outline-none transition-colors duration-150 hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
             >
               <RiAddLine aria-hidden className="size-4" />
             </button>
@@ -135,7 +135,7 @@ export function WorkspaceRightPanel({
           aria-label="Hide side panel"
           title="Hide side panel"
           onClick={onCollapse}
-          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control text-ink-soft outline-none transition-colors duration-150 hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
         >
           <RiLayoutRightLine aria-hidden className="size-4" />
         </button>
@@ -145,15 +145,15 @@ export function WorkspaceRightPanel({
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {tabs.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-            <RiTerminalBoxLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-            <p className="text-body-2-regular text-text-secondary">
+            <RiTerminalBoxLine aria-hidden className="size-6 text-ink-soft" />
+            <p className="text-compact font-normal text-ink-soft">
               No panes open.
             </p>
             {onNewTerminal && (
               <button
                 type="button"
                 onClick={onNewTerminal}
-                className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-caption-1-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-ground px-3 py-1.5 text-caption text-ink outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink"
               >
                 <RiAddLine aria-hidden className="size-3.5" />
                 New terminal

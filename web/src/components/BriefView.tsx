@@ -131,12 +131,12 @@ function EvidenceList({
           key={item.file}
           type="button"
           onClick={() => onSelectArtifact?.(item.file)}
-          className="flex items-center justify-between rounded-xl border border-separator-border bg-background-primary-default px-3 py-2 text-left transition-colors cursor-pointer hover:border-accent-400"
+          className="flex items-center justify-between rounded-card border border-line bg-surface px-3 py-2 text-left transition-colors cursor-pointer hover:border-ink/45"
         >
-          <span className="font-mono text-caption-1-semibold text-accent-600 underline underline-offset-2">
+          <span className="font-mono text-caption font-semibold text-ink underline underline-offset-2">
             {item.label}
           </span>
-          <span className="text-caption-1-medium text-text-secondary">
+          <span className="text-caption text-ink-soft">
             Preview →
           </span>
         </button>

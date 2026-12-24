@@ -26,15 +26,7 @@ import {
   RiLayoutColumnLine,
   RiLayoutLine,
   RiPlayCircleLine,
-  RiSubtractLine,
-} from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
-import { CloseButton } from "@/components/base/buttons/close-button";
-import { AlertDialog } from "@/components/base/modal/modal";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
+  RiSubtractLine, RiCloseLine } from "@remixicon/react";
 import * as icmApi from "../api";
 import { readable } from "../fields";
 import type {
@@ -68,6 +60,11 @@ import { computeVerticalEdgeRoutes, estimateNodeHeight } from "./edgeRouting";
 import { NodeInspector } from "./NodeInspector";
 import { NodePaletteMenu } from "./NodePaletteMenu";
 import { EditWorkflowDetailsDialog } from "./WorkflowDetailsDialog";
+import { Button, IconButton } from "@/ds/Button";
+import { ConfirmDialog } from "@/ds/Dialog";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 interface AnchorRect {
   left: number;
@@ -182,9 +179,9 @@ export function BoardColumnsLayer({
             <div
               key={`${column}-${index}`}
               className={cx(
-                "h-full shrink-0 border-e border-separator-border",
+                "h-full shrink-0 border-e border-line",
                 index === 0 && "border-s",
-                index % 2 === 1 ? "bg-background-primary-default/35" : "bg-transparent",
+                index % 2 === 1 ? "bg-surface/35" : "bg-transparent",
               )}
               style={{ width: `${scaledWidth}px` }}
             />
@@ -205,21 +202,22 @@ export function BoardColumnsLayer({
               top: `${y + (BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING + 24) * zoom}px`,
             }}
           >
-            <div className="flex w-64 flex-col items-center gap-3 rounded-2xl border border-dashed border-border-button-hover bg-background-primary-default/95 px-5 py-5 text-center shadow-xs">
-              <div className="grid size-10 place-items-center rounded-xl bg-status-lime-background text-status-lime-text">
+            <div className="flex w-64 flex-col items-center gap-3 rounded-panel border border-dashed border-ink/35 bg-surface/95 px-5 py-5 text-center shadow-rest">
+              <div className="grid size-10 place-items-center rounded-card bg-ink/6 text-ink">
                 <RiPlayCircleLine aria-hidden className="size-5" />
               </div>
               <div className="flex flex-col gap-0.5">
-                <p className="text-body-semibold text-text-primary">Start in {columns[0]}</p>
-                <p className="text-caption-1-regular text-text-secondary">
+                <p className="text-label font-semibold text-ink">Start in {columns[0]}</p>
+                <p className="text-caption font-normal text-ink-soft">
                   Add a Start node, then branch vertically or add more columns.
                 </p>
               </div>
               <Button
+                variant="primary"
                 size="small"
-                leadingIcon={RiAddLine}
-                disabled={busy || hasStart}
-                onClick={() => onAddStartNode(columns[0])}
+                icon={RiAddLine}
+                isDisabled={busy || hasStart}
+                onPress={() => onAddStartNode(columns[0])}
               >
                 Add Start node
               </Button>
@@ -230,7 +228,7 @@ export function BoardColumnsLayer({
 
       {/* Sticky top column header bar */}
       <div
-        className="pointer-events-auto absolute inset-x-0 top-0 flex border-b border-separator-border bg-background-primary-default"
+        className="pointer-events-auto absolute inset-x-0 top-0 flex border-b border-line bg-surface"
         style={{ height: `${BOARD_COLUMN_HEADER_HEIGHT}px`, zIndex: 5 }}
       >
         <div className="relative min-w-0 flex-1 overflow-hidden">
@@ -248,10 +246,10 @@ export function BoardColumnsLayer({
                 <div
                   key={`header-${column}-${index}`}
                   className={cx(
-                    "group/col flex h-full shrink-0 items-center justify-between gap-1.5 border-e border-separator-border",
+                    "group/col flex h-full shrink-0 items-center justify-between gap-1.5 border-e border-line",
                     scaledWidth < 190 ? "px-1.5" : "px-3",
                     index === 0 && "border-s",
-                    ungrouped && "bg-background-secondary-default/60",
+                    ungrouped && "bg-ground/60",
                   )}
                   style={{ width: `${scaledWidth}px` }}
                 >
@@ -261,12 +259,12 @@ export function BoardColumnsLayer({
                         title="Default ungrouped column. Nodes here are marked not visible on the board and this column cannot be deleted."
                         className="inline-flex min-w-0 items-center gap-1.5 px-1"
                       >
-                        <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-                        <span className="truncate text-body-2-semibold text-text-secondary">{column}</span>
+                        <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+                        <span className="truncate text-compact font-semibold text-ink-soft">{column}</span>
                         {scaledWidth >= 220 && (
-                          <Chip variant="caption" color="neutral" className="rounded-full px-2 py-0.5">
+                          <Tag tone="outline" className="rounded-full px-2 py-0.5">
                             Not visible
-                          </Chip>
+                          </Tag>
                         )}
                       </div>
                     ) : isEditing ? (
@@ -280,12 +278,12 @@ export function BoardColumnsLayer({
                           if (event.key === "Enter") commitRename(index, column);
                           if (event.key === "Escape") setEditingIndex(null);
                         }}
-                        className="h-7 w-full min-w-0 rounded-md border border-border-button-active bg-background-primary-default px-2 text-body-2-semibold text-text-primary outline-none focus:ring-2 focus:ring-border-focus-ring"
+                        className="h-7 w-full min-w-0 rounded-md border border-ink/50 bg-surface px-2 text-compact font-semibold text-ink outline-none focus:ring-2 focus:ring-ink"
                       />
                     ) : readOnly ? (
                       <span
                         title={column}
-                        className="truncate px-1 py-1 text-body-2-semibold text-text-primary"
+                        className="truncate px-1 py-1 text-compact font-semibold text-ink"
                       >
                         {column}
                       </span>
@@ -295,19 +293,19 @@ export function BoardColumnsLayer({
                         disabled={busy}
                         title={column}
                         onClick={() => startRename(index, column)}
-                        className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-start transition-colors duration-150 hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed"
+                        className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-start transition-colors duration-150 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed"
                       >
-                        <span className="truncate text-body-2-semibold text-text-primary">{column}</span>
+                        <span className="truncate text-compact font-semibold text-ink">{column}</span>
                         {scaledWidth >= 190 && (
                           <RiEditLine
                             aria-hidden
-                            className="size-3 shrink-0 text-foreground-icon-tertiary opacity-0 transition-opacity duration-150 group-hover/col:opacity-100"
+                            className="size-3 shrink-0 text-ink-soft opacity-0 transition-opacity duration-150 group-hover/col:opacity-100"
                           />
                         )}
                       </button>
                     )}
                     {scaledWidth >= 160 && (
-                      <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-background-secondary-default px-1.5 text-caption-2-semibold text-text-secondary tabular-nums">
+                      <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-ground px-1.5 text-micro font-semibold text-ink-soft tabular-nums">
                         {count}
                       </span>
                     )}
@@ -324,11 +322,11 @@ export function BoardColumnsLayer({
                         onClick={(event) => onOpenColumnPalette(column, event.currentTarget)}
                         className={cx(
                           "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors duration-150",
-                          "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                          "outline-none focus-visible:ring-2 focus-visible:ring-ink",
                           "disabled:cursor-not-allowed disabled:opacity-50",
                           isPaletteHere
-                            ? "bg-text-primary text-background-primary-default"
-                            : "text-foreground-icon-secondary hover:bg-background-secondary-default hover:text-text-primary",
+                            ? "bg-ink text-surface"
+                            : "text-ink-soft hover:bg-ground hover:text-ink",
                         )}
                       >
                         <RiAddLine aria-hidden className="size-4" />
@@ -340,7 +338,7 @@ export function BoardColumnsLayer({
                         title="Collapse No group"
                         aria-label="Collapse No group"
                         onClick={onCollapseUngrouped}
-                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-ink-soft transition-colors duration-150 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
                       >
                         <RiArrowLeftSLine aria-hidden className="size-4" />
                       </button>
@@ -352,7 +350,7 @@ export function BoardColumnsLayer({
                         title={count > 0 ? `Remove column ${column} (moves ${count} ${count === 1 ? "node" : "nodes"} to ${UNGROUPED_COLUMN})` : `Remove column ${column}`}
                         aria-label={`Remove column ${column}`}
                         onClick={() => onRemoveColumn?.(column)}
-                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary transition-colors duration-150 hover:bg-notification-error-background hover:text-text-error-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-ink-soft transition-colors duration-150 hover:bg-fail/8 hover:text-fail outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RiDeleteBinLine aria-hidden className="size-3.5" />
                       </button>
@@ -433,7 +431,7 @@ export function CanvasDock({
 
   return (
     <Panel position={inspectorOpen ? "bottom-left" : "bottom-center"} className={cx("mb-4", inspectorOpen && "ms-4")}>
-      <div className="relative flex items-center gap-1 rounded-2xl border border-separator-border bg-background-primary-default p-1.5 shadow-sm">
+      <div className="relative flex items-center gap-1 rounded-panel border border-line bg-surface p-1.5 shadow-rest">
         {!readOnly && onAddColumn && (
           <button
             type="button"
@@ -441,26 +439,26 @@ export function CanvasDock({
             title="Add a new board column"
             aria-label="Add board column"
             onClick={onAddColumn}
-            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium whitespace-nowrap text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-2.5 text-compact whitespace-nowrap text-ink transition-colors duration-150 hover:border-ink/35 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <RiLayoutColumnLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+            <RiLayoutColumnLine aria-hidden className="size-4 text-ink-soft" />
             Add column
           </button>
         )}
 
         {!readOnly && hasNodes && onAutoLayout && (
           <>
-            <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
+            <span aria-hidden className="mx-0.5 h-5 w-px bg-line" />
             <button
               type="button"
               disabled={busy}
               onClick={onAutoLayout}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium whitespace-nowrap text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-2.5 text-compact whitespace-nowrap text-ink transition-colors duration-150 hover:border-ink/35 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <RiLayoutLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+              <RiLayoutLine aria-hidden className="size-4 text-ink-soft" />
               Auto-layout
             </button>
-            <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
+            <span aria-hidden className="mx-0.5 h-5 w-px bg-line" />
           </>
         )}
 
@@ -470,11 +468,11 @@ export function CanvasDock({
             aria-label="Zoom out"
             disabled={zoom <= minZoom + 0.005}
             onClick={() => void zoomOut({ duration: 160 })}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border border-border-button-default bg-background-primary-default text-foreground-icon-secondary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-control border border-line-strong bg-surface text-ink-soft transition-colors duration-150 hover:border-ink/35 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RiSubtractLine aria-hidden className="size-4" />
           </button>
-          <span className="w-11 text-center text-body-2-medium text-text-secondary tabular-nums select-none">
+          <span className="w-11 text-center text-compact text-ink-soft tabular-nums select-none">
             {percent}
           </span>
           <button
@@ -482,21 +480,21 @@ export function CanvasDock({
             aria-label="Zoom in"
             disabled={zoom >= maxZoom - 0.005}
             onClick={() => void zoomIn({ duration: 160 })}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border border-border-button-default bg-background-primary-default text-foreground-icon-secondary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-control border border-line-strong bg-surface text-ink-soft transition-colors duration-150 hover:border-ink/35 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RiAddLine aria-hidden className="size-4" />
           </button>
         </div>
 
-        <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
+        <span aria-hidden className="mx-0.5 h-5 w-px bg-line" />
 
         <button
           type="button"
           aria-label="Fit workflow to view"
           onClick={handleFit}
-          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium whitespace-nowrap text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-2.5 text-compact whitespace-nowrap text-ink transition-colors duration-150 hover:border-ink/35 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink"
         >
-          <RiFocus3Line aria-hidden className="size-4 text-foreground-icon-secondary" />
+          <RiFocus3Line aria-hidden className="size-4 text-ink-soft" />
           Fit
         </button>
       </div>
@@ -949,39 +947,39 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-background-full text-text-primary">
+    <div className="flex h-full min-h-0 flex-col bg-ground text-ink">
       {/* Desktop-only screen notice */}
       <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center lg:hidden">
-        <div className="grid size-12 place-items-center rounded-2xl bg-background-secondary-default text-foreground-icon-secondary">
+        <div className="grid size-12 place-items-center rounded-panel bg-ground text-ink-soft">
           <RiLayoutColumnLine aria-hidden className="size-6" />
         </div>
         <div className="flex max-w-sm flex-col gap-1">
-          <h2 className="text-title-3-semibold text-text-primary">Workflow Editor requires a desktop screen</h2>
-          <p className="text-body-regular text-text-secondary">
+          <h2 className="text-title text-ink">Workflow Editor requires a desktop screen</h2>
+          <p className="text-body text-ink-soft">
             Expand your browser window to at least 1024px wide to edit board columns and vertical workflow connections.
           </p>
         </div>
-        <Button variant="secondary" leadingIcon={RiArrowLeftLine} onClick={() => dirty ? setConfirm(true) : onBack()}>
+        <Button variant="secondary" icon={RiArrowLeftLine} onPress={() => dirty ? setConfirm(true) : onBack()}>
           Back to workflows
         </Button>
       </div>
 
       {/* Desktop editor shell */}
       <div className="hidden h-full min-h-0 flex-col lg:flex">
-        <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-separator-border bg-background-primary-default px-4 py-2">
+        <header className="flex min-h-14 shrink-0 items-center gap-3 border-b border-line bg-surface px-4 py-2">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <button
               type="button"
               disabled={busy}
               onClick={() => dirty ? setConfirm(true) : onBack()}
               aria-label="Back to workflows"
-              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-body-2-medium text-text-secondary transition-colors duration-150 hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-control px-2 text-compact text-ink-soft transition-colors duration-150 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RiArrowLeftLine aria-hidden className="size-4 rtl:rotate-180" />
               <span>Workflows</span>
             </button>
 
-            <span aria-hidden className="h-5 w-px shrink-0 bg-separator-border" />
+            <span aria-hidden className="h-5 w-px shrink-0 bg-line" />
 
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
@@ -990,28 +988,27 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                 onClick={() => setEditingDetails(true)}
                 aria-label={`Edit details for ${draft.name}`}
                 title={draft.description ? `${draft.name} — ${draft.description}` : "Edit workflow details"}
-                className="group inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-1 text-start transition-colors duration-150 hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-60"
+                className="group inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-control px-1.5 py-1 text-start transition-colors duration-150 hover:bg-ground outline-none focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <h2 className="truncate text-headline-semibold text-text-primary">{draft.name}</h2>
-                <RiEditLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary transition-colors duration-150 group-hover:text-text-primary" />
+                <h2 className="truncate text-heading text-ink">{draft.name}</h2>
+                <RiEditLine aria-hidden className="size-3.5 shrink-0 text-ink-soft transition-colors duration-150 group-hover:text-ink" />
               </button>
 
-              <span className="inline-flex shrink-0 items-center rounded-full bg-background-secondary-default px-2.5 py-0.5 text-caption-1-medium text-text-secondary">
+              <span className="inline-flex shrink-0 items-center rounded-full bg-ground px-2.5 py-0.5 text-caption text-ink-soft">
                 {scopeMeta}
               </span>
 
               {dirty && (
-                <Chip variant="caption" color="yellow" className="gap-1 rounded-full px-2.5 py-0.5">
-                  <StatusDot color="yellow" halo={false} />
+                <Tag tone="strong" className="rounded-full px-2.5 py-0.5">
                   Unsaved
-                </Chip>
+                </Tag>
               )}
             </div>
           </div>
 
           <div className="ms-auto flex shrink-0 items-center gap-2">
             {notice && !error && (
-              <span role="status" className="inline-flex items-center gap-1 text-caption-1-medium text-status-lime-text">
+              <span role="status" className="inline-flex items-center gap-1 text-caption text-ink">
                 <RiCheckLine aria-hidden className="size-3.5" />
                 {notice}
               </span>
@@ -1021,11 +1018,11 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                 type="button"
                 onClick={() => setIssuesVisible(true)}
                 className={cx(
-                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-caption-1-semibold transition-colors duration-150",
-                  "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border px-2.5 text-caption font-semibold transition-colors duration-150",
+                  "outline-none focus-visible:ring-2 focus-visible:ring-ink",
                   errorCount > 0
-                    ? "border-border-error-default bg-notification-error-background text-notification-error-foreground"
-                    : "border-separator-border bg-status-yellow-background text-status-yellow-text",
+                    ? "border-fail bg-fail/8 text-fail"
+                    : "border-line bg-ink/6 text-ink",
                 )}
               >
                 <RiErrorWarningLine aria-hidden className="size-3.5" />
@@ -1035,23 +1032,24 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
             <Button
               variant="secondary"
               size="small"
-              disabled={busy}
-              onClick={() => void runAction(async () => { await validate(draft); })}
+              isDisabled={busy}
+              onPress={() => void runAction(async () => { await validate(draft); })}
             >
               Validate
             </Button>
             <Button
               variant="secondary"
               size="small"
-              disabled={busy || !dirty}
-              onClick={() => void runAction(async () => { await persist(draft); setNotice("Saved"); })}
+              isDisabled={busy || !dirty}
+              onPress={() => void runAction(async () => { await persist(draft); setNotice("Saved"); })}
             >
               Save draft
             </Button>
             <Button
+              variant="primary"
               size="small"
-              disabled={busy || validation?.valid === false}
-              onClick={() => {
+              isDisabled={busy || validation?.valid === false}
+              onPress={() => {
                 void runAction(async () => {
                   if (!await validate(draft)) return;
                   if (dirty || !hasDraft) await persist(draft);
@@ -1078,17 +1076,17 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                 setUngroupedCollapsed(false);
                 if (!dirty) setUseAutoVertical(true);
               }}
-              className="flex w-11 shrink-0 cursor-pointer flex-col items-center gap-3 border-e border-separator-border bg-background-primary-default py-3 text-text-secondary transition-colors duration-150 hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+              className="flex w-11 shrink-0 cursor-pointer flex-col items-center gap-3 border-e border-line bg-surface py-3 text-ink-soft transition-colors duration-150 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink"
             >
               <RiArrowRightSLine aria-hidden className="size-4 shrink-0" />
-              <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+              <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
               {ungroupedCount > 0 && (
-                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-background-tertiary-default px-1 text-caption-2-semibold text-text-primary tabular-nums">
+                <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-ink/6 px-1 text-micro font-semibold text-ink tabular-nums">
                   {ungroupedCount}
                 </span>
               )}
               <span
-                className="select-none text-caption-1-semibold tracking-wide text-text-tertiary"
+                className="select-none text-caption font-semibold tracking-wide text-ink-soft"
                 style={{ writingMode: "vertical-rl", transform: "rotate(180deg)" }}
               >
                 {UNGROUPED_COLUMN}
@@ -1098,7 +1096,7 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
           <div ref={canvas} className="relative min-w-0 flex-1">
             {canvasWidth !== null && (
             <ReactFlow<FlowNode>
-              className="!bg-background-secondary-default [&_.react-flow__attribution]:!bg-transparent [&_.react-flow__attribution]:!text-text-tertiary [&_.react-flow__attribution]:!opacity-55 [&_.react-flow__attribution_a]:!text-text-tertiary"
+              className="!bg-ground [&_.react-flow__attribution]:!bg-transparent [&_.react-flow__attribution]:!text-ink-soft [&_.react-flow__attribution]:!opacity-55 [&_.react-flow__attribution_a]:!text-ink-soft"
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               connectionLineType={ConnectionLineType.SmoothStep}
@@ -1163,14 +1161,14 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
               nodesConnectable={!busy}
               edgesReconnectable={false}
               deleteKeyCode={null}
-              connectionLineStyle={{ stroke: "var(--color-text-tertiary)", strokeWidth: 1.5 }}
+              connectionLineStyle={{ stroke: "var(--color-ink-soft)", strokeWidth: 1.5 }}
             >
               <Background
                 variant={BackgroundVariant.Dots}
                 gap={20}
                 size={1.25}
-                bgColor="var(--color-background-secondary-default)"
-                color="var(--color-separator-border-strong)"
+                bgColor="var(--color-ground)"
+                color="var(--color-line-strong)"
               />
 
               <BoardColumnsLayer
@@ -1212,24 +1210,24 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
               {(error || (validation && issuesVisible && issues.length > 0)) && (
                 <Panel position="top-right" className="mt-14 flex w-full max-w-sm flex-col gap-2">
                   {error && (
-                    <div className="flex items-start gap-2 rounded-xl border border-border-error-default bg-notification-error-background p-3 shadow-sm">
-                      <p role="alert" className="min-w-0 flex-1 text-body-2-regular text-notification-error-foreground">{error}</p>
-                      <CloseButton size="xs" aria-label="Dismiss error" onClick={() => setError("")} />
+                    <div className="flex items-start gap-2 rounded-card border border-fail bg-fail/8 p-3 shadow-rest">
+                      <p role="alert" className="min-w-0 flex-1 text-compact font-normal text-fail">{error}</p>
+                      <IconButton icon={RiCloseLine} size="tiny" label="Dismiss error" onPress={() => setError("")} />
                     </div>
                   )}
                   {validation && issuesVisible && issues.length > 0 && (
                     <section
                       aria-label="Validation issues"
-                      className="flex flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3 shadow-sm"
+                      className="flex flex-col gap-2 rounded-card border border-line bg-surface p-3 shadow-rest"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <RiErrorWarningLine aria-hidden className={cx("size-4 shrink-0", errorCount > 0 ? "text-text-error-primary" : "text-status-yellow-text")} />
-                          <span role="status" className="text-body-2-semibold text-text-primary">
+                          <RiErrorWarningLine aria-hidden className={cx("size-4 shrink-0", errorCount > 0 ? "text-fail" : "text-ink")} />
+                          <span role="status" className="text-compact font-semibold text-ink">
                             {issues.length} validation {issues.length === 1 ? "issue" : "issues"}
                           </span>
                         </div>
-                        <CloseButton size="xs" aria-label="Dismiss validation issues" onClick={() => setIssuesVisible(false)} />
+                        <IconButton icon={RiCloseLine} size="tiny" label="Dismiss validation issues" onPress={() => setIssuesVisible(false)} />
                       </div>
                       <div className="relative">
                         <ul onScroll={issueFade.onScroll} className="flex max-h-48 flex-col gap-1.5 overflow-y-auto pe-1">
@@ -1237,10 +1235,10 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                             const edge = draft.edges.find(({ id }) => id === issue.edge_id);
                             const clickable = Boolean(edge || issue.node_id);
                             return (
-                              <li key={index} className="flex items-start gap-2 rounded-lg bg-background-secondary-default p-2 text-body-2-regular">
-                                <Chip variant="caption" color={issue.severity === "error" ? "rose" : "yellow"} className="shrink-0 rounded-full px-2">
+                              <li key={index} className="flex items-start gap-2 rounded-control bg-ground p-2 text-compact font-normal">
+                                <Tag tone={issue.severity === "error" ? "fail" : "strong"} className="shrink-0 rounded-full px-2">
                                   {readable(issue.severity)}
-                                </Chip>
+                                </Tag>
                                 {clickable ? (
                                   <button
                                     type="button"
@@ -1249,18 +1247,18 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                                       if (edge) setEdgeEdit(edge);
                                       else if (issue.node_id) focusNode(issue.node_id);
                                     }}
-                                    className="cursor-pointer text-start text-caption-1-medium text-text-primary hover:underline outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                                    className="cursor-pointer text-start text-caption text-ink hover:underline outline-none focus-visible:ring-2 focus-visible:ring-ink"
                                   >
                                     {issue.message}
                                   </button>
                                 ) : (
-                                  <span className="text-caption-1-regular text-text-secondary">{issue.message}</span>
+                                  <span className="text-caption font-normal text-ink-soft">{issue.message}</span>
                                 )}
                               </li>
                             );
                           })}
                         </ul>
-                        <ScrollFade progress={issueFade.progress} surfaceClassName="from-background-primary-default" />
+                        <ScrollFade progress={issueFade.progress} />
                       </div>
                     </section>
                   )}
@@ -1271,15 +1269,15 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
                 <MiniMap
                   pannable
                   zoomable
-                  bgColor="var(--color-background-primary-default)"
-                  nodeColor="var(--color-border-button-default)"
-                  nodeStrokeColor="var(--color-border-button-hover)"
+                  bgColor="var(--color-surface)"
+                  nodeColor="var(--color-line-strong)"
+                  nodeStrokeColor="var(--color-ink-soft)"
                   nodeBorderRadius={4}
-                  maskColor="color-mix(in srgb, var(--color-background-secondary-default) 55%, transparent)"
-                  maskStrokeColor="var(--color-text-tertiary)"
+                  maskColor="color-mix(in srgb, var(--color-ground) 55%, transparent)"
+                  maskStrokeColor="var(--color-ink-soft)"
                   maskStrokeWidth={1.25}
                   style={{ width: 148, height: 92 }}
-                  className="!overflow-hidden !rounded-xl !border !border-separator-border !shadow-sm"
+                  className="!overflow-hidden !rounded-card !border !border-line !shadow-rest"
                 />
               )}
             </ReactFlow>
@@ -1338,7 +1336,7 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
           {selectedNode && (
             <div
               inert={busy}
-              className="absolute inset-y-0 end-0 z-20 flex min-h-0 w-[580px] max-w-[calc(100%-48px)] overflow-hidden border-s border-separator-border bg-background-primary-default shadow-lg xl:w-[660px]"
+              className="absolute inset-y-0 end-0 z-20 flex min-h-0 w-[580px] max-w-[calc(100%-48px)] overflow-hidden border-s border-line bg-surface shadow-float xl:w-[660px]"
             >
               <NodeInspector
                 key={selectedNode.id}
@@ -1410,28 +1408,31 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
       )}
 
       {columnToRemove && (
-        <AlertDialog
+        <ConfirmDialog
           isOpen
-          variant="danger"
+          isDanger
           title={`Remove "${columnToRemove}"?`}
           description={`${countsByColumn.get(columnToRemove) ?? 0} ${(countsByColumn.get(columnToRemove) ?? 0) === 1 ? "node" : "nodes"} will move to ${UNGROUPED_COLUMN} (marked not visible on the board).`}
           confirmLabel={`Move to ${UNGROUPED_COLUMN}`}
           cancelLabel="Cancel"
           onConfirm={() => performRemoveColumn(columnToRemove)}
-          onOpenChange={(open) => { if (!open) setColumnToRemove(null); }}
+          onClose={() => setColumnToRemove(null)}
         />
       )}
 
       {confirm && (
-        <AlertDialog
+        <ConfirmDialog
           isOpen
-          variant="danger"
+          isDanger
           title="Discard unsaved changes?"
           description="Your unsaved edits to this workflow draft will be lost."
           confirmLabel="Discard changes"
           cancelLabel="Keep editing"
-          onConfirm={onBack}
-          onOpenChange={(open) => { if (!open) setConfirm(false); }}
+          onConfirm={() => {
+            setConfirm(false);
+            onBack();
+          }}
+          onClose={() => setConfirm(false)}
         />
       )}
 

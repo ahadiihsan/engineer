@@ -214,6 +214,9 @@ test("changes the model when a thinking level is a model of its own", async () =
   pick("Settings", [start]);
   fireEvent.click(await screen.findByRole("button", { name: /^Default model Nova/ }));
   fireEvent.click(await screen.findByRole("radio", { name: "High" }));
+  // The picker is a popover over the page: it is closed before anything behind it can be pressed.
+  fireEvent.click(screen.getAllByRole("button", { name: "Dismiss" })[0]);
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Models and effort" })).toBeNull());
   press("Save changes");
   await waitFor(() => expect(saved()?.dev_execution.default_agent).toEqual({ agent: "claude", model: "nova-high", thinking_level: "high" }));
 });

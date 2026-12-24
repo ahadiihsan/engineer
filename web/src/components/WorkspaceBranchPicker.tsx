@@ -6,12 +6,15 @@ import {
   RiFolder3Line,
   RiGitBranchLine,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Chip } from "@/components/base/badges/chip";
-import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
-import { SearchField } from "@/components/base/search-field/search-field";
-import { cx } from "@/utils/cx";
+import { Button as AriaButton } from "react-aria-components";
 import type { WorkspaceGitStatus } from "../types";
+import { Button, IconButton } from "@/ds/Button";
+import { Popover } from "@/ds/Popover";
+import { Tag } from "@/ds/Tag";
+import { SearchField, TextField } from "@/ds/TextField";
+import { Tooltip } from "@/ds/Tooltip";
+import { cx } from "@/ds/cx";
+import { focusRing, stateMotion } from "@/ds/styles";
 
 export interface WorkspaceBranchPickerProps {
   workspace: string;
@@ -108,160 +111,170 @@ export function WorkspaceBranchPicker({
     return null;
   }
 
-  return (
-    <PopoverTrigger isOpen={open} onOpenChange={setOpen}>
-      {variant === "compact" ? (
-        <button
-          type="button"
+  const trigger =
+    variant === "compact" ? (
+      <Tooltip text="Switch workspace branch or worktree">
+        <AriaButton
           aria-label="Switch workspace branch or worktree"
-          title="Switch workspace branch or worktree"
-          className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-caption-1-medium text-text-secondary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className={cx(
+            "inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-caption text-ink-soft data-hovered:bg-ink/6 data-hovered:text-ink",
+            stateMotion,
+            focusRing,
+          )}
         >
-          <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+          <RiGitBranchLine aria-hidden className="size-3.5 shrink-0" />
           <span className="truncate">{label}</span>
-          <RiArrowDownSLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-        </button>
-      ) : (
-        <Button
-          variant="secondary"
-          size="small"
-          leadingIcon={RiGitBranchLine}
-          trailingIcon={RiArrowDownSLine}
-          disabled={!workspace || (status !== null && !status.is_repo)}
-        >
-          <span className="max-w-[200px] truncate">{label}</span>
-        </Button>
-      )}
+          <RiArrowDownSLine aria-hidden className="size-3.5 shrink-0" />
+        </AriaButton>
+      </Tooltip>
+    ) : (
+      <Button
+        variant="secondary"
+        size="small"
+        icon={RiGitBranchLine}
+        trailingIcon={RiArrowDownSLine}
+        isDisabled={!workspace || (status !== null && !status.is_repo)}
+      >
+        <span className="max-w-[200px] truncate">{label}</span>
+      </Button>
+    );
 
-      <Popover placement={variant === "compact" ? "top start" : "bottom end"} className="w-80 p-2">
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2 px-1">
-            <span className="text-caption-1-semibold text-text-primary">Branch &amp; worktree</span>
-            {status?.dirty && (
-              <Chip variant="caption" color="yellow">Uncommitted changes</Chip>
-            )}
-          </div>
-
-          {status?.is_repo && status.branches.length > 5 && (
-            <SearchField
-              aria-label="Filter branches"
-              placeholder="Filter branches…"
-              value={query}
-              onChange={setQuery}
-            />
-          )}
-
-          {error && (
-            <p role="alert" className="rounded-lg bg-status-rose-background px-2.5 py-1.5 text-caption-1-regular text-text-error-primary">
-              {error}
-            </p>
-          )}
-
-          {loading && !status ? (
-            <p className="px-2 py-3 text-center text-caption-1-regular text-text-secondary">
-              Loading branches…
-            </p>
-          ) : status && !status.is_repo ? (
-            <p className="px-2 py-3 text-center text-caption-1-regular text-text-secondary">
-              Primary folder is not a git repository.
-            </p>
-          ) : (
-            <div className="flex max-h-60 flex-col gap-0.5 overflow-y-auto">
-              {filteredBranches.map((b) => (
-                <button
-                  key={b.name}
-                  type="button"
-                  disabled={switching || b.is_current}
-                  onClick={() => void handleSwitch({ branch: b.name })}
-                  className={cx(
-                    "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-caption-1-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-default",
-                    b.is_current
-                      ? "bg-background-secondary-default text-text-primary"
-                      : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
-                  )}
-                >
-                  <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-                  <span className="min-w-0 flex-1 truncate">{b.name}</span>
-                  {b.worktree_path && !b.is_current && (
-                    <Chip variant="caption" color="neutral">Worktree</Chip>
-                  )}
-                  {b.is_current && (
-                    <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />
-                  )}
-                </button>
-              ))}
-
-              {linkedWorktrees.length > 0 && (
-                <>
-                  <div className="mt-2 border-t border-separator-border px-2 pt-2 text-caption-2-semibold uppercase tracking-wide text-text-tertiary">
-                    Linked worktrees
-                  </div>
-                  {linkedWorktrees.map((wt) => {
-                    const isActive = status?.path === wt.path;
-                    return (
-                      <button
-                        key={wt.path}
-                        type="button"
-                        disabled={switching || isActive}
-                        onClick={() => void handleSwitch({ worktree_path: wt.path })}
-                        className={cx(
-                          "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-default",
-                          isActive
-                            ? "bg-background-secondary-default text-text-primary"
-                            : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
-                        )}
-                      >
-                        <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-                        <div className="flex min-w-0 flex-1 flex-col">
-                          <span className="truncate text-caption-1-medium">
-                            {wt.branch ?? "detached HEAD"}
-                          </span>
-                          <span className="truncate text-caption-2-regular text-text-tertiary" title={wt.path}>
-                            {wt.path}
-                          </span>
-                        </div>
-                        {isActive && (
-                          <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </>
-              )}
-            </div>
-          )}
-
-          {status?.is_repo && (
-            <form
-              className="flex items-center gap-1.5 border-t border-separator-border pt-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const name = newBranchName.trim();
-                if (!name) return;
-                void handleSwitch({ branch: name, create: true });
-              }}
-            >
-              <input
-                type="text"
-                placeholder="New branch name…"
-                value={newBranchName}
-                onChange={(e) => setNewBranchName(e.target.value)}
-                disabled={switching}
-                className="min-w-0 flex-1 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 py-1.5 text-caption-1-regular text-text-primary placeholder:text-text-placeholder outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-              />
-              <Button
-                type="submit"
-                variant="secondary"
-                size="small"
-                iconOnly
-                leadingIcon={RiAddLine}
-                aria-label="Create and switch to branch"
-                disabled={switching || !newBranchName.trim()}
-              />
-            </form>
+  return (
+    <Popover
+      trigger={trigger}
+      label="Branch and worktree"
+      placement={variant === "compact" ? "top start" : "bottom end"}
+      isOpen={open}
+      onOpenChange={setOpen}
+      className="w-80 p-2"
+    >
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <span className="text-caption font-semibold text-ink">Branch &amp; worktree</span>
+          {status?.dirty && (
+            <Tag tone="strong">Uncommitted changes</Tag>
           )}
         </div>
-      </Popover>
-    </PopoverTrigger>
+
+        {status?.is_repo && status.branches.length > 5 && (
+          <SearchField
+            label="Filter branches"
+            placeholder="Filter branches…"
+            value={query}
+            onChange={setQuery}
+          />
+        )}
+
+        {error && (
+          <p role="alert" className="rounded-control bg-fail/8 px-2.5 py-1.5 text-caption font-normal text-fail">
+            {error}
+          </p>
+        )}
+
+        {loading && !status ? (
+          <p className="px-2 py-3 text-center text-caption font-normal text-ink-soft">
+            Loading branches…
+          </p>
+        ) : status && !status.is_repo ? (
+          <p className="px-2 py-3 text-center text-caption font-normal text-ink-soft">
+            Primary folder is not a git repository.
+          </p>
+        ) : (
+          <div className="flex max-h-60 flex-col gap-0.5 overflow-y-auto">
+            {filteredBranches.map((b) => (
+              <button
+                key={b.name}
+                type="button"
+                disabled={switching || b.is_current}
+                onClick={() => void handleSwitch({ branch: b.name })}
+                className={cx(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-start text-caption outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-default",
+                  b.is_current
+                    ? "bg-ground text-ink"
+                    : "text-ink-soft hover:bg-ink/6 hover:text-ink",
+                )}
+              >
+                <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+                <span className="min-w-0 flex-1 truncate">{b.name}</span>
+                {b.worktree_path && !b.is_current && (
+                  <Tag tone="outline">Worktree</Tag>
+                )}
+                {b.is_current && (
+                  <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />
+                )}
+              </button>
+            ))}
+
+            {linkedWorktrees.length > 0 && (
+              <>
+                <div className="mt-2 border-t border-line px-2 pt-2 text-micro font-semibold uppercase tracking-wide text-ink-soft">
+                  Linked worktrees
+                </div>
+                {linkedWorktrees.map((wt) => {
+                  const isActive = status?.path === wt.path;
+                  return (
+                    <button
+                      key={wt.path}
+                      type="button"
+                      disabled={switching || isActive}
+                      onClick={() => void handleSwitch({ worktree_path: wt.path })}
+                      className={cx(
+                        "flex w-full cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-start outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ink disabled:cursor-default",
+                        isActive
+                          ? "bg-ground text-ink"
+                          : "text-ink-soft hover:bg-ink/6 hover:text-ink",
+                      )}
+                    >
+                      <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-caption">
+                          {wt.branch ?? "detached HEAD"}
+                        </span>
+                        <span className="truncate text-micro font-normal text-ink-soft" title={wt.path}>
+                          {wt.path}
+                        </span>
+                      </div>
+                      {isActive && (
+                        <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />
+                      )}
+                    </button>
+                  );
+                })}
+              </>
+            )}
+          </div>
+        )}
+
+        {status?.is_repo && (
+          <form
+            className="flex items-center gap-1.5 border-t border-line pt-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const name = newBranchName.trim();
+              if (!name) return;
+              void handleSwitch({ branch: name, create: true });
+            }}
+          >
+            <TextField
+              aria-label="New branch name"
+              placeholder="New branch name…"
+              size="small"
+              value={newBranchName}
+              onChange={setNewBranchName}
+              isDisabled={switching}
+              className="flex-1"
+            />
+            <IconButton
+              type="submit"
+              variant="secondary"
+              size="small"
+              icon={RiAddLine}
+              label="Create and switch to branch"
+              isDisabled={switching || !newBranchName.trim()}
+            />
+          </form>
+        )}
+      </div>
+    </Popover>
   );
 }
