@@ -1,5 +1,5 @@
 import { reduceActivity } from "./utils/chatActivity";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Focusable } from "react-aria-components";
 import { Terminal } from "@xterm/xterm";
@@ -40,6 +40,7 @@ import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-g
 import { CloseButton } from "@/components/base/buttons/close-button";
 import { Input } from "@/components/base/input/input";
 import {
+  AlertDialog,
   Modal,
   ModalBody,
   ModalFooter,
@@ -114,11 +115,14 @@ type AgentScope = { kind: "stage" } | { kind: "work" } | { kind: "ticket"; file:
 
 const sessionScopeLabel = (session: SessionRecord) => session.ticket ?? session.stage ?? "Whole work item";
 
+const IcmWorkspaceView = lazy(() => import("./icm/IcmWorkspaceView"));
+
 const MAIN_NAVIGATION = [
   { id: "dashboard", label: "Dashboard", path: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z" },
   { id: "workspaces", label: "Workspaces", path: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" },
   { id: "board", label: "Board", path: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M8 8v8 M12 8v5 M16 8v7" },
   { id: "settings", label: "Settings", path: "M10 3h4l.6 2.4 1.9 1.1 2.4-.7 2 3.4-1.8 1.7v2.2l1.8 1.7-2 3.4-2.4-.7-1.9 1.1L14 21h-4l-.6-2.4-1.9-1.1-2.4.7-2-3.4 1.8-1.7v-2.2L3.1 9.2l2-3.4 2.4.7 1.9-1.1z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z" },
+  { id: "icm", label: "ICM", path: "M3 3h6v6H3z M15 3h6v6h-6z M9 15h6v6H9z M9 6h6 M6 9v5a4 4 0 0 0 3 4 M18 9v5a4 4 0 0 1-3 4" },
 ] as const;
 
 function SidebarOutlineIcon({ path, className }: { path: string; className: string }) {
@@ -135,6 +139,25 @@ type MainSection = (typeof MAIN_NAVIGATION)[number]["id"];
 
 const NAVIGATION_LAYOUT_KEY = "engineer.navigationLayout";
 const SIDEBAR_COLLAPSED_KEY = "engineer.sidebarCollapsed";
+const ACTIVE_SECTION_KEY = "engineer.activeSection";
+const BOARD_VIEW_KEY = "engineer.boardView";
+
+function readActiveSection(): MainSection {
+  try {
+    const saved = window.sessionStorage.getItem(ACTIVE_SECTION_KEY);
+    return MAIN_NAVIGATION.some((item) => item.id === saved) ? (saved as MainSection) : "board";
+  } catch {
+    return "board";
+  }
+}
+
+function readBoardView(): "board" | "review" {
+  try {
+    return window.sessionStorage.getItem(BOARD_VIEW_KEY) === "review" ? "review" : "board";
+  } catch {
+    return "board";
+  }
+}
 
 function readNavigationLayout(): NavigationLayout {
   try {
@@ -316,14 +339,32 @@ export function App() {
   const [selectedTicketFile, setSelectedTicketFile] = useState<string | null>(null);
   const [manifest, setManifest] = useState<ContextManifest | null>(null);
 
-  const [activeSection, setActiveSection] = useState<MainSection>("board");
+  const [activeSection, setActiveSection] = useState<MainSection>(readActiveSection);
+  const [icmDirty, setIcmDirty] = useState(false);
+  const [pendingSection, setPendingSection] = useState<MainSection | null>(null);
   const pagePanelRef = useRef<HTMLDivElement>(null);
   const [navigationLayout, setNavigationLayout] = useState(readNavigationLayout);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const sidebarExpandIconRef = useRef<HTMLDivElement>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
-  const [activeView, setActiveView] = useState<"board" | "review">("board");
+  const [activeView, setActiveView] = useState<"board" | "review">(readBoardView);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(ACTIVE_SECTION_KEY, activeSection);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(BOARD_VIEW_KEY, activeView);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeView]);
   const [boardFilter, setBoardFilter] = useState<"all" | "FEATURE" | "ISSUE" | "gate">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [agentSettings, setAgentSettings] = useState<AgentSetting[] | null>(null);
@@ -2636,9 +2677,17 @@ export function App() {
   };
 
   const selectMainSection = useCallback((section: MainSection) => {
+    if (section === activeSection) {
+      if (section === "board") setActiveView("board");
+      return;
+    }
+    if (activeSection === "icm" && icmDirty) {
+      setPendingSection(section);
+      return;
+    }
     setActiveSection(section);
     if (section === "board") setActiveView("board");
-  }, []);
+  }, [activeSection, icmDirty]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2728,14 +2777,11 @@ export function App() {
   const searchShortcut = usesMacShortcuts ? "⌘K" : "Ctrl K";
   const filledControl = "bg-text-primary text-background-primary-default hover:bg-text-primary active:bg-text-primary";
 
+  const activeWorkspaceId = activeWs;
   const sectionTitle =
-    activeSection === "dashboard"
-      ? "Dashboard"
-      : activeSection === "workspaces"
-        ? "Workspaces"
-        : activeSection === "settings"
-          ? "Settings"
-          : activeView === "review" ? "Review Board" : "Board";
+    activeSection === "board" && activeView === "review"
+      ? "Review Board"
+      : MAIN_NAVIGATION.find(({ id }) => id === activeSection)?.label;
 
   const usesSidebar = navigationLayout === "sidebar";
   const expandSidebarOnDesktop = usesSidebar && !sidebarCollapsed;
@@ -2930,6 +2976,11 @@ export function App() {
         "@container/shell me-2 mb-2 flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-xs sm:me-5 sm:mb-3 sm:rounded-3xl",
         usesSidebar ? "ms-0.5 mt-2 sm:mt-3" : "ms-2 sm:ms-5 sm:mt-2",
       )}>
+        {activeSection === "icm" ? (
+          <h1 id="engineer-page-title" tabIndex={-1} className="sr-only">
+            {sectionTitle}
+          </h1>
+        ) : (
         <div className="@container/topbar shrink-0 border-b border-separator-border bg-background-primary-default">
           <div className={cx(
             "grid min-h-14 items-start gap-x-3 gap-y-2 p-3 @lg/topbar:px-4",
@@ -3214,6 +3265,7 @@ export function App() {
             )}
           </div>
         </div>
+        )}
 
         <main
           className={cx(
@@ -3258,7 +3310,18 @@ export function App() {
             />
           </div>
         )}
-        {activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
+        {activeSection === "icm" ? (
+          <Suspense fallback={<p role="status" className="p-4 text-body-regular text-text-secondary">Loading ICM…</p>}>
+            <IcmWorkspaceView
+              workspaceId={activeWorkspaceId}
+              workspaces={workspaces}
+              theme={theme}
+              onDirtyChange={setIcmDirty}
+              onAddWorkspace={() => setAddWorkspaceOpen(true)}
+              onOpenSettings={() => setActiveSection("settings")}
+            />
+          </Suspense>
+        ) : activeSection !== "settings" && workspacesLoaded && workspaces.length === 0 ? (
           <WorkspaceEmptyState
             section={activeSection}
             theme={theme}
@@ -5571,6 +5634,25 @@ export function App() {
         onProceed={() => setGcloudModalOpen(false)}
         onDisableGcloud={disableGcloud}
       />
+
+      {pendingSection && (
+        <AlertDialog
+          isOpen
+          variant="danger"
+          title="Discard unsaved changes?"
+          description="Your unsaved edits to this workflow draft will be lost."
+          confirmLabel="Discard changes"
+          cancelLabel="Keep editing"
+          onConfirm={() => {
+            const next = pendingSection;
+            setPendingSection(null);
+            setIcmDirty(false);
+            setActiveSection(next);
+            if (next === "board") setActiveView("board");
+          }}
+          onOpenChange={(open) => { if (!open) setPendingSection(null); }}
+        />
+      )}
     </div>
   );
 }

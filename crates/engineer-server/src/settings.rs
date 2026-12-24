@@ -1367,6 +1367,7 @@ mod tests {
             chat_hub,
             mutations: orchestrator.mutations(),
             orchestrator,
+            icm: Arc::new(crate::icm::IcmService::new()),
             model_cache: tokio::sync::Mutex::default(),
             verification_runs: Arc::new(Mutex::new(HashSet::new())),
             github_error: Mutex::new(None),

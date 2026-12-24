@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import {
   RiCheckLine,
   RiFileCopyLine,
+  RiFlowChart,
   RiFolderAddLine,
   RiSettings3Line,
   RiTerminalBoxLine,
@@ -202,11 +203,13 @@ export function WorkspaceEmptyState({
   theme = "light",
   onAddWorkspace,
   onOpenSettings,
+  onOpenDesigner,
 }: {
-  section: "dashboard" | "board" | "workspaces";
+  section: "dashboard" | "board" | "workspaces" | "icm";
   theme?: "light" | "dark";
   onAddWorkspace: () => void;
   onOpenSettings: () => void;
+  onOpenDesigner?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -215,7 +218,9 @@ export function WorkspaceEmptyState({
       ? "Dashboard metrics aggregate across your registered workspaces."
       : section === "workspaces"
         ? "Workspace-scoped AI chats and PRD intake sessions start inside a workspace."
-        : "Your planning board tracks work items and execution tickets per workspace.";
+        : section === "icm"
+          ? "ICM runs, workflows, and context policies operate on your registered workspaces."
+          : "Your planning board tracks work items and execution tickets per workspace.";
 
   const copyCli = async () => {
     try {
@@ -258,6 +263,24 @@ export function WorkspaceEmptyState({
               </span>
             </span>
           </button>
+
+          {section === "icm" && onOpenDesigner && (
+            <button
+              type="button"
+              onClick={onOpenDesigner}
+              className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-border-button-default bg-background-primary-default px-4 py-3 text-start outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            >
+              <span className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-background-secondary-default text-foreground-icon-secondary">
+                <RiFlowChart aria-hidden className="size-4.5" />
+              </span>
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="text-body-medium text-text-primary">Open Workflow Designer</span>
+                <span className="text-caption-1-regular text-text-secondary">
+                  Design global workflows and reusable context policies before adding a workspace
+                </span>
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

@@ -363,7 +363,10 @@ pub async fn run_claude_driver(
                     DriverCommand::RemoveQueuedPrompt { .. } => {}
                     DriverCommand::Interrupt => {
                         let req_id = format!("eng-{}", next_id.fetch_add(1, Ordering::Relaxed));
-                        interrupt_pending = write_ndjson(
+                        // Outside a turn there is nothing to interrupt, and the next turn must
+                        // not be mistaken for an interrupted one.
+                        let in_turn = emitter.running.active_turn().await;
+                        interrupt_pending = in_turn && write_ndjson(
                             &mut stdin,
                             &json!({
                                 "type": "control_request",
@@ -571,11 +574,8 @@ pub async fn run_claude_driver(
                                     .await;
                             }
                         }
-                        let status = if std::mem::take(&mut interrupt_pending) {
-                            "interrupted"
-                        } else {
-                            "idle"
-                        };
+                        let status =
+                            turn_end_status(&val, std::mem::take(&mut interrupt_pending));
                         emitter.set_turn_active(false, status).await;
                     }
                     "control_request" => {
@@ -633,9 +633,30 @@ pub async fn run_claude_driver(
     Ok(())
 }
 
+/// Claude also reports a turn it had to abandon (out of credit, too many steps)
+/// as a `result`, so finishing is not the same as succeeding.
+fn turn_end_status(result: &Value, interrupted: bool) -> &'static str {
+    if interrupted {
+        "interrupted"
+    } else if result.get("is_error").and_then(Value::as_bool) == Some(true) {
+        "failed"
+    } else {
+        "idle"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_claude_abandoned_is_not_reported_as_finished() {
+        let ok = serde_json::json!({ "type": "result", "is_error": false });
+        let abandoned = serde_json::json!({ "type": "result", "is_error": true });
+        assert_eq!(turn_end_status(&ok, false), "idle");
+        assert_eq!(turn_end_status(&abandoned, false), "failed");
+        assert_eq!(turn_end_status(&abandoned, true), "interrupted");
+    }
 
     #[test]
     fn resumes_only_the_saved_claude_session() {

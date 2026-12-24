@@ -292,7 +292,7 @@ async fn get_sessions(
     Ok(Json(sessions))
 }
 
-fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
+pub(crate) fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
     if rec.mode == SessionMode::Chat || rec.log_file.ends_with(".chat.jsonl") {
         return chat::load_persisted_chat_messages(item_dir, &rec.id).is_empty();
     }

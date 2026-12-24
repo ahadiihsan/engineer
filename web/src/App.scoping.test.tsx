@@ -87,6 +87,7 @@ beforeEach(() => {
   FakeEventSource.instances = [];
   FakeWebSocket.instances = [];
   window.localStorage.clear();
+  window.sessionStorage.clear();
   window.localStorage.setItem("engineer.selectedWorkspaces", JSON.stringify(["alpha", "beta"]));
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal("WebSocket", FakeWebSocket);

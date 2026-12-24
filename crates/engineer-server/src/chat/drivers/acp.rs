@@ -901,7 +901,7 @@ where
                                     )
                                     .await;
                                 turn.active_prompt_req_id = None;
-                                emitter.set_turn_active(false, "idle").await;
+                                emitter.set_turn_active(false, turn_end_status(&val)).await;
                                 if boundary == BoundaryDecision::FinishAndDispatchNext {
                                     if let Some(sid) = acp_session_id.as_deref() {
                                         if let Some(next) = prompt_queue.pop_front() {
@@ -1118,9 +1118,41 @@ where
     Ok(AcpLoopExit::Completed)
 }
 
+/// An ACP agent answers every prompt, also one it had to give up on or was told
+/// to cancel, so an answer alone does not mean the work was finished.
+fn turn_end_status(reply: &Value) -> &'static str {
+    if reply.get("error").is_some() {
+        "failed"
+    } else if reply.pointer("/result/stopReason").and_then(Value::as_str) == Some("cancelled") {
+        "interrupted"
+    } else {
+        "idle"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_that_failed_or_was_cancelled_is_not_reported_as_finished() {
+        for (reply, expected) in [
+            (
+                json!({ "id": 1, "result": { "stopReason": "end_turn" } }),
+                "idle",
+            ),
+            (
+                json!({ "id": 1, "result": { "stopReason": "cancelled" } }),
+                "interrupted",
+            ),
+            (
+                json!({ "id": 1, "error": { "message": "out of credit" } }),
+                "failed",
+            ),
+        ] {
+            assert_eq!(turn_end_status(&reply), expected);
+        }
+    }
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -1935,7 +1967,7 @@ mod tests {
         assert!(events.iter().any(|event| {
             event["type"] == "turn_state"
                 && event["active_turn"] == false
-                && event["status"] == "idle"
+                && event["status"] == "failed"
         }));
         assert!(events.iter().any(|event| {
             event["type"] == "user_message" && event["message"]["blocks"][0]["text"] == "prompt B"

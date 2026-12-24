@@ -158,6 +158,86 @@ pub fn create_session_with_metadata(
     Ok(record)
 }
 
+/// The agent settings a chat session starts with.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChatSessionSettings<'a> {
+    pub runner: &'a str,
+    pub model: Option<&'a str>,
+    pub thinking_level: Option<&'a str>,
+    pub approval_level: Option<&'a str>,
+}
+
+/// Opens the chat session `session_id`, recording it on first use so its transcript, runner and
+/// agent session survive a restart. An existing record and its transcript are kept as they are.
+///
+/// Unlike [`create_session`], the caller chooses the ID.
+pub fn open_chat_session(
+    item_dir: &Path,
+    session_id: &str,
+    settings: ChatSessionSettings<'_>,
+) -> Result<SessionRecord> {
+    let chat_path = safe_session_chat_path(item_dir, session_id)?;
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let sessions_dir = item_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).map_err(|source| EngineerError::Io {
+        path: sessions_dir.clone(),
+        source,
+    })?;
+    let index_path = sessions_dir.join("index.json");
+    let records = read_index(&index_path)?.unwrap_or_default();
+
+    let record = match records.iter().find(|rec| rec.id == session_id) {
+        Some(existing) => SessionRecord {
+            status: SessionStatus::Running,
+            ..existing.clone()
+        },
+        None => SessionRecord {
+            id: session_id.to_string(),
+            stage: None,
+            ticket: None,
+            runner: settings.runner.to_string(),
+            created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            status: SessionStatus::Running,
+            log_file: format!("{session_id}.chat.jsonl"),
+            mode: SessionMode::Chat,
+            title: None,
+            title_source: None,
+            agent_session_id: None,
+            purpose: None,
+            model: settings.model.map(str::to_string),
+            thinking_level: settings.thinking_level.map(str::to_string),
+            approval_level: settings.approval_level.map(str::to_string),
+            archived: false,
+            empty: false,
+        },
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&chat_path)
+        .map_err(|source| EngineerError::Io {
+            path: chat_path,
+            source,
+        })?;
+
+    let updated: Vec<SessionRecord> = if records.iter().any(|rec| rec.id == session_id) {
+        records
+            .into_iter()
+            .map(|rec| {
+                if rec.id == session_id {
+                    record.clone()
+                } else {
+                    rec
+                }
+            })
+            .collect()
+    } else {
+        records.into_iter().chain([record.clone()]).collect()
+    };
+    write_index(&index_path, &updated)?;
+    Ok(record)
+}
+
 /// Updates the display title of a recorded session if it exists.
 /// Ignored once an agent-derived title is set, so a stale first-message
 /// fallback cannot overwrite the agent's real title.
@@ -198,14 +278,18 @@ pub fn update_session_agent_id(item_dir: &Path, session_id: &str, agent_id: &str
     })
 }
 
-/// Updates the active runner of a recorded session if it exists.
+/// Updates the active runner of a recorded session if it exists. The saved agent session belongs
+/// to the previous runner, so it is dropped.
 pub fn update_session_runner(item_dir: &Path, session_id: &str, runner: &str) -> Result<()> {
     let trimmed = runner.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
     update_session(item_dir, session_id, |rec| {
-        rec.runner = trimmed.to_string();
+        if rec.runner != trimmed {
+            rec.agent_session_id = None;
+            rec.runner = trimmed.to_string();
+        }
     })
 }
 
@@ -382,7 +466,7 @@ pub fn validate_session_id(session_id: &str) -> Result<()> {
         && !session_id.starts_with('.')
         && session_id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
     if !valid {
         return Err(EngineerError::CommandFailed {
             cmd: "validate_session_id".to_string(),
@@ -748,6 +832,54 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn open_chat_session_records_once_and_keeps_the_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let id = "run-1:brief:attempt-1";
+        let first = ChatSessionSettings {
+            runner: "claude",
+            model: Some("model-a"),
+            thinking_level: Some("high"),
+            approval_level: Some("auto_edits"),
+        };
+        let opened = open_chat_session(tmp.path(), id, first).unwrap();
+        assert_eq!(opened.mode, SessionMode::Chat);
+        std::fs::write(session_chat_path(tmp.path(), id), "saved\n").unwrap();
+        update_session_agent_id(tmp.path(), id, "agent-1").unwrap();
+        mark_session_closed(tmp.path(), id).unwrap();
+
+        let other = ChatSessionSettings {
+            runner: "codex",
+            ..Default::default()
+        };
+        let reopened = open_chat_session(tmp.path(), id, other).unwrap();
+
+        assert_eq!(reopened.runner, "claude");
+        assert_eq!(reopened.model.as_deref(), Some("model-a"));
+        assert_eq!(reopened.thinking_level.as_deref(), Some("high"));
+        assert_eq!(reopened.approval_level.as_deref(), Some("auto_edits"));
+        assert_eq!(reopened.agent_session_id.as_deref(), Some("agent-1"));
+        assert_eq!(reopened.status, SessionStatus::Running);
+        assert_eq!(list_sessions(tmp.path()).unwrap().len(), 1);
+        assert_eq!(read_session_log(tmp.path(), id).unwrap(), "saved\n");
+    }
+
+    #[test]
+    fn open_chat_session_rejects_paths_and_leaves_an_unreadable_index_alone() {
+        let tmp = TempDir::new().unwrap();
+        let settings = ChatSessionSettings {
+            runner: "claude",
+            ..Default::default()
+        };
+        assert!(open_chat_session(tmp.path(), "../../escape", settings).is_err());
+
+        let index = tmp.path().join("sessions").join("index.json");
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, "[{ broken").unwrap();
+        assert!(open_chat_session(tmp.path(), "chat-1", settings).is_err());
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), "[{ broken");
+    }
+
+    #[test]
     fn creates_and_closes_stage_tagged_sessions() {
         let tmp = TempDir::new().unwrap();
         let s1 = create_session(tmp.path(), Some(Stage::Brief), None, "codex").unwrap();
@@ -874,6 +1006,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         assert!(safe_session_log_path(tmp.path(), "sess-001").is_ok());
         assert!(safe_session_chat_path(tmp.path(), "sess-001").is_ok());
+        assert!(safe_session_chat_path(tmp.path(), "run-1:dev:t-101:exec-1").is_ok());
         for bad in [
             "",
             ".",
@@ -917,7 +1050,10 @@ mod tests {
         )
         .unwrap();
 
+        update_session_agent_id(tmp.path(), &s1.id, "claude-session").unwrap();
         update_session_runner(tmp.path(), &s1.id, "opencode").unwrap();
+        let switched = get_session_record(tmp.path(), &s1.id).unwrap();
+        assert_eq!(switched.agent_session_id, None);
 
         let listed = list_sessions(tmp.path()).unwrap();
         let r1 = listed.iter().find(|r| r.id == s1.id).unwrap();
