@@ -682,6 +682,95 @@ pub fn retry_node(
     Ok(new_attempt)
 }
 
+/// Reopens a `Completed` node in the **same `epoch`** when no downstream work
+/// (`Task`, `Approval`, or `End`) has started or completed yet. Marks the
+/// previous completed attempt as `Superseded` (preserving its artifacts for
+/// audit history), reverts unstarted downstream nodes and intermediate
+/// completed structural routers (`Decision`/`Split`/`Join`) back to `Pending`,
+/// and appends a fresh `Ready` attempt (`expected_attempt + 1`).
+pub fn reopen_completed_node(
+    run: &mut WorkflowRun,
+    wf: &WorkflowDef,
+    node_id: &str,
+    expected_attempt: u32,
+    now: DateTime<Utc>,
+) -> Result<u32> {
+    let node = find_node(wf, node_id)?;
+    if matches!(node.kind, NodeKind::Start | NodeKind::End) {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot reopen structural node '{node_id}'"
+        )));
+    }
+    let idx = check_expected_attempt(run, node_id, expected_attempt)?;
+    let status = execution_at(run, idx)?.status;
+    if status != NodeExecStatus::Completed {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot reopen node '{node_id}' from status {status:?}; only Completed allowed"
+        )));
+    }
+
+    let descendants = forward_descendants(wf, node_id);
+    for desc_id in &descendants {
+        let Some(latest) = run.latest_execution(desc_id) else {
+            continue;
+        };
+        let is_router = wf.node(desc_id).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Decision | NodeKind::Split | NodeKind::Join { .. })
+        });
+        let blocks = match latest.status {
+            NodeExecStatus::Completed => !is_router,
+            NodeExecStatus::Running
+            | NodeExecStatus::WaitingHuman
+            | NodeExecStatus::AwaitingApproval
+            | NodeExecStatus::Failed
+            | NodeExecStatus::Blocked => true,
+            _ => false,
+        };
+        if blocks {
+            return Err(IcmError::InvalidTransition(format!(
+                "cannot reopen '{node_id}' because downstream node '{desc_id}' is already {:?}; ask the active stage to propose a rewind",
+                latest.status
+            )));
+        }
+    }
+
+    let prev = execution_at_mut(run, idx)?;
+    prev.status = NodeExecStatus::Superseded;
+    prev.cancel_reason = Some(CancelReason::Superseded);
+
+    for edge in &wf.edges {
+        if edge.kind == EdgeKind::Forward
+            && (edge.from == node_id || descendants.contains(&edge.from))
+        {
+            run.edge_states.insert(edge.id.clone(), EdgeState::Pending);
+        }
+    }
+    for desc_id in &descendants {
+        if let Some(latest) = run.latest_execution_mut(desc_id) {
+            if matches!(
+                latest.status,
+                NodeExecStatus::Ready | NodeExecStatus::Skipped | NodeExecStatus::Completed
+            ) {
+                latest.status = NodeExecStatus::Pending;
+                latest.blocked_reason = None;
+                latest.completed_at = None;
+            }
+        }
+    }
+
+    let new_attempt = expected_attempt + 1;
+    run.executions.push(make_execution(
+        node,
+        new_attempt,
+        run.epoch,
+        NodeExecStatus::Ready,
+        None,
+    ));
+    run.updated_at = now;
+    recompute_run_status(run, wf);
+    Ok(new_attempt)
+}
+
 /// Fails a non-terminal node attempt and immediately re-evaluates downstream joins.
 pub fn fail_node(
     run: &mut WorkflowRun,

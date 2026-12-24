@@ -1,6 +1,6 @@
 //! Attempt-aware generic MCP tools (`icm_*`) for custom ICM workflows.
 //!
-//! Exposes 11 workflow-agnostic tools over stdio JSON-RPC 2.0:
+//! Exposes 12 workflow-agnostic tools over stdio JSON-RPC 2.0:
 //! 1. `icm_list_runs`
 //! 2. `icm_get_node_context`
 //! 3. `icm_read_reference`
@@ -12,6 +12,7 @@
 //! 9. `icm_request_revision`
 //! 10. `icm_run_verification`
 //! 11. `icm_fail_managed_task`
+//! 12. `icm_propose_work_items`
 //!
 //! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
 //! and enforces `expected_attempt`. External MCP client session and filesystem
@@ -50,7 +51,7 @@ const EXTERNAL_CLIENT_NOTE: &str = "External MCP client session isolation is Adv
 
 static TASK_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns JSON schemas for all 11 generic `icm_*` MCP tools.
+/// Returns JSON schemas for all 12 generic `icm_*` MCP tools.
 pub(crate) fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -260,10 +261,44 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "icm_propose_work_items",
+            "description": "Propose one or more atomic ICM work items (bound to the workspace's applied workflow) for human review and confirmation in the UI before creating them on disk. Never writes files itself.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "required": ["items"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "source_summary": { "type": "string", "description": "Optional short summary of the source PRD or request." },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "required": ["title", "objective"],
+                            "properties": {
+                                "id": { "type": "string", "description": "Optional slug ID (e.g. wi-sso-login)." },
+                                "title": { "type": "string" },
+                                "objective": { "type": "string", "description": "Problem, motivation, and requirements in Markdown." },
+                                "work_type": { "type": "string", "enum": ["feature", "issue", "product"], "description": "Work item type (default: feature)." },
+                                "tags": { "type": "array", "items": { "type": "string" } },
+                                "start_run": { "type": "boolean", "description": "Start a run on the workspace's applied workflow immediately upon creation (default: true)." }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
     ]
 }
 
-/// Dispatches `name` if it is one of the 11 `icm_*` tools, returning `None` otherwise.
+/// Dispatches `name` if it is one of the 12 `icm_*` tools, returning `None` otherwise.
 pub(crate) fn try_call_tool(
     name: &str,
     args: &Value,
@@ -297,6 +332,7 @@ pub(crate) fn try_call_tool(
         "icm_fail_managed_task" => {
             handle_fail_managed_task(args, ws_override, global_config_path, cwd)
         }
+        "icm_propose_work_items" => handle_propose_work_items(args),
         _ => return None,
     };
 
@@ -906,11 +942,26 @@ fn handle_submit_artifact(
     let run = store
         .load_run(work_item_id, run_id)
         .map_err(|e| e.to_string())?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let node = wf
+        .node(node_id)
+        .ok_or_else(|| format!("Node '{node_id}' not found in workflow '{}'", wf.id))?;
+    if matches!(
+        node.participant,
+        engineer_icm::model::ParticipantSpec::Human { .. }
+    ) {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot write artifact '{rel_path}' on Human-owned node '{node_id}'; artifacts must be written by a human (Q&A only)"
+        ))
+        .to_string());
+    }
     let idx = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
     let status = run.executions[idx].status;
-    if status.is_terminal() {
+    if status.is_terminal() || status == NodeExecStatus::AwaitingApproval {
         return Err(IcmError::InvalidTransition(format!(
-            "cannot write artifact '{rel_path}' on terminal node '{node_id}' ({status:?})"
+            "cannot write artifact '{rel_path}' on shielded node '{node_id}' ({status:?}); change node status first"
         ))
         .to_string());
     }
@@ -1538,10 +1589,65 @@ fn handle_run_verification(
             )
         })?;
 
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .unwrap_or_default();
+    let trunk_opt = exec_state.trunks.get(&target.name);
+
+    // RAII guard for a detached temporary worktree checked out at the run trunk
+    // branch so verification runs against the exact merged trunk without touching
+    // the user's main repo checkout.
+    struct TempTrunkWorktree {
+        repo: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+    impl Drop for TempTrunkWorktree {
+        fn drop(&mut self) {
+            let _ = Command::new("git")
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.path)
+                .current_dir(&self.repo)
+                .output();
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    let temp_wt = if let Some(trunk) = trunk_opt {
+        let wt_path = std::env::temp_dir().join(format!(
+            "engineer-verify-{}-{}-{}",
+            run_id,
+            target.name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&wt_path);
+        let add_res = Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&wt_path)
+            .arg(&trunk.trunk_branch)
+            .current_dir(&target.path)
+            .output()
+            .map_err(|e| format!("Failed to create temp verification worktree for '{}': {e}", trunk.trunk_branch))?;
+        if !add_res.status.success() {
+            return Err(format!(
+                "Failed to check out run trunk '{}' for verification: {}",
+                trunk.trunk_branch,
+                String::from_utf8_lossy(&add_res.stderr).trim()
+            ));
+        }
+        Some(TempTrunkWorktree {
+            repo: target.path.clone(),
+            path: wt_path,
+        })
+    } else {
+        None
+    };
+
+    let run_dir = temp_wt.as_ref().map(|w| w.path.as_path()).unwrap_or(&target.path);
+
     let output = Command::new("sh")
         .arg("-c")
         .arg(cmd)
-        .current_dir(&target.path)
+        .current_dir(run_dir)
         .output()
         .map_err(|e| format!("Failed to execute verify_cmd '{cmd}': {e}"))?;
     let exit_code = output.status.code().unwrap_or(-1);
@@ -1557,33 +1663,42 @@ fn handle_run_verification(
     };
     let output_excerpt = truncate_tail(combined.trim(), VERIFY_OUTPUT_MAX_CHARS);
 
-    let exec_state = store
-        .load_execution_state(work_item_id, run_id)
-        .unwrap_or_default();
-    let diff_base = exec_state
-        .trunks
-        .get(&target.name)
-        .map(|t| t.base_branch.as_str())
-        .unwrap_or("HEAD");
-    let diff_stat = Command::new("git")
-        .args(["diff", "--stat", diff_base])
-        .current_dir(&target.path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
+    let (diff_label, diff_stat) = if let Some(trunk) = trunk_opt {
+        let range = format!("{}...{}", trunk.base_branch, trunk.trunk_branch);
+        let stat = Command::new("git")
+            .args(["diff", "--stat", &range])
+            .current_dir(&target.path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        (range, stat)
+    } else {
+        let stat = Command::new("git")
+            .args(["diff", "--stat", "HEAD"])
+            .current_dir(&target.path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        ("HEAD".to_owned(), stat)
+    };
+    drop(temp_wt);
 
     let report_md = format!(
         "# Verification Report\n\n\
          - Node: `{node_id}` (attempt {expected_attempt}, epoch {})\n\
          - Repository: `{}`\n\
+         - Branch: `{}`\n\
          - Command: `{cmd}`\n\
          - Result: **{}** (exit code `{exit_code}`)\n\n\
-         ## Diff Summary (`git diff --stat {diff_base}`)\n```\n{}\n```\n\n\
+         ## Diff Summary (`git diff --stat {diff_label}`)\n```\n{}\n```\n\n\
          ## Command Output\n```\n{}\n```\n",
         run.epoch,
         target.name,
+        trunk_opt.map(|t| t.trunk_branch.as_str()).unwrap_or("(base checkout)"),
         if passed { "PASSED" } else { "FAILED" },
         if diff_stat.is_empty() { "(no diff)" } else { &diff_stat },
         if output_excerpt.is_empty() { "(no output)" } else { &output_excerpt },
@@ -1712,6 +1827,63 @@ fn handle_fail_managed_task(
     }))
 }
 
+fn handle_propose_work_items(args: &Value) -> Result<Value, String> {
+    let raw_items = args
+        .get("items")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing required `items` array".to_string())?;
+    if raw_items.is_empty() {
+        return Err("`items` must contain at least one proposed work item".to_string());
+    }
+
+    let mut normalized = Vec::with_capacity(raw_items.len());
+    for (idx, item) in raw_items.iter().enumerate() {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("items[{idx}].title is required"))?;
+        let objective = item
+            .get("objective")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("items[{idx}].objective is required"))?;
+        let id = opt_non_empty_str(item, "id");
+        if let Some(ref slug) = id {
+            validate_slug(slug).map_err(|e| format!("items[{idx}].id invalid: {e}"))?;
+        }
+        let work_type = item
+            .get("work_type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| matches!(s.as_str(), "feature" | "issue" | "product"))
+            .unwrap_or_else(|| "feature".to_owned());
+        let tags = string_array_arg(item, "tags");
+        let start_run = item
+            .get("start_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        normalized.push(json!({
+            "id": id,
+            "title": title,
+            "objective": objective,
+            "work_type": work_type,
+            "tags": tags,
+            "start_run": start_run,
+        }));
+    }
+
+    Ok(json!({
+        "status": "awaiting_human_confirmation",
+        "source_summary": opt_non_empty_str(args, "source_summary"),
+        "items": normalized,
+        "message": "Proposed ICM work items ready for human review. Wait for confirmation before assuming they exist on disk.",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1737,6 +1909,7 @@ mod tests {
         "icm_request_revision",
         "icm_run_verification",
         "icm_fail_managed_task",
+        "icm_propose_work_items",
     ];
 
     fn call_rpc(
@@ -2056,7 +2229,7 @@ mod tests {
         }
         assert!(names.contains("list_work_items"));
         assert!(names.contains("get_stage_context"));
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
     }
 
     #[test]

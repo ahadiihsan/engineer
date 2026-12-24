@@ -24,15 +24,15 @@ use engineer_icm::context::{
 };
 use engineer_icm::engine::runtime::{
     approve_node, complete_node_with_trunks, compute_candidate_digest, recompute_run_status,
-    request_revision, resolve_reconciliation, retry_node, start_node, start_run,
-    submit_human_input, update_internal_task, CompleteNodeInput,
+    reopen_completed_node, request_revision, resolve_reconciliation, retry_node, start_node,
+    start_run, submit_human_input, update_internal_task, CompleteNodeInput,
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, ContextSnapshot,
     EnforcementLevel, GovernanceState, IcmWorkItem, InternalTaskStatus, ManagedTask, NodeDef,
-    NodeExecStatus, PinnedPolicyRef, PolicyScope, RunExecutionState, TaskExecStatus, WorkflowDef,
-    WorkflowRun,
+    NodeExecStatus, ParticipantSpec, PinnedPolicyRef, PolicyScope, RunExecutionState,
+    TaskExecStatus, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::{forward_descendants, validate_slug, IcmStore};
 
@@ -100,6 +100,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/icm/workspaces/{workspace}/runs/{run_id}/nodes/{node_id}/retry",
             post(retry_node_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/nodes/{node_id}/reopen",
+            post(reopen_node_handler),
         )
         .route(
             "/api/icm/workspaces/{workspace}/runs/{run_id}/nodes/{node_id}/revision",
@@ -1037,11 +1041,23 @@ async fn put_artifact(
     let run = store
         .load_run(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let node = wf.node(&node_id).ok_or_else(|| {
+        ApiError::not_found(format!("Node '{node_id}' not found in workflow '{}'", wf.id))
+    })?;
+    let is_human_edit = query.actor_kind.as_deref() == Some("human");
+    if is_human_edit && matches!(node.participant, ParticipantSpec::Agent { .. }) {
+        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
+            "cannot edit artifact '{rel_path}' directly on Agent-owned node '{node_id}'; artifacts are written by the agent"
+        ))));
+    }
     let idx = verify_latest_attempt(&run, &node_id, expected_attempt)?;
     let status = run.executions[idx].status;
-    if status.is_terminal() {
+    if status.is_terminal() || (is_human_edit && status == NodeExecStatus::AwaitingApproval) {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-            "cannot write artifact '{rel_path}' on terminal node '{node_id}' ({status:?})"
+            "cannot write artifact '{rel_path}' on shielded node '{node_id}' ({status:?}); change node status first"
         ))));
     }
 
@@ -1373,6 +1389,37 @@ async fn retry_node_handler(
         .map_err(icm_err_to_api)?;
     let _new_attempt = retry_node(&mut run, &wf, &node_id, body.expected_attempt, Utc::now())
         .map_err(icm_err_to_api)?;
+    store.save_run(&run).map_err(icm_err_to_api)?;
+
+    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+}
+
+async fn reopen_node_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, node_id)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+    Json(body): Json<AttemptRequest>,
+) -> Result<Json<RunDetailDto>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+
+    let lkey = run_lock_key(&workspace, &work_item_id, &run_id);
+    let lock = state.icm.run_lock(&lkey).await;
+    let _inproc = lock.lock().await;
+    let _file_lock = store
+        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+
+    let mut run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let wf = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(icm_err_to_api)?;
+    let _new_attempt =
+        reopen_completed_node(&mut run, &wf, &node_id, body.expected_attempt, Utc::now())
+            .map_err(icm_err_to_api)?;
     store.save_run(&run).map_err(icm_err_to_api)?;
 
     Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))

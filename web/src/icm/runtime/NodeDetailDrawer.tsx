@@ -163,7 +163,7 @@ function ArtifactEditor({ path, exists, editable, services }: {
     <Button variant="secondary" size="small" className="self-start" disabled={!editable || action.busy || (exists && saved === content)}
       onClick={async () => {
         const success = await action.perform(() => icmApi.putArtifact(workspaceId, runId, nodeId, path, content, query.attempt,
-          { workItemId: query.work_item_id }));
+          { workItemId: query.work_item_id, actorKind: "human" }));
         if (success) setSaved(content);
       }}>Save Artifact</Button>
   </>;
@@ -232,7 +232,7 @@ function Collaboration({ services, context, node, execution, actor, actors }: {
         {!!paths.length && <Choice label="Artifact" value={currentPath} options={paths.map((path) => [path, path])}
           onChange={setArtifact} disabled={action.busy} />}
         {currentPath && context && <ArtifactEditor key={currentPath} path={currentPath} exists={context.artifacts.includes(currentPath)}
-          editable={mutable} services={services} />}
+          editable={mutable && node.participant.kind !== "agent" && execution.status !== "awaiting_approval"} services={services} />}
       </section>
       {waive && <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) setWaive(null); }}>
         <ModalHeader title={`Waive ${waive.title}`} />
@@ -416,9 +416,20 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
   );
 }
 
-export function NodeDetailDrawer({ workspaceId, run, node, execution, actors, refresh, onClose }: {
+export function NodeDetailDrawer({
+  workspaceId,
+  run,
+  node,
+  execution,
+  actors,
+  refresh,
+  onClose,
+  embedded = false,
+  hideChatTab = false,
+}: {
   workspaceId: string; run: RunDetailDto; node: NodeDef; execution: NodeExecution;
   actors: ActorProfile[]; refresh: () => Promise<void>; onClose: () => void;
+  embedded?: boolean; hideChatTab?: boolean;
 }) {
   const [context, setContext] = useState<NodeContextResponse | null>(null);
   const [contextError, setContextError] = useState<unknown>(null);
@@ -449,9 +460,130 @@ export function NodeDetailDrawer({ workspaceId, run, node, execution, actors, re
     return match ? [match] : [];
   });
   const drift = run.context_drift[node.id] ?? [];
-  const hasAgent = node.participant.kind === "agent" || node.participant.kind === "human_agent";
-  const canChat = hasAgent && ["running", "waiting_human"].includes(execution.status);
-  const defaultTab = canChat ? "chat" : execution.status === "awaiting_approval" ? "governance" : "work";
+  const hasAgent = !hideChatTab && node.participant.kind !== "system";
+  const canChat = hasAgent && ["running", "waiting_human", "awaiting_approval", "completed", "failed"].includes(execution.status);
+  const defaultTab = embedded
+    ? (execution.status === "awaiting_approval" ? "governance" : "work")
+    : (canChat ? "chat" : execution.status === "awaiting_approval" ? "governance" : "work");
+
+  const headerContent = (
+    <div className="shrink-0 border-b border-separator-border bg-background-primary-default px-5 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h3 className="truncate text-headline-semibold text-text-primary">{node.name}</h3>
+          <NodeStatus execution={execution} />
+          <Chip variant="caption" color="soft">{readable(node.profile)}</Chip>
+          {(execution.status === "ready" || execution.status === "blocked") && (
+            <Button size="xs" disabled={action.busy} onClick={() => {
+              void action.perform(() => icmApi.startNode(workspaceId, run.id, node.id, { expected_attempt: execution.attempt }, services.query));
+            }}>Start Node</Button>
+          )}
+        </div>
+        <span className="font-mono text-caption-2-medium text-text-tertiary">
+          Attempt {execution.attempt} · Epoch {execution.epoch}
+        </span>
+      </div>
+      {node.description && (
+        <p className="mt-1 text-caption-1-regular text-text-secondary">{node.description}</p>
+      )}
+      {!!pinned.length && (
+        <ul className="mt-2 flex flex-wrap gap-1">
+          {pinned.map((policy) => (
+            <li key={`${policy.scope}:${policy.id}:${policy.version}`}>
+              <Chip variant="caption" color="neutral">{readable(policy.scope)} · {policy.id} v{policy.version}</Chip>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(execution.blocked_reason || execution.revision_reason || execution.cancel_reason) && (
+        <div className="mt-2 flex flex-col gap-1 rounded-xl bg-status-yellow-background p-2 text-body-2-regular text-status-yellow-text">
+          {execution.blocked_reason && <p>Blocked: {execution.blocked_reason}</p>}
+          {execution.revision_reason && <p>Revision: {execution.revision_reason}</p>}
+          {execution.cancel_reason && <p>{readable(execution.cancel_reason)}</p>}
+        </div>
+      )}
+      <ActionError error={action.error ?? contextError} busy={action.busy} refresh={() => void action.reload()} />
+    </div>
+  );
+
+  const tabsBody = (
+    <Tabs defaultSelectedKey={defaultTab} className="flex min-h-0 flex-1 flex-col">
+      <TabList aria-label="Node details" wrap={false} className="shrink-0 border-b border-separator-border px-4">
+        {hasAgent && <Tab id="chat">Agent Chat</Tab>}
+        <Tab id="work">Work &amp; Artifacts</Tab>
+        <Tab id="governance">Actions &amp; Approval</Tab>
+        <Tab id="context">Context &amp; Inputs</Tab>
+      </TabList>
+      {hasAgent && (
+        <TabPanel id="chat" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-3">
+            {canChat ? (
+              <IcmLiveChatPanel
+                key={`${run.id}:${node.id}:${execution.attempt}`}
+                workspace={workspaceId}
+                itemId={run.work_item_id}
+                sessionId={`${run.id}:${node.id}:attempt-${execution.attempt}`}
+                wsUrl={icmApi.nodeChatWsUrl(workspaceId, run.id, node.id, {
+                  work_item_id: run.work_item_id,
+                  attempt: execution.attempt,
+                })}
+                suggestions={[
+                  { label: "Start work on this node", prompt: `Inspect the mounted context and begin work on "${node.name}". Produce the required output artifacts and let me know when ready.` },
+                  { label: "Summarize mounted context", prompt: "Summarize what context and upstream artifacts are mounted for this node, and flag any gaps or open questions." },
+                ]}
+                onTurnFinished={() => void action.reload()}
+              />
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+                <p className="text-body-2-regular text-text-secondary">
+                  Start this node to launch a fresh, context-bounded agent session.
+                </p>
+                {(execution.status === "ready" || execution.status === "blocked") && (
+                  <Button size="small" disabled={action.busy} onClick={() => {
+                    void action.perform(() => icmApi.startNode(workspaceId, run.id, node.id, { expected_attempt: execution.attempt }, services.query));
+                  }}>Start Node &amp; Open Chat</Button>
+                )}
+              </div>
+            )}
+          </div>
+        </TabPanel>
+      )}
+      <TabPanel id="context" className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
+          {current ? <InputsAndContext key={execution.attempt} context={current} services={services}
+            canRead={!!execution.started_at || execution.status === "blocked"}
+            onRefresh={() => void action.reload()} /> : <>
+            <DriftWarning drift={drift} blocked={node.context.drift_policy === "block_until_refreshed"}
+              onRefresh={() => void action.reload()} busy={action.busy} />
+            {!contextError && <Spinner size="sm" aria-label="Loading node context" />}
+            {!!contextError && <Button variant="secondary" size="small" onClick={() => void action.reload()}>Refresh Context</Button>}
+          </>}
+        </div>
+      </TabPanel>
+      <TabPanel id="work" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
+          <Collaboration key={execution.attempt} services={services} context={current} node={node} execution={execution}
+            actor={actor} actors={actors} />
+        </div>
+      </TabPanel>
+      <TabPanel id="governance" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 py-4">
+          <Governance key={execution.attempt} run={run} node={node} execution={execution} context={current}
+            actor={actor} actors={actors} services={services} />
+        </div>
+      </TabPanel>
+    </Tabs>
+  );
+
+  if (embedded) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col bg-background-primary-default">
+        {headerContent}
+        {tabsBody}
+      </div>
+    );
+  }
+
   return (
     <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) onClose(); }} size="xl"
       overlayClassName="items-stretch justify-end p-0 sm:p-0"
@@ -485,72 +617,7 @@ export function NodeDetailDrawer({ workspaceId, run, node, execution, actors, re
           </div>}
         <ActionError error={action.error ?? contextError} busy={action.busy} refresh={() => void action.reload()} />
       </ModalHeader>
-      <Tabs defaultSelectedKey={defaultTab} className="flex min-h-0 flex-1 flex-col">
-        <TabList aria-label="Node details" wrap className="shrink-0 px-3">
-          {hasAgent && <Tab id="chat">Agent Chat</Tab>}
-          <Tab id="work">Work &amp; Artifacts</Tab>
-          <Tab id="governance">Actions &amp; Approval</Tab>
-          <Tab id="context">Context &amp; Inputs</Tab>
-        </TabList>
-        {hasAgent && (
-          <TabPanel id="chat" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
-            <ModalBody className="flex min-h-0 flex-1 flex-col py-3">
-              {canChat ? (
-                <IcmLiveChatPanel
-                  key={`${run.id}:${node.id}:${execution.attempt}`}
-                  workspace={workspaceId}
-                  itemId={run.work_item_id}
-                  sessionId={`${run.id}:${node.id}:attempt-${execution.attempt}`}
-                  wsUrl={icmApi.nodeChatWsUrl(workspaceId, run.id, node.id, {
-                    work_item_id: run.work_item_id,
-                    attempt: execution.attempt,
-                  })}
-                  suggestions={[
-                    { label: "Start work on this node", prompt: `Inspect the mounted context and begin work on "${node.name}". Produce the required output artifacts and let me know when ready.` },
-                    { label: "Summarize mounted context", prompt: "Summarize what context and upstream artifacts are mounted for this node, and flag any gaps or open questions." },
-                  ]}
-                  onTurnFinished={() => void action.reload()}
-                />
-              ) : (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-                  <p className="text-body-2-regular text-text-secondary">
-                    Start this node to launch a fresh, context-bounded agent session.
-                  </p>
-                  {(execution.status === "ready" || execution.status === "blocked") && (
-                    <Button size="small" disabled={action.busy} onClick={() => {
-                      void action.perform(() => icmApi.startNode(workspaceId, run.id, node.id, { expected_attempt: execution.attempt }, services.query));
-                    }}>Start Node &amp; Open Chat</Button>
-                  )}
-                </div>
-              )}
-            </ModalBody>
-          </TabPanel>
-        )}
-        <TabPanel id="context" className="flex min-h-0 flex-1 flex-col">
-          <ModalBody className="flex flex-col gap-3 py-3">
-            {current ? <InputsAndContext key={execution.attempt} context={current} services={services}
-              canRead={!!execution.started_at || execution.status === "blocked"}
-              onRefresh={() => void action.reload()} /> : <>
-              <DriftWarning drift={drift} blocked={node.context.drift_policy === "block_until_refreshed"}
-                onRefresh={() => void action.reload()} busy={action.busy} />
-              {!contextError && <Spinner size="sm" aria-label="Loading node context" />}
-              {!!contextError && <Button variant="secondary" size="small" onClick={() => void action.reload()}>Refresh Context</Button>}
-            </>}
-          </ModalBody>
-        </TabPanel>
-        <TabPanel id="work" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
-          <ModalBody className="flex flex-col py-3">
-            <Collaboration key={execution.attempt} services={services} context={current} node={node} execution={execution}
-              actor={actor} actors={actors} />
-          </ModalBody>
-        </TabPanel>
-        <TabPanel id="governance" shouldForceMount className="flex min-h-0 flex-1 flex-col inert:hidden">
-          <ModalBody className="flex flex-col py-3">
-            <Governance key={execution.attempt} run={run} node={node} execution={execution} context={current}
-              actor={actor} actors={actors} services={services} />
-          </ModalBody>
-        </TabPanel>
-      </Tabs>
+      {tabsBody}
     </Modal>
   );
 }

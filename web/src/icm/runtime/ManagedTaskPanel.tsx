@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { RiArrowDownSLine } from "@remixicon/react";
+import { useThemeMode } from "@/components/application/theme/theme-toggle";
 import { Button } from "@/components/base/buttons/button";
 import { Chip } from "@/components/base/badges/chip";
 import { Input } from "@/components/base/input/input";
@@ -6,6 +8,8 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Spinner } from "@/components/base/spinner/spinner";
 import { Textarea } from "@/components/base/textarea/textarea";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
+import { cx } from "@/utils/cx";
+import { RichMarkdown } from "../../components/RichMarkdown";
 import * as icmApi from "../api";
 import { Choice, Lines, readable } from "../fields";
 import type {
@@ -245,7 +249,7 @@ function webUrl(value: string) {
   }
 }
 
-function DeliveryModal({ selection, workspaceId, run, actors, action, onClose }: Pick<PanelProps, "workspaceId" | "run" | "actors"> & {
+export function DeliveryModal({ selection, workspaceId, run, actors, action, onClose }: Pick<PanelProps, "workspaceId" | "run" | "actors"> & {
   selection: { trunk: TrunkState; mode: IntegrateMode }; action: PanelAction; onClose: () => void;
 }) {
   const { trunk, mode } = selection;
@@ -277,9 +281,11 @@ function DeliveryModal({ selection, workspaceId, run, actors, action, onClose }:
 export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, refresh, highlightTaskId }: PanelProps & {
   highlightTaskId?: string | null;
 }) {
+  const theme = useThemeMode();
   const [create, setCreate] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
   const [watchTaskId, setWatchTaskId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [reconcile, setReconcile] = useState<{ task: ManagedTask; decision: ReconcileTaskAction } | null>(null);
   const [delivery, setDelivery] = useState<{ trunk: TrunkState; mode: IntegrateMode } | null>(null);
   const actor = useActor(workspaceId);
@@ -295,6 +301,7 @@ export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, 
   const trunks = Object.values(run.execution_state.trunks);
   useEffect(() => {
     if (!highlightTaskId) return;
+    setExpandedIds((prev) => ({ ...prev, [highlightTaskId]: true }));
     document.getElementById(`icm-task-${highlightTaskId}`)?.scrollIntoView({ block: "nearest" });
   }, [highlightTaskId]);
   return (
@@ -319,18 +326,92 @@ export function ManagedTaskPanel({ workspaceId, run, tasks, executions, actors, 
               const { meta } = task;
               const record = records[meta.id];
               const owner = taskOwner(run.workflow, task);
+              const originNode = run.workflow.nodes.find((n) => n.id === meta.origin_node_id);
               const execution = owner && executions.get(owner.id);
+              const expanded = Boolean(expandedIds[meta.id]);
+              const isHighlighted = highlightTaskId === meta.id;
               const canRun = !!execution && owner?.profile === "execution" && execution.status === "running"
                 && !immutableTaskStates.has(meta.status) && !["running", "awaiting_review", "conflict"].includes(record?.status ?? "");
-              return <article id={`icm-task-${meta.id}`} key={meta.id} className="flex flex-col gap-2 rounded-3xl border border-separator-border bg-background-primary-default p-4">
+              return <article
+                id={`icm-task-${meta.id}`}
+                key={meta.id}
+                className={cx(
+                  "flex flex-col gap-2.5 rounded-2xl border bg-background-primary-default p-4",
+                  isHighlighted ? "border-text-primary ring-1 ring-text-primary/15" : "border-separator-border",
+                )}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-headline-semibold">{meta.title}</h3>
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    onClick={() => setExpandedIds((prev) => ({ ...prev, [meta.id]: !expanded }))}
+                    className="group/task flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                  >
+                    <RiArrowDownSLine
+                      aria-hidden
+                      className={cx(
+                        "size-4 shrink-0 text-foreground-icon-tertiary transition-[transform,color] duration-150 group-hover/task:text-text-primary",
+                        !expanded && "-rotate-90",
+                      )}
+                    />
+                    <h3 className="truncate text-headline-semibold text-text-primary">{meta.title}</h3>
+                  </button>
                   <TaskBadges task={task} record={record} />
                 </div>
                 <p className="break-all text-body-2-regular text-text-secondary">
                   {meta.id} · {readable(meta.priority)}{owner ? ` · ${owner.name}` : " · Executor unresolved"}
-                  {record ? ` · Task execution ${record.task_exec_attempt}` : ""}
+                  {meta.target_repo ? ` · ${meta.target_repo}` : ""}
+                  {record ? ` · Attempt ${record.task_exec_attempt}` : ""}
                 </p>
+                {expanded && (
+                  <div className="flex flex-col gap-3 rounded-xl border border-separator-border bg-background-secondary-default/40 p-3.5 text-body-2-regular">
+                    {task.body.trim() ? (
+                      <RichMarkdown content={task.body} theme={theme} />
+                    ) : (
+                      <p className="text-text-tertiary">No task description provided.</p>
+                    )}
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 border-t border-separator-border pt-2.5 text-caption-1-regular">
+                      <dt className="text-text-tertiary">Origin</dt>
+                      <dd className="text-text-primary">{originNode?.name ?? meta.origin_node_id} (attempt {meta.origin_attempt})</dd>
+                      <dt className="text-text-tertiary">Executor</dt>
+                      <dd className="text-text-primary">{owner?.name ?? meta.executor_node_id ?? "Unassigned"}</dd>
+                      {meta.target_repo && (
+                        <>
+                          <dt className="text-text-tertiary">Target repo</dt>
+                          <dd className="font-mono text-text-primary">{meta.target_repo}</dd>
+                        </>
+                      )}
+                      {meta.target_paths.length > 0 && (
+                        <>
+                          <dt className="text-text-tertiary">Target paths</dt>
+                          <dd className="break-all font-mono text-text-primary">{meta.target_paths.join(", ")}</dd>
+                        </>
+                      )}
+                      {meta.depends_on.length > 0 && (
+                        <>
+                          <dt className="text-text-tertiary">Depends on</dt>
+                          <dd className="font-mono text-text-primary">{meta.depends_on.join(", ")}</dd>
+                        </>
+                      )}
+                      {record?.branch && (
+                        <>
+                          <dt className="text-text-tertiary">Branch</dt>
+                          <dd className="break-all font-mono text-text-primary">{record.branch}</dd>
+                        </>
+                      )}
+                    </dl>
+                    {meta.scope_exceptions.length > 0 && (
+                      <div className="flex flex-col gap-1 border-t border-separator-border pt-2 text-caption-1-regular">
+                        <span className="font-semibold text-text-secondary">Scope revisions</span>
+                        {meta.scope_exceptions.map((entry, idx) => (
+                          <span key={idx} className="text-text-secondary">
+                            {entry.actor_id} ({entry.actor_role}) — {entry.reason} [{entry.added_paths.join(", ")}]
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {record?.last_error && <p className="break-all text-body-2-regular text-text-error-primary">{record.last_error}</p>}
                 {record?.status === "interrupted" && <div className="flex flex-col gap-1 rounded-xl bg-status-yellow-background p-3 text-body-2-regular text-status-yellow-text">
                   <p>Worktree: {record.dirty_worktree ? "Uncommitted changes" : "No uncommitted changes recorded"}</p>

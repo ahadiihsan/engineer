@@ -409,11 +409,12 @@ export function putArtifact(
   path: string,
   content: BodyInit,
   expectedAttempt: number,
-  options?: { workItemId?: string; contentType?: string },
+  options?: { workItemId?: string; contentType?: string; actorKind?: "human" | "agent" },
 ): Promise<ArtifactWriteResponse> {
   const qs = buildQuery({
     work_item_id: options?.workItemId,
     expected_attempt: expectedAttempt,
+    actor_kind: options?.actorKind,
   });
   const headers: Record<string, string> = {
     [EXPECTED_ATTEMPT_HEADER]: String(expectedAttempt),
@@ -482,6 +483,44 @@ export function retryNode(
   return requestJson<RunDetailDto>(
     `/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/nodes/${enc(nodeId)}/retry${runLookupQs(query)}`,
     jsonInit("POST", body),
+  );
+}
+
+export function reopenNode(
+  workspace: string,
+  runId: string,
+  nodeId: string,
+  body: AttemptRequest,
+  query?: RunLookupQuery,
+): Promise<RunDetailDto> {
+  return requestJson<RunDetailDto>(
+    `/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/nodes/${enc(nodeId)}/reopen${runLookupQs(query)}`,
+    jsonInit("POST", body),
+  );
+}
+
+export interface RunSessionSummary {
+  id: string;
+  node_id?: string | null;
+  attempt?: number | null;
+  task_id?: string | null;
+  runner: string;
+  model?: string | null;
+  title?: string | null;
+  created_at: string;
+  status: string;
+  is_active: boolean;
+  archived: boolean;
+  empty: boolean;
+}
+
+export function listRunSessions(
+  workspace: string,
+  runId: string,
+  query?: RunLookupQuery,
+): Promise<RunSessionSummary[]> {
+  return requestJson<RunSessionSummary[]>(
+    `/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/sessions${runLookupQs(query)}`,
   );
 }
 
@@ -691,12 +730,13 @@ export function nodeChatWsUrl(
   workspace: string,
   runId: string,
   nodeId: string,
-  params: { work_item_id: string; attempt: number; runner?: string; model?: string },
+  params: { work_item_id: string; attempt: number; session_id?: string; runner?: string; model?: string },
 ): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const qs = buildQuery({
     work_item_id: params.work_item_id,
     attempt: params.attempt,
+    session_id: params.session_id,
     runner: params.runner,
     model: params.model,
   });
@@ -742,5 +782,48 @@ export function getWorkspaceBoard(
 ): Promise<import("./types").WorkspaceBoardResponse> {
   return requestJson<import("./types").WorkspaceBoardResponse>(
     `/api/icm/workspaces/${enc(workspace)}/board`,
+  );
+}
+
+export function intakeChatWsUrl(
+  workspace: string,
+  params?: { session_id?: string; runner?: string; model?: string },
+): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = buildQuery({
+    session_id: params?.session_id,
+    runner: params?.runner,
+    model: params?.model,
+  });
+  return `${proto}//${window.location.host}/api/icm/workspaces/${enc(workspace)}/intake/chat${qs}`;
+}
+
+export interface BatchIcmWorkItemInput {
+  id?: string;
+  title: string;
+  objective: string;
+  work_type: "feature" | "issue" | "product";
+  tags?: string[];
+  start_run?: boolean;
+}
+
+export function batchCreateWorkItems(
+  workspace: string,
+  items: BatchIcmWorkItemInput[],
+): Promise<{ items: Array<{ work_item: IcmWorkItem; run_id?: string | null }> }> {
+  return requestJson(
+    `/api/icm/workspaces/${enc(workspace)}/work-items/batch`,
+    jsonInit("POST", { items }),
+  );
+}
+
+export function updateWorkItemTags(
+  workspace: string,
+  workItemId: string,
+  tags: string[],
+): Promise<IcmWorkItem> {
+  return requestJson<IcmWorkItem>(
+    `/api/icm/workspaces/${enc(workspace)}/work-items/${enc(workItemId)}`,
+    jsonInit("PATCH", { tags }),
   );
 }

@@ -385,8 +385,8 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
         NodeDef {
             id: "verification".to_owned(),
             name: "Verification".to_owned(),
-            description: "Verify tests, acceptance criteria, and regressions before delivery.".to_owned(),
-            instructions: "Run verification checks and write verification-report.md summarizing evidence and findings.".to_owned(),
+            description: "Verify the work item trunk branch against tests, acceptance criteria, and regressions before delivery.".to_owned(),
+            instructions: "Inspect the run trunk diff against the base branch, run verification checks on the work item trunk via `icm_run_verification`, and write verification-report.md summarizing evidence and findings.".to_owned(),
             instruction_constraints: Vec::new(),
             kind: NodeKind::Task,
             context: NodeContextSpec {

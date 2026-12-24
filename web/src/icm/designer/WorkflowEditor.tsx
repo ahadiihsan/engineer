@@ -119,7 +119,7 @@ function newNode(type: NodeKind["type"], x: number, y: number, boardGroup: strin
   }
 }
 
-function BoardColumnsLayer({
+export function BoardColumnsLayer({
   columns,
   colWidth,
   countsByColumn,
@@ -127,6 +127,7 @@ function BoardColumnsLayer({
   busy,
   hasStart,
   paletteTarget,
+  readOnly = false,
   onRenameColumn,
   onRemoveColumn,
   onOpenColumnPalette,
@@ -140,10 +141,11 @@ function BoardColumnsLayer({
   busy: boolean;
   hasStart: boolean;
   paletteTarget: PaletteTarget | null;
-  onRenameColumn: (oldName: string, nextName: string) => void;
-  onRemoveColumn: (name: string) => void;
-  onOpenColumnPalette: (column: string, anchorEl?: HTMLElement) => void;
-  onAddStartNode: (column: string) => void;
+  readOnly?: boolean;
+  onRenameColumn?: (oldName: string, nextName: string) => void;
+  onRemoveColumn?: (name: string) => void;
+  onOpenColumnPalette?: (column: string, anchorEl?: HTMLElement) => void;
+  onAddStartNode?: (column: string) => void;
   onCollapseUngrouped?: () => void;
 }) {
   const { x, y, zoom } = useViewport();
@@ -152,7 +154,7 @@ function BoardColumnsLayer({
   const scaledWidth = colWidth * zoom;
 
   function startRename(index: number, current: string) {
-    if (busy) return;
+    if (busy || readOnly || !onRenameColumn) return;
     setEditingIndex(index);
     setEditingValue(current);
   }
@@ -161,7 +163,7 @@ function BoardColumnsLayer({
     const trimmed = editingValue.trim();
     setEditingIndex(null);
     if (!trimmed || trimmed === current) return;
-    onRenameColumn(current, trimmed);
+    onRenameColumn?.(current, trimmed);
   }
 
   return (
@@ -191,7 +193,7 @@ function BoardColumnsLayer({
       </div>
 
       {/* Empty-workflow Start card synced to x, y, and zoom */}
-      {totalNodes === 0 && columns.length > 0 && (
+      {!readOnly && totalNodes === 0 && columns.length > 0 && onAddStartNode && (
         <div
           className="pointer-events-none absolute inset-0 overflow-hidden"
           style={{ zIndex: 5 }}
@@ -239,8 +241,8 @@ function BoardColumnsLayer({
             {columns.map((column, index) => {
               const count = countsByColumn.get(column) ?? 0;
               const ungrouped = isUngroupedColumn(column);
-              const isEditing = editingIndex === index;
-              const canRemove = !ungrouped;
+              const isEditing = !readOnly && editingIndex === index;
+              const canRemove = !readOnly && !ungrouped && Boolean(onRemoveColumn);
               const isPaletteHere = paletteTarget?.kind === "column" && paletteTarget.column === column;
               return (
                 <div
@@ -280,6 +282,13 @@ function BoardColumnsLayer({
                         }}
                         className="h-7 w-full min-w-0 rounded-md border border-border-button-active bg-background-primary-default px-2 text-body-2-semibold text-text-primary outline-none focus:ring-2 focus:ring-border-focus-ring"
                       />
+                    ) : readOnly ? (
+                      <span
+                        title={column}
+                        className="truncate px-1 py-1 text-body-2-semibold text-text-primary"
+                      >
+                        {column}
+                      </span>
                     ) : (
                       <button
                         type="button"
@@ -305,24 +314,26 @@ function BoardColumnsLayer({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      data-palette-trigger="true"
-                      disabled={busy}
-                      title={`Add node to ${column}`}
-                      aria-label={`Add node to ${column}`}
-                      onClick={(event) => onOpenColumnPalette(column, event.currentTarget)}
-                      className={cx(
-                        "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors duration-150",
-                        "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                        "disabled:cursor-not-allowed disabled:opacity-50",
-                        isPaletteHere
-                          ? "bg-text-primary text-background-primary-default"
-                          : "text-foreground-icon-secondary hover:bg-background-secondary-default hover:text-text-primary",
-                      )}
-                    >
-                      <RiAddLine aria-hidden className="size-4" />
-                    </button>
+                    {!readOnly && onOpenColumnPalette && (
+                      <button
+                        type="button"
+                        data-palette-trigger="true"
+                        disabled={busy}
+                        title={`Add node to ${column}`}
+                        aria-label={`Add node to ${column}`}
+                        onClick={(event) => onOpenColumnPalette(column, event.currentTarget)}
+                        className={cx(
+                          "inline-flex size-7 cursor-pointer items-center justify-center rounded-md transition-colors duration-150",
+                          "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                          "disabled:cursor-not-allowed disabled:opacity-50",
+                          isPaletteHere
+                            ? "bg-text-primary text-background-primary-default"
+                            : "text-foreground-icon-secondary hover:bg-background-secondary-default hover:text-text-primary",
+                        )}
+                      >
+                        <RiAddLine aria-hidden className="size-4" />
+                      </button>
+                    )}
                     {ungrouped && onCollapseUngrouped && (
                       <button
                         type="button"
@@ -340,7 +351,7 @@ function BoardColumnsLayer({
                         disabled={busy}
                         title={count > 0 ? `Remove column ${column} (moves ${count} ${count === 1 ? "node" : "nodes"} to ${UNGROUPED_COLUMN})` : `Remove column ${column}`}
                         aria-label={`Remove column ${column}`}
-                        onClick={() => onRemoveColumn(column)}
+                        onClick={() => onRemoveColumn?.(column)}
                         className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary transition-colors duration-150 hover:bg-notification-error-background hover:text-text-error-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <RiDeleteBinLine aria-hidden className="size-3.5" />
@@ -357,7 +368,7 @@ function BoardColumnsLayer({
   );
 }
 
-function CanvasDock({
+export function CanvasDock({
   busy,
   hasNodes,
   onAutoLayout,
@@ -368,17 +379,19 @@ function CanvasDock({
   minZoom,
   maxZoom,
   inspectorOpen,
+  readOnly = false,
 }: {
   busy: boolean;
   hasNodes: boolean;
-  onAutoLayout: () => void;
-  onAddColumn: () => void;
+  onAutoLayout?: () => void;
+  onAddColumn?: () => void;
   canvasRef: { current: HTMLDivElement | null };
   columnsCount: number;
   colWidth: number;
   minZoom: number;
   maxZoom: number;
   inspectorOpen: boolean;
+  readOnly?: boolean;
 }) {
   const { zoomIn, zoomOut, getNodes, setViewport } = useReactFlow();
   const { zoom } = useViewport();
@@ -421,19 +434,21 @@ function CanvasDock({
   return (
     <Panel position={inspectorOpen ? "bottom-left" : "bottom-center"} className={cx("mb-4", inspectorOpen && "ms-4")}>
       <div className="relative flex items-center gap-1 rounded-2xl border border-separator-border bg-background-primary-default p-1.5 shadow-sm">
-        <button
-          type="button"
-          disabled={busy}
-          title="Add a new board column"
-          aria-label="Add board column"
-          onClick={onAddColumn}
-          className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium whitespace-nowrap text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <RiLayoutColumnLine aria-hidden className="size-4 text-foreground-icon-secondary" />
-          Add column
-        </button>
+        {!readOnly && onAddColumn && (
+          <button
+            type="button"
+            disabled={busy}
+            title="Add a new board column"
+            aria-label="Add board column"
+            onClick={onAddColumn}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium whitespace-nowrap text-text-primary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RiLayoutColumnLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+            Add column
+          </button>
+        )}
 
-        {hasNodes && (
+        {!readOnly && hasNodes && onAutoLayout && (
           <>
             <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
             <button
@@ -445,10 +460,9 @@ function CanvasDock({
               <RiLayoutLine aria-hidden className="size-4 text-foreground-icon-secondary" />
               Auto-layout
             </button>
+            <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
           </>
         )}
-
-        <span aria-hidden className="mx-0.5 h-5 w-px bg-separator-border" />
 
         <div className="flex items-center gap-1">
           <button

@@ -1,31 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  RiAddLine,
+  RiAlertLine,
   RiArrowDownSLine,
+  RiArrowLeftLine,
+  RiArrowLeftSLine,
+  RiArrowRightLine,
+  RiArrowRightSLine,
+  RiChat3Line,
+  RiCheckLine,
   RiCheckboxBlankLine,
   RiCheckboxFill,
+  RiDashboardLine,
   RiErrorWarningLine,
   RiFileList3Line,
+  RiFlowChart,
+  RiFolder3Line,
   RiGitRepositoryLine,
   RiGlobalLine,
-  RiFolder3Line,
+  RiLockLine,
   RiRefreshLine,
   RiSearchLine,
   RiSettings3Line,
+  RiSidebarFoldLine,
+  RiSidebarUnfoldLine,
   RiStackLine,
   RiTaskLine,
-  RiAlertLine,
-  RiAddLine,
+  RiTerminalBoxLine,
 } from "@remixicon/react";
 import { Chip, type ChipColor } from "@/components/base/badges/chip";
 import { Button } from "@/components/base/buttons/button";
+import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
 import { CloseButton } from "@/components/base/buttons/close-button";
 import { Input } from "@/components/base/input/input";
 import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
+import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { Spinner } from "@/components/base/spinner/spinner";
-import { Tab, TabList, TabPanel, Tabs } from "@/components/base/tabs/tabs";
 import { Textarea } from "@/components/base/textarea/textarea";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import { cx } from "@/utils/cx";
+import { TagInput } from "../../components/TagInput";
 import type { WorkspaceSummary } from "../../types";
 import * as icmApi from "../api";
 import { isIcmApiError } from "../api";
@@ -51,9 +65,12 @@ import type {
   WorkspaceAssignmentDto,
   WorkspaceBoardResponse,
 } from "../types";
+import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
+import { CreateIcmWorkItemModal, IcmIntakeChatModal } from "./IcmNewWorkItem";
 import { ManagedTaskPanel } from "./ManagedTaskPanel";
 import { NodeDetailDrawer } from "./NodeDetailDrawer";
 import { NodeStatus, RunGraphCanvas } from "./RunGraphCanvas";
+import { StageWorkView } from "./StageWorkView";
 import { ActionError, ActorFields, latestExecutions, taskOwner, useActor, useRunAction } from "./runActions";
 
 function workflowKey(wf: { scope: string; id: string } | null | undefined): string {
@@ -217,147 +234,297 @@ function resolveTaskColumn(
   return resolveWorkItemColumn(entry, boardColumns, fallbackWorkflow).column;
 }
 
-function RunStartModal({
-  workspaceId,
-  defaultWorkflow,
-  existingItem,
-  onItem,
-  onRefresh,
-  onClose,
+function orderedWorkNodes(wf: WorkflowDef): NodeDef[] {
+  const depths = computeTopologicalDepths(wf.nodes, wf.edges);
+  return wf.nodes
+    .filter((node) => node.kind.type === "task" || node.kind.type === "approval")
+    .sort((a, b) => (
+      (depths.get(a.id) ?? 0) - (depths.get(b.id) ?? 0)
+      || a.position_x - b.position_x
+      || a.position_y - b.position_y
+    ));
+}
+
+function StageTimelineRail({
+  stageNodes,
+  executions,
+  selectedKey,
+  taskCount,
+  started,
+  collapsed,
+  onToggleCollapse,
+  onSelect,
 }: {
-  workspaceId: string;
-  defaultWorkflow?: WorkflowRefInfo | null;
-  existingItem?: IcmWorkItem;
-  onItem: (item: IcmWorkItem) => void;
-  onRefresh: () => void;
-  onClose: () => void;
+  stageNodes: NodeDef[];
+  executions: Map<string, NodeExecution>;
+  selectedKey: string;
+  taskCount: number;
+  started: boolean;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  onSelect: (key: string) => void;
 }) {
-  const [items, setItems] = useState<WorkflowSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
-  const [wfKey, setWfKey] = useState<string | null>(
-    defaultWorkflow ? workflowKey(defaultWorkflow) : null,
-  );
-  const [version, setVersion] = useState<string | null>(
-    defaultWorkflow ? String(defaultWorkflow.latest_version) : null,
-  );
-  const [title, setTitle] = useState(existingItem?.title ?? "");
-  const [objective, setObjective] = useState("");
-  const [workType, setWorkType] = useState("feature");
-  const [item, setItem] = useState(existingItem);
-  const action = useRunAction(async () => onRefresh());
-  const key = (workflow: WorkflowSummary) => `${workflow.scope}:${workflow.id}`;
-  const workflow = items.find((entry) => key(entry) === wfKey);
+  const nonSkippedCount = stageNodes.filter((n) => executions.get(n.id)?.status !== "skipped").length;
+  const completedCount = stageNodes.filter((n) => executions.get(n.id)?.status === "completed").length;
 
-  useEffect(() => {
-    let active = true;
-    icmApi.listWorkflows(workspaceId).then(
-      (list) => {
-        if (!active) return;
-        const published = list.filter(({ versions }) => versions.length);
-        setItems(published);
-        if (!wfKey && published.length) {
-          const preferred = (defaultWorkflow && published.find((w) => w.scope === defaultWorkflow.scope && w.id === defaultWorkflow.id))
-            ?? published[0];
-          setWfKey(key(preferred));
-          setVersion(String(preferred.latest_version));
-        }
-        setLoading(false);
-      },
-      (err: unknown) => {
-        if (active) {
-          setLoadError(String(err));
-          setLoading(false);
-        }
-      },
+  function statusMarker(
+    status: string,
+    prevStatus: string | null,
+    nextStatus: string | null,
+    isSelected: boolean,
+  ) {
+    const completed = status === "completed";
+    const skipped = status === "skipped";
+    const needsAttention = status === "awaiting_approval" || status === "waiting_human";
+    const active = status === "running" || status === "ready" || status === "blocked";
+    const failed = status === "failed";
+    const topDone = prevStatus === "completed" && (completed || needsAttention || active);
+    const botDone = completed && (nextStatus === "completed" || nextStatus === "awaiting_approval" || nextStatus === "waiting_human" || nextStatus === "running");
+
+    return (
+      <span className="relative flex w-5 shrink-0 items-center justify-center self-stretch">
+        {prevStatus !== null && (
+          <span
+            aria-hidden
+            className={cx(
+              "absolute top-0 bottom-1/2 w-[1.5px]",
+              topDone ? "bg-text-primary" : "bg-separator-border",
+            )}
+          />
+        )}
+        {nextStatus !== null && (
+          <span
+            aria-hidden
+            className={cx(
+              "absolute top-1/2 bottom-0 w-[1.5px]",
+              botDone ? "bg-text-primary" : "bg-separator-border",
+            )}
+          />
+        )}
+        <span
+          className={cx(
+            "relative z-10 flex size-5 items-center justify-center rounded-full transition-colors duration-150",
+            completed
+              ? "bg-text-primary text-background-primary-default"
+              : needsAttention || active
+                ? cx("border-2 border-text-primary bg-background-primary-default", isSelected && "ring-2 ring-text-primary/15")
+                : failed
+                  ? "border-2 border-text-primary bg-text-primary text-background-primary-default"
+                  : skipped
+                    ? "border border-dashed border-separator-border-strong bg-background-primary-default"
+                    : "border border-separator-border bg-background-secondary-default text-text-tertiary",
+          )}
+        >
+          {completed && <RiCheckLine aria-hidden className="size-3" />}
+          {(needsAttention || active) && <span aria-hidden className="size-2 rounded-full bg-text-primary" />}
+          {failed && <span aria-hidden className="text-caption-2-semibold leading-none">!</span>}
+          {!completed && !needsAttention && !active && !failed && !skipped && (
+            <RiLockLine aria-hidden className="size-2.5" />
+          )}
+        </span>
+      </span>
     );
-    return () => { active = false; };
-  }, [workspaceId, defaultWorkflow, wfKey]);
+  }
 
-  async function start() {
-    if (!workflow || !version) return;
-    let current = item;
-    const ok = await action.perform(async () => {
-      if (!current) {
-        current = await icmApi.createWorkItem(workspaceId, {
-          title: title.trim(),
-          objective: objective.trim(),
-          work_type: workType.trim() || "feature",
-        });
-        setItem(current);
-        onItem(current);
-      }
-      const run = await icmApi.createRun(workspaceId, current.id, {
-        workflow_id: workflow.id,
-        workflow_scope: workflow.scope,
-        workflow_version: Number(version),
-      });
-      onItem(run.work_item);
-    });
-    if (ok) onClose();
+  function statusHint(status: string): string | null {
+    switch (status) {
+      case "awaiting_approval":
+        return "Needs review";
+      case "waiting_human":
+        return "Needs input";
+      case "running":
+        return "Running";
+      case "failed":
+        return "Failed";
+      case "skipped":
+        return "Skipped";
+      default:
+        return null;
+    }
   }
 
   return (
-    <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) onClose(); }}>
-      <ModalHeader
-        title={existingItem ? "Start run" : "New work item & start run"}
-        description={item?.title ?? `Workspace: ${workspaceId}`}
-      />
-      <ModalBody className="flex flex-col gap-3">
-        <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
-        {loadError && <ErrorNotice message={loadError} />}
-        {!item && (
-          <>
-            <Input label="Title" size="small" value={title} onChange={setTitle} isDisabled={action.busy} />
-            <Textarea label="Objective" size="small" rows={3} value={objective} onChange={setObjective} isDisabled={action.busy} />
-            <Choice
-              label="Work type"
-              value={workType}
-              options={[
-                ["feature", "Feature"],
-                ["issue", "Issue"],
-                ["product", "Product / PRD"],
-              ]}
-              onChange={setWorkType}
-              disabled={action.busy}
-            />
-          </>
+    <nav
+      aria-label="Work stages"
+      className={cx(
+        "flex shrink-0 flex-col border-e border-separator-border bg-background-secondary-default/40 transition-[width] duration-150",
+        collapsed ? "w-14" : "w-64",
+      )}
+    >
+      {/* Rail header with progress count and collapse toggle */}
+      <div
+        className={cx(
+          "flex h-11 shrink-0 items-center border-b border-separator-border px-2",
+          collapsed ? "justify-center" : "justify-between ps-3.5 pe-2",
         )}
-        {loading ? <Spinner size="sm" aria-label="Loading published workflows" /> : items.length ? (
-          <>
-            <Choice
-              label="Published workflow"
-              value={wfKey}
-              options={items.map((entry) => [key(entry), `${entry.name} (${readable(entry.scope)})`])}
-              onChange={(id) => {
-                setWfKey(id);
-                setVersion(String(items.find((entry) => key(entry) === id)?.latest_version ?? ""));
-              }}
-              disabled={action.busy}
-            />
-            {workflow && (
-              <Choice
-                label="Published version"
-                value={version}
-                options={workflow.versions.map((number) => [String(number), `v${number}`])}
-                onChange={setVersion}
-                disabled={action.busy}
-              />
+      >
+        {!collapsed && (
+          <div className="flex items-center gap-2">
+            <span className="text-caption-1-semibold uppercase tracking-wider text-text-tertiary">
+              Stages
+            </span>
+            {started && nonSkippedCount > 0 && (
+              <span className="rounded-md bg-background-primary-default px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary tabular-nums">
+                {completedCount}/{nonSkippedCount}
+              </span>
             )}
-          </>
-        ) : !loadError && (
-          <p className="text-body-2-regular text-text-secondary">
-            Publish a workflow in Workflow Designer to start a run.
-          </p>
+          </div>
         )}
-      </ModalBody>
-      <ModalFooter>
-        <Button variant="secondary" disabled={action.busy} onClick={onClose}>Close</Button>
-        <Button disabled={action.busy || (!item && !title.trim()) || !workflow || !version} onClick={() => void start()}>
-          {item ? "Start run" : "Create & start run"}
-        </Button>
-      </ModalFooter>
-    </Modal>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={collapsed ? "Expand stage timeline" : "Collapse stage timeline"}
+          title={collapsed ? "Expand stage timeline" : "Collapse stage timeline"}
+          className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        >
+          {collapsed ? (
+            <RiSidebarUnfoldLine aria-hidden className="size-4" />
+          ) : (
+            <RiSidebarFoldLine aria-hidden className="size-4" />
+          )}
+        </button>
+      </div>
+
+      {/* Scrollable timeline content */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-2">
+        {/* Overview */}
+        <button
+          type="button"
+          onClick={() => onSelect("overview")}
+          aria-current={selectedKey === "overview" ? "step" : undefined}
+          title={collapsed ? "Overview" : undefined}
+          className={cx(
+            "flex min-h-9 w-full cursor-pointer items-center rounded-xl border text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+            collapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2",
+            selectedKey === "overview"
+              ? "border-separator-border bg-background-primary-default text-text-primary shadow-2xs"
+              : "border-transparent text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+          )}
+        >
+          <RiDashboardLine aria-hidden className="size-4 shrink-0" />
+          {!collapsed && <span className="truncate text-body-2-medium">Overview</span>}
+        </button>
+
+        {/* Vertical connected stage nodes */}
+        {stageNodes.length > 0 && (
+          <div className="my-2 border-t border-separator-border pt-2">
+            <ul className="flex flex-col">
+              {stageNodes.map((node, idx) => {
+                const status = started ? (executions.get(node.id)?.status ?? "pending") : "pending";
+                const prevStatus = idx > 0
+                  ? (started ? (executions.get(stageNodes[idx - 1].id)?.status ?? "pending") : "pending")
+                  : null;
+                const nextStatus = idx < stageNodes.length - 1
+                  ? (started ? (executions.get(stageNodes[idx + 1].id)?.status ?? "pending") : "pending")
+                  : null;
+                const isSelected = selectedKey === `node:${node.id}`;
+                const isPending = !started || status === "pending";
+                const isSkipped = status === "skipped";
+                const hint = started ? statusHint(status) : null;
+                const subline = hint ?? node.board_group ?? null;
+
+                return (
+                  <li key={node.id}>
+                    <button
+                      type="button"
+                      disabled={isPending}
+                      onClick={() => onSelect(`node:${node.id}`)}
+                      aria-current={isSelected ? "step" : undefined}
+                      title={collapsed ? `${node.name} (${readable(status)})` : node.name}
+                      className={cx(
+                        "flex min-h-11 w-full items-center rounded-xl border text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                        collapsed ? "justify-center px-1" : "gap-2.5 px-2.5",
+                        isPending
+                          ? "cursor-not-allowed border-transparent opacity-60"
+                          : isSelected
+                            ? "cursor-pointer border-separator-border bg-background-primary-default text-text-primary shadow-2xs"
+                            : "cursor-pointer border-transparent text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+                      )}
+                    >
+                      {statusMarker(status, prevStatus, nextStatus, isSelected)}
+                      {!collapsed && (
+                        <span className="flex min-w-0 flex-1 flex-col py-1.5">
+                          <span
+                            className={cx(
+                              "truncate leading-tight",
+                              isSelected ? "text-body-2-semibold text-text-primary" : "text-body-2-medium",
+                              isSkipped && "italic text-text-tertiary",
+                            )}
+                          >
+                            {node.name}
+                          </span>
+                          {subline && (
+                            <span
+                              className={cx(
+                                "mt-0.5 truncate text-caption-2-regular leading-tight",
+                                status === "awaiting_approval" || status === "waiting_human" || status === "failed"
+                                  ? "font-medium text-text-primary"
+                                  : "text-text-tertiary",
+                              )}
+                            >
+                              {subline}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+
+        {/* Secondary views: Tasks & Graph */}
+        <div className="mt-auto flex flex-col gap-0.5 border-t border-separator-border pt-2">
+          <button
+            type="button"
+            disabled={!started}
+            onClick={() => onSelect("tasks")}
+            aria-current={selectedKey === "tasks" ? "step" : undefined}
+            title={collapsed ? `Tasks (${taskCount})` : undefined}
+            className={cx(
+              "flex min-h-9 w-full items-center rounded-xl border text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+              collapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2",
+              !started
+                ? "cursor-not-allowed border-transparent opacity-50"
+                : selectedKey === "tasks"
+                  ? "cursor-pointer border-separator-border bg-background-primary-default text-text-primary shadow-2xs"
+                  : "cursor-pointer border-transparent text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+            )}
+          >
+            <RiTaskLine aria-hidden className="size-4 shrink-0" />
+            {!collapsed && (
+              <>
+                <span className="flex-1 truncate text-body-2-medium">Tasks</span>
+                <span className="rounded-md bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-medium text-text-tertiary tabular-nums">
+                  {taskCount}
+                </span>
+              </>
+            )}
+          </button>
+
+          {started && (
+            <button
+              type="button"
+              onClick={() => onSelect("graph")}
+              aria-current={selectedKey === "graph" ? "step" : undefined}
+              title={collapsed ? "Graph" : undefined}
+              className={cx(
+                "flex min-h-9 w-full cursor-pointer items-center rounded-xl border text-start transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                collapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2",
+                selectedKey === "graph"
+                  ? "border-separator-border bg-background-primary-default text-text-primary shadow-2xs"
+                  : "border-transparent text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
+              )}
+            >
+              <RiFlowChart aria-hidden className="size-4 shrink-0" />
+              {!collapsed && <span className="truncate text-body-2-medium">Graph</span>}
+            </button>
+          )}
+        </div>
+      </div>
+    </nav>
   );
 }
 
@@ -365,25 +532,75 @@ function RunSurface({
   workspaceId,
   itemId,
   runId,
+  workItem,
+  appliedWorkflow,
+  appliedWorkflowDef,
+  existingTags = [],
   change,
   actors,
-  initialView = "graph",
+  initialView = "stage",
   initialTaskId = null,
+  onRunStarted,
+  onWorkItemUpdated,
+  onPrev,
+  onNext,
+  prevLabel,
+  nextLabel,
+  positionLabel,
   onClose,
 }: {
   workspaceId: string;
   itemId: string;
-  runId: string;
+  runId: string | null;
+  workItem?: IcmWorkItem;
+  appliedWorkflow?: WorkflowRefInfo | null;
+  appliedWorkflowDef?: WorkflowDef | null;
+  existingTags?: string[];
   change: number;
   actors: ActorProfile[];
-  initialView?: "graph" | "tasks";
+  initialView?: "stage" | "graph" | "tasks";
   initialTaskId?: string | null;
+  onRunStarted?: (runId: string) => void;
+  onWorkItemUpdated?: () => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  prevLabel?: string;
+  nextLabel?: string;
+  positionLabel?: string;
   onClose: () => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ run: RunDetailDto; tasks: ManagedTask[] } | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [nodeId, setNodeId] = useState<string | null>(null);
-  const [view, setView] = useState<string>(initialView);
+  const [starting, setStarting] = useState(false);
+  const [localTags, setLocalTags] = useState<string[] | null>(null);
+  const [tabKey, setTabKey] = useState<string>("overview");
+  const [tabInitialized, setTabInitialized] = useState(false);
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem("engineer.icm.stageRailCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleRail = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("engineer.icm.stageRailCollapsed", next ? "1" : "0");
+      } catch {
+        // Ignore storage quota / privacy mode errors.
+      }
+      return next;
+    });
+  }, []);
+  const [sessionView, setSessionView] = useState<"chat" | "history">("chat");
+  const [sessionFilter, setSessionFilter] = useState<"stage" | "active" | "all">("stage");
+  const [sessions, setSessions] = useState<icmApi.RunSessionSummary[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [selectedSession, setSelectedSession] = useState<{ id: string; nodeId: string; attempt: number } | null>(null);
+  const [rewindPrompt, setRewindPrompt] = useState<{ text: string; label: string; nodeId: string } | null>(null);
+  const [graphNodeId, setGraphNodeId] = useState<string | null>(null);
   const [highlightTaskId, setHighlightTaskId] = useState<string | null>(initialTaskId);
   const [reconciliation, setReconciliation] = useState<ReconciliationItem | null>(null);
   const [note, setNote] = useState("");
@@ -391,8 +608,15 @@ function RunSurface({
   const actor = useActor(workspaceId);
   const run = snapshot?.run;
   const executions = useMemo(() => run ? latestExecutions(run) : new Map<string, NodeExecution>(), [run]);
+  const displayWorkflow = run?.workflow ?? appliedWorkflowDef ?? null;
+  const stageNodes = useMemo(() => displayWorkflow ? orderedWorkNodes(displayWorkflow) : [], [displayWorkflow]);
 
   const refresh = useCallback(async () => {
+    if (!runId) {
+      setSnapshot(null);
+      setError(null);
+      return;
+    }
     const request = ++generation.current;
     const query = { work_item_id: itemId };
     try {
@@ -417,151 +641,715 @@ function RunSurface({
   }, [refresh, change]);
   useEffect(() => () => { generation.current++; }, []);
 
+  // Land on the active stage tab (or Tasks when clicking a task card), matching legacy Board behavior.
   useEffect(() => {
-    setView(initialView);
-    setHighlightTaskId(initialTaskId);
-  }, [initialView, initialTaskId, runId]);
+    if (!run || tabInitialized) return;
+    if (initialView === "tasks") {
+      setTabKey("tasks");
+      setHighlightTaskId(initialTaskId);
+    } else if (initialView === "graph") {
+      setTabKey("graph");
+    } else {
+      const active = stageNodes.find((n) => {
+        const st = executions.get(n.id)?.status;
+        return st === "awaiting_approval" || st === "waiting_human" || st === "failed" || st === "blocked" || st === "running" || st === "ready";
+      });
+      setTabKey(active ? `node:${active.id}` : "overview");
+    }
+    setTabInitialized(true);
+  }, [run, tabInitialized, initialView, initialTaskId, stageNodes, executions]);
+
+  async function handleUpdateTags(nextTags: string[]) {
+    setLocalTags(nextTags);
+    try {
+      const updated = await icmApi.updateWorkItemTags(workspaceId, itemId, nextTags);
+      setLocalTags(updated.tags);
+      setSnapshot((prev) => prev ? { ...prev, run: { ...prev.run, work_item: updated } } : prev);
+      onWorkItemUpdated?.();
+    } catch (err) {
+      setLocalTags(null);
+      setError(err);
+    }
+  }
+
+  async function startBoundRun() {
+    if (!appliedWorkflow) {
+      setError(new Error("Assign a workflow to this workspace before starting this work item."));
+      return;
+    }
+    setStarting(true);
+    setError(null);
+    try {
+      const created = await icmApi.createRun(workspaceId, itemId, {
+        workflow_id: appliedWorkflow.id,
+        workflow_scope: appliedWorkflow.scope,
+        workflow_version: appliedWorkflow.latest_version,
+      });
+      setTabInitialized(false);
+      onRunStarted?.(created.id);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setStarting(false);
+    }
+  }
 
   const action = useRunAction(refresh);
-  const execution = nodeId ? executions.get(nodeId) : undefined;
-  const node = run?.workflow.nodes.find(({ id }) => id === nodeId);
   const unresolved = run?.reconciliation_items.filter((item) => !item.resolved) ?? [];
 
+  const activeStageNode = useMemo(() => {
+    if (!stageNodes.length) return null;
+    if (tabKey.startsWith("node:")) {
+      const id = tabKey.slice(5);
+      return stageNodes.find((n) => n.id === id) ?? null;
+    }
+    return stageNodes.find((n) => {
+      const st = executions.get(n.id)?.status;
+      return st === "awaiting_approval" || st === "waiting_human" || st === "running" || st === "ready";
+    }) ?? stageNodes[0] ?? null;
+  }, [stageNodes, tabKey, executions]);
+
+  const loadSessions = useCallback(async () => {
+    if (!runId) {
+      setSessions([]);
+      return;
+    }
+    setSessionsLoading(true);
+    try {
+      const list = await icmApi.listRunSessions(workspaceId, runId, { work_item_id: itemId });
+      setSessions(list);
+    } catch {
+      // Keep previous list on transient error.
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [workspaceId, runId, itemId]);
+
+  useEffect(() => {
+    if (!agentOpen || !runId) return;
+    void loadSessions();
+  }, [agentOpen, runId, change, loadSessions]);
+
+  const activeStageExec = activeStageNode ? executions.get(activeStageNode.id) : undefined;
+  const isResumableStatus = (st?: string) =>
+    st === "running" || st === "waiting_human" || st === "awaiting_approval" || st === "completed" || st === "failed";
+  const activeCanShowSessions = Boolean(activeStageNode && activeStageNode.participant.kind !== "system");
+  const chatTargetNode = useMemo(() => {
+    if (!run) return activeStageNode;
+    if (selectedSession) {
+      return run.workflow.nodes.find((n) => n.id === selectedSession.nodeId) ?? activeStageNode;
+    }
+    return activeStageNode;
+  }, [run, selectedSession, activeStageNode]);
+  const chatTargetExec = chatTargetNode ? executions.get(chatTargetNode.id) : undefined;
+  const chatTargetAttempt = selectedSession?.attempt ?? chatTargetExec?.attempt ?? 1;
+  const chatTargetSessionId = selectedSession?.id ?? (run && chatTargetNode ? `${run.id}:${chatTargetNode.id}:attempt-${chatTargetAttempt}` : "");
+  const chatTargetHumanOnly = chatTargetNode?.participant.kind === "human";
+  const chatTargetShielded = Boolean(
+    chatTargetExec && ["awaiting_approval", "completed", "failed", "cancelled", "superseded"].includes(chatTargetExec.status),
+  );
+  const activeCanChat = Boolean(
+    chatTargetNode
+    && chatTargetNode.participant.kind !== "system"
+    && (selectedSession !== null || isResumableStatus(chatTargetExec?.status)),
+  );
+  const filteredSessions = useMemo(() => {
+    if (sessionFilter === "active") return sessions.filter((s) => s.is_active);
+    if (sessionFilter === "stage" && activeStageNode) {
+      return sessions.filter((s) => s.node_id === activeStageNode.id);
+    }
+    return sessions;
+  }, [sessions, sessionFilter, activeStageNode]);
+
+  const selectedStageNode = tabKey.startsWith("node:")
+    ? stageNodes.find((n) => n.id === tabKey.slice(5)) ?? null
+    : null;
+  const selectedStageExec = selectedStageNode ? executions.get(selectedStageNode.id) : undefined;
+  const graphNode = graphNodeId ? run?.workflow.nodes.find((n) => n.id === graphNodeId) : undefined;
+  const graphNodeExec = graphNodeId ? executions.get(graphNodeId) : undefined;
+
+  const badge = run && snapshot ? workItemStatusBadge({
+    work_item: run.work_item,
+    run,
+    workflow: run.workflow,
+    execution_state: run.execution_state,
+    tasks: snapshot.tasks,
+  }) : null;
+  const currentWorkNode = run ? getPrimaryActiveNode({
+    work_item: run.work_item,
+    run,
+    workflow: run.workflow,
+    execution_state: run.execution_state,
+    tasks: snapshot?.tasks ?? [],
+  }, run.workflow) : null;
+
   return (
-    <div
-      role="dialog"
-      aria-label={run ? `Run details for ${run.work_item.title}` : "Run details"}
-      className="fixed inset-y-0 end-0 z-40 flex w-[760px] max-w-[calc(100%-32px)] flex-col border-s border-separator-border bg-background-primary-default shadow-xl xl:w-[920px]"
+    <Modal
+      isOpen
+      size="full"
+      onOpenChange={(open) => { if (!open && !action.busy) onClose(); }}
+      aria-label={run ? `${run.work_item.id} ${run.work_item.title}` : "Work item workspace"}
+      overlayClassName="p-2 sm:p-4"
+      modalClassName="h-[96vh] max-w-[min(1760px,98vw)]"
+      className="h-full gap-0 p-0"
     >
-      <header className="flex shrink-0 items-start justify-between gap-3 border-b border-separator-border px-5 py-3.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="rounded-md bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-secondary">
-              {workspaceId}
+      <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background-primary-default">
+        {/* Legacy-style calm breadcrumb header */}
+        <header className="flex shrink-0 items-start justify-between gap-2 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-5">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+            {(onPrev || onNext) && (
+              <div className="flex shrink-0 items-center gap-1.5" aria-label={positionLabel ? `Work item ${positionLabel}` : "Navigate work items"}>
+                <ButtonGroup size="small">
+                  <ButtonGroupItem
+                    size="small"
+                    iconOnly
+                    leadingIcon={RiArrowLeftSLine}
+                    disabled={!onPrev}
+                    aria-label={prevLabel ? `Previous work item: ${prevLabel}` : "Previous work item"}
+                    title={prevLabel ? `Previous: ${prevLabel}` : "No previous work item"}
+                    onClick={() => onPrev?.()}
+                  />
+                  <ButtonGroupItem
+                    size="small"
+                    iconOnly
+                    leadingIcon={RiArrowRightSLine}
+                    disabled={!onNext}
+                    aria-label={nextLabel ? `Next work item: ${nextLabel}` : "Next work item"}
+                    title={nextLabel ? `Next: ${nextLabel}` : "No next work item"}
+                    onClick={() => onNext?.()}
+                  />
+                </ButtonGroup>
+              </div>
+            )}
+            <span className="shrink-0 font-mono text-body-medium text-text-secondary">
+              {itemId}
             </span>
-            {run && (
-              <span className="font-mono text-caption-2-medium text-text-tertiary">
-                {run.work_item.id}
+            <span aria-hidden className="text-text-tertiary">/</span>
+            <h2 className="truncate text-title-3-semibold text-text-primary">
+              {run?.work_item.title ?? workItem?.title ?? "Loading work item…"}
+            </h2>
+            {badge ? (
+              <Chip variant="caption" color={badge.color}>{badge.label}</Chip>
+            ) : !runId ? (
+              <Chip variant="caption" color="neutral">Not started</Chip>
+            ) : null}
+            <div className="basis-full pt-1">
+              <TagInput
+                tags={localTags ?? run?.work_item.tags ?? workItem?.tags ?? []}
+                onChange={(next) => void handleUpdateTags(next)}
+                suggestions={existingTags}
+                placeholder="Add tag…"
+                compact
+                className="max-w-md"
+              />
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {run && activeCanShowSessions && (
+              <Button
+                variant={agentOpen ? "primary" : "secondary"}
+                size="small"
+                leadingIcon={RiTerminalBoxLine}
+                onClick={() => setAgentOpen((open) => !open)}
+              >
+                {agentOpen ? "Hide sessions" : "Sessions"}
+              </Button>
+            )}
+            <CloseButton size="md" aria-label="Close work item" onClick={onClose} />
+          </div>
+        </header>
+
+        {!runId ? (
+          <div className="flex min-h-0 flex-1 flex-col bg-background-primary-default">
+            <div className="flex min-h-0 flex-1">
+              <StageTimelineRail
+                stageNodes={stageNodes}
+                executions={executions}
+                selectedKey="overview"
+                taskCount={0}
+                started={false}
+                collapsed={railCollapsed}
+                onToggleCollapse={toggleRail}
+                onSelect={() => {}}
+              />
+              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6">
+                <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+                  {Boolean(error) && <ActionError error={error} busy={starting} refresh={() => void startBoundRun()} />}
+                  <div className="flex flex-wrap items-center gap-2 text-caption-1-regular text-text-secondary">
+                    <span className="rounded-md bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                      {workspaceId}
+                    </span>
+                    {appliedWorkflow && <span>{appliedWorkflow.name}</span>}
+                  </div>
+
+                  <section className="flex flex-col gap-2">
+                    <h3 className="text-headline-semibold text-text-primary">Objective</h3>
+                    <p className="whitespace-pre-wrap text-body-regular text-text-secondary">
+                      {workItem?.objective || "No objective provided."}
+                    </p>
+                  </section>
+
+                  {stageNodes.length > 0 && (
+                    <section className="flex flex-col gap-2.5">
+                      <h3 className="text-headline-semibold text-text-primary">Workflow steps</h3>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {stageNodes.map((node) => (
+                          <div
+                            key={node.id}
+                            className="flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-primary-default p-3 opacity-75"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-body-2-semibold text-text-primary">{node.name}</span>
+                              <Chip variant="caption" color="neutral">Pending</Chip>
+                            </div>
+                            <span className="text-caption-2-regular text-text-tertiary">
+                              {node.board_group || "Unassigned"} · {readable(node.profile)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                </div>
+              </div>
+            </div>
+            <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-separator-border bg-background-primary-default px-5 py-3">
+              <span className="text-caption-1-regular text-text-secondary">
+                {appliedWorkflow
+                  ? `Bound to ${appliedWorkflow.name}`
+                  : "Assign a workflow to this workspace to start."}
               </span>
+              <Button size="small" disabled={starting || !appliedWorkflow} onClick={() => void startBoundRun()}>
+                {starting ? "Starting…" : "Start work item"}
+              </Button>
+            </footer>
+          </div>
+        ) : !snapshot || !run ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+            <ActionError error={action.error ?? error} busy={action.busy} refresh={() => void action.reload()} />
+            {error ? (
+              <Button size="small" variant="secondary" onClick={() => void action.reload()}>Reload work item</Button>
+            ) : (
+              <Spinner size="md" aria-label="Loading work item" />
             )}
           </div>
-          <h2 className="mt-1 truncate text-title-3-semibold text-text-primary">
-            {run?.work_item.title ?? "Loading run…"}
-          </h2>
-          {run && (
-            <p className="text-caption-1-regular text-text-secondary">
-              {run.workflow.name} · v{run.workflow_version} · Epoch {run.epoch}
-            </p>
-          )}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {run && (
-            <Chip
-              variant="caption"
-              color={run.status === "completed" ? "lime" : run.status === "failed" ? "rose" : "neutral"}
-            >
-              {readable(run.status)}
-            </Chip>
-          )}
-          <Button size="small" variant="secondary" disabled={action.busy} onClick={() => void action.reload()}>
-            Refresh
-          </Button>
-          <CloseButton aria-label="Close run drawer" onClick={onClose} />
-        </div>
-      </header>
-
-      {!snapshot || !run ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
-          <ActionError error={action.error ?? error} busy={action.busy} refresh={() => void action.reload()} />
-          {error ? (
-            <Button size="small" variant="secondary" onClick={() => void action.reload()}>Reload run</Button>
-          ) : (
-            <Spinner size="md" aria-label="Loading run" />
-          )}
-        </div>
-      ) : (
-        <>
-          <ActionError error={action.error ?? error} busy={action.busy} refresh={() => void action.reload()} />
-          {unresolved.length > 0 && (
-            <details open className="border-b border-separator-border bg-status-yellow-background px-4 py-2.5 text-status-yellow-text">
-              <summary className="cursor-pointer text-body-2-semibold">
-                Run reconciliation required ({unresolved.length})
-              </summary>
-              <ul className="mt-2 flex flex-col gap-1.5 text-caption-1-regular">
-                {unresolved.map((item) => (
-                  <li key={item.id} className="flex flex-wrap items-center gap-2">
-                    <span>{item.description}</span>
-                    <Button variant="secondary" size="xs" disabled={action.busy} onClick={() => { setNote(""); setReconciliation(item); }}>
-                      Resolve
+        ) : (
+          <>
+            <ActionError error={action.error ?? error} busy={action.busy} refresh={() => void action.reload()} />
+            {unresolved.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-4 py-2.5 text-body-2-regular text-status-yellow-text sm:px-5">
+                <span className="font-medium">
+                  Run reconciliation required ({unresolved.length})
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {unresolved.slice(0, 2).map((item) => (
+                    <Button key={item.id} variant="secondary" size="xs" disabled={action.busy} onClick={() => { setNote(""); setReconciliation(item); }}>
+                      Resolve: {item.description.slice(0, 32)}
                     </Button>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          <Tabs selectedKey={view} onSelectionChange={(key) => setView(String(key))} className="flex min-h-0 flex-1 flex-col">
-            <TabList aria-label="Run detail view" wrap={false} className="shrink-0 border-b border-separator-border px-4">
-              <Tab id="graph">Runtime Graph</Tab>
-              <Tab id="tasks" count={snapshot.tasks.length || undefined}>Managed Tasks</Tab>
-            </TabList>
-            <TabPanel id="graph" className="flex min-h-0 flex-1 flex-col">
-              <RunGraphCanvas run={run} executions={executions} selectedId={nodeId} onSelect={setNodeId} />
-            </TabPanel>
-            <TabPanel id="tasks" className="flex min-h-0 flex-1 flex-col">
-              <ManagedTaskPanel
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex min-h-0 flex-1 bg-background-primary-default">
+              {/* Compact collapsible vertical timeline rail */}
+              <StageTimelineRail
+                stageNodes={stageNodes}
+                executions={executions}
+                selectedKey={tabKey}
+                taskCount={snapshot.tasks.length}
+                started
+                collapsed={railCollapsed}
+                onToggleCollapse={toggleRail}
+                onSelect={setTabKey}
+              />
+
+              <div className={cx("grid min-h-0 min-w-0 flex-1 grid-cols-1", agentOpen && "lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]")}>
+                <div className={cx("flex min-h-0 min-w-0 flex-col bg-background-primary-default", agentOpen && "lg:border-e lg:border-separator-border")}>
+
+                {/* Overview view */}
+                {tabKey === "overview" && (
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6">
+                  <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+                    <div className="flex flex-wrap items-center gap-2 text-caption-1-regular text-text-secondary">
+                      <span className="rounded-md bg-background-secondary-default px-2 py-0.5 font-mono text-caption-2-medium text-text-secondary">
+                        {workspaceId}
+                      </span>
+                      <span>{run.workflow.name}</span>
+                    </div>
+
+                    <section className="flex flex-col gap-2">
+                      <h3 className="text-headline-semibold text-text-primary">Objective</h3>
+                      <p className="whitespace-pre-wrap text-body-regular text-text-secondary">
+                        {run.work_item.objective || "No objective provided."}
+                      </p>
+                    </section>
+
+                    <section className="flex flex-col gap-2.5">
+                      <h3 className="text-headline-semibold text-text-primary">Workflow progress</h3>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {stageNodes.map((node) => {
+                          const exec = executions.get(node.id);
+                          const status = exec?.status ?? "pending";
+                          const clickable = status !== "pending";
+                          return (
+                            <button
+                              key={node.id}
+                              type="button"
+                              disabled={!clickable}
+                              onClick={() => setTabKey(`node:${node.id}`)}
+                              className={cx(
+                                "flex flex-col gap-1.5 rounded-xl border border-separator-border bg-background-primary-default p-3 text-start transition-colors duration-150",
+                                clickable ? "cursor-pointer hover:border-border-button-hover hover:bg-background-secondary-default/40" : "cursor-not-allowed opacity-60",
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-body-2-semibold text-text-primary">{node.name}</span>
+                                <NodeStatus execution={exec} />
+                              </div>
+                              <span className="text-caption-2-regular text-text-tertiary">
+                                {node.board_group || "Unassigned"} · {readable(node.profile)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+
+                    <div className="flex flex-wrap gap-2">
+                      {currentWorkNode && (currentWorkNode.kind.type === "task" || currentWorkNode.kind.type === "approval") && (
+                        <Button size="small" onClick={() => setTabKey(`node:${currentWorkNode.id}`)}>
+                          Open {currentWorkNode.name}
+                        </Button>
+                      )}
+                      {snapshot.tasks.length > 0 && (
+                        <Button size="small" variant="secondary" onClick={() => setTabKey("tasks")}>
+                          View tasks ({snapshot.tasks.length})
+                        </Button>
+                      )}
+                      <Button size="small" variant="secondary" onClick={() => setTabKey("graph")}>
+                        View workflow graph
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+                )}
+
+                {/* Dynamic per-stage view */}
+                {selectedStageNode && selectedStageExec && (
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <StageWorkView
+                      key={`${run.id}:${selectedStageNode.id}:${selectedStageExec.attempt}`}
+                      workspaceId={workspaceId}
+                      run={run}
+                      node={selectedStageNode}
+                      execution={selectedStageExec}
+                      actors={actors}
+                      refresh={refresh}
+                      onOpenAgent={() => {
+                        setSelectedSession(null);
+                        setSessionView("chat");
+                        setAgentOpen(true);
+                      }}
+                      onRequestRewindPrompt={(activeDownstream, targetNode, customPrompt) => {
+                        const downExec = executions.get(activeDownstream.id);
+                        setTabKey(`node:${activeDownstream.id}`);
+                        setSelectedSession(downExec ? {
+                          id: `${run.id}:${activeDownstream.id}:attempt-${downExec.attempt}`,
+                          nodeId: activeDownstream.id,
+                          attempt: downExec.attempt,
+                        } : null);
+                        setRewindPrompt({
+                          nodeId: activeDownstream.id,
+                          label: customPrompt?.label ?? `Ask ${activeDownstream.name} to rewind back to ${targetNode.name}`,
+                          text: customPrompt?.text ?? `We need to update "${targetNode.name}" (node \`${targetNode.id}\`), which has already completed and passed to this stage. Please review the impact on current work and propose a rewind back to \`${targetNode.id}\` using \`icm_request_revision\` (or tell me if you need more detail on what should change first).`,
+                        });
+                        setSessionView("chat");
+                        setAgentOpen(true);
+                      }}
+                    />
+                  </div>
+                )}
+
+                {/* Managed Tasks view */}
+                {tabKey === "tasks" && (
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <ManagedTaskPanel
+                    workspaceId={workspaceId}
+                    run={run}
+                    tasks={snapshot.tasks}
+                    executions={executions}
+                    actors={actors}
+                    refresh={refresh}
+                    highlightTaskId={highlightTaskId}
+                  />
+                </div>
+                )}
+
+                {/* Runtime Graph view */}
+                {tabKey === "graph" && (
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <RunGraphCanvas
+                    run={run}
+                    executions={executions}
+                    selectedId={graphNodeId}
+                    onSelect={(clickedId) => {
+                      const target = run.workflow.nodes.find((n) => n.id === clickedId);
+                      if (target && (target.kind.type === "task" || target.kind.type === "approval") && executions.get(clickedId)?.status !== "pending") {
+                        setTabKey(`node:${clickedId}`);
+                      } else {
+                        setGraphNodeId(clickedId);
+                      }
+                    }}
+                  />
+                </div>
+                )}
+                </div>
+
+              {/* Split Sessions Panel (flush edge-to-edge inside split pane) */}
+              {agentOpen && chatTargetNode && chatTargetExec && (
+                <aside aria-label="Stage sessions" className="flex min-h-0 flex-col bg-background-primary-default">
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-4 py-2.5">
+                    <div className="min-w-0">
+                      <p className="truncate text-body-2-semibold text-text-primary">
+                        {sessionView === "history"
+                          ? "Session history"
+                          : chatTargetHumanOnly
+                            ? `Q&A · ${chatTargetNode.name}`
+                            : `Session · ${chatTargetNode.name}`}
+                      </p>
+                      <p className="text-caption-2-regular text-text-tertiary">
+                        {sessionView === "history"
+                          ? `${filteredSessions.length} session${filteredSessions.length === 1 ? "" : "s"}`
+                          : `Attempt ${chatTargetAttempt} · ${readable(chatTargetExec.status)}`}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="xs"
+                        variant={sessionView === "history" ? "primary" : "secondary"}
+                        onClick={() => {
+                          setSessionView((v) => v === "history" ? "chat" : "history");
+                          void loadSessions();
+                        }}
+                      >
+                        {sessionView === "history" ? "Back to chat" : `History (${sessions.length})`}
+                      </Button>
+                      <CloseButton size="xs" aria-label="Close sessions panel" onClick={() => setAgentOpen(false)} />
+                    </div>
+                  </div>
+
+                  {sessionView === "history" ? (
+                    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1">
+                          {(["stage", "active", "all"] as const).map((filter) => (
+                            <button
+                              key={filter}
+                              type="button"
+                              onClick={() => setSessionFilter(filter)}
+                              className={cx(
+                                "cursor-pointer rounded-md px-2.5 py-1 text-caption-1-medium transition-colors",
+                                sessionFilter === filter
+                                  ? "bg-text-primary text-background-primary-default"
+                                  : "bg-background-secondary-default text-text-secondary hover:text-text-primary",
+                              )}
+                            >
+                              {filter === "stage" ? "This stage" : filter === "active" ? "Active" : "All"}
+                            </button>
+                          ))}
+                        </div>
+                        {activeStageNode && activeStageExec && isResumableStatus(activeStageExec.status) && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => {
+                              setSelectedSession(null);
+                              setSessionView("chat");
+                            }}
+                          >
+                            {activeStageNode.participant.kind === "human" ? "Open Q&A" : "Current session"}
+                          </Button>
+                        )}
+                      </div>
+
+                      {sessionsLoading ? (
+                        <div className="grid place-items-center py-8">
+                          <Spinner size="sm" aria-label="Loading sessions" />
+                        </div>
+                      ) : filteredSessions.length === 0 ? (
+                        <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-separator-border-strong px-4 py-8 text-center">
+                          <p className="text-body-2-medium text-text-primary">No sessions recorded yet</p>
+                          <p className="max-w-xs text-caption-1-regular text-text-secondary">
+                            {sessionFilter === "stage"
+                              ? "No agent or Q&A sessions have been started for this stage yet."
+                              : sessionFilter === "active"
+                                ? "No sessions are currently running."
+                                : "Start a session on any stage to view and resume transcripts here."}
+                          </p>
+                        </div>
+                      ) : (
+                        <ul className="flex flex-col gap-1.5">
+                          {filteredSessions.map((sess) => {
+                            const stageDef = sess.node_id ? run.workflow.nodes.find((n) => n.id === sess.node_id) : undefined;
+                            const isSelected = chatTargetSessionId === sess.id;
+                            return (
+                              <li key={sess.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!sess.node_id) return;
+                                    setSelectedSession({
+                                      id: sess.id,
+                                      nodeId: sess.node_id,
+                                      attempt: sess.attempt ?? executions.get(sess.node_id)?.attempt ?? 1,
+                                    });
+                                    setTabKey(`node:${sess.node_id}`);
+                                    setSessionView("chat");
+                                  }}
+                                  className={cx(
+                                    "flex w-full cursor-pointer flex-col gap-1 rounded-xl border p-3 text-start transition-colors hover:border-border-button-hover",
+                                    isSelected
+                                      ? "border-text-primary bg-background-secondary-default/70"
+                                      : "border-separator-border bg-background-primary-default",
+                                  )}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="truncate text-body-2-semibold text-text-primary">
+                                      {sess.title || stageDef?.name || sess.node_id || sess.id}
+                                    </span>
+                                    <Chip variant="caption" color={sess.is_active ? "lime" : "neutral"} className="shrink-0">
+                                      {sess.is_active ? "Live" : readable(sess.status)}
+                                    </Chip>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-caption-2-regular text-text-tertiary">
+                                    <span>{stageDef?.name ?? sess.node_id ?? "Run"}</span>
+                                    {sess.attempt != null && <span>· Attempt {sess.attempt}</span>}
+                                    {sess.task_id && <span>· Task {sess.task_id}</span>}
+                                    <span>· {sess.runner}</span>
+                                  </div>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex min-h-0 flex-1 flex-col">
+                      {activeCanChat ? (
+                        <IcmLiveChatPanel
+                          key={`${run.id}:${chatTargetSessionId}`}
+                          workspace={workspaceId}
+                          itemId={run.work_item_id}
+                          sessionId={chatTargetSessionId}
+                          wsUrl={icmApi.nodeChatWsUrl(workspaceId, run.id, chatTargetNode.id, {
+                            work_item_id: run.work_item_id,
+                            attempt: chatTargetAttempt,
+                            session_id: selectedSession?.id,
+                          })}
+                          notice={chatTargetHumanOnly ? (
+                            <div className="border-b border-separator-border bg-background-secondary-default px-3 py-2 text-caption-1-regular text-text-secondary">
+                              <p>
+                                <span className="font-medium text-text-primary">Q&amp;A only:</span>{" "}
+                                This stage is owned by a human. The agent cannot edit artifacts — ask questions or draft ideas here.
+                              </p>
+                            </div>
+                          ) : undefined}
+                          pendingPrompt={rewindPrompt && rewindPrompt.nodeId === chatTargetNode.id ? {
+                            text: rewindPrompt.text,
+                            label: rewindPrompt.label,
+                            onDismiss: () => setRewindPrompt(null),
+                          } : null}
+                          suggestions={chatTargetShielded ? [] : [
+                            { label: `Start ${chatTargetNode.name}`, prompt: chatTargetHumanOnly
+                              ? `Help me work through "${chatTargetNode.name}" using the mounted context. Ask clarifying questions and suggest points I can write into the artifact.`
+                              : `Inspect the mounted context and begin work on "${chatTargetNode.name}". Produce the required output artifacts and let me know when ready.` },
+                          ]}
+                          onTurnFinished={() => {
+                            void action.reload();
+                            void loadSessions();
+                          }}
+                        />
+                      ) : (
+                        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+                          <p className="max-w-xs text-body-2-regular text-text-secondary">
+                            {chatTargetExec.status === "ready" || chatTargetExec.status === "blocked"
+                              ? chatTargetHumanOnly
+                                ? `Start "${chatTargetNode.name}" to open a read-only Q&A session bounded to this stage's context.`
+                                : `Start "${chatTargetNode.name}" to open a live, context-bounded agent session.`
+                              : `No active session for "${chatTargetNode.name}" yet. Check History to view past sessions.`}
+                          </p>
+                          {(chatTargetExec.status === "ready" || chatTargetExec.status === "blocked") && (
+                            <Button
+                              size="small"
+                              disabled={action.busy}
+                              onClick={() => void action.perform(() => icmApi.startNode(
+                                workspaceId,
+                                run.id,
+                                chatTargetNode.id,
+                                { expected_attempt: chatTargetExec.attempt },
+                                { work_item_id: run.work_item_id, attempt: chatTargetExec.attempt },
+                              ))}
+                            >
+                              Start {chatTargetNode.name}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </aside>
+              )}
+              </div>
+            </div>
+
+            {graphNode && graphNodeExec && (
+              <NodeDetailDrawer
+                key={graphNode.id}
                 workspaceId={workspaceId}
                 run={run}
-                tasks={snapshot.tasks}
-                executions={executions}
+                node={graphNode}
+                execution={graphNodeExec}
                 actors={actors}
                 refresh={refresh}
-                highlightTaskId={highlightTaskId}
+                onClose={() => setGraphNodeId(null)}
               />
-            </TabPanel>
-          </Tabs>
-          {node && execution && (
-            <NodeDetailDrawer
-              key={node.id}
-              workspaceId={workspaceId}
-              run={run}
-              node={node}
-              execution={execution}
-              actors={actors}
-              refresh={refresh}
-              onClose={() => setNodeId(null)}
-            />
-          )}
-          {reconciliation && (
-            <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) setReconciliation(null); }}>
-              <ModalHeader title="Resolve Reconciliation" description={reconciliation.description} />
-              <ModalBody className="flex flex-col gap-3">
-                <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
-                <ActorFields actors={actors} actor={actor} disabled={action.busy} />
-                <Textarea label="Resolution note" size="small" rows={3} value={note} onChange={setNote} isDisabled={action.busy} />
-              </ModalBody>
-              <ModalFooter>
-                <Button variant="secondary" disabled={action.busy} onClick={() => setReconciliation(null)}>Cancel</Button>
-                <Button
-                  disabled={action.busy || !actor.actorId.trim()}
-                  onClick={async () => {
-                    const ok = await action.perform(() => icmApi.resolveReconciliation(
-                      workspaceId,
-                      run.id,
-                      reconciliation.id,
-                      { actor_id: actor.actorId.trim(), note: note.trim() },
-                      { work_item_id: itemId },
-                    ));
-                    if (ok) setReconciliation(null);
-                  }}
-                >
-                  Resolve
-                </Button>
-              </ModalFooter>
-            </Modal>
-          )}
-        </>
-      )}
-    </div>
+            )}
+
+            {reconciliation && (
+              <Modal isOpen onOpenChange={(open) => { if (!open && !action.busy) setReconciliation(null); }}>
+                <ModalHeader title="Resolve Reconciliation" description={reconciliation.description} />
+                <ModalBody className="flex flex-col gap-3">
+                  <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
+                  <ActorFields actors={actors} actor={actor} disabled={action.busy} />
+                  <Textarea label="Resolution note" size="small" rows={3} value={note} onChange={setNote} isDisabled={action.busy} />
+                </ModalBody>
+                <ModalFooter>
+                  <Button variant="secondary" disabled={action.busy} onClick={() => setReconciliation(null)}>Cancel</Button>
+                  <Button
+                    disabled={action.busy || !actor.actorId.trim()}
+                    onClick={async () => {
+                      const ok = await action.perform(() => icmApi.resolveReconciliation(
+                        workspaceId,
+                        run.id,
+                        reconciliation.id,
+                        { actor_id: actor.actorId.trim(), note: note.trim() },
+                        { work_item_id: itemId },
+                      ));
+                      if (ok) setReconciliation(null);
+                    }}
+                  >
+                    Resolve
+                  </Button>
+                </ModalFooter>
+              </Modal>
+            )}
+          </>
+        )}
+      </div>
+    </Modal>
   );
 }
 
@@ -930,15 +1718,18 @@ export function RunBoardView({ workspaceId, workspaces }: {
   const [search, setSearch] = useState("");
   const [change, setChange] = useState(0);
   const [assignmentsOpen, setAssignmentsOpen] = useState(false);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [newMenuStep, setNewMenuStep] = useState<"root" | "workspace">("root");
   const [createFor, setCreateFor] = useState<string | null>(null);
+  const [intakeFor, setIntakeFor] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<{
     workspaceId: string;
     itemId: string;
-    runId: string;
-    initialView: "graph" | "tasks";
+    runId: string | null;
+    workItem?: IcmWorkItem;
+    initialView: "stage" | "graph" | "tasks";
     initialTaskId: string | null;
   } | null>(null);
-  const [startExisting, setStartExisting] = useState<{ workspaceId: string; item: IcmWorkItem } | null>(null);
   const boardScrollFade = useScrollFade();
 
   const loadAll = useCallback(async () => {
@@ -1078,16 +1869,22 @@ export function RunBoardView({ workspaceId, workspaces }: {
     for (const { workspaceId: wsId, entry } of allEntries) {
       const resolved = resolveWorkItemColumn(entry, boardColumns, activeWfDef);
       if (entry.tasks.length > 0) {
-        // Place each managed task grouped under its parent work item in its executor/origin column
+        const activeCol = resolved.column;
+        const activeTaskCols = new Set<string>();
+        // Show managed task cards in their executor/origin column while the work item is still
+        // in that column or the task is not yet done/cancelled. Once a work item advances past
+        // Execution with all tasks done, hide the stale duplicate cards and show a task badge
+        // on the parent work item card in its current column (matching legacy Board).
         for (const task of entry.tasks) {
           const col = resolveTaskColumn(task, entry, boardColumns, activeWfDef);
-          tasksMap.get(col)?.push({ workspaceId: wsId, entry, task });
+          const isFinished = task.meta.status === "done" || task.meta.status === "cancelled";
+          if (!isFinished || col === activeCol) {
+            tasksMap.get(col)?.push({ workspaceId: wsId, entry, task });
+            activeTaskCols.add(col);
+          }
         }
         // Keep the parent work item card visible if its active node is NOT solely executing those tasks
-        const activeCol = resolved.column;
-        const hasTaskInSameCol = entry.tasks.some(
-          (t) => resolveTaskColumn(t, entry, boardColumns, activeWfDef) === activeCol,
-        );
+        const hasTaskInSameCol = activeTaskCols.has(activeCol);
         if (!hasTaskInSameCol || entry.run?.status === "completed") {
           map.get(activeCol)?.push({ workspaceId: wsId, entry, activeNode: resolved.activeNode });
         }
@@ -1176,14 +1973,95 @@ export function RunBoardView({ workspaceId, workspaces }: {
           >
             Refresh
           </Button>
-          <Button
-            size="small"
-            leadingIcon={RiAddLine}
-            disabled={!primaryWsId}
-            onClick={() => setCreateFor(primaryWsId)}
+          <PopoverTrigger
+            isOpen={newMenuOpen}
+            onOpenChange={(open) => {
+              setNewMenuOpen(open);
+              if (!open) setNewMenuStep("root");
+            }}
           >
-            New work item
-          </Button>
+            <Button
+              size="small"
+              leadingIcon={RiAddLine}
+              disabled={!primaryWsId}
+              aria-label="New Work Item"
+            >
+              New Work Item
+            </Button>
+            <Popover placement="bottom end" className="w-64 p-1.5">
+              {newMenuStep === "root" ? (
+                <div className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewMenuOpen(false);
+                      setCreateFor(primaryWsId);
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                  >
+                    <RiAddLine aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" />
+                    <span className="flex flex-col">
+                      <span className="text-body-2-medium text-text-primary">Manual input</span>
+                      <span className="text-caption-2-regular text-text-secondary">Create one work item directly</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedWsIds.length > 1) {
+                        setNewMenuStep("workspace");
+                      } else {
+                        setNewMenuOpen(false);
+                        setIntakeFor(primaryWsId);
+                      }
+                    }}
+                    className="flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-2 text-start outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                  >
+                    <RiChat3Line aria-hidden className="mt-0.5 size-4 shrink-0 text-accent-600" />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="text-body-2-medium text-text-primary">Assisted by agent</span>
+                      <span className="text-caption-2-regular text-text-secondary">Break down a PRD into atomic items</span>
+                    </span>
+                    {selectedWsIds.length > 1 && (
+                      <RiArrowRightLine aria-hidden className="mt-1 size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1 px-1 pt-0.5">
+                    <button
+                      type="button"
+                      aria-label="Back"
+                      onClick={() => setNewMenuStep("root")}
+                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                    >
+                      <RiArrowLeftLine aria-hidden className="size-3.5" />
+                    </button>
+                    <span className="text-caption-1-semibold text-text-secondary">Choose workspace</span>
+                  </div>
+                  <ul className="flex max-h-60 flex-col gap-0.5 overflow-y-auto">
+                    {selectedWsIds.map((wsId) => (
+                      <li key={wsId}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNewMenuOpen(false);
+                            setNewMenuStep("root");
+                            setIntakeFor(wsId);
+                          }}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        >
+                          <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                          <span className="truncate">{wsId}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </Popover>
+          </PopoverTrigger>
         </div>
       </header>
 
@@ -1245,17 +2123,14 @@ export function RunBoardView({ workspaceId, workspaces }: {
                           key={`${wsId}:${entry.work_item.id}`}
                           type="button"
                           onClick={() => {
-                            if (entry.run) {
-                              setActiveRun({
-                                workspaceId: wsId,
-                                itemId: entry.work_item.id,
-                                runId: entry.run.id,
-                                initialView: "graph",
-                                initialTaskId: null,
-                              });
-                            } else {
-                              setStartExisting({ workspaceId: wsId, item: entry.work_item });
-                            }
+                            setActiveRun({
+                              workspaceId: wsId,
+                              itemId: entry.work_item.id,
+                              runId: entry.run?.id ?? null,
+                              workItem: entry.work_item,
+                              initialView: "stage",
+                              initialTaskId: null,
+                            });
                           }}
                           className="group flex cursor-pointer flex-col gap-2 rounded-xl border border-separator-border bg-background-primary-default p-3.5 text-start shadow-2xs transition-colors duration-150 hover:border-border-button-hover outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
                         >
@@ -1282,6 +2157,12 @@ export function RunBoardView({ workspaceId, workspaces }: {
                               {isMultiWs && (
                                 <span className="rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium text-text-secondary">
                                   {wsId}
+                                </span>
+                              )}
+                              {entry.tasks.length > 0 && (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-background-secondary-default px-1.5 py-0.5 font-mono text-caption-2-medium text-text-secondary tabular-nums">
+                                  <RiTaskLine aria-hidden className="size-3 text-foreground-icon-tertiary" />
+                                  {entry.tasks.filter((t) => t.meta.status === "done").length}/{entry.tasks.length}
                                 </span>
                               )}
                               {entry.work_item.tags.slice(0, 2).map((tag) => (
@@ -1318,7 +2199,7 @@ export function RunBoardView({ workspaceId, workspaces }: {
                                 workspaceId: group.workspaceId,
                                 itemId: group.entry.work_item.id,
                                 runId: group.entry.run.id,
-                                initialView: "graph",
+                                initialView: "stage",
                                 initialTaskId: null,
                               });
                             }}
@@ -1407,19 +2288,50 @@ export function RunBoardView({ workspaceId, workspaces }: {
         </div>
       )}
 
-      {activeRun && (
-        <RunSurface
-          key={`${activeRun.workspaceId}:${activeRun.runId}`}
-          workspaceId={activeRun.workspaceId}
-          itemId={activeRun.itemId}
-          runId={activeRun.runId}
-          change={change}
-          actors={actorsByWs[activeRun.workspaceId] ?? []}
-          initialView={activeRun.initialView}
-          initialTaskId={activeRun.initialTaskId}
-          onClose={() => setActiveRun(null)}
-        />
-      )}
+      {activeRun && (() => {
+        const navIdx = allEntries.findIndex(
+          (row) => row.workspaceId === activeRun.workspaceId && row.entry.work_item.id === activeRun.itemId,
+        );
+        const prevRow = navIdx > 0 ? allEntries[navIdx - 1] : undefined;
+        const nextRow = navIdx >= 0 && navIdx < allEntries.length - 1 ? allEntries[navIdx + 1] : undefined;
+        const goToRow = (row: { workspaceId: string; entry: BoardWorkItemEntry }) => {
+          setActiveRun({
+            workspaceId: row.workspaceId,
+            itemId: row.entry.work_item.id,
+            runId: row.entry.run?.id ?? null,
+            workItem: row.entry.work_item,
+            initialView: "stage",
+            initialTaskId: null,
+          });
+        };
+        return (
+          <RunSurface
+            key={`${activeRun.workspaceId}:${activeRun.itemId}:${activeRun.runId ?? "new"}`}
+            workspaceId={activeRun.workspaceId}
+            itemId={activeRun.itemId}
+            runId={activeRun.runId}
+            workItem={activeRun.workItem}
+            appliedWorkflow={boards[activeRun.workspaceId]?.effective_workflow ?? activeWfInfo}
+            appliedWorkflowDef={boards[activeRun.workspaceId]?.workflow_def ?? activeWfDef}
+            existingTags={[...new Set(allEntries.flatMap(({ entry }) => entry.work_item.tags ?? []))]}
+            change={change}
+            actors={actorsByWs[activeRun.workspaceId] ?? []}
+            initialView={activeRun.initialView}
+            initialTaskId={activeRun.initialTaskId}
+            onRunStarted={(newRunId) => {
+              setActiveRun((prev) => prev ? { ...prev, runId: newRunId, initialView: "stage" } : prev);
+              setChange((v) => v + 1);
+            }}
+            onWorkItemUpdated={() => setChange((v) => v + 1)}
+            onPrev={prevRow ? () => goToRow(prevRow) : undefined}
+            onNext={nextRow ? () => goToRow(nextRow) : undefined}
+            prevLabel={prevRow ? `${prevRow.entry.work_item.id} — ${prevRow.entry.work_item.title}` : undefined}
+            nextLabel={nextRow ? `${nextRow.entry.work_item.id} — ${nextRow.entry.work_item.title}` : undefined}
+            positionLabel={navIdx >= 0 ? `${navIdx + 1} of ${allEntries.length}` : undefined}
+            onClose={() => setActiveRun(null)}
+          />
+        );
+      })()}
 
       {assignmentsOpen && assignments && (
         <WorkflowAssignmentsModal
@@ -1433,11 +2345,13 @@ export function RunBoardView({ workspaceId, workspaces }: {
       )}
 
       {createFor && (
-        <RunStartModal
-          workspaceId={createFor}
-          defaultWorkflow={activeWfInfo}
-          onItem={() => setChange((v) => v + 1)}
-          onRefresh={() => setChange((v) => v + 1)}
+        <CreateIcmWorkItemModal
+          isOpen
+          workspaces={selectedWsIds.length > 0 ? selectedWsIds : [createFor]}
+          defaultWorkspaceId={createFor}
+          appliedWorkflow={activeWfInfo}
+          existingTags={[...new Set(allEntries.flatMap(({ entry }) => entry.work_item.tags ?? []))]}
+          onCreated={() => setChange((v) => v + 1)}
           onClose={() => {
             setCreateFor(null);
             setChange((v) => v + 1);
@@ -1445,15 +2359,14 @@ export function RunBoardView({ workspaceId, workspaces }: {
         />
       )}
 
-      {startExisting && (
-        <RunStartModal
-          workspaceId={startExisting.workspaceId}
-          defaultWorkflow={activeWfInfo}
-          existingItem={startExisting.item}
-          onItem={() => setChange((v) => v + 1)}
-          onRefresh={() => setChange((v) => v + 1)}
+      {intakeFor && (
+        <IcmIntakeChatModal
+          isOpen
+          workspaceId={intakeFor}
+          appliedWorkflow={activeWfInfo}
+          onCreated={() => setChange((v) => v + 1)}
           onClose={() => {
-            setStartExisting(null);
+            setIntakeFor(null);
             setChange((v) => v + 1);
           }}
         />

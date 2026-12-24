@@ -116,6 +116,8 @@ pub(crate) struct ArtifactWriteQuery {
     pub(crate) work_item_id: Option<String>,
     #[serde(default)]
     pub(crate) expected_attempt: Option<u32>,
+    #[serde(default)]
+    pub(crate) actor_kind: Option<String>,
 }
 
 /// Request body for `POST /api/icm/workspaces/{workspace}/work-items`.
