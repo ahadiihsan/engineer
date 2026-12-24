@@ -4,6 +4,7 @@ import { useThemeMode } from "@/components/application/theme/theme-toggle";
 import { Button } from "@/components/base/buttons/button";
 import { AgentChat } from "../../components/AgentChat";
 import type { AgentChatSuggestion } from "../../components/AgentChatView";
+import type { ChatClientMsg } from "../../generated/chat";
 import { disconnectChat, EMPTY_CHAT, reduceChat, type ChatEvent } from "../../utils/chatState";
 
 interface IcmLiveChatPanelProps {
@@ -69,7 +70,7 @@ export function IcmLiveChatPanel({
       setChat((prev) => reduceChat(prev, event));
       if (event.type !== "snapshot" && event.type !== "turn_state") return;
       const finished = turnActive && !event.active_turn;
-      turnActive = Boolean(event.active_turn);
+      turnActive = event.active_turn;
       if (finished) onTurnFinishedRef.current?.();
     };
 
@@ -80,7 +81,7 @@ export function IcmLiveChatPanel({
     };
   }, [wsUrl, reconnectSeq]);
 
-  const send = useCallback((payload: Record<string, unknown>): boolean => {
+  const send = useCallback((payload: ChatClientMsg): boolean => {
     const ws = wsRef.current;
     if (ws?.readyState !== WebSocket.OPEN) return false;
     ws.send(JSON.stringify(payload));

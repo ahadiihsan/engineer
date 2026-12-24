@@ -44,6 +44,7 @@ use crate::icm::handlers_runs::{
 use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, repo_roots_for};
 use crate::{load_ws, AppState};
+use engineer_core::sessions::SessionRecord;
 
 const SAFE_AUTOMATION_BINARIES: &[&str] = &[
     "cargo", "npm", "npx", "pnpm", "yarn", "pytest", "python3", "go", "make",
@@ -776,30 +777,30 @@ async fn update_work_item_handler(
 
 async fn serve_persisted_session_snapshot(
     mut socket: WebSocket,
-    runner: String,
-    model: Option<String>,
-    thinking_level: Option<String>,
-    messages: Vec<crate::chat::ChatMessage>,
+    session: SessionRecord,
+    messages: Vec<chat::ChatMessage>,
 ) {
-    let snapshot = json!({
-        "type": "snapshot",
-        "messages": messages,
-        "pending_approvals": [],
-        "queued_prompts": [],
-        "approval_level": "auto_edits",
-        "runner": runner,
-        "current_model": model,
-        "current_thinking_level": thinking_level,
-        "available_models": [],
-        "active_turn": false,
-        "live_thinking": "",
-        "live_text": "",
-    });
-    if socket
-        .send(Message::Text(snapshot.to_string().into()))
-        .await
-        .is_err()
-    {
+    let snapshot = chat::ChatServerEvent::Snapshot {
+        session_id: session.id,
+        runner: session.runner,
+        branch: None,
+        status: "closed".to_string(),
+        approval_level: chat::ChatApprovalLevel::AutoEdits,
+        current_model: session.model,
+        current_thinking_level: session.thinking_level,
+        available_models: Vec::new(),
+        messages,
+        pending_approvals: Vec::new(),
+        queued_prompts: Vec::new(),
+        active_turn: false,
+        live_thinking: String::new(),
+        live_text: String::new(),
+        live_citations: Vec::new(),
+    };
+    let Ok(snapshot) = serde_json::to_string(&snapshot) else {
+        return;
+    };
+    if socket.send(Message::Text(snapshot.into())).await.is_err() {
         return;
     }
     while let Some(Ok(msg)) = socket.recv().await {
@@ -946,12 +947,8 @@ async fn ws_task_chat(
     }
 
     let messages = chat::load_persisted_chat_messages(&item_dir, &sess_rec.id);
-    let runner = sess_rec.runner;
-    let model = sess_rec.model;
-    let thinking_level = sess_rec.thinking_level;
-    Ok(ws_upgrade.on_upgrade(move |socket| {
-        serve_persisted_session_snapshot(socket, runner, model, thinking_level, messages)
-    }))
+    Ok(ws_upgrade
+        .on_upgrade(move |socket| serve_persisted_session_snapshot(socket, sess_rec, messages)))
 }
 
 fn execute_automation_capability(

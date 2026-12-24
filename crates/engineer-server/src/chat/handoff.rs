@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{ChatBlock, ChatMessage};
+use super::{ChatBlock, ChatMessage, ChatRole};
 
 /// Default character budget for inline conversation history sent during agent handoff.
 pub const DEFAULT_HANDOFF_MAX_CHARS: usize = 24_000;
@@ -58,7 +58,7 @@ pub fn should_handoff_on_cold_resume(messages: &[ChatMessage]) -> Option<String>
             _ => true,
         })
     })?;
-    if last.role != "system" {
+    if last.role != ChatRole::System {
         return None;
     }
     let text = last.blocks.iter().find_map(|b| match b {
@@ -104,8 +104,8 @@ fn summarize_tool_input(input: &serde_json::Value) -> String {
 }
 
 fn render_message(msg: &ChatMessage) -> Option<String> {
-    match msg.role.as_str() {
-        "system" => {
+    match msg.role {
+        ChatRole::System => {
             let text = msg
                 .blocks
                 .iter()
@@ -120,7 +120,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                 .join("\n");
             (!text.is_empty()).then(|| format!("--- {text} ---"))
         }
-        "user" => {
+        ChatRole::User => {
             let mut parts = Vec::new();
             for block in &msg.blocks {
                 match block {
@@ -138,7 +138,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
             }
             (!parts.is_empty()).then(|| format!("### User\n{}", parts.join("\n")))
         }
-        "assistant" => {
+        ChatRole::Assistant => {
             let mut results_by_id: HashMap<&str, bool> = HashMap::new();
             for block in &msg.blocks {
                 if let ChatBlock::ToolResult {
@@ -186,7 +186,6 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
             }
             (!parts.is_empty()).then(|| format!("### Assistant\n{}", parts.join("\n")))
         }
-        _ => None,
     }
 }
 
@@ -294,10 +293,10 @@ mod tests {
     use crate::chat::ChatAttachmentRef;
     use serde_json::json;
 
-    fn text_msg(id: &str, role: &str, text: &str) -> ChatMessage {
+    fn text_msg(id: &str, role: ChatRole, text: &str) -> ChatMessage {
         ChatMessage {
             id: id.to_string(),
-            role: role.to_string(),
+            role,
             blocks: vec![ChatBlock::Text {
                 text: text.to_string(),
                 citations: Vec::new(),
@@ -320,7 +319,7 @@ mod tests {
         let messages = vec![
             ChatMessage {
                 id: "u1".to_string(),
-                role: "user".to_string(),
+                role: ChatRole::User,
                 blocks: vec![
                     ChatBlock::Text {
                         text: "Check lib.rs".to_string(),
@@ -341,7 +340,7 @@ mod tests {
             },
             ChatMessage {
                 id: "a1".to_string(),
-                role: "assistant".to_string(),
+                role: ChatRole::Assistant,
                 blocks: vec![
                     ChatBlock::Reasoning {
                         text: "SECRET INTERNAL CHAIN OF THOUGHT".to_string(),
@@ -377,7 +376,11 @@ mod tests {
                 ],
                 created_at: "t2".to_string(),
             },
-            text_msg("s1", "system", &switch_divider_text("claude", "codex")),
+            text_msg(
+                "s1",
+                ChatRole::System,
+                &switch_divider_text("claude", "codex"),
+            ),
         ];
 
         let tx = format_handoff_transcript(&messages);
@@ -394,9 +397,9 @@ mod tests {
     #[test]
     fn truncates_oldest_messages_and_includes_overflow_path() {
         let messages = vec![
-            text_msg("1", "user", &"a".repeat(200)),
-            text_msg("2", "assistant", &"b".repeat(200)),
-            text_msg("3", "user", "FINAL IMPORTANT QUESTION"),
+            text_msg("1", ChatRole::User, &"a".repeat(200)),
+            text_msg("2", ChatRole::Assistant, &"b".repeat(200)),
+            text_msg("3", ChatRole::User, "FINAL IMPORTANT QUESTION"),
         ];
         let overflow = Path::new("/tmp/sessions/sess-001.handoff.md");
         let bundle =
@@ -413,8 +416,12 @@ mod tests {
     #[test]
     fn detects_cold_resume_handoff_only_on_trailing_switch_divider() {
         let switched = vec![
-            text_msg("u1", "user", "hello"),
-            text_msg("s1", "system", &switch_divider_text("claude", "codex")),
+            text_msg("u1", ChatRole::User, "hello"),
+            text_msg(
+                "s1",
+                ChatRole::System,
+                &switch_divider_text("claude", "codex"),
+            ),
         ];
         assert_eq!(
             should_handoff_on_cold_resume(&switched),
@@ -422,9 +429,13 @@ mod tests {
         );
 
         let continued = vec![
-            text_msg("u1", "user", "hello"),
-            text_msg("s1", "system", &switch_divider_text("claude", "codex")),
-            text_msg("u2", "user", "keep going"),
+            text_msg("u1", ChatRole::User, "hello"),
+            text_msg(
+                "s1",
+                ChatRole::System,
+                &switch_divider_text("claude", "codex"),
+            ),
+            text_msg("u2", ChatRole::User, "keep going"),
         ];
         assert_eq!(should_handoff_on_cold_resume(&continued), None);
 

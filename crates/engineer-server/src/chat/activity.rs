@@ -1,8 +1,9 @@
 //! Provider-independent activity snapshots. Tool calls retain their existing
 //! attachment and citation pipeline. Progress uses the same call ID.
-use super::{now_timestamp, ChatBlock, ChatEmitter, ChatMessage, ChatServerEvent};
+use super::{now_timestamp, ChatBlock, ChatEmitter, ChatMessage, ChatRole, ChatServerEvent};
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityKind {
@@ -15,6 +16,7 @@ pub enum ActivityKind {
     Progress,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct ActivityRow {
     pub id: String,
@@ -25,6 +27,7 @@ pub struct ActivityRow {
     pub completed_at: Option<i64>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Activity {
     pub kind: ActivityKind,
@@ -102,7 +105,7 @@ impl ChatEmitter {
         next.revision += 1;
         let message = ChatMessage {
             id,
-            role: "assistant".into(),
+            role: ChatRole::Assistant,
             created_at: previous
                 .as_deref()
                 .map(|m| m.created_at.clone())

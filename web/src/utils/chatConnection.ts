@@ -1,3 +1,5 @@
+import type { ChatEvent } from "./chatState";
+
 const RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000];
 const SOCKET_TIMEOUT_MS = 60_000;
 
@@ -7,7 +9,7 @@ interface ChatConnectionOptions {
   params: URLSearchParams;
   socketRef: { current: WebSocket | null };
   onStateChange: (state: ChatConnectionState) => void;
-  onMessage: (message: Record<string, unknown>, socket: WebSocket) => void;
+  onMessage: (message: ChatEvent, socket: WebSocket) => void;
   isSessionClosed: (sessionId: string, signal: AbortSignal) => Promise<boolean>;
   onSessionClosed: (sessionId: string, signal: AbortSignal) => Promise<void>;
 }
@@ -76,15 +78,15 @@ export function connectChat({ params, socketRef, onStateChange, onMessage, isSes
     socket.onmessage = (event) => {
       if (!isCurrent()) return;
       if (receivedSnapshot) expectFrame();
-      let message: Record<string, unknown>;
+      let message: ChatEvent;
       try {
         const decoded: unknown = JSON.parse(String(event.data));
         if (!decoded || typeof decoded !== "object") return;
-        message = decoded as Record<string, unknown>;
+        message = decoded as ChatEvent;
       } catch {
         return;
       }
-      if (message.type === "snapshot" && typeof message.session_id === "string") {
+      if (message.type === "snapshot") {
         sessionId = message.session_id;
         receivedSnapshot = true;
         attempt = 0;

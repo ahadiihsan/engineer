@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChatClientMsg } from "../generated/chat";
 import type { ChatMessage } from "../types";
 import { connectChat, type ChatConnectionState } from "../utils/chatConnection";
 import { disconnectChat, EMPTY_CHAT, reduceChat, type ChatEvent } from "../utils/chatState";
@@ -37,7 +38,7 @@ export function useChat() {
     setChat({ ...EMPTY_CHAT, runner, messages });
   }, [close]);
 
-  const send = useCallback((message: Record<string, unknown>): boolean => {
+  const send = useCallback((message: ChatClientMsg): boolean => {
     const socket = socketRef.current;
     if (socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(message));
@@ -64,7 +65,7 @@ export function useChat() {
         onEvent?.(event);
         if (event.type !== "snapshot" && event.type !== "turn_state") return;
         const ended = event.type === "turn_state" && turnActive && !event.active_turn;
-        turnActive = Boolean(event.active_turn);
+        turnActive = event.active_turn;
         if (ended) onTurnEnd?.();
       },
       isSessionClosed,

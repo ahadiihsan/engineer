@@ -9,9 +9,10 @@ use tokio::sync::mpsc;
 
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
-    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalQuestion,
-    ApprovalQuestionOption, ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter,
-    ChatLaunchConfig, ChatMessage, DriverCommand, EffortOption, ModelOption, PendingApproval,
+    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalKind,
+    ApprovalQuestion, ApprovalQuestionOption, ChatApprovalLevel, ChatAttachmentRef, ChatBlock,
+    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
+    PendingApproval,
 };
 
 pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<String, String>) {
@@ -192,7 +193,7 @@ fn parse_codex_questions(params: &Value) -> Vec<ApprovalQuestion> {
 }
 
 struct ClassifiedServerRequest {
-    kind: &'static str,
+    kind: ApprovalKind,
     tool_name: String,
     summary: String,
     questions: Vec<ApprovalQuestion>,
@@ -380,7 +381,7 @@ fn classify_codex_server_request(
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             ClassifiedServerRequest {
-                kind: "permission",
+                kind: ApprovalKind::Permission,
                 tool_name: "shell".to_string(),
                 summary: params
                     .get("command")
@@ -394,7 +395,7 @@ fn classify_codex_server_request(
             }
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => ClassifiedServerRequest {
-            kind: "permission",
+            kind: ApprovalKind::Permission,
             tool_name: "edit".to_string(),
             summary: file_change_summary(params, file_changes),
             questions: Vec::new(),
@@ -402,7 +403,7 @@ fn classify_codex_server_request(
             auto_approve_input: file_change_input(params, file_changes),
         },
         "item/permissions/requestApproval" => ClassifiedServerRequest {
-            kind: "permission",
+            kind: ApprovalKind::Permission,
             tool_name: "permissions".to_string(),
             summary: params
                 .get("reason")
@@ -414,7 +415,7 @@ fn classify_codex_server_request(
             auto_approve_input: Value::Null,
         },
         "item/tool/requestUserInput" => ClassifiedServerRequest {
-            kind: "question",
+            kind: ApprovalKind::Question,
             tool_name: "AskUserQuestion".to_string(),
             summary: "Allow AskUserQuestion?".to_string(),
             questions: parse_codex_questions(params),
@@ -452,9 +453,9 @@ fn classify_codex_server_request(
             let allow_auto = !is_question && mode != "url";
             ClassifiedServerRequest {
                 kind: if is_question {
-                    "question"
+                    ApprovalKind::Question
                 } else {
-                    "permission"
+                    ApprovalKind::Permission
                 },
                 tool_name,
                 summary,
@@ -464,7 +465,7 @@ fn classify_codex_server_request(
             }
         }
         _ => ClassifiedServerRequest {
-            kind: "permission",
+            kind: ApprovalKind::Permission,
             tool_name: method.to_string(),
             summary: params
                 .get("message")
@@ -818,7 +819,7 @@ pub(in crate::chat) async fn run_app_server(
                         }
                         emitter.push_user_message(ChatMessage {
                             id: format!("user-{}", chrono::Local::now().timestamp_millis()),
-                            role: "user".to_string(),
+                            role: ChatRole::User,
                             blocks,
                             created_at: now_timestamp(),
                         }).await;
@@ -1027,7 +1028,7 @@ pub(in crate::chat) async fn run_app_server(
                                 if let (Some(tid_val), Some(seed)) = (tid.as_deref(), &cfg.seed_prompt) {
                                     emitter.push_user_message(ChatMessage {
                                         id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
-                                        role: "user".to_string(),
+                                        role: ChatRole::User,
                                         blocks: vec![ChatBlock::Text {
                                             text: seed.clone(),
                                             citations: Vec::new(),
@@ -1132,7 +1133,7 @@ pub(in crate::chat) async fn run_app_server(
                     emitter
                         .push_approval_request(PendingApproval {
                             request_id: req_key,
-                            kind: info.kind.to_string(),
+                            kind: info.kind,
                             tool_name: info.tool_name,
                             summary: info.summary,
                             input: params,
@@ -1265,7 +1266,7 @@ pub(in crate::chat) async fn run_app_server(
                                                     .and_then(|v| v.as_str())
                                                     .map(str::to_string)
                                                     .unwrap_or_else(|| format!("asst-{}", chrono::Local::now().timestamp_millis())),
-                                                role: "assistant".to_string(),
+                                                role: ChatRole::Assistant,
                                                 blocks,
                                                 created_at: now_timestamp(),
                                             })
@@ -1361,7 +1362,7 @@ pub(in crate::chat) async fn run_app_server(
                             emitter
                                 .push_assistant_message(ChatMessage {
                                     id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
-                                    role: "assistant".to_string(),
+                                    role: ChatRole::Assistant,
                                     blocks,
                                     created_at: now_timestamp(),
                                 })
@@ -1482,7 +1483,7 @@ mod tests {
         });
 
         let info = classify_codex_server_request("mcpServer/elicitation/request", &params, None);
-        assert_eq!(info.kind, "permission");
+        assert_eq!(info.kind, ApprovalKind::Permission);
         assert_eq!(info.tool_name, "mcp:engineer/list_work_items");
         assert_eq!(info.summary, "Allow engineer to call list_work_items?");
         assert!(can_auto_approve_codex_request(
@@ -1537,7 +1538,7 @@ mod tests {
 
         let info =
             classify_codex_server_request("mcpServer/elicitation/request", &form_params, None);
-        assert_eq!(info.kind, "question");
+        assert_eq!(info.kind, ApprovalKind::Question);
         assert_eq!(info.questions.len(), 2);
         assert!(!can_auto_approve_codex_request(
             ChatApprovalLevel::Auto,
@@ -1574,7 +1575,7 @@ mod tests {
         });
         let url_info =
             classify_codex_server_request("mcpServer/elicitation/request", &url_params, None);
-        assert_eq!(url_info.kind, "permission");
+        assert_eq!(url_info.kind, ApprovalKind::Permission);
         assert!(url_info.summary.contains("https://example.com/auth"));
         assert!(!can_auto_approve_codex_request(
             ChatApprovalLevel::Auto,

@@ -59,6 +59,9 @@ import {
   serializeMentions,
 } from "../utils/mentions";
 
+/** The upload answer leaves out where the file is on disk. */
+type UploadedAttachment = Omit<ChatAttachmentRef, "path">;
+
 export interface ComposerAttachmentItem {
   localId: string;
   filename: string;
@@ -66,7 +69,7 @@ export interface ComposerAttachmentItem {
   uploading: boolean;
   progress?: number;
   error?: string;
-  uploaded?: ChatAttachmentRef;
+  uploaded?: UploadedAttachment;
 }
 
 export interface AgentChatSuggestion {
@@ -165,7 +168,7 @@ function uploadAttachmentWithProgress(
   url: string,
   payload: { filename: string; data_base64: string },
   onProgress: (pct: number) => void
-): Promise<ChatAttachmentRef> {
+): Promise<UploadedAttachment> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
@@ -179,7 +182,7 @@ function uploadAttachmentWithProgress(
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          resolve(JSON.parse(xhr.responseText) as ChatAttachmentRef);
+          resolve(JSON.parse(xhr.responseText) as UploadedAttachment);
         } catch {
           reject(new Error("Invalid server response"));
         }
