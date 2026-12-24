@@ -7,6 +7,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc;
 
+use crate::chat::agent_title;
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
     apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
@@ -95,6 +96,55 @@ fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value
         }));
     }
     input
+}
+
+fn codex_title_seed(text: &str) -> String {
+    const MAX_CHARS: usize = 2000;
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(MAX_CHARS).collect()
+    }
+}
+
+fn codex_title_prompt(seed: &str) -> String {
+    format!(
+        "Generate a concise, single-line task title of at most 48 characters and under five words where possible. \
+         Start with an imperative verb when the request is imperative. \
+         Capitalize only the first word unless the user's language, proper nouns, acronyms, or code terms require otherwise. \
+         Preserve ticket references exactly. Write in the user's language. \
+         Do not use quotes, markdown, or trailing punctuation. Do not answer the request. Output only the title.\n\n\
+         User prompt:\n{seed}"
+    )
+}
+
+fn clean_codex_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let trimmed = line
+        .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | '*' | '#'))
+        .trim()
+        .trim_end_matches(['.', '!', ':', ';'])
+        .trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(80).collect())
+    }
+}
+
+fn codex_title_thread_start_payload(request_id: u64, cwd: &std::path::Path) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "thread/start",
+        "params": {
+            "cwd": cwd,
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "ephemeral": true,
+        }
+    })
 }
 
 fn codex_tool_call_input(item: &Value, kind: &str) -> Value {
@@ -747,6 +797,13 @@ pub(in crate::chat) async fn run_app_server(
     let mut buffered_thinking = String::new();
     let mut sent_seed = false;
     let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
+    let mut title_requested = false;
+    let mut title_seed: Option<String> = None;
+    let mut title_start_req_id: Option<u64> = None;
+    let mut title_turn_req_id: Option<u64> = None;
+    let mut title_name_req_id: Option<u64> = None;
+    let mut title_thread_id: Option<String> = None;
+    let mut title_done = false;
 
     loop {
         tokio::select! {
@@ -761,6 +818,23 @@ pub(in crate::chat) async fn run_app_server(
                         attachments,
                         ..
                     } => {
+                        if !title_requested {
+                            title_requested = true;
+                            let has_existing_title = emitter.has_agent_title()
+                                || thread_id.as_deref().is_some_and(|tid| {
+                                    agent_title::lookup_codex_title(tid).is_some()
+                                });
+                            if !has_existing_title {
+                                let seed = emitter
+                                    .first_user_text()
+                                    .await
+                                    .unwrap_or_else(|| text.clone());
+                                let seed = codex_title_seed(&seed);
+                                if !seed.is_empty() {
+                                    title_seed = Some(seed);
+                                }
+                            }
+                        }
                         let mut blocks = Vec::new();
                         for att in &attachments {
                             blocks.push(ChatBlock::Image { attachment: att.clone() });
@@ -809,6 +883,18 @@ pub(in crate::chat) async fn run_app_server(
                                 "params": turn_params,
                             }),
                         ).await?;
+                        if title_start_req_id.is_none()
+                            && !title_done
+                            && title_seed.is_some()
+                        {
+                            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                            title_start_req_id = Some(req_id);
+                            write_rpc(
+                                &mut stdin,
+                                &codex_title_thread_start_payload(req_id, &cfg.cwd),
+                            )
+                            .await?;
+                        }
                     }
                     DriverCommand::AnswerApproval { request_id, decision, answers } => {
                         if let Some((rpc_id, method, req_params)) = pending_server_reqs.remove(&request_id) {
@@ -977,6 +1063,18 @@ pub(in crate::chat) async fn run_app_server(
                             if let Some(tid_val) = &tid {
                                 emitter.set_agent_session_id(tid_val.clone()).await;
                             }
+                            if title_start_req_id.is_none()
+                                && !title_done
+                                && title_seed.is_some()
+                            {
+                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                title_start_req_id = Some(req_id);
+                                write_rpc(
+                                    &mut stdin,
+                                    &codex_title_thread_start_payload(req_id, &cfg.cwd),
+                                )
+                                .await?;
+                            }
                             if !sent_seed {
                                 sent_seed = true;
                                 if let (Some(tid_val), Some(seed)) = (tid.as_deref(), &cfg.seed_prompt) {
@@ -1040,6 +1138,41 @@ pub(in crate::chat) async fn run_app_server(
                             } else {
                                 emitter.set_turn_active(false, "idle").await;
                             }
+                        } else if id.as_u64() == title_start_req_id {
+                            if val.get("error").is_some() {
+                                title_done = true;
+                            } else if let Some(eph_tid) = val
+                                .pointer("/result/thread/id")
+                                .or_else(|| val.pointer("/result/threadId"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                            {
+                                title_thread_id = Some(eph_tid.clone());
+                                let seed = title_seed.take().unwrap_or_default();
+                                let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                title_turn_req_id = Some(req_id);
+                                write_rpc(
+                                    &mut stdin,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "method": "turn/start",
+                                        "params": {
+                                            "threadId": eph_tid,
+                                            "input": build_codex_input(&codex_title_prompt(&seed), &[]),
+                                        }
+                                    }),
+                                ).await?;
+                            } else {
+                                title_done = true;
+                            }
+                        } else if id.as_u64() == title_turn_req_id {
+                            if val.get("error").is_some() {
+                                title_done = true;
+                                title_thread_id = None;
+                            }
+                        } else if id.as_u64() == title_name_req_id {
+                            title_name_req_id = None;
                         } else if let Some(error) = val.get("error") {
                             emitter.push_error(format!("Codex request failed: {error}")).await;
                             if active_turn_id.is_none() { emitter.set_turn_active(false, "failed").await; }
@@ -1052,6 +1185,38 @@ pub(in crate::chat) async fn run_app_server(
                 let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
                 if let Some(rpc_id) = val.get("id").cloned() {
+                    if title_thread_id
+                        .as_deref()
+                        .is_some_and(|tid| params["threadId"].as_str() == Some(tid))
+                    {
+                        if let Ok(result) =
+                            build_codex_server_response(method, &params, "deny", None)
+                        {
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "result": result,
+                                }),
+                            )
+                            .await?;
+                        } else {
+                            write_rpc(
+                                &mut stdin,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("Unsupported Codex server request method: {method}")
+                                    },
+                                }),
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
                     let level = emitter.approval_level().await;
                     let info = classify_codex_server_request(method, &params);
                     if can_auto_approve_codex_request(level, &info) {
@@ -1106,6 +1271,42 @@ pub(in crate::chat) async fn run_app_server(
                     continue;
                 }
                 if let Some(tid) = params["threadId"].as_str() {
+                    if Some(tid) == title_thread_id.as_deref() {
+                        match method {
+                            "item/completed" => {
+                                if params["item"]["type"].as_str() == Some("agentMessage") {
+                                    if let Some(title) = params["item"]["text"]
+                                        .as_str()
+                                        .and_then(clean_codex_title)
+                                    {
+                                        if let Some(real_tid) = thread_id.as_deref() {
+                                            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                                            title_name_req_id = Some(req_id);
+                                            let _ = write_rpc(
+                                                &mut stdin,
+                                                &json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": req_id,
+                                                    "method": "thread/name/set",
+                                                    "params": { "threadId": real_tid, "name": title }
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                        emitter.set_agent_title(title).await;
+                                        title_done = true;
+                                        title_thread_id = None;
+                                    }
+                                }
+                            }
+                            "turn/completed" => {
+                                title_done = true;
+                                title_thread_id = None;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if Some(tid) != thread_id.as_deref() {
                         continue;
                     }
@@ -1151,6 +1352,16 @@ pub(in crate::chat) async fn run_app_server(
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         emitter.set_turn_active(true, "running").await;
+                    }
+                    "thread/name/updated" => {
+                        if let Some(name) = params
+                            .get("threadName")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                        {
+                            emitter.set_agent_title(name).await;
+                        }
                     }
                     "item/agentMessage/delta" => {
                         if let Some(d) = params.get("delta").and_then(|v| v.as_str()) {
@@ -1359,6 +1570,32 @@ pub(in crate::chat) async fn run_app_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_title_helpers_clean_and_bound_prompt_seed() {
+        assert_eq!(
+            clean_codex_title("\"Configure FastAPI Postgres Pooling\""),
+            Some("Configure FastAPI Postgres Pooling".to_string())
+        );
+        assert_eq!(
+            clean_codex_title("**Rename and deploy PMB.**\nextra detail"),
+            Some("Rename and deploy PMB".to_string())
+        );
+        assert_eq!(clean_codex_title("   "), None);
+
+        let long = "é".repeat(2100);
+        assert_eq!(codex_title_seed(&long).chars().count(), 2000);
+
+        let prompt = codex_title_prompt("which section is for checking api key?");
+        assert!(prompt.contains("concise, single-line task title"));
+        assert!(prompt.contains("User prompt:\nwhich section is for checking api key?"));
+
+        let payload = codex_title_thread_start_payload(7, std::path::Path::new("/tmp/repo"));
+        assert_eq!(payload["method"], "thread/start");
+        assert_eq!(payload["params"]["ephemeral"], true);
+        assert_eq!(payload["params"]["sandbox"], "read-only");
+        assert_eq!(payload["params"]["approvalPolicy"], "never");
+    }
 
     #[test]
     fn mcp_elicitation_mcp_tool_call_serializes_action_field() {

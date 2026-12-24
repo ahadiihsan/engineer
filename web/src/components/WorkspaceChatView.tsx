@@ -678,6 +678,11 @@ export function WorkspaceChatView({
             case "turn_state": {
               const running = Boolean(msg.active_turn);
               setActiveTurn(running);
+              const status = typeof msg.status === "string" ? msg.status : "";
+              if (!running && (status === "closed" || status.startsWith("error:"))) {
+                setConnectionState("closed");
+                chatConnectionRef.current?.close();
+              }
               if (!running) {
                 setLiveThinking("");
                 setLiveText("");

@@ -4,11 +4,13 @@
 //! adetxt/ai-usage-analyzer):
 //! - claude: `~/.claude/projects/<cwd-encoded>/<session-uuid>.jsonl`
 //!   `custom-title` / `ai-title` / `summary` events.
-//! - codex: `~/.codex/session_index.jsonl` (`id` -> `thread_name`).
+//! - codex: `~/.codex/session_index.jsonl` (`id` -> `thread_name`) or
+//!   `~/.codex/state_5.sqlite` `threads.name`.
 //! - commandcode: `~/.commandcode/projects/*/<session-id>.meta.json` (`title`).
 //! - opencode: `~/.local/share/opencode/opencode.db` `session.title`
 //!   (read via the `sqlite3` CLI; best-effort, no driver dep).
-//! - agy: no stable on-disk title store exposed; returns None.
+//! - agy: `~/.gemini/antigravity-cli/conversation_summaries.db`
+//!   `conversation_summaries.title` (read via `sqlite3`).
 //!
 //! All lookups are best-effort: any failure yields `None` and the caller
 //! falls back to the first-user-message title.
@@ -28,6 +30,7 @@ pub fn lookup_agent_title(runner: &str, agent_session_id: &str, cwd: &Path) -> O
         "codex" => lookup_codex_title(agent_session_id),
         "commandcode" => lookup_commandcode_title(agent_session_id),
         "opencode" => lookup_opencode_title(agent_session_id),
+        "agy" => lookup_agy_title(agent_session_id),
         _ => None,
     };
     title.filter(|t| !t.trim().is_empty())
@@ -39,14 +42,42 @@ fn claude_project_dir_name(cwd: &str) -> String {
     cwd.replace(['/', '.'], "-")
 }
 
+fn claude_projects_dir() -> Option<PathBuf> {
+    if let Some(config_dir) =
+        std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(config_dir).join("projects"));
+    }
+    Some(dirs::home_dir()?.join(".claude").join("projects"))
+}
+
+fn claude_transcript_path_in(projects_dir: &Path, session_uuid: &str, cwd: &Path) -> PathBuf {
+    projects_dir
+        .join(claude_project_dir_name(&cwd.to_string_lossy()))
+        .join(format!("{session_uuid}.jsonl"))
+}
+
+/// True when Claude's local store still has a transcript for this session under `cwd`.
+/// A saved session id whose transcript is gone cannot be resumed with `claude --resume`.
+pub fn claude_session_exists(session_uuid: &str, cwd: &Path) -> bool {
+    let session_uuid = session_uuid.trim();
+    if session_uuid.is_empty() {
+        return false;
+    }
+    let Some(projects_dir) = claude_projects_dir() else {
+        return false;
+    };
+    claude_session_exists_in(&projects_dir, session_uuid, cwd)
+}
+
+fn claude_session_exists_in(projects_dir: &Path, session_uuid: &str, cwd: &Path) -> bool {
+    claude_transcript_path_in(projects_dir, session_uuid, cwd).is_file()
+}
+
 fn lookup_claude_title(session_uuid: &str, cwd: &Path) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let dir = home
-        .join(".claude")
-        .join("projects")
-        .join(claude_project_dir_name(&cwd.to_string_lossy()));
-    let file = dir.join(format!("{session_uuid}.jsonl"));
-    if !file.exists() {
+    let projects_dir = claude_projects_dir()?;
+    let file = claude_transcript_path_in(&projects_dir, session_uuid, cwd);
+    if !file.is_file() {
         return None;
     }
     let mut custom: Option<String> = None;
@@ -84,30 +115,39 @@ fn lookup_claude_title(session_uuid: &str, cwd: &Path) -> Option<String> {
     custom.or(ai).or(summary)
 }
 
-fn lookup_codex_title(thread_id: &str) -> Option<String> {
+pub(super) fn lookup_codex_title(thread_id: &str) -> Option<String> {
     let home = dirs::home_dir()?;
     let index = home.join(".codex").join("session_index.jsonl");
-    let f = std::fs::File::open(&index).ok()?;
-    let mut found: Option<String> = None;
-    for line in BufReader::new(f).lines() {
-        let Ok(line) = line else { continue };
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
-            continue;
-        };
-        if val.get("id").and_then(|v| v.as_str()) == Some(thread_id) {
-            if let Some(name) = val.get("thread_name").and_then(|v| v.as_str()) {
-                let name = name.trim();
-                if !name.is_empty() {
-                    found = Some(name.to_string());
+    if let Ok(f) = std::fs::File::open(&index) {
+        let mut found: Option<String> = None;
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else { continue };
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(t) else {
+                continue;
+            };
+            if val.get("id").and_then(|v| v.as_str()) == Some(thread_id) {
+                if let Some(name) = val.get("thread_name").and_then(|v| v.as_str()) {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        found = Some(name.to_string());
+                    }
                 }
             }
         }
+        if found.is_some() {
+            return found;
+        }
     }
-    found
+    let db = home.join(".codex").join("state_5.sqlite");
+    let escaped = thread_id.replace('\'', "''");
+    sqlite_title_query(
+        &db,
+        &format!("SELECT name FROM threads WHERE id = '{escaped}' LIMIT 1;"),
+    )
 }
 
 fn lookup_commandcode_title(session_id: &str) -> Option<String> {
@@ -139,19 +179,40 @@ fn lookup_opencode_title(session_id: &str) -> Option<String> {
         .join("share")
         .join("opencode")
         .join("opencode.db");
+    let escaped = session_id.replace('\'', "''");
+    sqlite_title_query(
+        &db,
+        &format!("SELECT title FROM session WHERE id = '{escaped}' LIMIT 1;"),
+    )
+}
+
+fn lookup_agy_title(conversation_id: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let db = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    let escaped = conversation_id.replace('\'', "''");
+    sqlite_title_query(
+        &db,
+        &format!(
+            "SELECT title FROM conversation_summaries WHERE conversation_id = '{escaped}' LIMIT 1;"
+        ),
+    )
+}
+
+// No sqlite driver dep: query via the system sqlite3 CLI, read-only.
+// Session IDs are agent-generated tokens; still, escape quotes defensively.
+fn sqlite_title_query(db: &Path, sql: &str) -> Option<String> {
     if !db.exists() {
         return None;
     }
-    // No sqlite driver dep: query via the system sqlite3 CLI, read-only.
-    // Session IDs are agent-generated tokens; still, escape quotes defensively.
-    let escaped = session_id.replace('\'', "''");
-    let sql = format!("SELECT title FROM session WHERE id = '{escaped}' LIMIT 1;");
     let output = std::process::Command::new("sqlite3")
         .arg("-readonly")
         .arg("-noheader")
         .arg("-batch")
-        .arg(&db)
-        .arg(&sql)
+        .arg(db)
+        .arg(sql)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -181,6 +242,21 @@ mod tests {
     #[test]
     fn empty_id_yields_none() {
         assert!(lookup_agent_title("claude", "", Path::new("/tmp")).is_none());
-        assert!(lookup_agent_title("agy", "whatever", Path::new("/tmp")).is_none());
+        assert!(lookup_agent_title("unknown", "whatever", Path::new("/tmp")).is_none());
+    }
+
+    #[test]
+    fn claude_session_exists_checks_project_transcript() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let projects_dir = tmp.path().join("projects");
+        let cwd = Path::new("/Users/ade/development/engineer");
+        let session = "e283926e-e475-4eae-8e61-ab467730aeeb";
+
+        assert!(!claude_session_exists_in(&projects_dir, session, cwd));
+
+        let transcript = claude_transcript_path_in(&projects_dir, session, cwd);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}\n").unwrap();
+        assert!(claude_session_exists_in(&projects_dir, session, cwd));
     }
 }

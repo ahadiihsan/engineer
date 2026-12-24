@@ -1247,6 +1247,11 @@ export function App() {
           const turnEnded = wasActiveTurn && !nextActive;
           wasActiveTurn = nextActive;
           setChatActiveTurn(nextActive);
+          const status = typeof data.status === "string" ? data.status : "";
+          if (!nextActive && (status === "closed" || status.startsWith("error:"))) {
+            setChatConnectionState("closed");
+            chatConnectionRef.current?.close();
+          }
           if (!nextActive) {
             setChatLiveThinking("");
             setChatLiveText("");
