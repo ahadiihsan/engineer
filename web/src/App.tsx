@@ -1,4 +1,3 @@
-import { reduceActivity } from "./utils/chatActivity";
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Focusable } from "react-aria-components";
@@ -56,7 +55,8 @@ import { Tooltip, TooltipTrigger } from "@/components/base/tooltip/tooltip";
 import { ThemeToggle, useThemeMode } from "@/components/application/theme/theme-toggle";
 import { cx } from "@/utils/cx";
 import { AgentIcon, agentLabel } from "./components/AgentIcon";
-import { AgentChatView, type AgentChatSuggestion } from "./components/AgentChatView";
+import { AgentChat } from "./components/AgentChat";
+import type { AgentChatSuggestion } from "./components/AgentChatView";
 import { AgentPickerModal } from "./components/AgentPickerModal";
 import { NewWorkItemModal, type PendingWorkItemFile } from "./components/NewWorkItemModal";
 import { ReviewBoardView, type ReviewArtifactState } from "./components/ReviewBoardView";
@@ -65,7 +65,8 @@ import { TagChip, TagInput, normalizeTags } from "./components/TagInput";
 import { WorkspaceChatView, type WorkspaceChatLaunch } from "./components/WorkspaceChatView";
 import { WorkspaceRightPanel, type RightPanelTab } from "./components/WorkspaceRightPanel";
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
-import { connectChat, type ChatConnectionState } from "./utils/chatConnection";
+import { useChat } from "./hooks/useChat";
+import { titleUpdate, type ChatEvent } from "./utils/chatState";
 import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
 import { hasOpenTickets, loadWorkspaceBoard } from "./utils/boardItems";
 import { GcloudAuthModal } from "./components/GcloudSettings";
@@ -82,17 +83,14 @@ import {
   AgentLimit,
   AgentLimitsResponse,
   AgentSetting,
-  ChatApprovalLevel,
   ChatCitation,
   ChatMessage,
   ChatModelOption,
-  ChatQueuedPrompt,
   ContextManifest,
   DashboardSummary,
   GcloudStatus,
   GitHubAssignee,
   NavigationLayout,
-  PendingApproval,
   ReadmeView,
   STAGES,
   SessionMode,
@@ -470,21 +468,8 @@ export function App() {
   const [preferredMode, setPreferredMode] = useState<SessionMode>("chat");
   const [sessionViewMode, setSessionViewMode] = useState<SessionMode>("terminal");
   const [ptyConnected, setPtyConnected] = useState(false);
-  const [chatConnectionState, setChatConnectionState] = useState<ChatConnectionState>("idle");
-  const chatConnected = chatConnectionState === "connected";
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
-  const [chatPendingApprovals, setChatPendingApprovals] = useState<PendingApproval[]>([]);
-  const [chatApprovalLevel, setChatApprovalLevel] = useState<ChatApprovalLevel>("ask");
-  const [chatCurrentModel, setChatCurrentModel] = useState<string | null>(null);
-  const [chatBranch, setChatBranch] = useState<string | undefined>();
-  const [chatCurrentRunner, setChatCurrentRunner] = useState<string>("claude");
-  const [chatThinkingLevel, setChatThinkingLevel] = useState<string | null>(null);
-  const [chatAvailableModels, setChatAvailableModels] = useState<ChatModelOption[]>([]);
-  const [chatActiveTurn, setChatActiveTurn] = useState(false);
-  const [chatQueuedPrompts, setChatQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
-  const [chatLiveThinking, setChatLiveThinking] = useState("");
-  const [chatLiveText, setChatLiveText] = useState("");
-  const [chatLiveCitations, setChatLiveCitations] = useState<ChatCitation[]>([]);
+  const boardChat = useChat();
+  const { connection: chatConnectionState, connected: chatConnected, close: closeChat } = boardChat;
   const [chatRightPanelOpen, setChatRightPanelOpen] = useState(false);
   const [chatRightTabs, setChatRightTabs] = useState<RightPanelTab[]>([]);
   const [chatActiveRightTabId, setChatActiveRightTabId] = useState<string | null>(null);
@@ -496,8 +481,6 @@ export function App() {
   const replayTermRef = useRef<Terminal | null>(null);
   const replayFitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const chatWsRef = useRef<WebSocket | null>(null);
-  const chatConnectionRef = useRef<ReturnType<typeof connectChat> | null>(null);
   const stageAutoOpenKeyRef = useRef<string | null>(null);
   const selectedRefRef = useRef(selectedRef);
   selectedRefRef.current = selectedRef;
@@ -515,16 +498,14 @@ export function App() {
     activeWsRef.current === wsId && selectedIdRef.current === itemId;
 
   useEffect(() => {
-    setChatConnectionState("idle");
     return () => {
-      chatConnectionRef.current?.close();
-      chatConnectionRef.current = null;
+      closeChat();
       agentLookupAbortRef.current?.abort();
       agentLookupAbortRef.current = null;
       sessionInspectAbortRef.current?.abort();
       sessionInspectAbortRef.current = null;
     };
-  }, [activeWs, selectedId]);
+  }, [activeWs, selectedId, closeChat]);
 
   useEffect(() => {
     if (workspacesLoaded) {
@@ -1042,11 +1023,7 @@ export function App() {
     wsRef.current = null;
     setPtyConnected(false);
     termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
-    chatConnectionRef.current?.close();
-    chatConnectionRef.current = null;
-    setChatConnectionState("idle");
-    setChatActiveTurn(false);
-    setChatQueuedPrompts([]);
+    closeChat();
   };
 
   const stopPtySession = async () => {
@@ -1161,19 +1138,6 @@ export function App() {
     const preserveTranscript = selectedSessionId === "live" && sessionId !== null && sessionId === liveSessionId;
     detachPtySocket();
     setSessionViewMode("chat");
-    setChatCurrentRunner(params.get("runner") ?? "claude");
-    setChatBranch(undefined);
-    setChatApprovalLevel("ask");
-    setChatThinkingLevel(null);
-    if (!preserveTranscript) setChatMessages([]);
-    setChatPendingApprovals([]);
-    setChatCurrentModel(null);
-    setChatAvailableModels([]);
-    setChatLiveThinking("");
-    setChatLiveText("");
-    setChatLiveCitations([]);
-    setChatActiveTurn(false);
-    setChatQueuedPrompts([]);
     setLiveSessionId(sessionId);
     setVerificationVisible(false);
     setSelectedSessionId("live");
@@ -1181,161 +1145,49 @@ export function App() {
 
     const isTargetCurrent = () =>
       workspace !== null && item !== null && isCurrentItem(workspace, item);
-    let wasActiveTurn = false;
-    const handleMessage = (data: any) => {
-      switch (data.type) {
-        case "snapshot":
-          setChatBranch(typeof data.branch === "string" ? data.branch : undefined);
-          setLiveSessionId(data.session_id);
-          if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
-          setChatApprovalLevel(data.approval_level ?? "ask");
-          setChatCurrentModel(data.current_model ?? null);
-          setChatThinkingLevel(typeof data.current_thinking_level === "string" ? data.current_thinking_level : null);
-          setChatAvailableModels(data.available_models ?? []);
-          {
-            if (typeof data.runner === "string" && Array.isArray(data.available_models)) {
-              cacheRunnerModels(data.runner, data.available_models);
-            }
-          }
-          setChatMessages(data.messages ?? []);
-          setChatPendingApprovals(data.pending_approvals ?? []);
-          setChatQueuedPrompts(Array.isArray(data.queued_prompts) ? (data.queued_prompts as ChatQueuedPrompt[]) : []);
-          wasActiveTurn = Boolean(data.active_turn);
-          setChatActiveTurn(wasActiveTurn);
-          setChatLiveThinking(data.live_thinking ?? "");
-          setChatLiveText(data.live_text ?? "");
-          setChatLiveCitations(
-            Array.isArray(data.live_citations) ? (data.live_citations as ChatCitation[]) : []
-          );
-          if (item && workspace) void fetchSessions(workspace, item);
-          break;
-        case "user_message":
-          setChatMessages((prev) => [...prev, data.message]);
-          setChatLiveThinking("");
-          setChatLiveText("");
-          setChatLiveCitations([]);
-          break;
-        case "assistant_delta":
-          if (data.kind === "reasoning") {
-            setChatLiveThinking((prev) => prev + (data.delta ?? ""));
-          } else {
-            setChatLiveText((prev) => prev + (data.delta ?? ""));
-          }
-          break;
-        case "citations_updated":
-          setChatLiveCitations(
-            Array.isArray(data.citations) ? (data.citations as ChatCitation[]) : []
-          );
-          break;
-        case "assistant_message":
-          setChatMessages((prev) => [...prev, data.message]);
-          setChatLiveThinking("");
-          setChatLiveText("");
-          setChatLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
-          break;
-        case "tool_call":
-        case "tool_result":
-        case "activity_updated":
-          setChatMessages((prev) => reduceActivity(prev, data));
-          break;
-        case "approval_request":
-          setChatPendingApprovals((prev) => [...prev, data.approval]);
-          break;
-        case "approval_resolved":
-          setChatPendingApprovals((prev) => prev.filter((p) => p.request_id !== data.request_id));
-          break;
-        case "title_updated": {
-          const title =
-            typeof data.title === "string" && data.title.trim() ? data.title.trim() : null;
-          const sid = typeof data.session_id === "string" ? data.session_id : null;
-          if (title && sid) {
-            setSessions((prev) =>
-              prev.map((s) => (s.id === sid ? { ...s, title } : s)),
-            );
-          }
-          break;
-        }
-        case "models_updated":
-          setChatCurrentModel(data.current_model ?? null);
-          if (Array.isArray(data.available_models)) {
-            setChatAvailableModels(data.available_models);
-            const r = params.get("runner");
-            if (r) cacheRunnerModels(r, data.available_models);
-          }
-          break;
-        case "queue_updated":
-          setChatQueuedPrompts(Array.isArray(data.queued_prompts) ? (data.queued_prompts as ChatQueuedPrompt[]) : []);
-          break;
-        case "runner_switched":
-          if (typeof data.runner === "string") setChatCurrentRunner(data.runner);
-          if (data.message) setChatMessages((prev) => [...prev, data.message]);
-          setChatPendingApprovals([]);
-          setChatActiveTurn(false);
-          setChatLiveThinking("");
-          setChatLiveText("");
-          setChatLiveCitations([]);
-          if (item && workspace) void fetchSessions(workspace, item);
-          break;
-        case "turn_state": {
-          const nextActive = Boolean(data.active_turn);
-          const turnEnded = wasActiveTurn && !nextActive;
-          wasActiveTurn = nextActive;
-          setChatActiveTurn(nextActive);
-          if (!nextActive) {
-            setChatLiveThinking("");
-            setChatLiveText("");
-            setChatLiveCitations([]);
-          }
-          if (turnEnded && workspace && item) {
-            void fetchItems();
-            setReviewRefreshVersion((v) => v + 1);
-            if (isTargetCurrent() && drawerOpenRef.current && !rawEditingRef.current) {
-              void refreshArtifact(workspace, item, activeFileRef.current);
-            }
-          }
-          break;
-        }
-        case "error":
-          setChatMessages((prev) => [
-            ...prev,
-            {
-              id: `err-${Date.now()}`,
-              role: "system",
-              blocks: [{ type: "text", text: data.message }],
-              created_at: "",
-            },
-          ]);
-          break;
+    let chatRunner = params.get("runner");
+    const handleEvent = (event: ChatEvent) => {
+      if (typeof event.runner === "string") chatRunner = event.runner;
+      if (chatRunner && Array.isArray(event.available_models)) {
+        cacheRunnerModels(chatRunner, event.available_models as ChatModelOption[]);
+      }
+      if (event.type === "snapshot" && typeof event.session_id === "string") setLiveSessionId(event.session_id);
+      if ((event.type === "snapshot" || event.type === "runner_switched") && item && workspace) {
+        void fetchSessions(workspace, item);
+      }
+      const renamed = titleUpdate(event);
+      if (renamed) {
+        setSessions((prev) =>
+          prev.map((session) => (session.id === renamed.sessionId ? { ...session, title: renamed.title } : session)),
+        );
       }
     };
-    chatConnectionRef.current = connectChat({
+    boardChat.open({
       params,
-      socketRef: chatWsRef,
-      onMessage: handleMessage,
-      onStateChange: (state) => {
-        setChatConnectionState(state);
-        if (state !== "reconnecting" && state !== "disconnected") return;
-        setChatActiveTurn(false);
-        setChatPendingApprovals([]);
-        setChatQueuedPrompts([]);
-        setChatLiveThinking("");
-        setChatLiveText("");
-        setChatLiveCitations([]);
+      keepMessages: preserveTranscript,
+      onEvent: handleEvent,
+      onTurnEnd: () => {
+        if (!workspace || !item) return;
+        void fetchItems();
+        setReviewRefreshVersion((v) => v + 1);
+        if (isTargetCurrent() && drawerOpenRef.current && !rawEditingRef.current) {
+          void refreshArtifact(workspace, item, activeFileRef.current);
+        }
       },
       isSessionClosed: async (id, signal) => {
         if (!workspace || !item) return false;
         const sessions = await fetchSessions(workspace, item, signal);
         return sessions?.some((session) => session.id === id && session.status === "closed") ?? false;
       },
-      onSessionClosed: async (id, signal) => {
-        if (!workspace || !item) return;
+      loadMessages: async (id, signal) => {
+        if (!workspace || !item) return null;
         const res = await fetch(
           `/api/work-items/${encodeURIComponent(item)}/sessions/${encodeURIComponent(id)}/chat?workspace=${encodeURIComponent(workspace)}`,
           { signal },
         );
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!signal.aborted && isTargetCurrent()) setChatMessages(data.messages ?? []);
+        if (!res.ok) return null;
+        const data = (await res.json()) as { messages?: ChatMessage[] };
+        return isTargetCurrent() ? data.messages ?? [] : null;
       },
     });
   };
@@ -1474,9 +1326,7 @@ export function App() {
       selectedSessionIdRef.current === sess.id;
     detachPtySocket();
     setSessionLog("");
-    setChatMessages([]);
-    setChatPendingApprovals([]);
-    setChatQueuedPrompts([]);
+    boardChat.show([], sess.runner);
     setSelectedSessionId(sess.id);
     selectedSessionIdRef.current = sess.id;
     setDetailPane("sessions");
@@ -1490,7 +1340,7 @@ export function App() {
         );
         if (!res.ok) return;
         const data = await res.json();
-        if (isCurrent()) setChatMessages(data.messages ?? []);
+        if (isCurrent()) boardChat.show(data.messages ?? [], sess.runner);
         return;
       }
       setSessionViewMode("terminal");
@@ -2140,7 +1990,7 @@ export function App() {
     : [];
   const activeTicketSession = runningTicketSessions[0];
   // A connected session can be idle while the user decides whether to generate.
-  const generatingStage = chatActiveTurn && runningStageSessions.some((session) => session.id === liveSessionId);
+  const generatingStage = boardChat.chat.activeTurn && runningStageSessions.some((session) => session.id === liveSessionId);
 
   useEffect(() => {
     if (!drawerOpen || !selectedItem || selectedDraft || selectedItem.archived) return;
@@ -5355,14 +5205,14 @@ export function App() {
                                 <AgentIcon
                                   runner={
                                     selectedSessionId === "live"
-                                      ? chatCurrentRunner
+                                      ? boardChat.chat.runner
                                       : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
                                   }
                                   size={14}
                                 />
                                 <span className="truncate">
                                   {selectedSessionId === "live"
-                                    ? `${agentLabel(chatCurrentRunner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
+                                    ? `${agentLabel(boardChat.chat.runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
                                     : `chat · ${selectedSessionId}`}
                                 </span>
                               </div>
@@ -5378,7 +5228,7 @@ export function App() {
                                   {chatStatus}
                                 </span>
                                 {selectedSessionId === "live" && chatConnectionState === "disconnected" && chatStatus !== "closed" && (
-                                  <Button variant="secondary" size="small" onClick={() => chatConnectionRef.current?.retry()}>
+                                  <Button variant="secondary" size="small" onClick={() => boardChat.retry()}>
                                     Reconnect
                                   </Button>
                                 )}
@@ -5400,101 +5250,30 @@ export function App() {
                                 </button>
                               </div>
                             </div>
-                            <AgentChatView
+                            <AgentChat
+                              chat={boardChat.chat}
+                              update={boardChat.update}
+                              send={boardChat.send}
+                              onModelChosen={(model) => saveRunnerModel(inspectedSess?.runner ?? runner, model)}
                               key={JSON.stringify([selectedItem.workspace ?? activeWs, selectedItem.id, inspectedSess?.id ?? liveSessionId])}
                               sessionId={selectedSessionId === "live" ? liveSessionId : inspectedSess?.id ?? null}
                               workspace={selectedItem.workspace ?? activeWs}
                               sessionUsageUrl={liveSessionId
                                 ? `/api/work-items/${encodeURIComponent(selectedItem.id)}/sessions/${encodeURIComponent(liveSessionId)}/usage?workspace=${encodeURIComponent(selectedItem.workspace ?? activeWs)}`
                                 : undefined}
-                              branch={selectedSessionId === "live" ? chatBranch : undefined}
+                              branch={selectedSessionId === "live" ? boardChat.chat.branch : undefined}
                               itemId={selectedItem.id}
                               theme={theme}
-                              messages={chatMessages}
-                              pendingApprovals={chatPendingApprovals}
-                              approvalLevel={chatApprovalLevel}
-                              currentModel={chatCurrentModel}
-                              availableModels={chatAvailableModels}
-                              currentRunner={chatCurrentRunner}
-                              thinkingLevel={chatThinkingLevel}
-                              activeTurn={chatActiveTurn}
-                              liveThinking={chatLiveThinking}
-                              liveText={chatLiveText}
-                              liveCitations={chatLiveCitations}
                               connected={chatConnected}
                               disconnectedPlaceholder={
                                 chatStatus === "reconnecting" ? "Reconnecting to agent…"
                                   : chatStatus === "disconnected" ? "Agent disconnected"
                                   : undefined
                               }
-                              queuedPrompts={chatQueuedPrompts}
-                              onRemoveQueuedPrompt={(id) => {
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "remove_queued_prompt", id })
-                                  );
-                                }
-                              }}
                               readOnly={selectedSessionId !== "live" || chatStatus === "closed"}
                               suggestions={chatSuggestions}
                               onOpenLocalFile={activeWs ? openChatFilePreviewTab : undefined}
                               onOpenCitation={activeWs ? openChatCitationTab : undefined}
-                              onChangeRunner={(runner) => {
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "switch_runner", runner })
-                                  );
-                                }
-                              }}
-                              onSendMessage={(text, attachments, mode) => {
-                                const socket = chatWsRef.current;
-                                if (socket?.readyState !== WebSocket.OPEN) return false;
-                                socket.send(JSON.stringify({ type: "send_message", text, attachments, mode }));
-                                return true;
-                              }}
-                              onAnswerApproval={(requestId, decision, answers) => {
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({
-                                      type: "answer_approval",
-                                      request_id: requestId,
-                                      decision,
-                                      answers,
-                                    })
-                                  );
-                                }
-                              }}
-                              onChangeApprovalLevel={(level) => {
-                                setChatApprovalLevel(level);
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "set_approval_level", level })
-                                  );
-                                }
-                              }}
-                              onChangeModel={(model) => {
-                                setChatCurrentModel(model);
-                                const activeRunner = inspectedSess?.runner ?? runner;
-                                saveRunnerModel(activeRunner, model);
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "set_model", model })
-                                  );
-                                }
-                              }}
-                              onChangeThinkingLevel={(level) => {
-                                setChatThinkingLevel(level);
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(
-                                    JSON.stringify({ type: "set_thinking_level", level })
-                                  );
-                                }
-                              }}
-                              onInterrupt={() => {
-                                if (chatWsRef.current?.readyState === WebSocket.OPEN) {
-                                  chatWsRef.current.send(JSON.stringify({ type: "interrupt" }));
-                                }
-                              }}
                             />
                             </div>
                             {chatRightPanelOpen && (
