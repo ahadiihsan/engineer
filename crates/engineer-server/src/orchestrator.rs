@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use engineer_core::sessions::{
     create_session_with_mode, get_session_record, reopen_session, SessionMode,
 };
 use engineer_core::state::{
-    list_work_items, load_work_item, transition_ticket, Stage, TaskAgentMode, TicketMeta,
+    load_work_item, scan_work_items, transition_ticket, Stage, TaskAgentMode, TicketMeta,
     TicketStatus, WorkItem,
 };
 use serde::{Deserialize, Serialize};
@@ -21,10 +22,13 @@ use crate::git_worktree::{
     compute_task_diff, create_task_worktree, ensure_work_trunk, merge_task_to_trunk,
     remove_task_worktree, MergeOutcome,
 };
+use crate::http::lock_unpoisoned;
 
 pub(crate) fn task_commit_instruction(branch: &str) -> String {
     format!("When finished, review the worktree and commit the changes for this ticket to branch `{branch}`. Include relevant changes from earlier turns and leave unrelated files alone.")
 }
+
+const STILL_STARTING: &str = "The agent is still starting. Try again in a moment.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
@@ -38,6 +42,26 @@ pub struct Orchestrator {
     events_tx: broadcast::Sender<ExecutionEvent>,
     issue_cache: Arc<crate::github::IssueCache>,
     lock: Arc<Mutex<()>>,
+    /// Held from looking up a ticket's chat until a new one is registered, so two
+    /// requests cannot both find none and start two agents in one worktree.
+    launches: Mutex<()>,
+    /// Tickets whose agent is being started and may not have a chat yet.
+    starting: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Held while reading, changing and saving a README or ticket. Shared with the
+    /// HTTP handlers, so neither side saves over an edit made by the other.
+    mutations: Arc<std::sync::Mutex<()>>,
+}
+
+/// Marks a ticket's agent as being started until dropped.
+struct StartingTicket {
+    starting: Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for StartingTicket {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.starting).remove(&self.key);
+    }
 }
 
 impl Orchestrator {
@@ -49,7 +73,56 @@ impl Orchestrator {
             events_tx,
             issue_cache: Arc::new(crate::github::IssueCache::default()),
             lock: Arc::new(Mutex::new(())),
+            launches: Mutex::new(()),
+            starting: Arc::default(),
+            mutations: Arc::default(),
         }
+    }
+
+    pub(crate) fn mutations(&self) -> Arc<std::sync::Mutex<()>> {
+        Arc::clone(&self.mutations)
+    }
+
+    fn mark_starting(&self, workspace: &str, item_id: &str, ticket_id: &str) -> StartingTicket {
+        let key = ChatHub::key(workspace, item_id, ticket_id);
+        lock_unpoisoned(&self.starting).insert(key.clone());
+        StartingTicket {
+            starting: Arc::clone(&self.starting),
+            key,
+        }
+    }
+
+    fn is_starting(&self, workspace: &str, item_id: &str, ticket_id: &str) -> bool {
+        lock_unpoisoned(&self.starting).contains(&ChatHub::key(workspace, item_id, ticket_id))
+    }
+
+    /// Whether a ticket's agent is there. The saved state alone cannot tell: it still
+    /// says `Running` when the end of a turn could not be recorded.
+    fn has_agent(
+        &self,
+        workspace: &str,
+        item_id: &str,
+        ticket_id: &str,
+        ticket: &TicketExecutionState,
+    ) -> bool {
+        self.is_starting(workspace, item_id, ticket_id)
+            || ticket.session_id.as_deref().is_some_and(|sid| {
+                self.chat_hub
+                    .is_alive(&ChatHub::key(workspace, item_id, sid))
+            })
+    }
+
+    /// Changes a ticket's status, starting from what is on disk now.
+    fn move_ticket(
+        &self,
+        ws: &WorkspaceConfig,
+        item_id: &str,
+        file: &str,
+        status: TicketStatus,
+    ) -> Result<(), String> {
+        let _guard = lock_unpoisoned(&self.mutations);
+        let mut item = load_work_item(ws, item_id).map_err(|e| e.to_string())?;
+        transition_ticket(&mut item, file, status).map_err(|e| e.to_string())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ExecutionEvent> {
@@ -116,12 +189,11 @@ impl Orchestrator {
     }
 
     fn running_count_in_workspace(ws: &WorkspaceConfig) -> usize {
-        let Ok(items) = list_work_items(ws) else {
+        let Ok(scan) = scan_work_items(ws) else {
             return 0;
         };
-        items
-            .iter()
-            .filter_map(|it| load_execution_state(&it.dir).ok())
+        scan.dirs()
+            .filter_map(|dir| load_execution_state(dir).ok())
             .flat_map(|st| st.tickets.into_values())
             .filter(|t| t.exec_state == ExecState::Running)
             .count()
@@ -136,11 +208,11 @@ impl Orchestrator {
             let Ok(ws) = WorkspaceConfig::load_from_dir(dir) else {
                 continue;
             };
-            let Ok(items) = list_work_items(&ws) else {
+            let Ok(scan) = scan_work_items(&ws) else {
                 continue;
             };
-            for item in items {
-                let Ok(mut st) = load_execution_state(&item.dir) else {
+            for item_dir in scan.dirs() {
+                let Ok(mut st) = load_execution_state(item_dir) else {
                     continue;
                 };
                 let mut changed = false;
@@ -155,7 +227,7 @@ impl Orchestrator {
                     changed = true;
                 }
                 if changed {
-                    let _ = save_execution_state(&item.dir, &st);
+                    let _ = save_execution_state(item_dir, &st);
                 }
             }
         }
@@ -215,7 +287,10 @@ impl Orchestrator {
                 .collect()
         };
         for tid in interrupted_ids {
-            let _ = self.resume_interrupted(workspace, item_id, &tid).await;
+            if let Err(err) = self.resume_interrupted(workspace, item_id, &tid).await {
+                // The other tickets still resume; this one says why it did not.
+                self.mark_failed(workspace, item_id, &tid, &err).await?;
+            }
         }
 
         self.tick_scheduler(workspace, item_id).await
@@ -245,19 +320,36 @@ impl Orchestrator {
         let should_launch = {
             let _guard = self.lock.lock().await;
             let (_global, ws) = self.load_ws(workspace)?;
-            let mut item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
+            let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
             let tickets = item.load_tickets().map_err(|e| e.to_string())?;
             let (file, doc) = Self::find_ticket(&item, ticket_id_or_file)?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
 
             if !doc.meta.auto_work {
-                transition_ticket(&mut item, &file, TicketStatus::InProgress)
-                    .map_err(|e| e.to_string())?;
+                self.move_ticket(&ws, item_id, &file, TicketStatus::InProgress)?;
                 let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
                 entry.exec_state = ExecState::Idle;
                 save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
                 self.emit(workspace, item_id);
                 return Ok(st);
+            }
+
+            if let Some(ticket) = st.tickets.get_mut(&doc.meta.id) {
+                let at_work = matches!(ticket.exec_state, ExecState::Running | ExecState::Conflict);
+                if self.is_starting(workspace, item_id, &doc.meta.id)
+                    || at_work && self.has_agent(workspace, item_id, &doc.meta.id, ticket)
+                {
+                    if doc.meta.status != TicketStatus::InProgress {
+                        self.move_ticket(&ws, item_id, &file, TicketStatus::InProgress)?;
+                        self.emit(workspace, item_id);
+                    }
+                    return Ok(st);
+                }
+                if ticket.exec_state == ExecState::Running {
+                    // Its agent is gone, so it must not take a slot from itself.
+                    ticket.exec_state = ExecState::Interrupted;
+                    save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
+                }
             }
 
             let by_id: std::collections::HashMap<&str, TicketStatus> = tickets
@@ -280,7 +372,10 @@ impl Orchestrator {
 
             let running = Self::running_count_in_workspace(&ws);
             if running < ws.dev_execution.max_parallel_tasks {
-                Some(doc.meta.id)
+                reserve_launch(&mut st, &doc.meta.id);
+                save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
+                let starting = self.mark_starting(workspace, item_id, &doc.meta.id);
+                Some((doc.meta.id, starting))
             } else {
                 let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
                 entry.exec_state = ExecState::Queued;
@@ -290,8 +385,8 @@ impl Orchestrator {
             }
         };
 
-        if let Some(tid) = should_launch {
-            self.launch_task(workspace, item_id, &tid).await?;
+        if let Some((tid, _starting)) = should_launch {
+            self.launch_reserved(workspace, item_id, &tid).await?;
         }
 
         let (_global, ws) = self.load_ws(workspace)?;
@@ -350,35 +445,66 @@ impl Orchestrator {
             // calls cannot double-launch the same ticket or exceed `max_parallel_tasks`.
             if !selected.is_empty() {
                 for tid in &selected {
-                    let entry = st.tickets.entry(tid.clone()).or_default();
-                    entry.exec_state = ExecState::Running;
-                    entry.last_error = None;
+                    reserve_launch(&mut st, tid);
                 }
                 save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
             }
             selected
+                .into_iter()
+                .map(|tid| {
+                    let starting = self.mark_starting(workspace, item_id, &tid);
+                    (tid, starting)
+                })
+                .collect::<Vec<_>>()
         };
 
-        for tid in to_launch {
-            if let Err(err) = self.launch_task(workspace, item_id, &tid).await {
-                let _guard = self.lock.lock().await;
-                if let Ok((_, ws)) = self.load_ws(workspace) {
-                    if let Ok(item) = load_work_item(&ws, item_id) {
-                        if let Ok(mut st) = load_execution_state(&item.dir) {
-                            let entry = st.tickets.entry(tid).or_default();
-                            entry.exec_state = ExecState::Failed;
-                            entry.last_error = Some(err);
-                            let _ = save_execution_state(&item.dir, &st);
-                            self.emit(workspace, item_id);
-                        }
-                    }
-                }
-            }
+        for (tid, _starting) in to_launch {
+            // The failure is recorded on the ticket; the other tickets still start.
+            let _ = self.launch_reserved(workspace, item_id, &tid).await;
         }
 
         let (_global, ws) = self.load_ws(workspace)?;
         let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
         load_execution_state(&item.dir).map_err(|e| e.to_string())
+    }
+
+    /// Starts a ticket whose slot was reserved. If that fails, the ticket is marked as
+    /// failed so that it does not look like it is running.
+    async fn launch_reserved(
+        self: &Arc<Self>,
+        workspace: &str,
+        item_id: &str,
+        ticket_id: &str,
+    ) -> Result<(), String> {
+        let Err(err) = self.launch_task(workspace, item_id, ticket_id).await else {
+            return Ok(());
+        };
+        match self.mark_failed(workspace, item_id, ticket_id, &err).await {
+            Ok(()) => Err(err),
+            Err(save_err) => Err(format!(
+                "{err} (could not be saved on the ticket: {save_err})"
+            )),
+        }
+    }
+
+    /// Does not read the README, which may be the very thing that failed.
+    async fn mark_failed(
+        &self,
+        workspace: &str,
+        item_id: &str,
+        ticket_id: &str,
+        err: &str,
+    ) -> Result<(), String> {
+        let _guard = self.lock.lock().await;
+        let (_global, ws) = self.load_ws(workspace)?;
+        let item_dir = ws.active_work_dir().join(item_id);
+        let mut st = load_execution_state(&item_dir).map_err(|e| e.to_string())?;
+        let entry = st.tickets.entry(ticket_id.to_string()).or_default();
+        entry.exec_state = ExecState::Failed;
+        entry.last_error = Some(err.to_string());
+        save_execution_state(&item_dir, &st).map_err(|e| e.to_string())?;
+        self.emit(workspace, item_id);
+        Ok(())
     }
 
     async fn launch_task(
@@ -388,7 +514,7 @@ impl Orchestrator {
         ticket_id: &str,
     ) -> Result<(), String> {
         let (global, ws) = self.load_ws(workspace)?;
-        let mut item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
+        let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
         let (file, doc) = Self::find_ticket(&item, ticket_id)?;
         let target = Self::resolve_target(&ws, &doc.meta.target_repo)?;
 
@@ -418,8 +544,7 @@ impl Orchestrator {
 
         {
             let _guard = self.lock.lock().await;
-            transition_ticket(&mut item, &file, TicketStatus::InProgress)
-                .map_err(|e| e.to_string())?;
+            self.move_ticket(&ws, item_id, &file, TicketStatus::InProgress)?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
             st.work_trunks.insert(target.name.clone(), trunk);
             st.tickets.insert(
@@ -532,10 +657,9 @@ impl Orchestrator {
             let Ok((_, ws)) = self.load_ws(workspace) else {
                 return;
             };
-            let Ok(item) = load_work_item(&ws, item_id) else {
-                return;
-            };
-            let Ok(mut st) = load_execution_state(&item.dir) else {
+            // Does not read the README: a damaged one must not lose the end of a turn.
+            let item_dir = ws.active_work_dir().join(item_id);
+            let Ok(mut st) = load_execution_state(&item_dir) else {
                 return;
             };
             let Some(entry) = st.tickets.get_mut(ticket_id) else {
@@ -598,7 +722,7 @@ impl Orchestrator {
                     }
                 }
             }
-            let _ = save_execution_state(&item.dir, &st);
+            let _ = save_execution_state(&item_dir, &st);
             self.emit(workspace, item_id);
             !active && st.sequence_active
         };
@@ -617,7 +741,7 @@ impl Orchestrator {
         let outcome = {
             let _guard = self.lock.lock().await;
             let (_global, ws) = self.load_ws(workspace)?;
-            let mut item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
+            let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
             let (file, doc) = Self::find_ticket(&item, ticket_id_or_file)?;
             let target = Self::resolve_target(&ws, &doc.meta.target_repo)?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
@@ -702,13 +826,13 @@ impl Orchestrator {
                         self.chat_hub.kill(&key, &item.dir, sid);
                     }
                     let _ = remove_task_worktree(&target.path, &task_br, &wt_path);
-                    transition_ticket(&mut item, &file, TicketStatus::Verification)
-                        .map_err(|e| e.to_string())?;
+                    // Saved first: the merge happened even if the ticket cannot be moved.
                     let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
                     entry.exec_state = ExecState::Merged;
                     entry.worktree_path = None;
                     entry.last_error = None;
                     save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
+                    self.move_ticket(&ws, item_id, &file, TicketStatus::Verification)?;
                     self.emit(workspace, item_id);
                     outcome
                 }
@@ -726,6 +850,20 @@ impl Orchestrator {
         ticket_id_or_file: &str,
         feedback: &str,
     ) -> Result<WorkItemExecutionState, String> {
+        self.continue_ticket(workspace, item_id, ticket_id_or_file, feedback, false)
+            .await
+    }
+
+    /// Sends the ticket's agent back to work. With `only_if_stopped`, a ticket that
+    /// already runs is left alone.
+    async fn continue_ticket(
+        self: &Arc<Self>,
+        workspace: &str,
+        item_id: &str,
+        ticket_id_or_file: &str,
+        feedback: &str,
+        only_if_stopped: bool,
+    ) -> Result<WorkItemExecutionState, String> {
         let (global, ws) = self.load_ws(workspace)?;
         let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
         let (file, doc) = Self::find_ticket(&item, ticket_id_or_file)?;
@@ -736,9 +874,19 @@ impl Orchestrator {
         let instruction = task_commit_instruction(&task_br);
         let (default_runner, default_model, default_thinking) =
             resolve_agent_settings(&ws, &global, &doc.meta);
-        let (session_id, wt_path) = {
+        let (session_id, wt_path, _starting) = {
             let _guard = self.lock.lock().await;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
+            let is_running = st.tickets.get(&doc.meta.id).is_some_and(|t| {
+                t.exec_state == ExecState::Running
+                    && self.has_agent(workspace, item_id, &doc.meta.id, t)
+            });
+            if only_if_stopped && is_running {
+                return Ok(st);
+            }
+            if self.is_starting(workspace, item_id, &doc.meta.id) {
+                return Err(STILL_STARTING.to_string());
+            }
             let entry = st.tickets.entry(doc.meta.id.clone()).or_default();
             let wt = entry
                 .worktree_path
@@ -773,7 +921,8 @@ impl Orchestrator {
             entry.last_error = None;
             save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
             self.emit(workspace, item_id);
-            (sid, wt)
+            let starting = self.mark_starting(workspace, item_id, &doc.meta.id);
+            (sid, wt, starting)
         };
 
         let mut prompt = format!(
@@ -783,18 +932,13 @@ impl Orchestrator {
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
 
         let key = ChatHub::key(workspace, item_id, &session_id);
+        let launch_guard = self.launches.lock().await;
         if let Some(running) = self.chat_hub.get(&key) {
+            drop(launch_guard);
             if !running.send_prompt(prompt).await {
                 let message = "Could not send review feedback to the agent.";
-                self.record_task_turn(
-                    workspace,
-                    item_id,
-                    &doc.meta.id,
-                    Some(&session_id),
-                    false,
-                    &format!("error:{message}"),
-                )
-                .await;
+                self.mark_failed(workspace, item_id, &doc.meta.id, message)
+                    .await?;
                 return Err(message.to_string());
             }
             return load_execution_state(&item.dir).map_err(|e| e.to_string());
@@ -839,6 +983,7 @@ impl Orchestrator {
         };
         let (_running, turn_rx) =
             chat::relaunch_task_chat_with_turns(cfg, Arc::clone(&self.chat_hub), prompt).await;
+        drop(launch_guard);
         self.spawn_turn_watcher(
             workspace.to_string(),
             item_id.to_string(),
@@ -856,11 +1001,12 @@ impl Orchestrator {
         item_id: &str,
         ticket_id_or_file: &str,
     ) -> Result<WorkItemExecutionState, String> {
-        self.request_changes(
+        self.continue_ticket(
             workspace,
             item_id,
             ticket_id_or_file,
             "Your previous execution was interrupted. Please inspect the worktree and continue implementing and committing the ticket.",
+            true,
         )
         .await
     }
@@ -873,7 +1019,7 @@ impl Orchestrator {
         reason: &str,
     ) -> Result<WorkItemExecutionState, String> {
         let (global, ws) = self.load_ws(workspace)?;
-        let mut item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
+        let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
         let (file, doc) = Self::find_ticket(&item, ticket_id_or_file)?;
         let target = Self::resolve_target(&ws, &doc.meta.target_repo)?;
 
@@ -888,10 +1034,11 @@ impl Orchestrator {
 
         let (runner, model, thinking_level) = resolve_agent_settings(&ws, &global, &doc.meta);
         let instruction = task_commit_instruction(&task_br);
-        let existing_sid = {
+        let (existing_sid, _starting) = {
             let _guard = self.lock.lock().await;
-            transition_ticket(&mut item, &file, TicketStatus::InProgress)
-                .map_err(|e| e.to_string())?;
+            if self.is_starting(workspace, item_id, &doc.meta.id) {
+                return Err(STILL_STARTING.to_string());
+            }
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
             let prev_sid = st
                 .tickets
@@ -899,6 +1046,7 @@ impl Orchestrator {
                 .and_then(|t| t.session_id.clone());
 
             if !doc.meta.auto_work {
+                self.move_ticket(&ws, item_id, &file, TicketStatus::InProgress)?;
                 st.tickets.insert(
                     doc.meta.id.clone(),
                     TicketExecutionState {
@@ -932,6 +1080,7 @@ impl Orchestrator {
                     .id
                 }
             };
+            self.move_ticket(&ws, item_id, &file, TicketStatus::InProgress)?;
             st.work_trunks.insert(target.name.clone(), trunk);
             st.tickets.insert(
                 doc.meta.id.clone(),
@@ -946,7 +1095,8 @@ impl Orchestrator {
             );
             save_execution_state(&item.dir, &st).map_err(|e| e.to_string())?;
             self.emit(workspace, item_id);
-            sid
+            let starting = self.mark_starting(workspace, item_id, &doc.meta.id);
+            (sid, starting)
         };
 
         let mut prompt = format!(
@@ -955,8 +1105,15 @@ impl Orchestrator {
         );
         engineer_core::config::apply_workspace_context_resources_prompt_rule(&mut prompt, &ws);
         let key = ChatHub::key(workspace, item_id, &existing_sid);
+        let launch_guard = self.launches.lock().await;
         if let Some(running) = self.chat_hub.get(&key) {
-            running.send_prompt(prompt).await;
+            drop(launch_guard);
+            if !running.send_prompt(prompt).await {
+                let message = "Could not send the failed verification to the agent.";
+                self.mark_failed(workspace, item_id, &doc.meta.id, message)
+                    .await?;
+                return Err(message.to_string());
+            }
         } else {
             let cfg = ChatLaunchConfig {
                 workspace: workspace.to_string(),
@@ -985,6 +1142,7 @@ impl Orchestrator {
             };
             let (_running, turn_rx) =
                 chat::relaunch_task_chat_with_turns(cfg, Arc::clone(&self.chat_hub), prompt).await;
+            drop(launch_guard);
             self.spawn_turn_watcher(
                 workspace.to_string(),
                 item_id.to_string(),
@@ -997,6 +1155,14 @@ impl Orchestrator {
 
         load_execution_state(&item.dir).map_err(|e| e.to_string())
     }
+}
+
+/// Marks a ticket as running before its agent starts. Done while holding the
+/// orchestrator's lock, so another request sees it and does not start a second one.
+fn reserve_launch(st: &mut WorkItemExecutionState, ticket_id: &str) {
+    let entry = st.tickets.entry(ticket_id.to_string()).or_default();
+    entry.exec_state = ExecState::Running;
+    entry.last_error = None;
 }
 
 fn resolve_agent_settings(
@@ -1125,6 +1291,270 @@ mod tests {
         assert!(state.sequence_active);
         assert_eq!(state.tickets["T1"].exec_state, ExecState::Queued);
         assert!(!state.tickets.contains_key("T2"));
+    }
+
+    /// A runner that does not exist, so no real agent is started.
+    fn use_missing_runner(ws: &WorkspaceConfig, max_parallel_tasks: usize) {
+        let mut ws = ws.clone();
+        ws.dev_execution.default_agent.agent = "fixture".to_string();
+        ws.dev_execution.max_parallel_tasks = max_parallel_tasks;
+        ws.save().unwrap();
+    }
+
+    /// Starts two tickets so that both requests are already waiting when the first one runs.
+    async fn start_together(orch: &Arc<Orchestrator>, first: &str, second: &str) {
+        let gate = Arc::clone(&orch.lock).lock_owned().await;
+        let (first, second, ()) = tokio::join!(
+            orch.trigger_manual_in_progress("demo", "FEAT-1", first),
+            orch.trigger_manual_in_progress("demo", "FEAT-1", second),
+            async { drop(gate) },
+        );
+        first.unwrap();
+        second.unwrap();
+    }
+
+    #[tokio::test]
+    async fn starting_a_ticket_twice_launches_one_agent() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        use_missing_runner(&ws, 3);
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+        start_together(&orch, "T1", "T1").await;
+
+        let sessions = engineer_core::sessions::list_sessions(&item.dir).unwrap();
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn starting_two_tickets_at_once_respects_the_parallel_limit() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        write_ticket(&item, "T2", true, vec![]);
+        use_missing_runner(&ws, 1);
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+        start_together(&orch, "T1", "T2").await;
+
+        let state = load_execution_state(&item.dir).unwrap();
+        assert_eq!(state.tickets["T2"].exec_state, ExecState::Queued);
+        let sessions = engineer_core::sessions::list_sessions(&item.dir).unwrap();
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_could_not_start_is_failed_and_can_be_started_again() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        use_missing_runner(&ws, 1);
+        let repo = ws.targets[0].path.clone();
+        let hidden = repo.with_extension("moved");
+        std::fs::rename(&repo, &hidden).unwrap();
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+        let err = orch
+            .trigger_manual_in_progress("demo", "FEAT-1", "T1")
+            .await
+            .unwrap_err();
+
+        let state = load_execution_state(&item.dir).unwrap();
+        assert_eq!(state.tickets["T1"].exec_state, ExecState::Failed);
+        assert_eq!(
+            state.tickets["T1"].last_error.as_deref(),
+            Some(err.as_str())
+        );
+
+        std::fs::rename(&hidden, &repo).unwrap();
+        orch.trigger_manual_in_progress("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
+        let sessions = engineer_core::sessions::list_sessions(&item.dir).unwrap();
+        assert_eq!(sessions.len(), 1);
+    }
+
+    fn save_ticket_state(dir: &Path, exec_state: ExecState) {
+        let mut st = WorkItemExecutionState::default();
+        st.tickets.insert(
+            "T1".to_string(),
+            TicketExecutionState {
+                exec_state,
+                ..Default::default()
+            },
+        );
+        save_execution_state(dir, &st).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ticket_marked_running_without_an_agent_can_be_started_and_resumed() {
+        for resume in [false, true] {
+            let (_tmp, global_cfg, ws, item) = setup_workspace();
+            write_ticket(&item, "T1", true, vec![]);
+            use_missing_runner(&ws, 1);
+            save_ticket_state(&item.dir, ExecState::Running);
+            let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+            if resume {
+                orch.resume_interrupted("demo", "FEAT-1", "T1").await
+            } else {
+                orch.trigger_manual_in_progress("demo", "FEAT-1", "T1")
+                    .await
+            }
+            .unwrap();
+
+            let sessions = engineer_core::sessions::list_sessions(&item.dir).unwrap();
+            assert_eq!(sessions.len(), 1, "resume: {resume}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_agent_is_starting_is_not_started_again() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        use_missing_runner(&ws, 2);
+        save_ticket_state(&item.dir, ExecState::Running);
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+        let starting = orch.mark_starting("demo", "FEAT-1", "T1");
+
+        orch.trigger_manual_in_progress("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
+        orch.resume_interrupted("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
+        let feedback = orch.request_changes("demo", "FEAT-1", "T1", "More").await;
+        let failed = orch.fail_verification("demo", "FEAT-1", "T1", "Red").await;
+
+        // A late event of the previous agent can change the state during a start.
+        save_ticket_state(&item.dir, ExecState::Interrupted);
+        orch.trigger_manual_in_progress("demo", "FEAT-1", "T1")
+            .await
+            .unwrap();
+
+        assert_eq!(feedback.unwrap_err(), STILL_STARTING);
+        assert_eq!(failed.unwrap_err(), STILL_STARTING);
+        let sessions = engineer_core::sessions::list_sessions(&item.dir).unwrap();
+        assert!(sessions.is_empty());
+        drop(starting);
+        assert!(!orch.is_starting("demo", "FEAT-1", "T1"));
+    }
+
+    #[tokio::test]
+    async fn a_start_finishes_when_the_browser_stops_waiting() {
+        use axum::extract::{Path as AxumPath, Query, State};
+
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        use_missing_runner(&ws, 1);
+        let state = crate::app_state(global_cfg);
+        let gate = Arc::clone(&state.orchestrator.lock).lock_owned().await;
+        let request = crate::features::work_items::post_ticket_status(
+            State(Arc::clone(&state)),
+            AxumPath(("FEAT-1".to_string(), "T1.md".to_string())),
+            Query(serde_json::from_value(serde_json::json!({ "workspace": "demo" })).unwrap()),
+            axum::Json(
+                serde_json::from_value(serde_json::json!({ "status": "in_progress" })).unwrap(),
+            ),
+        );
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), request).await;
+        assert!(waited.is_err(), "the request must still be waiting");
+        drop(gate);
+
+        let started = async {
+            while engineer_core::sessions::list_sessions(&item.dir)
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), started)
+            .await
+            .expect("the ticket must start");
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_while_the_readme_is_unreadable_is_still_recorded() {
+        let (_tmp, global_cfg, _ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        save_ticket_state(&item.dir, ExecState::Running);
+        std::fs::write(item.dir.join("README.md"), "---\nid: [\n---\n").unwrap();
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+        orch.record_task_turn("demo", "FEAT-1", "T1", None, false, "failed")
+            .await;
+
+        let state = load_execution_state(&item.dir).unwrap();
+        assert_eq!(state.tickets["T1"].exec_state, ExecState::Failed);
+    }
+
+    #[tokio::test]
+    async fn starting_a_ticket_keeps_a_readme_edit_made_meanwhile() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        use_missing_runner(&ws, 1);
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+        let gate = Arc::clone(&orch.lock).lock_owned().await;
+
+        let (started, (), ()) = tokio::join!(
+            orch.trigger_manual_in_progress("demo", "FEAT-1", "T1"),
+            // Runs after the start was accepted and before the ticket is moved.
+            async {
+                let _turn = orch.lock.lock().await;
+                let mut edited = load_work_item(&ws, "FEAT-1").unwrap();
+                edited.readme.meta.title = "Edited title".to_string();
+                edited.save_readme().unwrap();
+            },
+            async { drop(gate) },
+        );
+
+        started.unwrap();
+        let saved = load_work_item(&ws, "FEAT-1").unwrap();
+        assert_eq!(saved.readme.meta.title, "Edited title");
+        assert_eq!(saved.readme.meta.active_ticket.as_deref(), Some("T1.md"));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_the_sequence_could_not_resume_says_why() {
+        let (_tmp, global_cfg, ws, mut item) = setup_workspace();
+        write_ticket(&item, "T1", true, vec![]);
+        transition_ticket(&mut item, "T1.md", TicketStatus::InProgress).unwrap();
+        use_missing_runner(&ws, 1);
+        save_ticket_state(&item.dir, ExecState::Interrupted);
+        std::fs::create_dir_all(item.dir.join("sessions")).unwrap();
+        std::fs::write(item.dir.join("sessions/index.json"), "[{").unwrap();
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+
+        let state = orch.start_sequence("demo", "FEAT-1").await.unwrap();
+
+        assert_eq!(state.tickets["T1"].exec_state, ExecState::Failed);
+        let err = state.tickets["T1"].last_error.clone().unwrap_or_default();
+        assert!(err.contains("index.json"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_item_does_not_stop_recovery_of_the_workspace() {
+        let (_tmp, global_cfg, ws, item) = setup_workspace();
+        let broken = create_work_item(&ws, "FEAT-0", "Broken", WorkType::Feature).unwrap();
+        let mut st = WorkItemExecutionState::default();
+        st.tickets.insert(
+            "T1".to_string(),
+            TicketExecutionState {
+                exec_state: ExecState::Running,
+                ..Default::default()
+            },
+        );
+        save_execution_state(&item.dir, &st).unwrap();
+        save_execution_state(&broken.dir, &st).unwrap();
+        std::fs::write(broken.dir.join("README.md"), "---\nid: [\n---\n").unwrap();
+        assert_eq!(Orchestrator::running_count_in_workspace(&ws), 2);
+
+        let orch = Arc::new(Orchestrator::new(global_cfg, Arc::new(ChatHub::default())));
+        orch.recover_on_startup().await;
+
+        for dir in [&item.dir, &broken.dir] {
+            let state = load_execution_state(dir).unwrap();
+            assert_eq!(state.tickets["T1"].exec_state, ExecState::Interrupted);
+        }
     }
 
     #[tokio::test]

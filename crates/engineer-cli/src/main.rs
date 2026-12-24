@@ -9,8 +9,8 @@ use engineer_core::manifest::build_context_manifest;
 use engineer_core::playbook::{eject_playbooks, PromptSource};
 use engineer_core::rewind::{request_rewind, resolve_rewind};
 use engineer_core::state::{
-    advance_work_item, approve_work_item, bypass_triage_gate, create_work_item, list_work_items,
-    load_work_item, Stage, WorkType,
+    advance_work_item, approve_work_item, bypass_triage_gate, create_work_item, load_work_item,
+    scan_work_items, Stage, WorkType,
 };
 use engineer_core::verify::run_layer1_verify;
 
@@ -285,7 +285,11 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                     println!("Ticket:    {t}");
                 }
             } else {
-                let items = list_work_items(&ws)?;
+                let scan = scan_work_items(&ws)?;
+                for item in &scan.unreadable {
+                    eprintln!("Cannot read {}: {}", item.path.display(), item.error);
+                }
+                let items = scan.items;
                 println!(
                     "Workspace: {} (artifacts: {})",
                     ws.id,

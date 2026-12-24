@@ -25,11 +25,12 @@ use engineer_core::sessions::{
 };
 use engineer_core::state::{
     advance_work_item, append_revision_log, approve_work_item, bypass_triage_gate,
-    check_stage_parity, create_work_item_with_options, list_archived_work_items,
-    list_evidence_files, list_work_items, load_work_item, load_work_item_for_review,
-    move_draft_to_planning, set_work_item_tags, sync_artifact_index, sync_brief_additional_notes,
-    transition_ticket, Gate, GitHubAssignee, PullRequestState, ReadmeView, Stage, TaskAgentConfig,
-    TicketMeta, TicketPriority, TicketSeverity, TicketStatus, WorkItem, WorkType, EVIDENCE_DIR,
+    check_stage_parity, create_work_item_with_options, list_evidence_files, load_work_item,
+    load_work_item_for_review, move_draft_to_planning, scan_archived_work_items, scan_work_items,
+    set_work_item_tags, sync_artifact_index, sync_brief_additional_notes, transition_ticket, Gate,
+    GitHubAssignee, PullRequestState, ReadmeView, Stage, TaskAgentConfig, TicketMeta,
+    TicketPriority, TicketSeverity, TicketStatus, UnreadableWorkItem, WorkItem, WorkType,
+    EVIDENCE_DIR,
 };
 use engineer_core::verify::{run_layer1_verify, run_layer1_verify_with_output};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/work-items/{id}/tags", put(put_work_item_tags))
         .route("/api/work-items", get(get_work_items).post(post_work_item))
         .route("/api/tickets", get(get_tickets))
+        .route(
+            "/api/workspaces/{workspace}/unreadable-items",
+            get(get_unreadable_items),
+        )
         .route(
             "/api/work-items/{id}/tickets/{file}/status",
             post(post_ticket_status),
@@ -251,20 +256,54 @@ struct RewindResolveBody {
 }
 
 pub(crate) fn list_board_items(ws: &WorkspaceConfig) -> Result<Vec<(WorkItem, bool)>, ApiError> {
-    let active = list_work_items(ws)?;
-    let archived = list_archived_work_items(ws)?;
-    let active_ids: std::collections::HashSet<_> =
-        active.iter().map(|item| &item.readme.meta.id).collect();
-    let archived = archived
+    let active = scan_work_items(ws)?;
+    let active_ids: std::collections::HashSet<String> = active
+        .items
+        .iter()
+        .map(|item| item.readme.meta.id.clone())
+        .chain(active.unreadable.iter().map(|item| item.id.clone()))
+        .collect();
+    let archived = scan_archived_work_items(ws)?
+        .items
         .into_iter()
         .filter(|item| !active_ids.contains(&item.readme.meta.id))
-        .map(|item| (item, true))
-        .collect::<Vec<_>>();
+        .map(|item| (item, true));
     Ok(active
+        .items
         .into_iter()
         .map(|item| (item, false))
         .chain(archived)
         .collect())
+}
+
+/// The board's items, and those it has to leave out because a file cannot be read.
+fn summarize_board(
+    ws: &WorkspaceConfig,
+) -> Result<(Vec<WorkItemSummaryDto>, Vec<UnreadableWorkItem>), ApiError> {
+    let mut unreadable = scan_work_items(ws)?.unreadable;
+    unreadable.extend(scan_archived_work_items(ws)?.unreadable);
+    let mut items = Vec::new();
+    for (item, archived) in list_board_items(ws)? {
+        match summarize_item(&item, archived) {
+            Ok(summary) => items.push(summary),
+            Err(err) => unreadable.push(UnreadableWorkItem {
+                id: item.readme.meta.id,
+                path: item.dir.clone(),
+                error: err.to_string(),
+                dir: item.dir,
+            }),
+        }
+    }
+    Ok((items, unreadable))
+}
+
+/// The items the board cannot show, so the page can say so instead of leaving them out.
+async fn get_unreadable_items(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+) -> Result<Json<Vec<UnreadableWorkItem>>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    Ok(Json(summarize_board(&ws)?.1))
 }
 
 async fn get_work_items(
@@ -272,11 +311,7 @@ async fn get_work_items(
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<Vec<WorkItemSummaryDto>>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
-    let items = list_board_items(&ws)?
-        .into_iter()
-        .map(|(item, archived)| summarize_item(&item, archived))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(items))
+    Ok(Json(summarize_board(&ws)?.0))
 }
 
 pub(crate) async fn get_tickets(
@@ -341,6 +376,17 @@ pub(crate) async fn get_tickets(
     Ok(Json(out))
 }
 
+/// Runs work that starts an agent or merges its changes to the end, even if the browser
+/// closes the request. Stopping halfway would leave a ticket without its agent.
+async fn run_to_end<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(work)
+        .await
+        .map_err(|err| ApiError::internal(err.to_string()))?
+        .map_err(ApiError::bad_request)
+}
+
 pub(crate) async fn post_ticket_status(
     State(state): State<Arc<AppState>>,
     AxumPath((id, file)): AxumPath<(String, String)>,
@@ -352,13 +398,15 @@ pub(crate) async fn post_ticket_status(
         return Err(ApiError::bad_request("invalid ticket filename".to_string()));
     }
     if body.status == TicketStatus::InProgress {
-        let exec = state
-            .orchestrator
-            .trigger_manual_in_progress(&q.workspace, &id, &file)
-            .await
-            .map_err(ApiError::bad_request)?;
+        let message = format!("Ticket {file} -> {:?}", body.status);
+        let orch = Arc::clone(&state.orchestrator);
+        let exec = run_to_end(async move {
+            orch.trigger_manual_in_progress(&q.workspace, &id, &file)
+                .await
+        })
+        .await?;
         return Ok(Json(serde_json::json!({
-            "message": format!("Ticket {file} -> {:?}", body.status),
+            "message": message,
             "execution": exec,
         })));
     }
@@ -425,11 +473,8 @@ async fn post_execution_start(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<WorkItemExecutionState>, ApiError> {
-    let exec = state
-        .orchestrator
-        .start_sequence(&q.workspace, &id)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let orch = Arc::clone(&state.orchestrator);
+    let exec = run_to_end(async move { orch.start_sequence(&q.workspace, &id).await }).await?;
     Ok(Json(exec))
 }
 
@@ -529,11 +574,9 @@ async fn post_approve_merge(
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (outcome, execution) = state
-        .orchestrator
-        .approve_and_merge(&q.workspace, &id, &ticket)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let orch = Arc::clone(&state.orchestrator);
+    let (outcome, execution) =
+        run_to_end(async move { orch.approve_and_merge(&q.workspace, &id, &ticket).await }).await?;
     match outcome {
         git_worktree::MergeOutcome::Merged => Ok(Json(serde_json::json!({
             "outcome": "merged",
@@ -553,11 +596,12 @@ async fn post_request_changes(
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<RequestChangesBody>,
 ) -> Result<Json<WorkItemExecutionState>, ApiError> {
-    let exec = state
-        .orchestrator
-        .request_changes(&q.workspace, &id, &ticket, &body.feedback)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let orch = Arc::clone(&state.orchestrator);
+    let exec = run_to_end(async move {
+        orch.request_changes(&q.workspace, &id, &ticket, &body.feedback)
+            .await
+    })
+    .await?;
     Ok(Json(exec))
 }
 
@@ -566,11 +610,9 @@ async fn post_resume_ticket(
     AxumPath((id, ticket)): AxumPath<(String, String)>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<WorkItemExecutionState>, ApiError> {
-    let exec = state
-        .orchestrator
-        .resume_interrupted(&q.workspace, &id, &ticket)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let orch = Arc::clone(&state.orchestrator);
+    let exec = run_to_end(async move { orch.resume_interrupted(&q.workspace, &id, &ticket).await })
+        .await?;
     Ok(Json(exec))
 }
 
@@ -585,17 +627,18 @@ async fn post_fail_verification(
     Query(q): Query<WorkspaceQuery>,
     Json(body): Json<FailVerificationBody>,
 ) -> Result<Json<WorkItemExecutionState>, ApiError> {
-    let reason = body.reason.trim();
+    let reason = body.reason.trim().to_string();
     if reason.is_empty() {
         return Err(ApiError::bad_request(
             "Failure reason is required".to_string(),
         ));
     }
-    let exec = state
-        .orchestrator
-        .fail_verification(&q.workspace, &id, &ticket, reason)
-        .await
-        .map_err(ApiError::bad_request)?;
+    let orch = Arc::clone(&state.orchestrator);
+    let exec = run_to_end(async move {
+        orch.fail_verification(&q.workspace, &id, &ticket, &reason)
+            .await
+    })
+    .await?;
     Ok(Json(exec))
 }
 
@@ -787,8 +830,7 @@ pub(crate) async fn put_artifact(
         })?;
     }
     let prev = std::fs::read_to_string(&full).unwrap_or_default();
-    std::fs::write(&full, &body.content)
-        .map_err(|source| EngineerError::Io { path: full, source })?;
+    engineer_core::config::write_document(&full, body.content.as_bytes())?;
     if rel == Path::new("brief.md") || rel.starts_with(EVIDENCE_DIR) {
         sync_brief_additional_notes(&item)?;
     }
@@ -1162,6 +1204,39 @@ mod tests {
             &tmp.path().join("config.yaml"),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_item_does_not_hide_the_rest_of_the_board() {
+        let tmp = TempDir::new().unwrap();
+        let ws = test_workspace(&tmp);
+        create_work_item(&ws, "FEAT-1", "Readable", WorkType::Feature).unwrap();
+        let broken = create_work_item(&ws, "FEAT-2", "Broken", WorkType::Feature).unwrap();
+        std::fs::write(broken.dir.join("README.md"), "---\nid: [\n---\n").unwrap();
+        let unsummarized = create_work_item(&ws, "GH-12", "Issue", WorkType::Issue).unwrap();
+        std::fs::write(unsummarized.dir.join("inquiry.md"), [0xff, 0xfe]).unwrap();
+        let state = crate::app_state(tmp.path().join("config.yaml"));
+        let query = || {
+            Query(WorkspaceQuery {
+                workspace: "demo".to_string(),
+            })
+        };
+
+        let Json(items) = get_work_items(State(Arc::clone(&state)), query())
+            .await
+            .unwrap_or_else(|_| panic!("the board must still load"));
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["FEAT-1"]);
+        assert!(get_tickets(State(Arc::clone(&state)), query())
+            .await
+            .is_ok());
+        let Json(unreadable) = get_unreadable_items(State(state), AxumPath("demo".to_string()))
+            .await
+            .unwrap_or_else(|_| panic!("unreadable items must be listed"));
+        let ids: Vec<&str> = unreadable.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["FEAT-2", "GH-12"]);
+        assert_eq!(unreadable[0].path, broken.dir.join("README.md"));
+        assert!(!unreadable[0].error.is_empty());
     }
 
     fn sample_pull_request(number: u64, state: PullRequestState, conflict: bool) -> PullRequest {

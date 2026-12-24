@@ -96,10 +96,23 @@ pub fn record_session_usage(item_dir: &Path, session_id: &str, delta: StoredSess
     let usage_path = item_dir
         .join("sessions")
         .join(format!("{session_id}.usage.json"));
-    let mut current = std::fs::read_to_string(&usage_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<StoredSessionUsage>(&raw).ok())
-        .unwrap_or_default();
+    let saved = match std::fs::read_to_string(&usage_path) {
+        Ok(raw) if raw.trim().is_empty() => Ok(StoredSessionUsage::default()),
+        Ok(raw) => serde_json::from_str::<StoredSessionUsage>(&raw).map_err(|err| err.to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(StoredSessionUsage::default()),
+        Err(err) => Err(err.to_string()),
+    };
+    let mut current = match saved {
+        Ok(current) => current,
+        // Saving now would replace the total with this turn alone.
+        Err(err) => {
+            eprintln!(
+                "Usage not recorded, cannot read {}: {err}",
+                usage_path.display()
+            );
+            return;
+        }
+    };
 
     if delta.model.is_some() {
         current.model = delta.model;
@@ -117,8 +130,14 @@ pub fn record_session_usage(item_dir: &Path, session_id: &str, delta: StoredSess
         .saturating_add(delta.reasoning_tokens);
     current.cost_usd += delta.cost_usd;
 
-    if let Ok(json) = serde_json::to_string_pretty(&current) {
-        let _ = std::fs::write(usage_path, json);
+    let written = serde_json::to_string_pretty(&current)
+        .map_err(|err| err.to_string())
+        .and_then(|json| {
+            engineer_core::config::write_document(&usage_path, json.as_bytes())
+                .map_err(|err| err.to_string())
+        });
+    if let Err(err) = written {
+        eprintln!("Usage not recorded in {}: {err}", usage_path.display());
     }
 }
 
@@ -1305,6 +1324,38 @@ mod tests {
             &mut models,
         );
         models
+    }
+
+    #[test]
+    fn a_damaged_usage_file_is_not_replaced_by_the_latest_turn() {
+        use super::{record_session_usage, StoredSessionUsage};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("sessions")).unwrap();
+        let path = tmp.path().join("sessions").join("sess-001.usage.json");
+        let turn = || StoredSessionUsage {
+            input_tokens: 10,
+            ..Default::default()
+        };
+        record_session_usage(tmp.path(), "sess-001", turn());
+        record_session_usage(tmp.path(), "sess-001", turn());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let total: StoredSessionUsage = serde_json::from_str(&saved).unwrap();
+        assert_eq!(total.input_tokens, 20);
+
+        let damaged = &saved[..saved.len() / 2];
+        std::fs::write(&path, damaged).unwrap();
+        record_session_usage(tmp.path(), "sess-001", turn());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+
+        std::fs::write(&path, "").unwrap();
+        record_session_usage(tmp.path(), "sess-001", turn());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let total: StoredSessionUsage = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            total.input_tokens, 10,
+            "an empty file holds no total to protect"
+        );
     }
 
     #[test]

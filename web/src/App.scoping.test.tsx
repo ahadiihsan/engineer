@@ -483,3 +483,66 @@ it("discards a late artifact save from A and a late session lookup from A after 
   expect(screen.queryByText("Alpha saved content")).toBeNull();
   expect(FakeWebSocket.instances).toHaveLength(0);
 });
+
+it("keeps a workspace's items and says so when they cannot be reloaded", async () => {
+  const alphaItem = makeItem({ workspace: "alpha", id: "FEAT-1", title: "Alpha stays visible" });
+  const betaItem = makeItem({ workspace: "beta", id: "FEAT-2", title: "Beta stays current" });
+  let alphaFails: false | "server" | "network" = false;
+  let unreadable: { id: string; path: string; error: string }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/workspaces") return Response.json(workspaces);
+      if (url === "/api/settings") return Response.json({});
+      if (url.startsWith("/api/agents/limits")) return Response.json({ agents: [] });
+      if (url === "/api/work-items?workspace=alpha") {
+        if (alphaFails === "network") throw new TypeError("Failed to fetch");
+        return alphaFails
+          ? Response.json({ error: "disk is not readable" }, { status: 500 })
+          : Response.json([alphaItem]);
+      }
+      if (url === "/api/work-items?workspace=beta") return Response.json([betaItem]);
+      if (url.startsWith("/api/tickets?")) return Response.json([]);
+      if (url === "/api/workspaces/beta/unreadable-items") return Response.json(unreadable);
+      if (url.endsWith("/unreadable-items")) return Response.json([]);
+      if (url.includes("/sessions")) return Response.json([]);
+      return Response.json({});
+    }),
+  );
+  const reload = async () => {
+    const stream = FakeEventSource.instances.find((s) => s.url.includes("workspace=beta"))!;
+    await act(async () => {
+      stream.emitMessage("change");
+      await new Promise((r) => setTimeout(r, 180));
+    });
+  };
+
+  render(<App />);
+  await screen.findByText("Alpha stays visible");
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  alphaFails = "network";
+  await reload();
+  expect((await screen.findByRole("alert")).textContent).toContain("Failed to fetch");
+  expect(screen.getByText("Alpha stays visible")).toBeTruthy();
+
+  alphaFails = "server";
+  await reload();
+  expect((await screen.findByRole("alert")).textContent).toContain("disk is not readable");
+  expect(screen.getByText("Alpha stays visible")).toBeTruthy();
+  expect(screen.getByText("Beta stays current")).toBeTruthy();
+
+  alphaFails = false;
+  unreadable = [{ id: "FEAT-9", path: "/tmp/beta/active-work/FEAT-9/README.md", error: "missing field `stage`" }];
+  await reload();
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("FEAT-9"));
+  expect(screen.getByRole("alert").textContent).toContain(
+    "missing field `stage` (/tmp/beta/active-work/FEAT-9/README.md)",
+  );
+  expect(screen.getByRole("alert").textContent).not.toContain("disk is not readable");
+
+  unreadable = [];
+  await reload();
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+});

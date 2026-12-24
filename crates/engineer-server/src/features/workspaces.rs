@@ -15,7 +15,7 @@ use engineer_core::sessions::{
     delete_attachment, delete_workspace_file, list_attachments, list_workspace_files,
     resolve_attachment_path, resolve_workspace_file_path, save_attachment,
 };
-use engineer_core::state::{list_archived_work_items, list_work_items};
+use engineer_core::state::{scan_archived_work_items, scan_work_items};
 use serde::{Deserialize, Serialize};
 
 use crate::features::sessions::{workspace_sessions_root, WORKSPACE_SESSION_KEY};
@@ -309,8 +309,12 @@ pub(crate) async fn get_workspace_files(
     AxumPath(workspace): AxumPath<String>,
 ) -> Result<Json<WorkspaceFilesResponse>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
-    let active = list_work_items(&ws)?.into_iter().map(|item| (item, false));
-    let archived = list_archived_work_items(&ws)?
+    let active = scan_work_items(&ws)?
+        .items
+        .into_iter()
+        .map(|item| (item, false));
+    let archived = scan_archived_work_items(&ws)?
+        .items
         .into_iter()
         .map(|item| (item, true));
 

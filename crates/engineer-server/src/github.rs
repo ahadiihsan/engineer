@@ -13,9 +13,9 @@ use engineer_core::config::{
 use engineer_core::error::EngineerError;
 use engineer_core::execution::load_execution_state;
 use engineer_core::state::{
-    list_archived_work_items, list_work_items, load_work_item_for_review, set_pull_requests,
-    sync_github_issue, GitHubAssignee, GitHubIssueMetadata, GitHubSync, PullRequest,
-    PullRequestState, WorkItem,
+    list_archived_work_items, list_work_items, load_work_item_for_review, scan_archived_work_items,
+    scan_work_items, set_pull_requests, sync_github_issue, GitHubAssignee, GitHubIssueMetadata,
+    GitHubSync, PullRequest, PullRequestState, WorkItem,
 };
 use futures_util::{stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -522,8 +522,8 @@ pub async fn resolve_item_pull_requests(
 pub async fn resolve_workspace_pull_requests(
     ws: &WorkspaceConfig,
 ) -> Vec<(String, Result<Vec<PullRequest>, String>)> {
-    let mut items = list_work_items(ws).unwrap_or_default();
-    items.extend(list_archived_work_items(ws).unwrap_or_default());
+    let mut items = scan_work_items(ws).unwrap_or_default().items;
+    items.extend(scan_archived_work_items(ws).unwrap_or_default().items);
     let mut cache = BranchPullRequestCache::new();
     let mut resolutions = Vec::with_capacity(items.len());
     for item in items {

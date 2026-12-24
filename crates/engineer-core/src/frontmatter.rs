@@ -67,10 +67,7 @@ where
     /// Writes the serialized document to disk.
     pub fn write_to(&self, path: &Path) -> Result<()> {
         let content = self.render()?;
-        std::fs::write(path, content).map_err(|source| EngineerError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        crate::config::write_document(path, content.as_bytes())
     }
 }
 
@@ -95,5 +92,56 @@ mod tests {
         let rendered = doc.render().unwrap();
         let reparsed = Document::<Sample>::parse(&rendered, Path::new("README.md")).unwrap();
         assert_eq!(reparsed, doc);
+    }
+
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("README.md");
+        std::fs::write(&path, "mine").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        assert!(crate::config::write_document(&path, b"other").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_the_usual_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let usual = tmp.path().join("usual.md");
+        let saved = tmp.path().join("saved.md");
+        std::fs::write(&usual, "").unwrap();
+        Document::<Sample>::parse("---\nid: FEAT-1\nstage: brief\n---\n", &saved)
+            .unwrap()
+            .write_to(&saved)
+            .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&saved), mode(&usual));
+    }
+
+    #[test]
+    fn saving_never_exposes_a_half_written_file() {
+        use std::io::Read;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("README.md");
+        let mut doc =
+            Document::<Sample>::parse("---\nid: FEAT-1\nstage: brief\n---\nOld\n", &path).unwrap();
+        doc.write_to(&path).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+
+        doc.body = "New\n".to_string();
+        doc.write_to(&path).unwrap();
+
+        // Someone who opened the file before the save still reads the complete old one.
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert!(seen.ends_with("Old\n"), "{seen}");
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("New\n"));
     }
 }
