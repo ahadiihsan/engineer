@@ -15,8 +15,8 @@ use engineer_core::execution::{load_execution_state, save_execution_state, ExecS
 use engineer_core::manifest::build_context_manifest;
 use engineer_core::rewind::request_rewind;
 use engineer_core::state::{
-    advance_work_item, append_revision_log, list_work_items, load_work_item,
-    request_human_approval, sync_brief_additional_notes, transition_ticket, Stage, TicketStatus,
+    advance_work_item, append_revision_log, load_work_item, request_human_approval,
+    scan_work_items, sync_brief_additional_notes, transition_ticket, Stage, TicketStatus,
     EVIDENCE_DIR,
 };
 use engineer_core::verify::run_layer1_verify;
@@ -499,8 +499,9 @@ fn handle_list(
     cwd: &Path,
 ) -> Result<Value, String> {
     let ws = resolve_ws(ws_override, global_config_path, cwd)?;
-    let items = list_work_items(&ws).map_err(|e| e.to_string())?;
-    let list: Vec<Value> = items
+    let scan = scan_work_items(&ws).map_err(|e| e.to_string())?;
+    let list: Vec<Value> = scan
+        .items
         .into_iter()
         .map(|i| {
             json!({
@@ -513,7 +514,7 @@ fn handle_list(
             })
         })
         .collect();
-    Ok(json!({ "workspace": ws.id, "items": list }))
+    Ok(json!({ "workspace": ws.id, "items": list, "unreadable": scan.unreadable }))
 }
 
 fn handle_get_context(
@@ -581,7 +582,7 @@ fn handle_submit_artifact(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&dest, content).map_err(|e| e.to_string())?;
+    engineer_core::config::write_document(&dest, content.as_bytes()).map_err(|e| e.to_string())?;
 
     if rel == Path::new("brief.md") || rel.starts_with(EVIDENCE_DIR) {
         sync_brief_additional_notes(&item).map_err(|e| e.to_string())?;

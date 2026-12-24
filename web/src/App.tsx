@@ -66,6 +66,7 @@ import { WorkspaceRightPanel, type RightPanelTab } from "./components/WorkspaceR
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
 import { connectChat, type ChatConnectionState } from "./utils/chatConnection";
 import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
+import { loadWorkspaceBoard } from "./utils/boardItems";
 import { GcloudAuthModal } from "./components/GcloudSettings";
 import { AgentLimitsMenu } from "./components/AgentLimitsMenu";
 import { StageArtifactReveal } from "./components/StageGeneration";
@@ -347,6 +348,7 @@ export function App() {
   const [newMenuWsQuery, setNewMenuWsQuery] = useState("");
   const [pendingChatLaunch, setPendingChatLaunch] = useState<WorkspaceChatLaunch | null>(null);
   const [githubIssueRefreshing, setGithubIssueRefreshing] = useState(false);
+  const [boardProblems, setBoardProblems] = useState<string[]>([]);
   const [draftRefresh, setDraftRefresh] = useState<{
     workspace: string;
     busy: boolean;
@@ -559,33 +561,24 @@ export function App() {
       itemsAbortRef.current = null;
       setItems([]);
       setTicketCards([]);
+      setBoardProblems([]);
       return [];
     }
     const controller = new AbortController();
     itemsAbortRef.current = controller;
     try {
       const results = await Promise.all(
-        targetList.map(async (wsId) => {
-          const [itemsRes, ticketsRes] = await Promise.all([
-            fetch(`/api/work-items?workspace=${encodeURIComponent(wsId)}`, { signal: controller.signal }),
-            fetch(`/api/tickets?workspace=${encodeURIComponent(wsId)}`, { signal: controller.signal }),
-          ]);
-          const [nextItems, nextTickets] = await Promise.all([
-            itemsRes.ok ? (itemsRes.json() as Promise<WorkItemSummary[]>) : [],
-            ticketsRes.ok ? (ticketsRes.json() as Promise<TicketCard[]>) : [],
-          ]);
-          return {
-            items: nextItems.map((it) => ({ ...it, workspace: wsId })),
-            tickets: nextTickets.map((t) => ({ ...t, workspace: wsId })),
-          };
-        }),
+        targetList.map((wsId) => loadWorkspaceBoard(wsId, controller.signal)),
       );
       if (controller.signal.aborted || requestId !== itemsRequestRef.current) return null;
-      const mergedItems = results.flatMap((r) => r.items);
-      const mergedTickets = results.flatMap((r) => r.tickets);
-      setItems(mergedItems);
-      setTicketCards(mergedTickets);
-      return mergedItems;
+      setItems((prev) =>
+        results.flatMap((r) => r.items ?? prev.filter((item) => item.workspace === r.workspace)),
+      );
+      setTicketCards((prev) =>
+        results.flatMap((r) => r.tickets ?? prev.filter((card) => card.workspace === r.workspace)),
+      );
+      setBoardProblems(results.flatMap((r) => r.problems));
+      return results.flatMap((r) => r.items ?? []);
     } catch {
       return null;
     }
@@ -3304,6 +3297,11 @@ export function App() {
           />
         ) : activeView === "board" ? (
           <>
+            {boardProblems.length > 0 && (
+              <div role="alert" className="border-b border-notification-error-background bg-notification-error-background/15 px-4 py-2 whitespace-pre-line wrap-anywhere text-caption-1-medium text-text-error-primary">
+                {boardProblems.join("\n")}
+              </div>
+            )}
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3 @lg/shell:px-4 @min-[57rem]/shell:flex-row @min-[57rem]/shell:gap-4">
               {boardColumns.map((col) => {
                 const colItems = sortSyncedIssuesDescending(
