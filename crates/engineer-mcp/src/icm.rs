@@ -47,6 +47,8 @@ use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore};
 use serde_json::{json, Value};
 
+use crate::WorkItemScope;
+
 const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
 const VERIFY_OUTPUT_MAX_CHARS: usize = 8_000;
 const EXTERNAL_CLIENT_NOTE: &str = "External MCP client session isolation is Advisory; v1 cannot enforce fresh-session or OS-level filesystem isolation for external MCP clients.";
@@ -347,15 +349,34 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-/// Dispatches `name` if it is one of the 12 `icm_*` tools, returning `None` otherwise.
+/// An agent works on one work item, so it cannot reach another one's runs. Every tool is checked,
+/// except for the ones that do not name a work item.
+fn check_scope(
+    scope: WorkItemScope<'_>,
+    name: &str,
+    args: &Value,
+    ws_override: Option<&str>,
+) -> Result<(), String> {
+    if !matches!(name, "icm_list_runs" | "icm_propose_work_items") {
+        scope.validate_item(req_str(args, "work_item_id")?)?;
+    }
+    scope.validate_workspace(ws_override)
+}
+
+/// Answers a call to one of the `icm_*` tools, and returns `None` for any other tool.
 pub(crate) fn try_call_tool(
     name: &str,
     args: &Value,
     global_config_path: &Path,
     cwd: &Path,
+    scope: Option<WorkItemScope<'_>>,
 ) -> Option<Value> {
+    if !name.starts_with("icm_") {
+        return None;
+    }
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
-    let result = match name {
+    let scope_check = scope.map_or(Ok(()), |scope| check_scope(scope, name, args, ws_override));
+    let result = scope_check.and_then(|()| match name {
         "icm_list_runs" => handle_list_runs(ws_override, global_config_path, cwd),
         "icm_get_node_context" => {
             handle_get_node_context(args, ws_override, global_config_path, cwd)
@@ -385,8 +406,8 @@ pub(crate) fn try_call_tool(
             handle_fail_managed_task(args, ws_override, global_config_path, cwd)
         }
         "icm_propose_work_items" => handle_propose_work_items(args),
-        _ => return None,
-    };
+        unknown => Err(format!("Unknown tool: {unknown}")),
+    });
 
     Some(match result {
         Ok(payload) => json!({
@@ -2508,6 +2529,53 @@ mod tests {
         assert!(names.contains("list_work_items"));
         assert!(names.contains("get_stage_context"));
         assert_eq!(tools.len(), 27);
+    }
+
+    #[test]
+    fn a_session_can_only_use_the_tools_on_its_own_work_item() {
+        let (_tmp, global_cfg, repo, ws, _store) = setup_icm_env();
+        let call = |item: &str, tool: &str, args: Value| {
+            let scope = crate::WorkItemScope {
+                item,
+                workspace: Some(&ws.id),
+            };
+            let result = crate::call_tool(tool, &args, &global_cfg, &repo, Some(scope));
+            let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+            (result["isError"].as_bool().unwrap(), text)
+        };
+        let node = json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "draft" });
+
+        let names_no_work_item = ["icm_list_runs", "icm_propose_work_items"];
+        for tool in EXPECTED_ICM_TOOLS {
+            if names_no_work_item.contains(tool) {
+                continue;
+            }
+            for session in ["wi-2", "__icm_intake__"] {
+                let (is_err, text) = call(session, tool, node.clone());
+                assert!(
+                    is_err && text.contains("belongs to work item"),
+                    "{tool}: {text}"
+                );
+            }
+        }
+
+        let (is_err, text) = call("wi-1", "icm_get_node_context", node.clone());
+        assert!(!is_err, "{text}");
+
+        let mut elsewhere = node;
+        elsewhere["workspace"] = json!("another");
+        let (is_err, text) = call("wi-1", "icm_get_node_context", elsewhere);
+        assert!(
+            is_err && text.contains("cannot override its workspace"),
+            "{text}"
+        );
+        let (is_err, text) = call("wi-1", "icm_list_runs", json!({ "workspace": "another" }));
+        assert!(
+            is_err && text.contains("cannot override its workspace"),
+            "{text}"
+        );
+        let (is_err, text) = call("wi-1", "icm_list_runs", json!({}));
+        assert!(!is_err, "{text}");
     }
 
     #[test]

@@ -382,7 +382,7 @@ fn call_tool(
     cwd: &Path,
     scope: Option<WorkItemScope<'_>>,
 ) -> Value {
-    if let Some(res) = icm::try_call_tool(name, args, global_config_path, cwd) {
+    if let Some(res) = icm::try_call_tool(name, args, global_config_path, cwd, scope) {
         return res;
     }
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
@@ -442,14 +442,18 @@ impl WorkItemScope<'_> {
         ) {
             return Ok(());
         }
-        let id = req_str(args, "id")?;
-        if id != self.item {
-            return Err(format!(
-                "This session belongs to work item `{}`. Open a session for `{id}` to use its workflow tools.",
-                self.item
-            ));
-        }
+        self.validate_item(req_str(args, "id")?)?;
         self.validate_workspace(ws_override)
+    }
+
+    fn validate_item(self, id: &str) -> Result<(), String> {
+        if id == self.item {
+            return Ok(());
+        }
+        Err(format!(
+            "This session belongs to work item `{}`. Open a session for `{id}` to use its workflow tools.",
+            self.item
+        ))
     }
 
     fn validate_workspace(self, ws_override: Option<&str>) -> Result<(), String> {
