@@ -507,7 +507,8 @@ fn load_work_item_from(dir: PathBuf, id: &str) -> Result<WorkItem> {
     Ok(WorkItem { dir, readme })
 }
 
-/// Lists all active work items sorted by ID.
+/// Lists all active work items sorted by ID. Fails if any of them cannot be read;
+/// use [`scan_work_items`] to work with the others.
 pub fn list_work_items(ws: &WorkspaceConfig) -> Result<Vec<WorkItem>> {
     list_work_items_in(&ws.active_work_dir())
 }
@@ -516,7 +517,73 @@ pub fn list_archived_work_items(ws: &WorkspaceConfig) -> Result<Vec<WorkItem>> {
     list_work_items_in(&ws.archive_dir())
 }
 
+/// A work item whose `README.md` exists but cannot be read.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnreadableWorkItem {
+    pub id: String,
+    pub path: PathBuf,
+    pub error: String,
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+/// The work items of a folder, with the unreadable ones kept apart so that one
+/// damaged file cannot hide the rest.
+#[derive(Debug, Clone, Default)]
+pub struct WorkItemScan {
+    pub items: Vec<WorkItem>,
+    pub unreadable: Vec<UnreadableWorkItem>,
+}
+
+impl WorkItemScan {
+    /// The folders of all items, readable or not.
+    pub fn dirs(&self) -> impl Iterator<Item = &Path> {
+        self.items
+            .iter()
+            .map(|item| item.dir.as_path())
+            .chain(self.unreadable.iter().map(|item| item.dir.as_path()))
+    }
+}
+
+pub fn scan_work_items(ws: &WorkspaceConfig) -> Result<WorkItemScan> {
+    scan_work_items_in(&ws.active_work_dir())
+}
+
+pub fn scan_archived_work_items(ws: &WorkspaceConfig) -> Result<WorkItemScan> {
+    scan_work_items_in(&ws.archive_dir())
+}
+
+fn scan_work_items_in(dir: &Path) -> Result<WorkItemScan> {
+    let mut scan = WorkItemScan::default();
+    for dir in work_item_dirs(dir)? {
+        let path = dir.join("README.md");
+        match Document::<WorkItemMeta>::read_from(&path) {
+            Ok(readme) => scan.items.push(WorkItem { dir, readme }),
+            Err(err) => scan.unreadable.push(UnreadableWorkItem {
+                id: dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                path,
+                error: err.to_string(),
+                dir,
+            }),
+        }
+    }
+    Ok(scan)
+}
+
 fn list_work_items_in(dir: &Path) -> Result<Vec<WorkItem>> {
+    work_item_dirs(dir)?
+        .into_iter()
+        .map(|dir| {
+            let readme = Document::<WorkItemMeta>::read_from(&dir.join("README.md"))?;
+            Ok(WorkItem { dir, readme })
+        })
+        .collect()
+}
+
+fn work_item_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
@@ -529,13 +596,7 @@ fn list_work_items_in(dir: &Path) -> Result<Vec<WorkItem>> {
         .filter(|p| p.is_dir() && p.join("README.md").exists())
         .collect();
     dirs.sort();
-
-    let mut items = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        let readme = Document::<WorkItemMeta>::read_from(&dir.join("README.md"))?;
-        items.push(WorkItem { dir, readme });
-    }
-    Ok(items)
+    Ok(dirs)
 }
 
 /// Advances a work item to the next stage after checking gate and artifact preconditions.
@@ -922,10 +983,7 @@ pub fn sync_brief_additional_notes(item: &WorkItem) -> Result<bool> {
     if updated == current {
         return Ok(false);
     }
-    std::fs::write(&brief_path, updated).map_err(|source| EngineerError::Io {
-        path: brief_path,
-        source,
-    })?;
+    crate::config::write_document(&brief_path, updated.as_bytes())?;
     Ok(true)
 }
 

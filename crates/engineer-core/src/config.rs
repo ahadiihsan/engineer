@@ -729,7 +729,34 @@ fn save_yaml(path: &Path, config: &impl Serialize) -> Result<()> {
     write_atomic(path, raw.as_bytes())
 }
 
+/// Replaces a file in one step, so a crash or a full disk leaves the old content.
+/// A new file is readable by its owner only.
 pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    replace_file(path, content, &tempfile::Builder::new())
+}
+
+/// Like [`write_atomic`], for documents people open and share: a new file gets the
+/// permissions any other program would give it, and a read-only one is left alone.
+pub fn write_document(path: &Path, content: &[u8]) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly()) {
+        return Err(EngineerError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ),
+        });
+    }
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    replace_file(path, content, &builder)
+}
+
+fn replace_file(path: &Path, content: &[u8], builder: &tempfile::Builder) -> Result<()> {
     let path = if path.is_symlink() {
         path.canonicalize().map_err(|source| EngineerError::Io {
             path: path.to_path_buf(),
@@ -743,7 +770,7 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let write = || -> std::io::Result<()> {
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let mut temp = builder.tempfile_in(parent)?;
         if let Ok(metadata) = std::fs::metadata(&path) {
             temp.as_file().set_permissions(metadata.permissions())?;
         }

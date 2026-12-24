@@ -66,19 +66,7 @@ pub struct SessionRecord {
 /// Lists all recorded sessions for a Work Item, newest first.
 pub fn list_sessions(item_dir: &Path) -> Result<Vec<SessionRecord>> {
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(Vec::new());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> =
-        serde_json::from_str(&raw).map_err(|e| EngineerError::CommandFailed {
-            cmd: "parse sessions/index.json".to_string(),
-            reason: e.to_string(),
-        })?;
+    let mut records = read_index(&index_path(item_dir))?.unwrap_or_default();
     records.reverse();
     Ok(records)
 }
@@ -121,23 +109,18 @@ pub fn create_session_with_metadata(
         source,
     })?;
 
-    let index_path = sessions_dir.join("index.json");
-    let mut existing = if index_path.exists() {
-        let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-            path: index_path.clone(),
-            source,
-        })?;
-        serde_json::from_str::<Vec<SessionRecord>>(&raw).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let index_path = index_path(item_dir);
+    let mut existing = read_index(&index_path)?.unwrap_or_default();
 
+    // Files count too: if the list was ever lost, reusing a number would empty the
+    // transcript that is still on disk.
     let next_num = existing
         .iter()
         .filter_map(|record| session_number(&record.id))
         .max()
         .unwrap_or(0)
         .max(deleted_session_number(&sessions_dir)?)
+        .max(highest_session_file_number(&sessions_dir)?)
         + 1;
     let id = format!("sess-{next_num:03}");
     let log_file = match mode {
@@ -179,101 +162,51 @@ pub fn create_session_with_metadata(
 /// Ignored once an agent-derived title is set, so a stale first-message
 /// fallback cannot overwrite the agent's real title.
 pub fn update_session_title(item_dir: &Path, session_id: &str, title: &str) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    for rec in &mut records {
-        if rec.id == session_id && rec.title_source.as_deref() != Some("agent") {
+    update_session(item_dir, session_id, |rec| {
+        if rec.title_source.as_deref() != Some("agent") {
             rec.title = Some(trimmed.to_string());
             rec.title_source = Some("user".to_string());
         }
-    }
-    write_index(&index_path, &records)
+    })
 }
 
 /// Sets the title from the upstream agent's own session store. Always wins
 /// over a user-derived fallback.
 pub fn update_session_title_agent(item_dir: &Path, session_id: &str, title: &str) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.title = Some(trimmed.to_string());
-            rec.title_source = Some("agent".to_string());
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.title = Some(trimmed.to_string());
+        rec.title_source = Some("agent".to_string());
+    })
 }
 
 /// Persists the upstream agent session/thread ID for a recorded session.
 pub fn update_session_agent_id(item_dir: &Path, session_id: &str, agent_id: &str) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let trimmed = agent_id.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.agent_session_id = Some(trimmed.to_string());
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.agent_session_id = Some(trimmed.to_string());
+    })
 }
 
 /// Updates the active runner of a recorded session if it exists.
 pub fn update_session_runner(item_dir: &Path, session_id: &str, runner: &str) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let trimmed = runner.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.runner = trimmed.to_string();
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.runner = trimmed.to_string();
+    })
 }
 
 /// Returns a single recorded session by ID, if present.
@@ -287,26 +220,13 @@ pub fn get_session_record(item_dir: &Path, session_id: &str) -> Option<SessionRe
 
 /// Updates the persisted model ID for a recorded session.
 pub fn update_session_model(item_dir: &Path, session_id: &str, model: Option<&str>) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let cleaned = model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.model = cleaned.clone();
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.model = cleaned;
+    })
 }
 
 /// Updates the persisted thinking level (effort) for a recorded session.
@@ -315,26 +235,13 @@ pub fn update_session_thinking_level(
     session_id: &str,
     thinking_level: Option<&str>,
 ) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let cleaned = thinking_level
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.thinking_level = cleaned.clone();
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.thinking_level = cleaned;
+    })
 }
 
 /// Updates the persisted approval level (run mode) for a recorded session.
@@ -343,49 +250,23 @@ pub fn update_session_approval_level(
     session_id: &str,
     approval_level: &str,
 ) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
     let trimmed = approval_level.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.approval_level = Some(trimmed.to_string());
-        }
-    }
-    write_index(&index_path, &records)
+    update_session(item_dir, session_id, |rec| {
+        rec.approval_level = Some(trimmed.to_string());
+    })
 }
 
 /// Sets the `archived` flag on a recorded session if it exists.
 pub fn set_session_archived(item_dir: &Path, session_id: &str, archived: bool) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.archived = archived;
-            if archived {
-                rec.status = SessionStatus::Closed;
-            }
+    update_session(item_dir, session_id, |rec| {
+        rec.archived = archived;
+        if archived {
+            rec.status = SessionStatus::Closed;
         }
-    }
-    write_index(&index_path, &records)
+    })
 }
 
 /// Permanently removes an archived, stopped session and its local data.
@@ -393,24 +274,8 @@ pub fn delete_session(item_dir: &Path, session_id: &str) -> Result<()> {
     validate_session_id(session_id)?;
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
     let sessions_dir = item_dir.join("sessions");
-    let index_path = sessions_dir.join("index.json");
-    let raw = match std::fs::read_to_string(&index_path) {
-        Ok(raw) => raw,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Err(EngineerError::SessionNotFound(session_id.into()));
-        }
-        Err(source) => {
-            return Err(EngineerError::Io {
-                path: index_path,
-                source,
-            })
-        }
-    };
-    let mut records: Vec<SessionRecord> =
-        serde_json::from_str(&raw).map_err(|err| EngineerError::CommandFailed {
-            cmd: "parse sessions/index.json".into(),
-            reason: err.to_string(),
-        })?;
+    let index_path = index_path(item_dir);
+    let mut records = read_index(&index_path)?.unwrap_or_default();
     let position = records
         .iter()
         .position(|record| record.id == session_id)
@@ -465,48 +330,48 @@ fn deleted_session_number(sessions_dir: &Path) -> Result<usize> {
     }
 }
 
-/// Marks a session as `closed` in `sessions/index.json`.
-pub fn mark_session_closed(item_dir: &Path, session_id: &str) -> Result<()> {
-    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    if !index_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
+/// The highest session number that still has a file in `sessions/`.
+fn highest_session_file_number(sessions_dir: &Path) -> Result<usize> {
+    let entries = std::fs::read_dir(sessions_dir).map_err(|source| EngineerError::Io {
+        path: sessions_dir.to_path_buf(),
         source,
     })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.status = SessionStatus::Closed;
-        }
+    let mut highest = 0;
+    for entry in entries {
+        let entry = entry.map_err(|source| EngineerError::Io {
+            path: sessions_dir.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.split('.').next())
+            .and_then(session_number);
+        highest = highest.max(number.unwrap_or(0));
     }
-    write_index(&index_path, &records)
+    Ok(highest)
+}
+
+/// Marks a session as `closed` in `sessions/index.json`.
+pub fn mark_session_closed(item_dir: &Path, session_id: &str) -> Result<()> {
+    update_session(item_dir, session_id, |rec| {
+        rec.status = SessionStatus::Closed;
+    })
 }
 
 /// Marks an existing session as `running` again in `sessions/index.json` and returns it.
 pub fn reopen_session(item_dir: &Path, session_id: &str) -> Result<SessionRecord> {
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
-    let index_path = item_dir.join("sessions").join("index.json");
-    let raw = std::fs::read_to_string(&index_path).map_err(|source| EngineerError::Io {
-        path: index_path.clone(),
-        source,
-    })?;
-    let mut records: Vec<SessionRecord> = serde_json::from_str(&raw).unwrap_or_default();
-    let mut found = None;
-    for rec in &mut records {
-        if rec.id == session_id {
-            rec.status = SessionStatus::Running;
-            found = Some(rec.clone());
-        }
-    }
-    let record = found.ok_or_else(|| EngineerError::CommandFailed {
-        cmd: "reopen_session".to_string(),
-        reason: format!("Session `{session_id}` not found"),
-    })?;
+    let index_path = index_path(item_dir);
+    let mut records = read_index(&index_path)?.unwrap_or_default();
+    let record = records
+        .iter_mut()
+        .find(|rec| rec.id == session_id)
+        .ok_or_else(|| EngineerError::SessionNotFound(session_id.into()))?;
+    record.status = SessionStatus::Running;
+    let reopened = record.clone();
     write_index(&index_path, &records)?;
-    Ok(record)
+    Ok(reopened)
 }
 
 /// Validates that a session ID is a single safe path segment (no traversal or separators).
@@ -822,6 +687,52 @@ pub fn delete_workspace_file(ws_root: &Path, filename: &str) -> Result<()> {
     })
 }
 
+fn index_path(item_dir: &Path) -> PathBuf {
+    item_dir.join("sessions").join("index.json")
+}
+
+/// Reads the session list, or `None` if there is none yet. A list that cannot be
+/// read is an error: treating it as empty would save over it and lose every session.
+fn read_index(path: &Path) -> Result<Option<Vec<SessionRecord>>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(EngineerError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|err| EngineerError::CommandFailed {
+            cmd: format!("read {}", path.display()),
+            reason: err.to_string(),
+        })
+}
+
+/// Applies a change to one recorded session, if it exists.
+fn update_session(
+    item_dir: &Path,
+    session_id: &str,
+    change: impl FnOnce(&mut SessionRecord),
+) -> Result<()> {
+    let _guard = SESSION_INDEX_LOCK.lock().unwrap();
+    let index_path = index_path(item_dir);
+    let Some(mut records) = read_index(&index_path)? else {
+        return Ok(());
+    };
+    let Some(record) = records.iter_mut().find(|rec| rec.id == session_id) else {
+        return Ok(());
+    };
+    change(record);
+    write_index(&index_path, &records)
+}
+
 fn write_index(path: &Path, records: &[SessionRecord]) -> Result<()> {
     let serialized =
         serde_json::to_string_pretty(records).map_err(|e| EngineerError::CommandFailed {
@@ -862,6 +773,73 @@ mod tests {
         .unwrap();
         assert_eq!(chat.mode, SessionMode::Chat);
         assert_eq!(chat.log_file, "sess-003.chat.jsonl");
+    }
+
+    #[test]
+    fn an_unreadable_session_list_is_reported_and_left_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id = create_session(dir, None, None, "claude").unwrap().id;
+        let index = dir.join("sessions").join("index.json");
+        let readable = std::fs::read_to_string(&index).unwrap();
+
+        for damaged in [
+            readable[..readable.len() / 2].to_string(),
+            readable.replace("\"running\"", "\"status_from_a_newer_version\""),
+        ] {
+            std::fs::write(&index, &damaged).unwrap();
+            let changes: Vec<(&str, Result<()>)> = vec![
+                (
+                    "create",
+                    create_session(dir, None, None, "codex").map(|_| ()),
+                ),
+                ("title", update_session_title(dir, &id, "Title")),
+                ("agent title", update_session_title_agent(dir, &id, "Title")),
+                ("agent id", update_session_agent_id(dir, &id, "agent-1")),
+                ("runner", update_session_runner(dir, &id, "codex")),
+                ("model", update_session_model(dir, &id, Some("opus"))),
+                (
+                    "thinking",
+                    update_session_thinking_level(dir, &id, Some("high")),
+                ),
+                ("approval", update_session_approval_level(dir, &id, "ask")),
+                ("archive", set_session_archived(dir, &id, true)),
+                ("close", mark_session_closed(dir, &id)),
+                ("reopen", reopen_session(dir, &id).map(|_| ())),
+                ("delete", delete_session(dir, &id)),
+            ];
+            for (change, result) in changes {
+                let err = result.expect_err(change).to_string();
+                assert!(err.contains("index.json"), "{change}: {err}");
+            }
+            assert_eq!(std::fs::read_to_string(&index).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_new_session_never_takes_over_an_existing_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let first =
+            create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat).unwrap();
+        let transcript = session_chat_path(tmp.path(), &first.id);
+        std::fs::write(&transcript, "hours of work").unwrap();
+        let index = tmp.path().join("sessions").join("index.json");
+
+        // An empty list is what earlier versions left behind after losing the real one.
+        for lost_list in [Some("[]"), Some(""), None] {
+            match lost_list {
+                Some(content) => std::fs::write(&index, content).unwrap(),
+                None => std::fs::remove_file(&index).unwrap(),
+            }
+            let next =
+                create_session_with_mode(tmp.path(), None, None, "claude", SessionMode::Chat)
+                    .unwrap();
+            assert_ne!(next.id, first.id);
+            assert_eq!(
+                std::fs::read_to_string(&transcript).unwrap(),
+                "hours of work"
+            );
+        }
     }
 
     #[test]
