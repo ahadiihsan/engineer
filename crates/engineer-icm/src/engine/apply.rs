@@ -211,9 +211,6 @@ fn revise(
     let revived = nodes_ready(revive_cancelled_steps(run, facts, target_node_id, now));
     Ok(attempt_created(target_node_id, new_attempt)
         .into_iter()
-        .chain([RunEffect::WorkSuperseded {
-            target_node_id: target_node_id.to_owned(),
-        }])
         .chain(changed)
         .chain(revived)
         .collect())

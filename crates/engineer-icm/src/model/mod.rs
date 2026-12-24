@@ -24,7 +24,7 @@ pub use policy::{
 pub use run::{
     ApprovalDecision, ApprovalRecord, CancelReason, EdgeState, GovernanceState, IcmWorkItem,
     NodeExecStatus, NodeExecution, NodeResult, ReconciliationItem, RevisionRecord, RunStatus,
-    WorkflowRun,
+    WorkflowRun, MCP_ACTOR_ID,
 };
 pub use task::{
     is_task_settings_locked, normalize_task_depends_on, unsatisfied_task_dependencies,

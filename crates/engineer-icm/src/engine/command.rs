@@ -102,8 +102,6 @@ pub enum RunEffect {
     },
     /// The managed task changed and must be saved.
     TaskChanged { task: Box<ManagedTask> },
-    /// Work from this node onwards is void: its agents and worktrees have to go.
-    WorkSuperseded { target_node_id: String },
 }
 
 /// The run after a command, together with what the caller has to do about it.

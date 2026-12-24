@@ -34,6 +34,7 @@ use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, ManagedTaskStatus, NodeExecStatus,
     RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkVerification, VerificationOutcome,
+    MCP_ACTOR_ID,
 };
 use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore, NewTask, TaskChanges, Workplace};
@@ -1172,12 +1173,11 @@ fn handle_request_revision(
     let action = NodeAction::Revise {
         target_node_id: target_node_id.to_owned(),
         reason: reason.to_owned(),
-        actor_id: "mcp".to_owned(),
+        actor_id: MCP_ACTOR_ID.to_owned(),
     };
     let command = RunCommand::node(from_node_id, expected_attempt, action);
     let applied = open.apply(command, Utc::now()).map_err(|e| e.to_string())?;
-    // The server owns the agents and worktrees of the voided steps and does not hear about this,
-    // so they stay as they are.
+    // The server compares its agents with the run, so it stops the ones this calls off.
     open.commit(&applied).map_err(|e| e.to_string())?;
 
     let run = &open.run;
