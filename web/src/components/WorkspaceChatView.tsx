@@ -1,4 +1,3 @@
-import { reduceActivity } from "@/src/utils/chatActivity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiAddLine,
@@ -25,8 +24,9 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
-import { connectChat, type ChatConnectionState } from "../utils/chatConnection";
-import { AgentChatView } from "./AgentChatView";
+import { useChat } from "../hooks/useChat";
+import { titleUpdate, type ChatEvent } from "../utils/chatState";
+import { AgentChat } from "./AgentChat";
 import { AgentIcon, agentLabel } from "./AgentIcon";
 import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
@@ -38,13 +38,8 @@ import type { LocalFileCitation } from "./RichMarkdown";
 import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
 import type {
-  ChatApprovalLevel,
   ChatCitation,
   ChatMessage,
-  ChatModelOption,
-  ChatPromptMode,
-  ChatQueuedPrompt,
-  PendingApproval,
   SessionRecord,
   WorkItemSummary,
   WorkspaceSummary,
@@ -126,7 +121,6 @@ export function WorkspaceChatView({
   const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activePurpose, setActivePurpose] = useState<"general" | "intake">("general");
-  const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
 
   const [newChatPicker, setNewChatPicker] = useState<{ open: boolean; purpose: "general" | "intake" }>({ open: false, purpose: "general" });
   const [agentPickTarget, setAgentPickTarget] = useState<{ purpose: "general" | "intake"; wsId: string } | null>(null);
@@ -140,9 +134,9 @@ export function WorkspaceChatView({
   const [deleting, setDeleting] = useState(false);
   const [actionError, setActionError] = useState("");
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
-  const [queuedPrompts, setQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
+  const chatSession = useChat();
+  const { chat, connected, open: openChat, show: showChat, close: closeChat, send: sendToChat } = chatSession;
+  const connectionState = chatSession.connection;
 
   const openDiffReviewTab = useCallback(
     (focusFileKey?: string) => {
@@ -175,20 +169,8 @@ export function WorkspaceChatView({
     },
     [selectedWs],
   );
-  const [approvalLevel, setApprovalLevel] = useState<ChatApprovalLevel>("ask");
-  const [currentModel, setCurrentModel] = useState<string | null>(null);
-  const [availableModels, setAvailableModels] = useState<ChatModelOption[]>([]);
-  const [thinkingLevel, setThinkingLevel] = useState<string | null>(null);
-  const [activeTurn, setActiveTurn] = useState(false);
-  const [liveThinking, setLiveThinking] = useState("");
-  const [liveText, setLiveText] = useState("");
-  const [liveCitations, setLiveCitations] = useState<ChatCitation[]>([]);
-  const [connectionState, setConnectionState] = useState<ChatConnectionState>("idle");
-  const connected = connectionState === "connected";
   const [wsError, setWsError] = useState("");
 
-  const socketRef = useRef<WebSocket | null>(null);
-  const chatConnectionRef = useRef<ReturnType<typeof connectChat> | null>(null);
   const consumedNonceRef = useRef<number | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const terminalSeqRef = useRef<number>(1);
@@ -511,21 +493,21 @@ export function WorkspaceChatView({
   const chatSelection = useRef(0);
   const closeSocket = useCallback(() => {
     chatSelection.current += 1;
-    chatConnectionRef.current?.close();
-    chatConnectionRef.current = null;
-    setConnectionState("idle");
-    setActiveTurn(false);
-    setQueuedPrompts([]);
-  }, []);
+    closeChat();
+  }, [closeChat]);
+
+  /** Leaves the open session and shows an empty chat. */
+  const clearChat = useCallback((runner = "claude") => {
+    closeSocket();
+    setActiveSessionId(null);
+    showChat([], runner);
+  }, [closeSocket, showChat]);
 
   useEffect(() => closeSocket, [closeSocket]);
 
   const selectWorkspace = (wsId: string) => {
     if (wsId === selectedWs) return;
-    closeSocket();
-    setActiveSessionId(null);
-    setMessages([]);
-    setQueuedPrompts([]);
+    clearChat();
     setSelectedWs(wsId);
   };
 
@@ -546,11 +528,9 @@ export function WorkspaceChatView({
       setPanelMode({ kind: "chat" });
       setSelectedWs(opts.wsId);
       setActiveSessionId(opts.resumeSession ?? null);
-      setActiveRunner(opts.runner);
       setActivePurpose(opts.purpose);
 
       let pendingPayload = opts.initialPayload;
-      let sessionId = opts.resumeSession ?? null;
       const params = new URLSearchParams({
         scope: "workspace",
         workspace: opts.wsId,
@@ -562,182 +542,50 @@ export function WorkspaceChatView({
       if (opts.thinkingLevel) params.set("thinking_level", opts.thinkingLevel);
       if (opts.title) params.set("title", opts.title);
 
-      const handleMessage = (msg: Record<string, unknown>, ws: WebSocket) => {
-        try {
-          switch (msg.type) {
-            case "snapshot": {
-              if (typeof msg.session_id === "string") {
-                sessionId = msg.session_id;
-                setActiveSessionId(sessionId);
-              }
-              setWsError("");
-              if (typeof msg.runner === "string") setActiveRunner(msg.runner);
-              setApprovalLevel((msg.approval_level as ChatApprovalLevel) ?? "ask");
-              setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
-              setThinkingLevel(typeof msg.current_thinking_level === "string" ? msg.current_thinking_level : null);
-              setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
-              setMessages(Array.isArray(msg.messages) ? (msg.messages as ChatMessage[]) : []);
-              setPendingApprovals(Array.isArray(msg.pending_approvals) ? (msg.pending_approvals as PendingApproval[]) : []);
-              setQueuedPrompts(Array.isArray(msg.queued_prompts) ? (msg.queued_prompts as ChatQueuedPrompt[]) : []);
-              setActiveTurn(Boolean(msg.active_turn));
-              setLiveThinking(typeof msg.live_thinking === "string" ? msg.live_thinking : "");
-              setLiveText(typeof msg.live_text === "string" ? msg.live_text : "");
-              setLiveCitations(Array.isArray(msg.live_citations) ? (msg.live_citations as ChatCitation[]) : []);
-              void fetchSessions(opts.wsId);
-
-              if (pendingPayload && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
-                  type: "send_message",
-                  text: pendingPayload.text,
-                  attachments: pendingPayload.attachments,
-                }));
-                pendingPayload = undefined;
-              }
-              break;
-            }
-            case "models_updated":
-              setCurrentModel(typeof msg.current_model === "string" ? msg.current_model : null);
-              setAvailableModels(Array.isArray(msg.available_models) ? (msg.available_models as ChatModelOption[]) : []);
-              break;
-            case "queue_updated":
-              setQueuedPrompts(Array.isArray(msg.queued_prompts) ? (msg.queued_prompts as ChatQueuedPrompt[]) : []);
-              break;
-            case "title_updated": {
-              const title =
-                typeof msg.title === "string" && msg.title.trim() ? msg.title.trim() : null;
-              if (title) {
-                const sid =
-                  typeof msg.session_id === "string" ? msg.session_id : sessionId;
-                if (sid) {
-                  setSessionsByWs((prev) => ({
-                    ...prev,
-                    [opts.wsId]: (prev[opts.wsId] ?? []).map((s) =>
-                      s.id === sid ? { ...s, title } : s,
-                    ),
-                  }));
-                }
-              }
-              break;
-            }
-            case "runner_switched": {
-              if (typeof msg.runner === "string") setActiveRunner(msg.runner);
-              const dividerMsg = msg.message as ChatMessage | undefined;
-              if (dividerMsg) setMessages((prev) => [...prev, dividerMsg]);
-              setPendingApprovals([]);
-              setActiveTurn(false);
-              setLiveThinking("");
-              setLiveText("");
-              setLiveCitations([]);
-              void fetchSessions(opts.wsId);
-              break;
-            }
-            case "user_message": {
-              const userMsg = msg.message as ChatMessage | undefined;
-              if (userMsg) setMessages((prev) => [...prev, userMsg]);
-              setLiveThinking("");
-              setLiveText("");
-              setLiveCitations([]);
-              break;
-            }
-            case "assistant_delta": {
-              const delta = typeof msg.delta === "string" ? msg.delta : "";
-              if (msg.kind === "reasoning") {
-                setLiveThinking((prev) => prev + delta);
-              } else {
-                setLiveText((prev) => prev + delta);
-              }
-              break;
-            }
-            case "citations_updated": {
-              setLiveCitations(Array.isArray(msg.citations) ? (msg.citations as ChatCitation[]) : []);
-              break;
-            }
-            case "assistant_message": {
-              const assistantMsg = msg.message as ChatMessage | undefined;
-              if (assistantMsg) setMessages((prev) => [...prev, assistantMsg]);
-              setLiveThinking("");
-              setLiveText("");
-              setLiveCitations((prev) => prev.filter((citation) => citation.citation_marker));
-              break;
-            }
-            case "tool_call":
-            case "tool_result":
-            case "activity_updated":
-              setMessages((prev) => reduceActivity(prev, msg));
-              break;
-            case "approval_request": {
-              const req = msg.approval as PendingApproval | undefined;
-              if (req) setPendingApprovals((prev) => [...prev, req]);
-              break;
-            }
-            case "approval_resolved": {
-              const reqId = typeof msg.request_id === "string" ? msg.request_id : "";
-              setPendingApprovals((prev) => prev.filter((a) => a.request_id !== reqId));
-              break;
-            }
-            case "turn_state": {
-              const running = Boolean(msg.active_turn);
-              setActiveTurn(running);
-              if (!running) {
-                setLiveThinking("");
-                setLiveText("");
-                setLiveCitations([]);
-              }
-              break;
-            }
-            case "error": {
-              const message = typeof msg.message === "string" ? msg.message : "Chat session error.";
-              setWsError(message);
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: `err-${Date.now()}`,
-                  role: "system",
-                  blocks: [{ type: "text", text: message }],
-                  created_at: "",
-                },
-              ]);
-              setActiveTurn(false);
-              break;
-            }
-            default:
-              break;
-          }
-        } catch {
-          // Ignore an invalid chat event.
+      const handleEvent = (event: ChatEvent) => {
+        if (event.type === "snapshot") {
+          if (typeof event.session_id === "string") setActiveSessionId(event.session_id);
+          setWsError("");
+          void fetchSessions(opts.wsId);
+          if (pendingPayload && sendToChat({ type: "send_message", ...pendingPayload })) pendingPayload = undefined;
+        }
+        if (event.type === "runner_switched") void fetchSessions(opts.wsId);
+        if (event.type === "error") {
+          const message = typeof event.message === "string" ? event.message : "Chat session error.";
+          // The chat shows all of it; the header has room for one line.
+          setWsError(message.split("\n", 1)[0]);
+        }
+        const renamed = titleUpdate(event);
+        if (renamed) {
+          setSessionsByWs((prev) => ({
+            ...prev,
+            [opts.wsId]: (prev[opts.wsId] ?? []).map((session) =>
+              session.id === renamed.sessionId ? { ...session, title: renamed.title } : session,
+            ),
+          }));
         }
       };
 
-      chatConnectionRef.current = connectChat({
+      openChat({
         params,
-        socketRef,
-        onMessage: handleMessage,
-        onStateChange: (state) => {
-          setConnectionState(state);
-          if (state === "connecting" || state === "connected") return;
-          setActiveTurn(false);
-          setPendingApprovals([]);
-          setQueuedPrompts([]);
-          setLiveThinking("");
-          setLiveText("");
-          setLiveCitations([]);
-        },
+        keepMessages: Boolean(opts.resumeSession),
+        onEvent: handleEvent,
         isSessionClosed: async (id, signal) => {
           const sessions = await fetchSessions(opts.wsId, false, signal);
           return sessions?.some((session) => session.id === id && session.status === "closed") ?? false;
         },
-        onSessionClosed: async (id, signal) => {
+        loadMessages: async (id, signal) => {
           const res = await fetch(
             `/api/workspaces/${encodeURIComponent(opts.wsId)}/sessions/${encodeURIComponent(id)}/chat`,
             { signal },
           );
-          if (!res.ok) return;
+          if (!res.ok) return null;
           const data = (await res.json()) as { messages?: ChatMessage[] };
-          if (!signal.aborted) setMessages(data.messages ?? []);
+          return data.messages ?? [];
         },
       });
     },
-    [closeSocket, fetchSessions],
+    [closeSocket, fetchSessions, openChat, sendToChat],
   );
 
   const openExistingSession = useCallback(
@@ -745,16 +593,10 @@ export function WorkspaceChatView({
       closeSocket();
       setWorkspaceListOpen(false);
       const selection = chatSelection.current;
-      setMessages([]);
-      setPendingApprovals([]);
-      setQueuedPrompts([]);
-      setLiveThinking("");
-      setLiveText("");
-      setLiveCitations([]);
+      showChat([], session.runner);
       setPanelMode({ kind: "chat" });
       setSelectedWs(wsId);
       setActiveSessionId(session.id);
-      setActiveRunner(session.runner);
       setActivePurpose(session.purpose === "intake" ? "intake" : "general");
       setWsError("");
 
@@ -765,7 +607,7 @@ export function WorkspaceChatView({
         if (res.ok) {
           const data = (await res.json()) as { messages?: ChatMessage[] };
           if (chatSelection.current === selection) {
-            setMessages(Array.isArray(data.messages) ? data.messages : []);
+            showChat(Array.isArray(data.messages) ? data.messages : [], session.runner);
           }
         }
       } catch {
@@ -780,7 +622,7 @@ export function WorkspaceChatView({
         resumeSession: session.id,
       });
     },
-    [closeSocket, connectWorkspaceSocket],
+    [closeSocket, connectWorkspaceSocket, showChat],
   );
 
   useEffect(() => {
@@ -796,10 +638,6 @@ export function WorkspaceChatView({
     const attachments = pendingLaunch.attachmentFilenames ?? [];
     const initialPayload = text || attachments.length > 0 ? { text, attachments } : undefined;
 
-    setMessages([]);
-    setPendingApprovals([]);
-    setQueuedPrompts([]);
-    setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId: pendingLaunch.workspace,
       runner: pendingLaunch.runner,
@@ -812,38 +650,20 @@ export function WorkspaceChatView({
     onConsumeLaunch?.();
   }, [pendingLaunch, connectWorkspaceSocket, onConsumeLaunch]);
 
-  const sendMessage = useCallback(
-    (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => {
-      const ws = socketRef.current;
-      if (ws?.readyState !== WebSocket.OPEN) return false;
-
-      if (activeSessionId && text.trim()) {
-        const current = (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId);
-        if (current && !current.title) {
-          const derived = text.trim().slice(0, 48);
-          void fetch(
-            `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/title`,
-            {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ title: derived }),
-            },
-          ).then(() => fetchSessions(selectedWs));
-        }
-      }
-
-      ws.send(
-        JSON.stringify({
-          type: "send_message",
-          text,
-          attachments: attachmentFilenames,
-          mode,
-        }),
-      );
-      return true;
-    },
-    [selectedWs, activeSessionId, sessionsByWs, fetchSessions],
-  );
+  /** A session without a title gets one from its first message. */
+  const nameSession = (text: string) => {
+    const title = text.trim().slice(0, 48);
+    const session = (sessionsByWs[selectedWs] ?? []).find((entry) => entry.id === activeSessionId);
+    if (!title || !session || session.title) return;
+    void fetch(
+      `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(session.id)}/title`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      },
+    ).then(() => fetchSessions(selectedWs));
+  };
 
   const startFreshChat = (purpose: "general" | "intake", wsId: string) => {
     if (!wsId) return;
@@ -855,10 +675,6 @@ export function WorkspaceChatView({
   const launchFreshChatWithRunner = (purpose: "general" | "intake", wsId: string, runner: string) => {
     if (!wsId) return;
     setAgentPickTarget(null);
-    setMessages([]);
-    setPendingApprovals([]);
-    setQueuedPrompts([]);
-    setActiveSessionId(null);
     connectWorkspaceSocket({
       wsId,
       runner,
@@ -895,9 +711,7 @@ export function WorkspaceChatView({
         throw new Error(body?.error || "Could not update session archive state.");
       }
       if (selectedWs === wsId && activeSessionId === sess.id) {
-        closeSocket();
-        setActiveSessionId(null);
-        setMessages([]);
+        clearChat();
       }
       await fetchSessions(wsId);
     } catch (err) {
@@ -920,9 +734,7 @@ export function WorkspaceChatView({
         throw new Error(body?.error || "Could not delete session.");
       }
       if (selectedWs === wsId && activeSessionId === session.id) {
-        closeSocket();
-        setActiveSessionId(null);
-        setMessages([]);
+        clearChat();
       }
       setSessionsByWs((prev) => ({
         ...prev,
@@ -968,9 +780,7 @@ export function WorkspaceChatView({
         throw new Error(body?.error || `Could not remove ${deleteTargetWs}.`);
       }
       if (selectedWs === deleteTargetWs) {
-        closeSocket();
-        setActiveSessionId(null);
-        setMessages([]);
+        clearChat();
         setSelectedWs("");
       }
       if (panelMode.kind !== "chat" && panelMode.wsId === deleteTargetWs) {
@@ -1222,7 +1032,7 @@ export function WorkspaceChatView({
                       const renderSessionRow = (sess: SessionRecord) => {
                         const active = panelMode.kind === "chat" && selectedWs === ws.id && activeSessionId === sess.id;
                         const isArchived = Boolean(sess.archived);
-                        const isWorking = !isArchived && (active && connected ? activeTurn : sess.active_turn);
+                        const isWorking = !isArchived && (active && connected ? chat.activeTurn : sess.active_turn);
                         return (
                           <div
                             key={sess.id}
@@ -1459,7 +1269,7 @@ export function WorkspaceChatView({
                     </Button>
                   )
                 ) : (
-                  <Button variant="secondary" size="small" onClick={() => chatConnectionRef.current?.retry()}>
+                  <Button variant="secondary" size="small" onClick={() => chatSession.retry()}>
                     Reconnect
                   </Button>
                 )}
@@ -1475,7 +1285,7 @@ export function WorkspaceChatView({
               </div>
             )}
 
-            {!activeSessionId && messages.length === 0 && !connected ? (
+            {!activeSessionId && chat.messages.length === 0 && !connected ? (
               <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6">
                 <div className="flex max-w-md flex-col gap-1 text-center">
                   <h2 className="text-title-3-semibold text-text-primary">
@@ -1517,7 +1327,11 @@ export function WorkspaceChatView({
                 </div>
               </div>
             ) : (
-              <AgentChatView
+              <AgentChat
+                chat={chat}
+                update={chatSession.update}
+                send={sendToChat}
+                onSent={nameSession}
                 key={JSON.stringify([selectedWs, activeSessionId])}
                 sessionId={activeSessionId}
                 workspace={selectedWs}
@@ -1561,17 +1375,6 @@ export function WorkspaceChatView({
                 onReviewChanges={openDiffReviewTab}
                 itemId={WORKSPACE_ITEM_KEY}
                 theme={theme}
-                messages={messages}
-                pendingApprovals={pendingApprovals}
-                approvalLevel={approvalLevel}
-                currentModel={currentModel}
-                availableModels={availableModels}
-                currentRunner={activeRunner}
-                thinkingLevel={thinkingLevel}
-                activeTurn={activeTurn}
-                liveThinking={liveThinking}
-                liveText={liveText}
-                liveCitations={liveCitations}
                 readOnly={Boolean(activeSession?.archived)}
                 connected={connected}
                 disconnectedPlaceholder={
@@ -1579,49 +1382,7 @@ export function WorkspaceChatView({
                     : connectionState === "closed" || connectionState === "disconnected" ? "Agent disconnected"
                     : undefined
                 }
-                queuedPrompts={queuedPrompts}
-                onRemoveQueuedPrompt={(id) => {
-                  const ws = socketRef.current;
-                  if (ws?.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: "remove_queued_prompt", id }));
-                  }
-                }}
                 attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
-                onSendMessage={sendMessage}
-                onChangeRunner={(runner) => {
-                  socketRef.current?.send(
-                    JSON.stringify({ type: "switch_runner", runner }),
-                  );
-                }}
-                onAnswerApproval={(requestId, decision, answers) => {
-                  socketRef.current?.send(
-                    JSON.stringify({
-                      type: "answer_approval",
-                      request_id: requestId,
-                      decision,
-                      answers,
-                    }),
-                  );
-                }}
-                onChangeApprovalLevel={(level) => {
-                  setApprovalLevel(level);
-                  socketRef.current?.send(
-                    JSON.stringify({ type: "set_approval_level", level }),
-                  );
-                }}
-                onChangeModel={(model) => {
-                  setCurrentModel(model);
-                  socketRef.current?.send(JSON.stringify({ type: "set_model", model }));
-                }}
-                onChangeThinkingLevel={(level) => {
-                  setThinkingLevel(level);
-                  socketRef.current?.send(
-                    JSON.stringify({ type: "set_thinking_level", level }),
-                  );
-                }}
-                onInterrupt={() => {
-                  socketRef.current?.send(JSON.stringify({ type: "interrupt" }));
-                }}
                 renderToolCall={(call, result) => {
                   const isTool = (name: string) =>
                     call.name === name ||

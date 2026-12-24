@@ -74,7 +74,7 @@ export interface AgentChatSuggestion {
   prompt: string;
 }
 
-interface AgentChatViewProps {
+export interface AgentChatViewProps {
   workspace: string;
   branch?: string;
   contextPercent?: number;

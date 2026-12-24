@@ -394,6 +394,62 @@ pub(crate) struct PreparedSession {
     pub(crate) agent_session_id: Option<String>,
 }
 
+const RESUME_INSTRUCTION: &str = "This session is being resumed. The instructions above are its \
+    background: do what the user asks now, and do not start the stage over.";
+
+impl PreparedSession {
+    /// What the agent is told before the user's first message. Also when resuming: most agents
+    /// then start a new conversation and get only the transcript.
+    fn chat_instruction(&self, task_branch: Option<&str>) -> String {
+        let commit = task_branch.map(orchestrator::task_commit_instruction);
+        let resume = self.resume.then(|| RESUME_INSTRUCTION.to_string());
+        let parts = [Some(self.seed_prompt.clone()), commit, resume];
+        parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+
+    pub(crate) fn into_chat_config(
+        self,
+        ws: &WorkspaceConfig,
+        mention_issue_cache: Arc<crate::github::IssueCache>,
+        task_branch: Option<&str>,
+    ) -> chat::ChatLaunchConfig {
+        let mention_targets = ws
+            .targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                let path = if self.stage.is_none() && index == 0 {
+                    self.cwd.clone()
+                } else {
+                    target.path.clone()
+                };
+                (target.name.clone(), path)
+            })
+            .collect();
+        chat::ChatLaunchConfig {
+            system_instruction: Some(self.chat_instruction(task_branch)),
+            workspace: self.workspace_name,
+            cwd: self.cwd,
+            runner: self.runner,
+            session_id: self.session_id,
+            item_id: self.item_id,
+            stage: self.stage.map(|s| s.as_str().to_string()),
+            item_dir: self.item_dir,
+            artifacts_dir: self.artifacts_dir,
+            extra_source_dirs: self.extra_source_dirs,
+            mention_targets,
+            mention_issue_cache,
+            seed_prompt: None,
+            resume: self.resume,
+            model: self.effective_model,
+            thinking_level: self.effective_thinking_level,
+            sql_mcp_enabled: self.sql_mcp_enabled,
+            sql_mcp_internal: self.sql_mcp_internal,
+            agent_session_id: self.agent_session_id,
+        }
+    }
+}
+
 pub(crate) fn prepare_session_launch(
     state: &AppState,
     ws: &WorkspaceConfig,
@@ -947,19 +1003,6 @@ async fn ws_chat(
         SessionMode::Chat,
         "claude",
     )?;
-    let mention_targets = ws
-        .targets
-        .iter()
-        .enumerate()
-        .map(|(index, target)| {
-            let path = if prep.stage.is_none() && index == 0 {
-                prep.cwd.clone()
-            } else {
-                target.path.clone()
-            };
-            (target.name.clone(), path)
-        })
-        .collect();
     let managed_task = if prep.stage == Some(Stage::Dev) {
         load_execution_state(&prep.item_dir)?
             .tickets
@@ -973,37 +1016,11 @@ async fn ws_chat(
     } else {
         None
     };
-    let mut instruction = (!prep.resume || prep.runner == "claude").then_some(prep.seed_prompt);
-    if let Some((_, branch)) = &managed_task {
-        let commit_instruction = orchestrator::task_commit_instruction(branch);
-        if let Some(prompt) = &mut instruction {
-            prompt.push_str("\n\n");
-            prompt.push_str(&commit_instruction);
-        } else {
-            instruction = Some(commit_instruction);
-        }
-    }
-    let cfg = chat::ChatLaunchConfig {
-        workspace: prep.workspace_name,
-        cwd: prep.cwd,
-        runner: prep.runner,
-        session_id: prep.session_id,
-        item_id: prep.item_id,
-        stage: prep.stage.map(|s| s.as_str().to_string()),
-        item_dir: prep.item_dir,
-        artifacts_dir: prep.artifacts_dir,
-        extra_source_dirs: prep.extra_source_dirs,
-        mention_targets,
-        mention_issue_cache: Arc::clone(&state.mention_issues),
-        seed_prompt: None,
-        system_instruction: instruction,
-        resume: prep.resume,
-        model: prep.effective_model,
-        thinking_level: prep.effective_thinking_level,
-        sql_mcp_enabled: prep.sql_mcp_enabled,
-        sql_mcp_internal: prep.sql_mcp_internal,
-        agent_session_id: prep.agent_session_id,
-    };
+    let cfg = prep.into_chat_config(
+        &ws,
+        Arc::clone(&state.mention_issues),
+        managed_task.as_ref().map(|(_, branch)| branch.as_str()),
+    );
     let chat_hub = Arc::clone(&state.chat_hub);
 
     let orchestrator = Arc::clone(&state.orchestrator);
