@@ -1,20 +1,21 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { ReactNode } from "react";
 import { Icon, ICON_NAMES } from "../Icon";
-import { STATUS_TONES, StatusDot } from "../Status";
+import { STATES, StatusMark } from "../Status";
 
 const meta: Meta = { title: "Foundations" };
 export default meta;
 type Story = StoryObj;
 
 const COLOURS = [
-  { group: "Ink: text, main actions, what is selected", names: ["ink", "ink-pressed", "ink-soft", "ink-muted", "on-ink"] },
-  { group: "Surfaces", names: ["ground", "surface", "hover"] },
-  { group: "Lines", names: ["line", "line-strong", "line-hover"] },
-  { group: "Signal: running now", names: ["signal", "signal-text", "signal-soft"] },
-  { group: "Warn: needs you", names: ["warn", "warn-text", "warn-soft"] },
-  { group: "OK: done", names: ["ok", "ok-text", "ok-soft"] },
-  { group: "Fail: failed, or deletes something", names: ["fail", "fail-text", "fail-soft", "fail-solid", "on-fail"] },
+  { name: "ink", use: "Text, main actions, what is selected" },
+  { name: "ink-soft", use: "Secondary text and icons" },
+  { name: "surface", use: "Panels, cards, text on ink" },
+  { name: "ground", use: "The page behind them" },
+  { name: "line", use: "Dividers and card edges" },
+  { name: "line-strong", use: "Edges of buttons and fields" },
+  { name: "accent", use: "What needs you" },
+  { name: "fail", use: "Failed, or deletes something" },
 ];
 
 const TYPE = [
@@ -44,20 +45,15 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 export const Colour: Story = {
   render: () => (
-    <>
-      {COLOURS.map(({ group, names }) => (
-        <Section key={group} title={group}>
-          <ul className="flex flex-wrap gap-4">
-            {names.map((name) => (
-              <li key={name} className="w-28">
-                <div className="h-14 rounded-control border border-line-strong" style={{ background: `var(--color-${name})` }} />
-                <p className="mt-1.5 font-mono text-caption text-ink-soft">{name}</p>
-              </li>
-            ))}
-          </ul>
-        </Section>
+    <ul className="grid max-w-3xl grid-cols-2 gap-6 sm:grid-cols-4">
+      {COLOURS.map(({ name, use }) => (
+        <li key={name}>
+          <div className="h-20 rounded-control border border-line-strong" style={{ background: `var(--color-${name})` }} />
+          <p className="mt-2 text-label">{name}</p>
+          <p className="text-caption text-ink-soft">{use}</p>
+        </li>
       ))}
-    </>
+    </ul>
   ),
 };
 
@@ -66,7 +62,7 @@ export const Type: Story = {
     <dl className="grid grid-cols-[7rem_minmax(0,1fr)] items-baseline gap-x-6 gap-y-5">
       {TYPE.map(({ className, name, use }) => (
         <div key={name} className="contents">
-          <dt className="font-mono text-caption text-ink-muted">{name}</dt>
+          <dt className="font-mono text-caption text-ink-soft">{name}</dt>
           <dd className={className}>{use}</dd>
         </div>
       ))}
@@ -81,7 +77,7 @@ export const Corners: Story = {
         <li key={name} className="w-40">
           <div className={`h-24 border border-line-strong bg-ground ${className}`} />
           <p className="mt-2 text-label">{name}</p>
-          <p className="text-caption text-ink-muted">{use}</p>
+          <p className="text-caption text-ink-soft">{use}</p>
         </li>
       ))}
     </ul>
@@ -96,16 +92,16 @@ export const Icons: Story = {
           {ICON_NAMES.map((name) => (
             <li key={name} className="flex w-20 flex-col items-center gap-2">
               <Icon name={name} className="size-6" />
-              <span className="font-mono text-caption text-ink-muted">{name}</span>
+              <span className="font-mono text-caption text-ink-soft">{name}</span>
             </li>
           ))}
         </ul>
       </Section>
-      <Section title="State dots">
+      <Section title="States">
         <ul className="flex flex-wrap gap-6">
-          {STATUS_TONES.map((tone) => (
-            <li key={tone} className="flex items-center gap-2 text-caption text-ink-soft">
-              <StatusDot tone={tone} /> {tone}
+          {STATES.map((state) => (
+            <li key={state} className="flex items-center gap-2 text-caption text-ink-soft">
+              <StatusMark state={state} /> {state}
             </li>
           ))}
         </ul>

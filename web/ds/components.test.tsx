@@ -6,7 +6,7 @@ import { cx } from "./cx";
 import { FilterGroup } from "./FilterGroup";
 import { NavItem } from "./NavItem";
 import { SearchField, TextField } from "./TextField";
-import { Status } from "./Status";
+import { STATES, Status, StatusMark } from "./Status";
 
 afterEach(cleanup);
 
@@ -121,7 +121,20 @@ describe("fields", () => {
   });
 });
 
-test("Status says its state in words, not only in colour", () => {
-  render(<Status tone="attention">Needs you</Status>);
-  expect(screen.getByText("Needs you")).toBeTruthy();
+describe("Status", () => {
+  test("says its state in words", () => {
+    render(<Status state="attention">Needs you</Status>);
+    expect(screen.getByText("Needs you")).toBeTruthy();
+  });
+
+  test("gives every state its own shape, so colour is never needed to tell them apart", () => {
+    const shapes = STATES.map((state) => {
+      const { container } = render(<StatusMark state={state} />);
+      const svg = container.querySelector("svg");
+      svg?.removeAttribute("class");
+      return svg?.outerHTML;
+    });
+    expect(shapes.every(Boolean)).toBe(true);
+    expect(new Set(shapes).size).toBe(STATES.length);
+  });
 });

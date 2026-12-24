@@ -4,7 +4,7 @@ We are replacing BoardUI with our own design system in `ds/`. This section wins 
 
 - Build new UI from `ds/`. Do not add BoardUI components or use BoardUI tokens in new code.
 - Missing a part? Add it to `ds/` with a story in `ds/stories/` and a test, then use it.
-- Colours, text styles, corners and shadows come from `ds/theme.css`. Colour only means a state. Black (`ink`) is for the main action and for what is selected; use one `primary` button per view.
+- Colours, text styles, corners and shadows come from `ds/theme.css`. The system is black and white: `ink` is for text, the main action (one `primary` button per view) and what is selected. Show a state with `Status`, which uses shape; do not add colours for it. `fail` is only for failures and deleting.
 - Join classes with `cx` from `ds/cx.ts`. Behaviour and keyboard support come from `react-aria-components`.
 - Run `npm run storybook` and open http://127.0.0.1:6006 to see everything. Check both themes and the Accessibility panel.
 

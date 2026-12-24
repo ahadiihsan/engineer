@@ -66,21 +66,12 @@ export const Menus: Story = {
 
 export const States: Story = {
   render: () => (
-    <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap gap-5">
-        <Status tone="idle">Not started</Status>
-        <Status tone="live">Running</Status>
-        <Status tone="attention">Needs you</Status>
-        <Status tone="done">Done</Status>
-        <Status tone="failed">Failed</Status>
-      </div>
-      <div className="flex flex-wrap gap-3">
-        <Status isStrong tone="idle">Not started</Status>
-        <Status isStrong tone="live">Running</Status>
-        <Status isStrong tone="attention">Needs you</Status>
-        <Status isStrong tone="done">Done</Status>
-        <Status isStrong tone="failed">Failed</Status>
-      </div>
+    <div className="flex flex-wrap items-center gap-6">
+      <Status state="idle">Not started</Status>
+      <Status state="live">Running</Status>
+      <Status state="attention">Needs you</Status>
+      <Status state="done">Done</Status>
+      <Status state="failed">Failed</Status>
     </div>
   ),
 };

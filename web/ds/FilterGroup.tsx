@@ -36,7 +36,7 @@ export function FilterGroup<Id extends string>({ label, options, value, onChange
           id={id}
           className={cx(
             "inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-surface px-3 text-compact text-ink transition-colors duration-150",
-            "data-hovered:border-line-hover data-selected:border-ink data-selected:bg-ink data-selected:text-on-ink",
+            "data-hovered:border-ink-soft data-selected:border-ink data-selected:bg-ink data-selected:text-surface",
             focusRing,
           )}
         >

@@ -10,6 +10,18 @@ const preview: Preview = {
     options: { storySort: { order: ["Foundations", "Components", "In context"] } },
   },
   globalTypes: {
+    palette: {
+      description: "Palette to compare",
+      toolbar: {
+        icon: "paintbrush",
+        dynamicTitle: true,
+        items: [
+          { value: "ink", title: "1. Ink only" },
+          { value: "orange", title: "2. Ink and orange" },
+          { value: "paper", title: "3. Ink on warm paper" },
+        ],
+      },
+    },
     theme: {
       description: "Theme",
       toolbar: {
@@ -22,13 +34,14 @@ const preview: Preview = {
       },
     },
   },
-  initialGlobals: { theme: "light" },
+  initialGlobals: { theme: "light", palette: "ink" },
   decorators: [
     (Story, { globals, parameters, viewMode }) => {
       const isDark = globals.theme === "dark";
       useLayoutEffect(() => {
         document.documentElement.classList.toggle("dark", isDark);
-      }, [isDark]);
+        document.documentElement.dataset.palette = globals.palette;
+      }, [isDark, globals.palette]);
       return (
         <div
           className={cx(

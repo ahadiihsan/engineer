@@ -18,7 +18,7 @@ import { focusRing } from "./styles";
 import { Kbd } from "./Kbd";
 
 const BOX = "rounded-control border border-line-strong bg-surface text-body text-ink transition-colors";
-const INPUT = "w-full outline-none placeholder:text-ink-muted";
+const INPUT = "w-full outline-none placeholder:text-ink-soft";
 
 interface TextFieldProps extends Omit<AriaTextFieldProps, "children" | "className" | "style" | "isInvalid"> {
   label: string;
@@ -34,7 +34,7 @@ export function TextField({ label, hint, error, placeholder, rows = 1, ...props 
   const inputClass = cx(
     BOX,
     INPUT,
-    "px-3 data-hovered:border-line-hover data-focused:border-ink data-focused:outline-hidden data-invalid:border-fail data-disabled:bg-ground data-disabled:text-ink-muted",
+    "px-3 data-hovered:border-ink-soft data-focused:border-ink data-focused:outline-hidden data-invalid:border-fail data-disabled:bg-ground data-disabled:text-ink-soft",
   );
   return (
     // Without an `error`, the field's own checks (required, validate) decide. With one, it is only shown:
@@ -52,11 +52,11 @@ export function TextField({ label, hint, error, placeholder, rows = 1, ...props 
         <Input placeholder={placeholder} className={cx(inputClass, "h-10")} />
       )}
       {hint && !error && (
-        <Text slot="description" className="text-caption text-ink-muted">
+        <Text slot="description" className="text-caption text-ink-soft">
           {hint}
         </Text>
       )}
-      <FieldError className="text-caption text-fail-text">{error}</FieldError>
+      <FieldError className="text-caption text-fail">{error}</FieldError>
     </AriaTextField>
   );
 }
@@ -72,7 +72,7 @@ export function SearchField({ label, placeholder, shortcut, ...props }: SearchFi
   return (
     <AriaSearchField {...props} aria-label={label} className="group min-w-0">
       <Group className={cx(BOX, "flex h-10 items-center gap-2 bg-ground px-3 data-focus-within:border-ink data-focus-within:outline-hidden group-data-disabled:opacity-50")}>
-        <RiSearchLine aria-hidden className="size-4 shrink-0 text-ink-muted" />
+        <RiSearchLine aria-hidden className="size-4 shrink-0 text-ink-soft" />
         <Input
           placeholder={placeholder}
           className={cx(INPUT, "min-w-0 flex-1 bg-transparent [&::-webkit-search-cancel-button]:hidden")}
@@ -83,7 +83,7 @@ export function SearchField({ label, placeholder, shortcut, ...props }: SearchFi
           </span>
         )}
         <AriaButton
-          className={cx("-me-1 cursor-pointer rounded-md p-1 text-ink-muted data-hovered:text-ink group-data-empty:hidden", focusRing)}
+          className={cx("-me-1 cursor-pointer rounded-md p-1 text-ink-soft data-hovered:text-ink group-data-empty:hidden", focusRing)}
         >
           <RiCloseLine aria-hidden className="size-4" />
         </AriaButton>

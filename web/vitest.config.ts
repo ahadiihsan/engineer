@@ -11,8 +11,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
-    // Tests see CSS files as empty unless named here; the theme test reads this one.
-    css: { include: [/ds\/theme\.css/] },
+    // Tests see CSS files as empty unless named here; the theme test reads these.
+    css: { include: [/ds\/theme\.css/, /\.storybook\/palettes\.css/] },
     env: {
       NODE_ENV: "test",
     },

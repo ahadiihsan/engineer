@@ -20,7 +20,7 @@ export function Tooltip({ text, shortcut, placement = "top", isDisabled, childre
       <AriaTooltip
         placement={placement}
         offset={8}
-        className="rounded-control bg-ink px-2 py-1 text-caption text-on-ink shadow-float"
+        className="rounded-control bg-ink px-2 py-1 text-caption text-surface shadow-float"
       >
         {text}
         {shortcut && <span className="ms-2 opacity-70">{shortcut}</span>}

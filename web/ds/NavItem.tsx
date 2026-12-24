@@ -24,7 +24,7 @@ export function NavItem({ icon, label, isCurrent = false, isCollapsed = false, s
         className={cx(
           "flex h-9 shrink-0 cursor-pointer items-center gap-3 rounded-control px-2.25 text-label transition-colors duration-150",
           isCollapsed ? "w-9" : "w-full",
-          isCurrent ? "bg-ink text-on-ink" : "text-ink-soft data-hovered:bg-hover data-hovered:text-ink",
+          isCurrent ? "bg-ink text-surface" : "text-ink-soft data-hovered:bg-ink/5 data-hovered:text-ink",
           focusRing,
         )}
       >

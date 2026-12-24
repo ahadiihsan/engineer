@@ -37,15 +37,15 @@ export function Menu<Id extends string>({ label, options, onPick, children }: Me
               textValue={text}
               isDisabled={isDisabled}
               className={cx(
-                "flex cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2 outline-none data-focused:bg-hover data-focused:outline-hidden data-disabled:cursor-not-allowed data-disabled:opacity-50",
-                isDanger ? "text-fail-text" : "text-ink",
+                "flex cursor-pointer items-start gap-2.5 rounded-control px-2.5 py-2 outline-none data-focused:bg-ink/5 data-focused:outline-hidden data-disabled:cursor-not-allowed data-disabled:opacity-50",
+                isDanger ? "text-fail" : "text-ink",
               )}
             >
               {Glyph && <Glyph aria-hidden className="mt-0.5 size-4 shrink-0" />}
               <span className="flex flex-col">
                 <Text slot="label" className="text-label">{text}</Text>
                 {description && (
-                  <Text slot="description" className="text-caption font-normal text-ink-muted">{description}</Text>
+                  <Text slot="description" className="text-caption font-normal text-ink-soft">{description}</Text>
                 )}
               </span>
             </MenuItem>

@@ -6,7 +6,7 @@ import { cx } from "../cx";
 import { FilterGroup } from "../FilterGroup";
 import type { IconName } from "../Icon";
 import { NavItem } from "../NavItem";
-import { Status, StatusDot, type StatusTone } from "../Status";
+import { Status, type State } from "../Status";
 import { SearchField } from "../TextField";
 
 const meta: Meta = { title: "In context/Shell and board", tags: ["!autodocs"], parameters: { isPage: true } };
@@ -21,37 +21,35 @@ const PAGES: { icon: IconName; label: string }[] = [
   { icon: "icm", label: "ICM" },
 ];
 
-interface Card { id: string; title: string; status?: { tone: StatusTone; text: string } }
+interface Card { id: string; title: string; status?: { state: State; text: string } }
 
-const COLUMNS: { title: string; tone: StatusTone; cards: Card[] }[] = [
+const COLUMNS: { title: string; cards: Card[] }[] = [
   {
     title: "Planning",
-    tone: "idle",
     cards: [
-      { id: "SHOP-14", title: "Let customers save a cart for later", status: { tone: "attention", text: "Needs you" } },
+      { id: "SHOP-14", title: "Let customers save a cart for later", status: { state: "attention", text: "Needs you" } },
       { id: "SHOP-15", title: "Show delivery cost before checkout" },
     ],
   },
   {
     title: "In progress",
-    tone: "live",
     cards: [
-      { id: "SHOP-11", title: "Move receipts to the new template", status: { tone: "live", text: "Running" } },
-      { id: "SHOP-12", title: "Retry a failed card payment once", status: { tone: "failed", text: "Failed" } },
+      { id: "SHOP-11", title: "Move receipts to the new template", status: { state: "live", text: "Running" } },
+      { id: "SHOP-12", title: "Retry a failed card payment once", status: { state: "failed", text: "Failed" } },
     ],
   },
-  { title: "Delivery", tone: "done", cards: [{ id: "SHOP-09", title: "Rename the discount field" }] },
+  { title: "Delivery", cards: [{ id: "SHOP-09", title: "Rename the discount field" }] },
 ];
 
 function BoardCard({ id, title, status }: Card) {
   return (
     <button
       type="button"
-      className="flex w-full cursor-pointer flex-col gap-2 rounded-card border border-line bg-surface p-3.5 text-start shadow-rest outline-none transition-colors hover:border-line-hover focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ink"
+      className="flex w-full cursor-pointer flex-col gap-2 rounded-card border border-line bg-surface p-3.5 text-start shadow-rest outline-none transition-colors hover:border-ink-soft focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ink"
     >
       <span className="flex w-full items-center justify-between gap-2">
         <span className="font-mono text-caption text-ink-soft">{id}</span>
-        {status && <Status tone={status.tone} isStrong={status.tone === "attention"}>{status.text}</Status>}
+        {status && <Status state={status.state}>{status.text}</Status>}
       </span>
       <span className="text-label">{title}</span>
     </button>
@@ -63,7 +61,12 @@ function Sidebar({ page, onPage }: { page: string; onPage: (page: string) => voi
   return (
     <aside className={cx("my-3 flex shrink-0 flex-col gap-3 px-2", isCollapsed ? "w-13" : "w-54")}>
       <div className="flex h-12 items-center justify-between ps-2">
-        {!isCollapsed && <span className="text-heading">ecplane</span>}
+        {!isCollapsed && (
+          <>
+            <img src="/ecplane-logo-light.webp" alt="ecplane" width={4096} height={1403} className="h-9 w-auto dark:hidden" />
+            <img src="/ecplane-logo-dark.webp" alt="ecplane" width={4096} height={1403} className="hidden h-9 w-auto dark:block" />
+          </>
+        )}
         <IconButton
           size="small"
           icon={RiLayoutLeftLine}
@@ -126,10 +129,9 @@ function ShellDemo() {
         <h1 className="sr-only">{page}</h1>
         <Toolbar />
         <div className="flex min-h-0 flex-1 gap-4 overflow-auto p-4">
-          {COLUMNS.map(({ title, tone, cards }) => (
+          {COLUMNS.map(({ title, cards }) => (
             <section key={title} aria-label={title} className="flex min-w-56 flex-1 flex-col rounded-panel border border-line bg-ground">
               <header className="flex items-center gap-2 border-b border-line px-3.5 py-2.5">
-                <StatusDot tone={tone} />
                 <h2 className="text-heading">{title}</h2>
                 <span className="ms-auto font-mono text-caption text-ink-soft">{cards.length}</span>
               </header>

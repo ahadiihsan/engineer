@@ -9,13 +9,13 @@ export type IconComponent = RemixiconComponentType;
 
 const VARIANTS = {
   /** The main action. One per view. */
-  primary: "bg-ink text-on-ink data-hovered:bg-ink-pressed data-pressed:bg-ink-pressed",
+  primary: "bg-ink text-surface data-hovered:bg-ink/85 data-pressed:bg-ink/75",
   /** Every other action that needs an outline to be found. */
-  secondary: "border border-line-strong bg-surface text-ink data-hovered:border-line-hover data-pressed:bg-hover",
+  secondary: "border border-line-strong bg-surface text-ink data-hovered:border-ink-soft data-pressed:bg-ink/5",
   /** Actions beside content, such as in a toolbar or a row. */
-  quiet: "text-ink-soft data-hovered:bg-hover data-hovered:text-ink data-pressed:bg-hover",
+  quiet: "text-ink-soft data-hovered:bg-ink/5 data-hovered:text-ink data-pressed:bg-ink/10",
   /** Deletes or stops something. */
-  danger: "bg-fail-solid text-on-fail data-hovered:opacity-90 data-pressed:opacity-90",
+  danger: "border border-line-strong bg-surface text-fail data-hovered:border-fail data-pressed:bg-fail/10",
 } as const;
 
 const BASE =
