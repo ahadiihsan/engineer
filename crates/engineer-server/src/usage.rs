@@ -1377,6 +1377,8 @@ mod tests {
         std::fs::write(sessions.join("sess-001.chat.jsonl"), chat).unwrap();
 
         let record = SessionRecord {
+            worktree_path: None,
+            branch: None,
             id: "sess-001".to_string(),
             stage: None,
             ticket: None,

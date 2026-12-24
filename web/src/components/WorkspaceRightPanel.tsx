@@ -19,6 +19,7 @@ export interface RightPanelTab {
   title: string;
   workspace: string;
   cwd?: string;
+  sessionId?: string;
   fileRef?: string;
   line?: number;
   endLine?: number;
@@ -215,6 +216,7 @@ export function WorkspaceRightPanel({
                   )}
                 >
                   <DiffReviewPane
+                    sessionId={tab.sessionId}
                     workspace={tab.workspace}
                     focusFileKey={tab.focusFileKey}
                     active={isActive}

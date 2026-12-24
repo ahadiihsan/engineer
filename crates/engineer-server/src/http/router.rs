@@ -28,6 +28,10 @@ pub(crate) fn build(state: Arc<AppState>) -> Router {
 
 fn settings_routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/api/github/check-repository",
+            post(settings::check_repository),
+        )
         .route("/api/pick-folder", post(settings::pick_folder_global))
         .route(
             "/api/settings",

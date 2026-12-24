@@ -80,6 +80,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct PtyQuery {
+    pub(crate) worktree_path: Option<String>,
     pub(crate) workspace: String,
     pub(crate) runner: Option<String>,
     pub(crate) item: Option<String>,
@@ -438,6 +439,13 @@ pub(crate) fn prepare_session_launch(
         )));
     }
 
+    if stage == Some(Stage::Dev) && ticket.is_none() {
+        let t = ws
+            .targets
+            .first()
+            .ok_or_else(|| ApiError::conflict("Dev requires a Git repository"))?;
+        git_worktree::require_repo(&t.path).map_err(ApiError::conflict)?;
+    }
     let (cwd, mut seed_prompt) = if let Some(stage) = stage {
         item.readme.meta.stage = stage;
         let cwd = if let Some(file) = &ticket {
@@ -457,7 +465,9 @@ pub(crate) fn prepare_session_launch(
                 ));
             }
             item.readme.meta.active_ticket = Some(file.clone());
-            resolve_ticket_cwd(ws, item, &doc.meta)?
+            let cwd = resolve_ticket_cwd(ws, item, &doc.meta)?;
+            git_worktree::require_repo(&cwd).map_err(ApiError::conflict)?;
+            cwd
         } else {
             resolve_stage_cwd(ws, item, stage)
         };
@@ -696,19 +706,21 @@ async fn ws_terminal(
         );
     }
 
-    let cwd = q
-        .cwd
-        .as_deref()
-        .and_then(|requested| {
-            let trimmed = requested.trim();
-            ws.targets
-                .iter()
-                .find(|t| t.name == trimmed || t.path.to_string_lossy() == trimmed)
-                .map(|t| t.path.clone())
-        })
-        .or_else(|| ws.targets.first().map(|t| t.path.clone()))
-        .unwrap_or_else(|| ws.artifacts_dir.clone());
-
+    let cwd = match q.cwd.as_deref().filter(|v| !v.is_empty()) {
+        Some(path) => match ws
+            .targets
+            .iter()
+            .find(|t| t.name == path || t.path.to_string_lossy() == path)
+        {
+            Some(t) => t.path.clone(),
+            None => registered_tree(&ws, path)?.path,
+        },
+        None => ws
+            .targets
+            .first()
+            .map(|t| t.path.clone())
+            .unwrap_or_else(|| ws.artifacts_dir.clone()),
+    };
     let default_title = cwd
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -753,12 +765,24 @@ pub(crate) fn workspace_chat_preferences(
     (model.map(str::to_owned), thinking_level.map(str::to_owned))
 }
 
+pub(crate) fn registered_tree(
+    ws: &WorkspaceConfig,
+    path: &str,
+) -> Result<git_worktree::SwitchOutcome, ApiError> {
+    let t = ws
+        .targets
+        .first()
+        .ok_or_else(|| ApiError::conflict("No source folder configured"))?;
+    git_worktree::switch_workspace_git(&t.path, None, Some(path), false, None)
+        .map_err(|e| ApiError::conflict(e.to_string()))
+}
+
 async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     Query(mut q): Query<PtyQuery>,
 ) -> Result<Response, ApiError> {
-    let ws = load_ws(&state, &q.workspace)?;
+    let mut ws = load_ws(&state, &q.workspace)?;
     if q.scope.as_deref() == Some("workspace") {
         let workspace_name = q.workspace.clone();
         let item_id = WORKSPACE_SESSION_KEY.to_string();
@@ -803,10 +827,30 @@ async fn ws_chat(
             .unwrap_or_else(|| "claude".into());
         let (model, thinking_level) =
             workspace_chat_preferences(&global, &runner, &q, previous.as_ref());
+        let requested = match &previous {
+            Some(rec) => rec.worktree_path.as_ref().and_then(|p| p.to_str()),
+            None => q.worktree_path.as_deref(),
+        };
+        let checkout = if let Some(path) = requested {
+            let tree = registered_tree(&ws, path)?;
+            if previous
+                .as_ref()
+                .and_then(|r| r.branch.as_ref())
+                .is_some_and(|b| b != &tree.branch)
+            {
+                return Err(ApiError::conflict(
+                    "The session worktree has changed branches.",
+                ));
+            }
+            ws.targets[0].path = tree.path.clone();
+            Some((tree.path, tree.branch))
+        } else {
+            None
+        };
         let session_id = if let Some(session) = &previous {
             session.id.clone()
         } else {
-            let rec = create_session_with_metadata(
+            let rec = engineer_core::sessions::create_session_in_checkout(
                 &root,
                 None,
                 None,
@@ -814,6 +858,7 @@ async fn ws_chat(
                 SessionMode::Chat,
                 q.title.clone(),
                 Some(purpose.clone()),
+                checkout,
             )?;
             rec.id
         };

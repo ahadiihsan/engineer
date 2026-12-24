@@ -172,6 +172,18 @@ impl Orchestrator {
             let item = load_work_item(&ws, item_id).map_err(|e| e.to_string())?;
             let tickets = item.load_tickets().map_err(|e| e.to_string())?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
+            for (_, doc) in &tickets {
+                if doc.meta.auto_work
+                    && matches!(
+                        doc.meta.status,
+                        TicketStatus::Ready | TicketStatus::InProgress
+                    )
+                {
+                    crate::git_worktree::require_repo(
+                        &Self::resolve_target(&ws, &doc.meta.target_repo)?.path,
+                    )?;
+                }
+            }
             st.sequence_active = true;
 
             for (_file, doc) in &tickets {
@@ -250,6 +262,9 @@ impl Orchestrator {
             let (file, doc) = Self::find_ticket(&item, ticket_id_or_file)?;
             let mut st = load_execution_state(&item.dir).map_err(|e| e.to_string())?;
 
+            crate::git_worktree::require_repo(
+                &Self::resolve_target(&ws, &doc.meta.target_repo)?.path,
+            )?;
             if !doc.meta.auto_work {
                 transition_ticket(&mut item, &file, TicketStatus::InProgress)
                     .map_err(|e| e.to_string())?;

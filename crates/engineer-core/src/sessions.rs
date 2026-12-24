@@ -29,6 +29,10 @@ pub enum SessionMode {
 /// Persistent metadata for a single session bound to a Work Item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub id: String,
     pub stage: Option<Stage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +118,20 @@ pub fn create_session_with_metadata(
     title: Option<String>,
     purpose: Option<String>,
 ) -> Result<SessionRecord> {
+    create_session_in_checkout(item_dir, stage, ticket, runner, mode, title, purpose, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_session_in_checkout(
+    item_dir: &Path,
+    stage: Option<Stage>,
+    ticket: Option<String>,
+    runner: &str,
+    mode: SessionMode,
+    title: Option<String>,
+    purpose: Option<String>,
+    checkout: Option<(PathBuf, String)>,
+) -> Result<SessionRecord> {
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
     let sessions_dir = item_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).map_err(|source| EngineerError::Io {
@@ -144,7 +162,10 @@ pub fn create_session_with_metadata(
         SessionMode::Terminal => format!("{id}.log"),
         SessionMode::Chat => format!("{id}.chat.jsonl"),
     };
+    let (worktree_path, branch) = checkout.unzip();
     let record = SessionRecord {
+        worktree_path,
+        branch,
         id,
         stage,
         ticket,
@@ -835,6 +856,34 @@ fn write_index(path: &Path, records: &[SessionRecord]) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn workspace_checkout_survives_resume_and_old_sessions_remain_unbound() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("tree");
+        let record = create_session_in_checkout(
+            dir.path(),
+            None,
+            None,
+            "codex",
+            SessionMode::Chat,
+            None,
+            None,
+            Some((tree.clone(), "topic".into())),
+        )
+        .unwrap();
+        mark_session_closed(dir.path(), &record.id).unwrap();
+        let reopened = reopen_session(dir.path(), &record.id).unwrap();
+        assert_eq!(reopened.worktree_path, Some(tree));
+        assert_eq!(reopened.branch.as_deref(), Some("topic"));
+        let legacy = create_session(dir.path(), None, None, "codex").unwrap();
+        assert_eq!(
+            get_session_record(dir.path(), &legacy.id)
+                .unwrap()
+                .worktree_path,
+            None
+        );
+    }
 
     #[test]
     fn creates_and_closes_stage_tagged_sessions() {

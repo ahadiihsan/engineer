@@ -80,6 +80,12 @@ Optional: load [skill/SKILL.md](skill/SKILL.md) as the agent's control-plane ski
 
 ### 3. Initialize a workspace for the target repository
 
+In **Add workspace**, use **Local** for an existing folder or leave the folder blank for planning. Select **GitHub** to clone a repository. Enter `owner/repo` or a GitHub HTTPS, HTTP or SSH URL. HTTP links upgrade to HTTPS. Engineer checks read access using Git, with GitHub CLI credentials available for HTTPS and SSH keys for SSH. For private repositories, use `gh auth login` with HTTPS or configure your SSH key and trusted GitHub host key. The repository name fills the workspace name. Edit the name or the default destination `~/.engineer/repos/<name>`, or browse for a different parent folder. The destination must be empty or new. Removing a workspace unregisters it and leaves the checkout and artifacts on disk.
+
+Dev and worktrees require Git. Initializing a folder creates an empty commit on the configured branch and leaves existing files untracked. Commit the files you want to appear in new worktrees.
+
+In **New chat**, enable **New worktree** to create an isolated checkout on first send. Pick an existing branch or enter a branch name in the branch picker. With no selection, Engineer creates a branch from the current branch. Existing linked checkouts are reused. Chat checkouts live in `~/.engineer/workspaces/<name>/.worktrees/chats/`. Changing a shared checkout can affect other chats using it. Engineer asks before switching a dirty checkout and never forces the switch.
+
 Artifact stores live **outside** the target repository so the codebase stays clean:
 
 ```sh

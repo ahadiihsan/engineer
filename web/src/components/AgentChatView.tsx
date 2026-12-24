@@ -86,6 +86,8 @@ interface AgentChatViewProps {
   approvalLevel: ChatApprovalLevel;
   currentModel: string | null;
   availableModels: ChatModelOption[];
+  loadingModels?: boolean;
+  onResetModel?: () => void;
   currentRunner?: string;
   availableRunners?: string[];
   thinkingLevel?: string | null;
@@ -106,6 +108,7 @@ interface AgentChatViewProps {
   onChangeThinkingLevel?: (level: string) => void;
   onInterrupt: () => void;
   attachmentUploadUrl?: string;
+  starter?: ReactNode;
   branchControl?: ReactNode;
   resourcesControl?: ReactNode;
   sessionUsageUrl?: string;
@@ -620,6 +623,8 @@ export function AgentChatView({
   approvalLevel,
   currentModel,
   availableModels,
+  loadingModels,
+  onResetModel,
   currentRunner,
   availableRunners,
   thinkingLevel,
@@ -640,6 +645,7 @@ export function AgentChatView({
   onChangeThinkingLevel,
   onInterrupt,
   attachmentUploadUrl,
+  starter,
   branchControl,
   resourcesControl,
   sessionUsageUrl,
@@ -650,7 +656,7 @@ export function AgentChatView({
   onReviewChanges,
   renderToolCall,
 }: AgentChatViewProps) {
-  const draftKey = sessionId ? `engineer.chatDraft:${JSON.stringify([workspace, itemId, sessionId])}` : null;
+  const draftKey = sessionId || starter ? `engineer.chatDraft:${JSON.stringify([workspace, itemId, sessionId])}` : null;
   const [draftSegments, setDraftSegments] = useState<Segment[]>(() => {
     try {
       const stored = draftKey && localStorage.getItem(draftKey);
@@ -848,7 +854,7 @@ export function AgentChatView({
   const canChooseDelivery = activeTurn && supportsDeliveryModes;
   const defaultDelivery: ChatPromptMode | undefined = supportsDeliveryModes ? "queue" : undefined;
   const canSend =
-    Boolean(sessionId) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
+    Boolean(sessionId || starter) && !readOnly && connected && !uploadingAny && (draftText.trim().length > 0 || readyAttachments.length > 0);
 
   const dispatchMessage = (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => {
     if (!onSendMessage(text, attachmentFilenames, mode)) return;
@@ -884,7 +890,7 @@ export function AgentChatView({
 
   return (
     <div
-      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default"
+      className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default", starter && "justify-center overflow-y-auto")}
       onDragOver={(e) => {
         if (readOnly) return;
         e.preventDefault();
@@ -899,8 +905,9 @@ export function AgentChatView({
         </div>
       )}
 
+      {starter}
       {/* Transcript */}
-      <div className="relative min-h-0 flex-1">
+      <div className={starter ? "hidden" : "relative min-h-0 flex-1"}>
         <div
           ref={scrollRef}
           onScroll={(event) => {
@@ -1421,7 +1428,7 @@ export function AgentChatView({
                 <MentionEditor
                   ref={mentionEditorRef}
                   initialSegments={draftSegments}
-                  disabled={!sessionId}
+                  disabled={!sessionId && !starter}
                   onChange={handleEditorChange}
                   onMentionQuery={setMentionQuery}
                   onSubmit={() => submitMessage()}
@@ -1504,6 +1511,10 @@ export function AgentChatView({
                     />
                   )}
                   <ModelSelector
+                    key={currentRunner}
+                    loading={loadingModels}
+                    defaultLabel={onResetModel ? "Agent default" : undefined}
+                    onSelectDefault={onResetModel}
                     currentModel={currentModel}
                     availableModels={availableModels}
                     thinkingLevel={thinkingLevel}

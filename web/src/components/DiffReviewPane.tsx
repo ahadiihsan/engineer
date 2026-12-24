@@ -109,10 +109,12 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
 }
 
 export function DiffReviewPane({
+  sessionId,
   workspace,
   focusFileKey,
   active,
 }: {
+  sessionId?: string;
   workspace: string;
   focusFileKey?: string;
   active: boolean;
@@ -128,7 +130,7 @@ export function DiffReviewPane({
     setError("");
     try {
       const res = await fetch(
-        `/api/workspaces/${encodeURIComponent(workspace)}/git/diff`,
+        `/api/workspaces/${encodeURIComponent(workspace)}/git/diff${sessionId ? `?session=${encodeURIComponent(sessionId)}` : ""}`,
       );
       if (!res.ok) {
         const err = await res.json().catch(() => null);
@@ -141,7 +143,7 @@ export function DiffReviewPane({
     } finally {
       setLoading(false);
     }
-  }, [workspace]);
+  }, [workspace, sessionId]);
 
   useEffect(() => {
     void loadDiff();

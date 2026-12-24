@@ -37,7 +37,45 @@ pub enum MergeOutcome {
     Conflict { conflicted_files: Vec<String> },
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub fn is_repo(path: &Path) -> bool {
+    run_git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s.trim() == "true")
+}
+
+pub fn require_repo(path: &Path) -> Result<(), String> {
+    if is_repo(path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Dev and worktrees require Git. Initialize Git in {} first.",
+            path.display()
+        ))
+    }
+}
+
+pub fn initialize(path: &Path, base: &str) -> Result<(), String> {
+    if is_repo(path) || path.join(".git").exists() {
+        return Err("A repository already exists here.".into());
+    }
+    run_git(path, &["check-ref-format", "--branch", base])?;
+    run_git(path, &["init", "-b", base])?;
+    run_git(
+        path,
+        &[
+            "-c",
+            "user.name=Engineer",
+            "-c",
+            "user.email=engineer@localhost",
+            "commit",
+            "--only",
+            "--allow-empty",
+            "-m",
+            "Initial commit",
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     if !dir.exists() {
         return Err(format!(
             "Working directory `{}` does not exist",
@@ -46,6 +84,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
     let out = Command::new("git")
         .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args(args)
         .output()
         .map_err(|e| format!("failed to run git {:?}: {}", args, e))?;
@@ -72,6 +111,7 @@ pub fn ensure_work_trunk(
     base_branch: &str,
     trunk_branch: &str,
 ) -> Result<(), String> {
+    require_repo(repo_path)?;
     if branch_exists(repo_path, trunk_branch) {
         return Ok(());
     }
@@ -754,7 +794,7 @@ pub fn inspect_workspace_git(
     if !repo_path.exists() {
         return empty;
     }
-    if run_git(repo_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+    if !is_repo(repo_path) {
         return empty;
     }
 
@@ -829,6 +869,107 @@ pub fn inspect_workspace_git(
     }
 }
 
+pub fn chat_tree(repo: &Path, root: &Path, branch: &str, base: &str) -> Result<PathBuf, String> {
+    require_repo(repo)?;
+    for name in [branch, base] {
+        if name.starts_with('-') || name.contains("@{") {
+            return Err("Invalid branch".into());
+        }
+        run_git(repo, &["check-ref-format", "--branch", name])?;
+    }
+    if let Some(path) = checked_out_worktree(repo, branch)? {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let path = root.join(branch.replace('/', "_"));
+    if path.exists() {
+        return Err("Chat worktree directory already exists. Choose another branch.".into());
+    }
+    let dest = path.to_str().ok_or("Invalid worktree path")?;
+    if branch_exists(repo, branch) {
+        run_git(repo, &["worktree", "add", dest, branch])?;
+    } else {
+        run_git(repo, &["worktree", "add", "-b", branch, dest, base])?;
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckoutChange {
+    path: String,
+    previous_path: Option<String>,
+    status: String,
+    overlaps: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SwitchError {
+    #[error("{0}")]
+    Git(String),
+    #[error("Checkout has uncommitted changes")]
+    Review {
+        checkout: PathBuf,
+        current: String,
+        files: Vec<CheckoutChange>,
+    },
+}
+
+impl From<String> for SwitchError {
+    fn from(message: String) -> Self {
+        Self::Git(message)
+    }
+}
+
+fn checkout_changes(
+    repo: &Path,
+    branch: &str,
+    new_branch: bool,
+) -> Result<Vec<CheckoutChange>, String> {
+    let raw = run_git(
+        repo,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )?;
+    if raw.is_empty() {
+        return Ok(vec![]);
+    }
+    let diff = if new_branch {
+        String::new()
+    } else {
+        run_git(
+            repo,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "HEAD",
+                &format!("refs/heads/{branch}"),
+                "--",
+            ],
+        )?
+    };
+    let changed: std::collections::HashSet<_> = diff.split_terminator('\0').collect();
+    let mut records = raw.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(record) = records.next() {
+        let status = record.get(..2).ok_or("Invalid Git status")?;
+        let path = record.get(3..).ok_or("Invalid Git path")?;
+        let previous = if status.contains(['R', 'C']) {
+            Some(records.next().ok_or("Missing original path")?)
+        } else {
+            None
+        };
+        files.push(CheckoutChange {
+            path: path.into(),
+            previous_path: previous.map(str::to_owned),
+            status: status.into(),
+            overlaps: changed.contains(path) || previous.is_some_and(|p| changed.contains(p)),
+        });
+    }
+    files.sort_by_key(|file| !file.overlaps);
+    Ok(files)
+}
+
 /// Switches a workspace target's active git branch or linked worktree.
 ///
 /// If `worktree_path` is provided, it must match a known worktree from `git worktree list`.
@@ -839,15 +980,19 @@ pub fn switch_workspace_git(
     branch: Option<&str>,
     worktree_path: Option<&str>,
     create_new: bool,
-) -> Result<SwitchOutcome, String> {
+    confirmed_path: Option<&str>,
+) -> Result<SwitchOutcome, SwitchError> {
     if !repo_path.exists() {
-        return Err(format!(
+        return Err(SwitchError::Git(format!(
             "Repository path does not exist: {}",
             repo_path.display()
-        ));
+        )));
     }
-    if run_git(repo_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
-        return Err(format!("Not a git repository: {}", repo_path.display()));
+    if !is_repo(repo_path) {
+        return Err(SwitchError::Git(format!(
+            "Not a git repository: {}",
+            repo_path.display()
+        )));
     }
 
     let worktrees = run_git(repo_path, &["worktree", "list", "--porcelain"])
@@ -867,10 +1012,28 @@ pub fn switch_workspace_git(
                 .is_some_and(|p| p == &req_canon)
         });
         let Some(wt) = found else {
-            return Err(format!(
+            return Err(SwitchError::Git(format!(
                 "Path `{wt_req}` is not a registered git worktree of this repository"
-            ));
+            )));
         };
+        let common_dir = |dir: &Path| -> Result<PathBuf, String> {
+            let raw = run_git(
+                dir,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            Path::new(raw.trim())
+                .canonicalize()
+                .map_err(|e| e.to_string())
+        };
+        if common_dir(repo_path)? != common_dir(&req_canon)?
+            || Path::new(&run_git(&req_canon, &["rev-parse", "--show-toplevel"])?.trim())
+                .canonicalize()
+                .ok()
+                .as_ref()
+                != Some(&req_canon)
+        {
+            return Err("Worktree registration is stale".to_string().into());
+        }
         let active_branch = wt
             .branch
             .clone()
@@ -888,49 +1051,55 @@ pub fn switch_workspace_git(
         .ok_or_else(|| "Provide a branch name or worktree path".to_string())?;
 
     if branch_name.starts_with('-') || branch_name.contains("..") || branch_name.contains(' ') {
-        return Err(format!("Invalid branch name: `{branch_name}`"));
+        return Err(SwitchError::Git(format!(
+            "Invalid branch name: `{branch_name}`"
+        )));
     }
 
-    let canonical_target = repo_path
-        .canonicalize()
-        .unwrap_or_else(|_| repo_path.to_path_buf());
-
-    // If branch is already checked out in another worktree, switch workspace target path to it.
-    if let Some(existing_wt) = worktrees
+    if let Some(existing) = worktrees
         .iter()
         .find(|wt| wt.branch.as_deref() == Some(branch_name))
     {
-        let wt_canon = Path::new(&existing_wt.path)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(&existing_wt.path));
-        if wt_canon != canonical_target {
-            return Ok(SwitchOutcome {
-                branch: branch_name.to_string(),
-                path: wt_canon,
+        return switch_workspace_git(repo_path, None, Some(&existing.path), false, None);
+    }
+    // Git lists its main checkout first. Keep configured subfolders in the main tree.
+    let primary = worktrees
+        .first()
+        .ok_or_else(|| "Cannot locate the primary checkout".to_string())?;
+    let top = run_git(repo_path, &["rev-parse", "--show-toplevel"])?;
+    let repo_path = if Path::new(top.trim()) == Path::new(&primary.path) {
+        repo_path
+    } else {
+        Path::new(&primary.path)
+    };
+    let canonical_target = repo_path.canonicalize().map_err(|e| e.to_string())?;
+    let new_branch = !branch_exists(repo_path, branch_name);
+    if new_branch && !create_new {
+        return Err(SwitchError::Git(format!(
+            "Branch `{branch_name}` does not exist"
+        )));
+    }
+    if confirmed_path != canonical_target.to_str() {
+        let files = checkout_changes(repo_path, branch_name, new_branch)?;
+        if !files.is_empty() {
+            return Err(SwitchError::Review {
+                checkout: canonical_target,
+                current: run_git(repo_path, &["branch", "--show-current"])?
+                    .trim()
+                    .into(),
+                files,
             });
         }
-        return Ok(SwitchOutcome {
-            branch: branch_name.to_string(),
-            path: canonical_target,
-        });
     }
-
-    // Refuse checkout if the current target working tree has uncommitted changes.
-    let status = run_git(repo_path, &["status", "--porcelain"])?;
-    if !status.trim().is_empty() {
-        return Err(
-            "Working tree has uncommitted changes. Commit or stash them before switching branches."
-                .to_string(),
-        );
-    }
-
-    if create_new && !branch_exists(repo_path, branch_name) {
-        run_git(repo_path, &["checkout", "-b", branch_name])?;
+    let switch = |args: &[&str]| {
+        run_git(repo_path, args).map_err(|e| {
+            format!("Git declined the switch. Commit or stash conflicting changes first. {e}")
+        })
+    };
+    if new_branch {
+        switch(&["switch", "--no-overwrite-ignore", "-c", branch_name])?;
     } else {
-        if !branch_exists(repo_path, branch_name) {
-            return Err(format!("Branch `{branch_name}` does not exist"));
-        }
-        run_git(repo_path, &["checkout", branch_name])?;
+        switch(&["switch", "--no-overwrite-ignore", branch_name])?;
     }
 
     Ok(SwitchOutcome {
@@ -968,6 +1137,90 @@ mod tests {
         git(tmp.path(), &["add", "."]);
         git(tmp.path(), &["commit", "-m", "initial"]);
         tmp
+    }
+
+    #[test]
+    fn init_keeps_local_files_untracked_and_creates_a_usable_base() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("local.txt"), "private").unwrap();
+        assert!(ensure_work_trunk(path, "dev", "work/item")
+            .unwrap_err()
+            .contains("Initialize Git"));
+        initialize(path, "dev").unwrap();
+        assert_eq!(git(path, &["status", "--porcelain"]), "?? local.txt");
+        ensure_work_trunk(path, "dev", "work/item").unwrap();
+        assert!(initialize(path, "other").is_err());
+    }
+
+    #[test]
+    fn checkout_review_tracks_both_sides_of_renames_and_lists_untracked_files() {
+        let repo = init_repo();
+        let path = repo.path();
+        git(path, &["switch", "-c", "develop"]);
+        std::fs::write(path.join("README.md"), "changed on develop").unwrap();
+        git(path, &["commit", "-am", "change readme"]);
+        git(path, &["switch", "main"]);
+        git(path, &["mv", "README.md", "new name.md"]);
+        std::fs::create_dir(path.join("docs")).unwrap();
+        std::fs::write(path.join("docs/local notes.md"), "local").unwrap();
+        let SwitchError::Review { current, files, .. } =
+            switch_workspace_git(path, Some("develop"), None, false, None).unwrap_err()
+        else {
+            panic!("expected checkout review")
+        };
+        assert_eq!(current, "main");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].previous_path.as_deref(), Some("README.md"));
+        assert_eq!(files[0].path, "new name.md");
+        assert_eq!(files[0].status, "R ");
+        assert!(files[0].overlaps);
+        assert_eq!(files[1].path, "docs/local notes.md");
+        assert_eq!(files[1].status, "??");
+        assert!(!files[1].overlaps);
+        assert_eq!(git(path, &["branch", "--show-current"]), "main");
+    }
+
+    #[test]
+    fn linked_checkout_is_untouched_and_confirmation_cannot_force_overwrite() {
+        let repo = init_repo();
+        let path = repo.path();
+        let dir = TempDir::new().unwrap();
+        let linked = chat_tree(path, dir.path(), "chat/a", "main").unwrap();
+        assert_eq!(
+            chat_tree(path, dir.path(), "chat/a", "main")
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            linked.canonicalize().unwrap()
+        );
+        std::fs::write(linked.join("README.md"), "chat edits").unwrap();
+        git(path, &["branch", "develop"]);
+        let switched = switch_workspace_git(&linked, Some("develop"), None, false, None).unwrap();
+        assert_eq!(switched.path, path.canonicalize().unwrap());
+        std::fs::write(path.join("README.md"), "new").unwrap();
+        git(path, &["commit", "-am", "new"]);
+        std::fs::write(path.join("README.md"), "local edits").unwrap();
+        assert!(
+            switch_workspace_git(&linked, Some("main"), None, false, None)
+                .unwrap_err()
+                .to_string()
+                .contains("uncommitted")
+        );
+        assert!(
+            switch_workspace_git(&linked, Some("main"), None, false, switched.path.to_str())
+                .is_err()
+        );
+        assert_eq!(git(path, &["branch", "--show-current"]), "develop");
+        assert_eq!(git(&linked, &["branch", "--show-current"]), "chat/a");
+        assert_eq!(
+            std::fs::read_to_string(path.join("README.md")).unwrap(),
+            "local edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("README.md")).unwrap(),
+            "chat edits"
+        );
     }
 
     #[test]
@@ -1085,7 +1338,8 @@ mod tests {
         assert!(status.branches[0].is_current);
 
         // Create and switch to a new branch
-        let created = switch_workspace_git(repo.path(), Some("feat/new-base"), None, true).unwrap();
+        let created =
+            switch_workspace_git(repo.path(), Some("feat/new-base"), None, true, None).unwrap();
         assert_eq!(created.branch, "feat/new-base");
         let after_create = inspect_workspace_git(repo.path(), "app", "feat/new-base");
         assert_eq!(
@@ -1096,12 +1350,21 @@ mod tests {
 
         // Dirty tree blocks checkout
         std::fs::write(repo.path().join("dirty.txt"), "uncommitted").unwrap();
-        let err = switch_workspace_git(repo.path(), Some("main"), None, false).unwrap_err();
-        assert!(err.contains("uncommitted"));
+        let err = switch_workspace_git(repo.path(), Some("main"), None, false, None).unwrap_err();
+        assert!(err.to_string().contains("uncommitted"));
+        switch_workspace_git(
+            repo.path(),
+            Some("main"),
+            None,
+            false,
+            repo.path().canonicalize().unwrap().to_str(),
+        )
+        .unwrap();
+        assert!(repo.path().join("dirty.txt").exists());
         std::fs::remove_file(repo.path().join("dirty.txt")).unwrap();
 
         // Clean switch back to main
-        let switched = switch_workspace_git(repo.path(), Some("main"), None, false).unwrap();
+        let switched = switch_workspace_git(repo.path(), Some("main"), None, false, None).unwrap();
         assert_eq!(switched.branch, "main");
 
         // Linked worktree selection returns worktree path
@@ -1118,7 +1381,8 @@ mod tests {
                 "main",
             ],
         );
-        let by_branch = switch_workspace_git(repo.path(), Some("squarev2"), None, false).unwrap();
+        let by_branch =
+            switch_workspace_git(repo.path(), Some("squarev2"), None, false, None).unwrap();
         assert_eq!(by_branch.branch, "squarev2");
         assert_eq!(
             by_branch.path.canonicalize().unwrap(),

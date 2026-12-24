@@ -289,11 +289,26 @@ pub(crate) fn unlink_if_linked(
     Ok(true)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DiffQuery {
+    session: Option<String>,
+}
 pub(crate) async fn get_workspace_diff(
+    Query(query): Query<DiffQuery>,
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
 ) -> Result<Json<crate::git_worktree::WorkspaceDiffResponse>, ApiError> {
-    let ws = load_ws(&state, &workspace)?;
+    let mut ws = load_ws(&state, &workspace)?;
+    if let Some(id) = query.session {
+        use crate::features::sessions::{registered_tree, workspace_sessions_root};
+        let session =
+            engineer_core::sessions::get_session_record(&workspace_sessions_root(&ws), &id)
+                .ok_or_else(|| ApiError::not_found("Session unavailable"))?;
+        if let Some(path) = session.worktree_path {
+            let tree = registered_tree(&ws, &path.to_string_lossy())?;
+            ws.targets[0].path = tree.path;
+        }
+    }
     let diff =
         tokio::task::spawn_blocking(move || crate::git_worktree::compute_workspace_diff(&ws))
             .await
