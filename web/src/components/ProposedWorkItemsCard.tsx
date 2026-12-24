@@ -92,8 +92,55 @@ export function parseProposedWorkItems(input: unknown): {
   };
 }
 
+const CREATED_ITEMS_STORAGE_KEY = "engineer.proposedWorkItems.created";
+const createdItemsMemoryCache = new Map<string, WorkItemSummary[]>();
+
+function makeCreatedKey(workspace: string, sessionId?: string, callId?: string): string | null {
+  if (!callId) return null;
+  return JSON.stringify([workspace, sessionId ?? "", callId]);
+}
+
+function readCreatedItemsMap(): Record<string, WorkItemSummary[]> {
+  try {
+    const raw = window.localStorage.getItem(CREATED_ITEMS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, WorkItemSummary[]>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadCreatedItems(key: string | null): WorkItemSummary[] | null {
+  if (!key) return null;
+  const cached = createdItemsMemoryCache.get(key);
+  if (cached) return cached;
+  const stored = readCreatedItemsMap()[key];
+  if (Array.isArray(stored) && stored.length > 0) {
+    createdItemsMemoryCache.set(key, stored);
+    return stored;
+  }
+  return null;
+}
+
+function saveCreatedItems(key: string | null, items: WorkItemSummary[]): void {
+  if (!key || items.length === 0) return;
+  createdItemsMemoryCache.set(key, items);
+  try {
+    const map = readCreatedItemsMap();
+    map[key] = items;
+    window.localStorage.setItem(CREATED_ITEMS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or private-mode errors; in-memory cache still preserves session state.
+  }
+}
+
 export function ProposedWorkItemsCard({
   workspace,
+  sessionId,
+  callId,
   sourceSummary,
   initialItems,
   existingTags = [],
@@ -101,12 +148,15 @@ export function ProposedWorkItemsCard({
   onSelectWorkItem,
 }: {
   workspace: string;
+  sessionId?: string;
+  callId?: string;
   sourceSummary?: string;
   initialItems: ProposedWorkItem[];
   existingTags?: string[];
   onCreated?: (created: WorkItemSummary[]) => void;
   onSelectWorkItem?: (itemId: string, workspaceId: string) => void;
 }) {
+  const createdKey = makeCreatedKey(workspace, sessionId, callId);
   const [rows, setRows] = useState<EditableProposedItem[]>(() =>
     initialItems.map((item) => ({
       ...item,
@@ -117,7 +167,9 @@ export function ProposedWorkItemsCard({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [createdItems, setCreatedItems] = useState<WorkItemSummary[] | null>(null);
+  const [createdItems, setCreatedItems] = useState<WorkItemSummary[] | null>(() =>
+    loadCreatedItems(createdKey),
+  );
 
   const selectedRows = rows.filter((r) => r.selected);
 
@@ -153,6 +205,7 @@ export function ProposedWorkItemsCard({
         throw new Error(body?.error || "Could not create proposed work items.");
       }
       const created = (await res.json()) as WorkItemSummary[];
+      saveCreatedItems(createdKey, created);
       setCreatedItems(created);
       onCreated?.(created);
     } catch (err) {
