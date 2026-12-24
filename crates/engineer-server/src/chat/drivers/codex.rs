@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
-    apply_common_env, now_timestamp, should_auto_approve, ApprovalQuestion, ApprovalQuestionOption,
-    ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
-    DriverCommand, EffortOption, ModelOption, PendingApproval,
+    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalQuestion,
+    ApprovalQuestionOption, ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatEmitter,
+    ChatLaunchConfig, ChatMessage, DriverCommand, EffortOption, ModelOption, PendingApproval,
 };
 
 pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<String, String>) {
@@ -197,7 +197,8 @@ struct ClassifiedServerRequest {
     summary: String,
     questions: Vec<ApprovalQuestion>,
     allow_auto_approve: bool,
-    auto_approve_key: String,
+    /// What the request touches, for [`should_auto_approve`].
+    auto_approve_input: Value,
 }
 
 fn elicitation_tool_hint(params: &Value) -> Option<&str> {
@@ -330,7 +331,52 @@ fn parse_mcp_elicitation_questions(params: &Value) -> Vec<ApprovalQuestion> {
         .collect()
 }
 
-fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServerRequest {
+/// Codex names the files of a change when the change starts, not when it asks.
+type FileChanges = HashMap<(String, String), Value>;
+
+fn remember_file_changes(known: &mut FileChanges, method: &str, params: &Value) {
+    let (id, changes) = match method {
+        "item/started" => (&params["item"]["id"], &params["item"]["changes"]),
+        "item/fileChange/patchUpdated" => (&params["itemId"], &params["changes"]),
+        _ => return,
+    };
+    let thread = params["threadId"].as_str();
+    if let (Some(thread), Some(id), true) = (thread, id.as_str(), changes.is_array()) {
+        known.insert((thread.to_string(), id.to_string()), changes.clone());
+    }
+}
+
+fn file_changes_of<'a>(known: &'a FileChanges, request: &Value) -> Option<&'a Value> {
+    let thread = request["threadId"].as_str()?.to_string();
+    known.get(&(thread, request["itemId"].as_str()?.to_string()))
+}
+
+fn file_change_input(params: &Value, file_changes: Option<&Value>) -> Value {
+    // This would also allow later writes to a whole folder.
+    if params.get("grantRoot").is_some_and(|root| !root.is_null()) {
+        return Value::Null;
+    }
+    file_changes.map_or(Value::Null, |changes| json!({ "changes": changes }))
+}
+
+fn file_change_summary(params: &Value, file_changes: Option<&Value>) -> String {
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("Allow file change?");
+    let paths = file_changes.and_then(Value::as_array).into_iter().flatten();
+    let paths = paths.filter_map(|change| change["path"].as_str());
+    std::iter::once(reason)
+        .chain(paths)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn classify_codex_server_request(
+    method: &str,
+    params: &Value,
+    file_changes: Option<&Value>,
+) -> ClassifiedServerRequest {
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             ClassifiedServerRequest {
@@ -344,20 +390,16 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
                     .unwrap_or_else(|| "Allow shell command?".to_string()),
                 questions: Vec::new(),
                 allow_auto_approve: true,
-                auto_approve_key: "shell".to_string(),
+                auto_approve_input: Value::Null,
             }
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => ClassifiedServerRequest {
             kind: "permission",
             tool_name: "edit".to_string(),
-            summary: params
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| "Allow file change?".to_string()),
+            summary: file_change_summary(params, file_changes),
             questions: Vec::new(),
             allow_auto_approve: true,
-            auto_approve_key: "edit".to_string(),
+            auto_approve_input: file_change_input(params, file_changes),
         },
         "item/permissions/requestApproval" => ClassifiedServerRequest {
             kind: "permission",
@@ -369,7 +411,7 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
                 .unwrap_or_else(|| "Allow additional sandbox or network permissions?".to_string()),
             questions: Vec::new(),
             allow_auto_approve: true,
-            auto_approve_key: "permissions".to_string(),
+            auto_approve_input: Value::Null,
         },
         "item/tool/requestUserInput" => ClassifiedServerRequest {
             kind: "question",
@@ -377,7 +419,7 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
             summary: "Allow AskUserQuestion?".to_string(),
             questions: parse_codex_questions(params),
             allow_auto_approve: false,
-            auto_approve_key: "AskUserQuestion".to_string(),
+            auto_approve_input: Value::Null,
         },
         "mcpServer/elicitation/request" => {
             let server_name = params
@@ -408,7 +450,6 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
                 }
             }
             let allow_auto = !is_question && mode != "url";
-            let auto_key = tool_hint.unwrap_or(&tool_name).to_string();
             ClassifiedServerRequest {
                 kind: if is_question {
                     "question"
@@ -419,7 +460,7 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
                 summary,
                 questions,
                 allow_auto_approve: allow_auto,
-                auto_approve_key: auto_key,
+                auto_approve_input: Value::Null,
             }
         }
         _ => ClassifiedServerRequest {
@@ -434,16 +475,18 @@ fn classify_codex_server_request(method: &str, params: &Value) -> ClassifiedServ
                 .unwrap_or_else(|| format!("Allow {method}?")),
             questions: Vec::new(),
             allow_auto_approve: false,
-            auto_approve_key: method.to_string(),
+            auto_approve_input: Value::Null,
         },
     }
 }
 
 fn can_auto_approve_codex_request(
     level: ChatApprovalLevel,
+    folders: &AgentFolders,
     info: &ClassifiedServerRequest,
 ) -> bool {
-    info.allow_auto_approve && should_auto_approve(level, &info.auto_approve_key)
+    info.allow_auto_approve
+        && should_auto_approve(level, folders, &info.tool_name, &info.auto_approve_input)
 }
 
 fn normalize_codex_user_input_answers(params: &Value, answers: Option<&Value>) -> Value {
@@ -742,6 +785,8 @@ pub(in crate::chat) async fn run_app_server(
     let mut effort_explicit = selected_effort.is_some();
     let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
     let mut activities = super::codex_activity::TurnActivities::default();
+    let folders = AgentFolders::of(&cfg);
+    let mut file_changes = FileChanges::new();
     let mut batch = tokio::time::interval(std::time::Duration::from_millis(80));
     batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffered_thinking = String::new();
@@ -1053,8 +1098,9 @@ pub(in crate::chat) async fn run_app_server(
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
                 if let Some(rpc_id) = val.get("id").cloned() {
                     let level = emitter.approval_level().await;
-                    let info = classify_codex_server_request(method, &params);
-                    if can_auto_approve_codex_request(level, &info) {
+                    let changes = file_changes_of(&file_changes, &params);
+                    let info = classify_codex_server_request(method, &params, changes);
+                    if can_auto_approve_codex_request(level, &folders, &info) {
                         if let Ok(result) = build_codex_server_response(method, &params, "allow_once", None) {
                             write_rpc(
                                 &mut stdin,
@@ -1096,6 +1142,8 @@ pub(in crate::chat) async fn run_app_server(
                     continue;
                 }
 
+                // Before the filters below: other threads also ask about their changes.
+                remember_file_changes(&mut file_changes, method, &params);
                 if method == "serverRequest/resolved" {
                     if let Some(id) = params.get("requestId") {
                         let key = format!("codex-{id}");
@@ -1146,6 +1194,7 @@ pub(in crate::chat) async fn run_app_server(
                 }
                 match method {
                     "turn/started" => {
+                        file_changes.clear();
                         active_turn_id = params
                             .pointer("/turn/id")
                             .and_then(|v| v.as_str())
@@ -1360,6 +1409,63 @@ pub(in crate::chat) async fn run_app_server(
 mod tests {
     use super::*;
 
+    fn folders() -> AgentFolders {
+        let dir = std::env::temp_dir();
+        AgentFolders {
+            cwd: dir.clone(),
+            sources: Vec::new(),
+            readable: Vec::new(),
+            item_dir: dir.join("records"),
+            artifacts_dir: dir.join("records"),
+        }
+    }
+
+    /// Codex asks about a change without naming its files.
+    #[test]
+    fn file_changes_are_judged_by_the_files_codex_announced() {
+        const ASK: &str = "item/fileChange/requestApproval";
+        let approves = |known: &FileChanges, params: Value| {
+            let changes = file_changes_of(known, &params);
+            let info = classify_codex_server_request(ASK, &params, changes);
+            can_auto_approve_codex_request(ChatApprovalLevel::AutoEdits, &folders(), &info)
+        };
+        let started = |path: &str| {
+            json!({ "threadId": "main", "item": { "type": "fileChange", "id": "call-1", "changes": [
+                { "path": path, "kind": { "type": "add" }, "diff": "" }
+            ]}})
+        };
+        let ask = json!({ "threadId": "main", "itemId": "call-1", "reason": "Needs access" });
+        let mut known = FileChanges::new();
+        assert!(!approves(&known, ask.clone()), "unknown files");
+
+        remember_file_changes(&mut known, "item/started", &started("src/main.rs"));
+        assert!(approves(&known, ask.clone()));
+        let whole_folder = json!({ "threadId": "main", "itemId": "call-1", "grantRoot": "/etc" });
+        assert!(!approves(&known, whole_folder));
+        let other_agent = json!({ "threadId": "child", "itemId": "call-1" });
+        assert!(!approves(&known, other_agent));
+
+        let outside = json!({ "threadId": "main", "itemId": "call-1", "changes": [{ "path": "/etc/hosts" }] });
+        remember_file_changes(&mut known, "item/fileChange/patchUpdated", &outside);
+        assert!(!approves(&known, ask.clone()));
+        let info = classify_codex_server_request(ASK, &ask, file_changes_of(&known, &ask));
+        assert_eq!(info.summary, "Needs access\n/etc/hosts");
+    }
+
+    #[test]
+    fn a_tool_of_another_server_is_not_a_file_edit() {
+        let params = json!({
+            "serverName": "files", "mode": "form", "message": "Write?",
+            "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_name": "write_file" }
+        });
+        let info = classify_codex_server_request("mcpServer/elicitation/request", &params, None);
+        assert!(!can_auto_approve_codex_request(
+            ChatApprovalLevel::AutoEdits,
+            &folders(),
+            &info
+        ));
+    }
+
     #[test]
     fn mcp_elicitation_mcp_tool_call_serializes_action_field() {
         let params = json!({
@@ -1375,16 +1481,18 @@ mod tests {
             }
         });
 
-        let info = classify_codex_server_request("mcpServer/elicitation/request", &params);
+        let info = classify_codex_server_request("mcpServer/elicitation/request", &params, None);
         assert_eq!(info.kind, "permission");
         assert_eq!(info.tool_name, "mcp:engineer/list_work_items");
         assert_eq!(info.summary, "Allow engineer to call list_work_items?");
         assert!(can_auto_approve_codex_request(
             ChatApprovalLevel::Auto,
+            &folders(),
             &info
         ));
         assert!(!can_auto_approve_codex_request(
             ChatApprovalLevel::Ask,
+            &folders(),
             &info
         ));
 
@@ -1427,11 +1535,13 @@ mod tests {
             }
         });
 
-        let info = classify_codex_server_request("mcpServer/elicitation/request", &form_params);
+        let info =
+            classify_codex_server_request("mcpServer/elicitation/request", &form_params, None);
         assert_eq!(info.kind, "question");
         assert_eq!(info.questions.len(), 2);
         assert!(!can_auto_approve_codex_request(
             ChatApprovalLevel::Auto,
+            &folders(),
             &info
         ));
 
@@ -1462,11 +1572,13 @@ mod tests {
             "message": "Sign in to continue",
             "url": "https://example.com/auth"
         });
-        let url_info = classify_codex_server_request("mcpServer/elicitation/request", &url_params);
+        let url_info =
+            classify_codex_server_request("mcpServer/elicitation/request", &url_params, None);
         assert_eq!(url_info.kind, "permission");
         assert!(url_info.summary.contains("https://example.com/auth"));
         assert!(!can_auto_approve_codex_request(
             ChatApprovalLevel::Auto,
+            &folders(),
             &url_info
         ));
     }

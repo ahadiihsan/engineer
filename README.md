@@ -91,7 +91,7 @@ engineer init "$WS_NAME" \
   --base-branch main
 ```
 
-Add `--verify "<command>"` (e.g. `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification.
+Add `--verify "<command>"` (e.g. `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification. It runs in a clean checkout of the work item's branch, so the command must also install what it needs (e.g. `npm ci && npm test`). An item is delivered only after its latest work passed; without a command nothing is checked, and ecplane says so.
 
 ### 4. Agent Execution Loop (MCP Tools)
 
@@ -219,6 +219,8 @@ After restarting `engineer ui`, hard-refresh the browser (`Cmd+Shift+R` / `Ctrl+
 - `engineer ui` binds strictly to `127.0.0.1` and answers only signed-in browsers. The access key is a `0o600` file next to the config (`ui.key`); delete it and restart to sign every browser out. Scripts can send the token from `engineer ui --print-link` as the `ecplane_<port>` cookie.
 - Requests are refused unless they use a local host name and come from ecplane's own page, on HTTP and WebSocket routes alike.
 - A content policy allows only ecplane's own scripts. Images in messages and documents load from ecplane and GitHub only; others are shown as links.
+- With auto-edits, an agent changes files in its source folders and adds documents to its board item without asking, and reads files of its workspace. Files elsewhere, item state, and Git, editor or agent settings such as `.git` and `.claude` need your approval. This covers what an agent asks ecplane about; commands an agent runs in its own sandbox follow that sandbox's rules.
+- A session for an item in triage gets read-only database access, and an item's session can use only its own workspace's databases. The database package is pinned and never taken from the project.
 - Database credentials configured for SQL MCP are encrypted at rest with AES-256-GCM using a `0o600` master key (`master.key`, or `ENGINEER_MASTER_KEY`).
 - Uploaded attachments are served with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and forced `attachment` disposition for non-raster/SVG content.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and scope.

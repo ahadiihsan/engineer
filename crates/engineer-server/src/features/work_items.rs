@@ -32,6 +32,7 @@ use engineer_core::state::{
     TicketPriority, TicketSeverity, TicketStatus, UnreadableWorkItem, WorkItem, WorkType,
     EVIDENCE_DIR,
 };
+use engineer_core::verification::{VerificationOutcome, VERIFICATION_STATE_FILE};
 use engineer_core::verify::{run_layer1_verify, run_layer1_verify_with_output};
 use serde::{Deserialize, Serialize};
 
@@ -414,6 +415,7 @@ pub(crate) async fn post_ticket_status(
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
     transition_ticket(&mut item, &file, body.status)?;
+    let mut not_delivered = None;
     if body.status == TicketStatus::Done
         && matches!(item.readme.meta.stage, Stage::Dev | Stage::Verification)
         && item.readme.meta.gate != Gate::RewindRequired
@@ -431,15 +433,19 @@ pub(crate) async fn post_ticket_status(
                 }
             }
             while item.readme.meta.stage != Stage::Delivery {
-                if advance_work_item(&ws, &mut item).is_err() {
+                if let Err(err) = advance_work_item(&ws, &mut item) {
+                    not_delivered = Some(err);
                     break;
                 }
             }
         }
     }
-    Ok(Json(
-        serde_json::json!({ "message": format!("Ticket {file} -> {:?}", body.status) }),
-    ))
+    let moved = format!("Ticket {file} -> {:?}", body.status);
+    let message = match not_delivered {
+        Some(reason) => format!("{moved}. Not delivered yet: {reason}"),
+        None => moved,
+    };
+    Ok(Json(serde_json::json!({ "message": message })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -974,9 +980,9 @@ async fn post_verify_stream(
         let event = match result {
             Ok(report) => serde_json::json!({
                 "type": "finished",
-                "passed": report.layer1_passed,
-                "skipped": report.verify_cmd.is_none(),
-                "exitCode": report.exit_code,
+                "outcome": report.outcome,
+                "exitCode": report.failure().and_then(|check| check.exit_code),
+                "unchecked": report.unchecked(),
             }),
             Err(error) => serde_json::json!({ "type": "error", "message": error.to_string() }),
         };
@@ -1013,7 +1019,11 @@ async fn post_verify(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(Json(serde_json::json!({
-        "message": if report.layer1_passed { "Layer 1 verify PASSED" } else { "Layer 1 verify FAILED" },
+        "message": match report.outcome {
+            VerificationOutcome::Passed => "Layer 1 verify PASSED",
+            VerificationOutcome::Failed => "Layer 1 verify FAILED",
+            VerificationOutcome::NoCommand => "Layer 1 verify NOT RUN: no verification command is set",
+        },
         "report": report
     })))
 }
@@ -1112,6 +1122,7 @@ fn summarize_item(item: &WorkItem, archived: bool) -> Result<WorkItemSummaryDto,
                 let name = entry.file_name().into_string().ok()?;
                 if name.starts_with('.')
                     || name == "execution_state.yaml"
+                    || name == VERIFICATION_STATE_FILE
                     || candidate_files.contains(&name.as_str())
                 {
                     return None;

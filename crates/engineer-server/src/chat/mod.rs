@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod agent_title;
+mod auto_approval;
 pub mod citations;
 mod drivers;
 pub mod handoff;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+pub(crate) use auto_approval::{should_auto_approve, should_auto_approve_acp, AgentFolders};
 use axum::extract::ws::{Message, WebSocket};
 use engineer_core::sessions::{
     detect_attachment_mime, get_session_record, mark_session_closed, resolve_attachment_path,
@@ -1269,39 +1271,6 @@ pub(crate) fn apply_common_env(cmd: &mut tokio::process::Command, cfg: &ChatLaun
         "ENGINEER_SQL_MCP_INTERNAL",
         if cfg.sql_mcp_internal { "1" } else { "0" },
     );
-}
-
-pub(crate) fn should_auto_approve(level: ChatApprovalLevel, tool_name: &str) -> bool {
-    match level {
-        ChatApprovalLevel::Auto => true,
-        ChatApprovalLevel::AutoEdits => {
-            let lower = tool_name.trim().to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "read"
-                    | "read_file"
-                    | "view_file"
-                    | "view_file_outline"
-                    | "view_code_item"
-                    | "edit"
-                    | "edit_file"
-                    | "multiedit"
-                    | "notebookedit"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-                    | "write"
-                    | "write_file"
-                    | "write_to_file"
-                    | "grep"
-                    | "grep_search"
-                    | "glob"
-                    | "ls"
-                    | "list_dir"
-                    | "find_by_name"
-            )
-        }
-        ChatApprovalLevel::Ask => false,
-    }
 }
 
 /// Launches a headless Chat Mode session and returns a `turn_tx` receiver subscribed *before*

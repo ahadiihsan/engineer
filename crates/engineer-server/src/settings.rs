@@ -12,7 +12,8 @@ use engineer_core::config::{
 };
 use engineer_core::sql_mcp::{
     decrypt_secret, encrypt_secret, load_or_create_master_key, new_credential_id,
-    redact_connection_secrets, DbCredentialRecord, DbCredentialView, DbType, SslMode,
+    redact_connection_secrets, sql_mcp_command, DbCredentialRecord, DbCredentialView, DbType,
+    SslMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -474,10 +475,12 @@ pub async fn test_sql_credential(
     let redact_dsn = connection_string.clone();
 
     let started = std::time::Instant::now();
-    let outcome =
-        tokio::task::spawn_blocking(move || run_sql_mcp_ping(&db_type, &connection_string))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let global_config_path = state.global_config_path.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        run_sql_mcp_ping(&global_config_path, &db_type, &connection_string)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let latency_ms = started.elapsed().as_millis();
 
     match outcome {
@@ -494,33 +497,15 @@ pub async fn test_sql_credential(
     }
 }
 
-fn run_sql_mcp_ping(db_type: &str, connection_string: &str) -> Result<(), String> {
+fn run_sql_mcp_ping(
+    global_config_path: &std::path::Path,
+    db_type: &str,
+    connection_string: &str,
+) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let mut cmd = if let Ok(bin) = std::env::var("ENGINEER_SQL_MCP_BIN") {
-        if bin.ends_with(".js") || bin.ends_with(".mjs") {
-            let mut c = Command::new("node");
-            c.arg(bin);
-            c
-        } else {
-            Command::new(bin)
-        }
-    } else if Command::new("which")
-        .arg("sql-mcp")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        Command::new("sql-mcp")
-    } else {
-        let mut c = Command::new("npx");
-        c.arg("-y").arg("@adetxt/sql-mcp");
-        c
-    };
-
+    let mut cmd = sql_mcp_command(global_config_path).map_err(|e| e.to_string())?;
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -8,6 +8,11 @@ use crate::state::{TicketPriority, TicketSeverity, TicketStatus};
 
 pub const EXECUTION_STATE_FILE: &str = "execution_state.yaml";
 
+/// The branch that collects the merged tickets of an item.
+pub fn work_branch(item_id: &str) -> String {
+    format!("work/{item_id}")
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecState {

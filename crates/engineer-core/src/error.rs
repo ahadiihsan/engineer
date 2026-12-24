@@ -41,6 +41,9 @@ pub enum EngineerError {
     #[error("Invalid state transition: {0}")]
     InvalidTransition(String),
 
+    #[error("{0}")]
+    NotVerified(String),
+
     #[error("Missing required artifact for stage '{stage}': {artifact}")]
     MissingArtifact { stage: String, artifact: String },
 

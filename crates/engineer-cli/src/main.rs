@@ -12,6 +12,7 @@ use engineer_core::state::{
     advance_work_item, approve_work_item, bypass_triage_gate, create_work_item, load_work_item,
     scan_work_items, Stage, WorkType,
 };
+use engineer_core::verification::VerificationOutcome;
 use engineer_core::verify::run_layer1_verify;
 
 #[derive(Debug, Parser)]
@@ -419,20 +420,22 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 })?;
                 println!("{rendered}");
             } else {
-                println!(
-                    "Layer 1 verify [{}]: {}",
-                    report.target_repo,
-                    if report.layer1_passed {
-                        "PASSED"
-                    } else {
-                        "FAILED"
-                    }
-                );
+                for check in &report.repositories {
+                    let result = match check.outcome {
+                        VerificationOutcome::Passed => "PASSED",
+                        VerificationOutcome::Failed => "FAILED",
+                        VerificationOutcome::NoCommand => "NOT RUN (no verification command)",
+                    };
+                    println!("Layer 1 verify [{}]: {result}", check.target_repo);
+                }
             }
-            if !report.layer1_passed {
+            if let Some(check) = report.failure() {
                 return Err(EngineerError::CommandFailed {
-                    cmd: report.verify_cmd.unwrap_or_default(),
-                    reason: format!("Layer 1 verification failed (exit {:?})", report.exit_code),
+                    cmd: check.verify_cmd.clone().unwrap_or_default(),
+                    reason: format!(
+                        "Layer 1 verification failed in `{}` (exit {:?})",
+                        check.target_repo, check.exit_code
+                    ),
                 });
             }
         }

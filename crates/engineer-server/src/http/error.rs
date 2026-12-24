@@ -104,9 +104,9 @@ impl From<EngineerError> for ApiError {
             | EngineerError::WorkItemNotFound(_)
             | EngineerError::TargetNotFound(_)
             | EngineerError::SessionNotFound(_) => Self::NotFound(msg),
-            EngineerError::WorkItemAlreadyExists(_) | EngineerError::SessionNotDeletable(_) => {
-                Self::Conflict(msg)
-            }
+            EngineerError::WorkItemAlreadyExists(_)
+            | EngineerError::SessionNotDeletable(_)
+            | EngineerError::NotVerified(_) => Self::Conflict(msg),
             EngineerError::NoActiveWorkspace
             | EngineerError::InvalidTransition(_)
             | EngineerError::MissingArtifact { .. }

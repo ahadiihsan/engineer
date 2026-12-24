@@ -246,7 +246,7 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         },
         {
             "name": "run_verification",
-            "description": "Run Layer 1 verify_cmd in the active target repo, collect git diff --stat, and write verification-report.md.",
+            "description": "Run Layer 1 verify_cmd for every repository this item has work in and write verification-report.md. Merged work is checked in a clean checkout of the item branch. Delivery needs a `passed` outcome for the latest work; `no_command` means nothing was run, so say that instead of reporting a pass.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -411,7 +411,7 @@ fn call_tool(
         | "search_context_resources" => resolve_ws(ws_override, global_config_path, cwd)
             .and_then(|ws| context_resources::handle_tool(name, args, &ws, global_config_path)),
         sql_name if sql_name.starts_with("sql_") => {
-            sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
+            sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd, scope)
         }
         unknown => Err(format!("Unknown tool: {unknown}")),
     });
@@ -449,14 +449,16 @@ impl WorkItemScope<'_> {
                 self.item
             ));
         }
-        if let Some(workspace) = ws_override {
-            if self.workspace != Some(workspace) {
-                return Err(format!(
-                    "This work-item session cannot override its workspace with `{workspace}`."
-                ));
-            }
+        self.validate_workspace(ws_override)
+    }
+
+    fn validate_workspace(self, ws_override: Option<&str>) -> Result<(), String> {
+        match ws_override {
+            Some(workspace) if self.workspace != Some(workspace) => Err(format!(
+                "This work-item session cannot override its workspace with `{workspace}`."
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1164,6 +1166,159 @@ mod tests {
             .contains("strictly read-only"));
     }
 
+    /// A session for `BUG-10` (triage), next to `FEAT-1` and a second workspace.
+    fn database_setup() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for name in ["demo", "other"] {
+            let artifacts = tmp.path().join(name);
+            let ws =
+                init_workspace(name, &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
+            create_work_item(&ws, "BUG-10", "DB timeout", WorkType::Issue).unwrap();
+            create_work_item(&ws, "FEAT-1", "Feature", WorkType::Feature).unwrap();
+        }
+        let mut global = GlobalConfig::load(&global_cfg).unwrap();
+        global.sql_mcp.enabled = true;
+        global.sql_mcp.mcp_internal = true;
+        global.sql_mcp.enable_write_operations = true;
+        global.save(&global_cfg).unwrap();
+        (tmp, global_cfg, repo)
+    }
+
+    fn database_error(
+        (_, global_cfg, repo): &(TempDir, std::path::PathBuf, std::path::PathBuf),
+        scope: Option<WorkItemScope<'_>>,
+        args: Value,
+    ) -> String {
+        let req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "sql_execute_query", "arguments": args }
+        });
+        let result = handle_line_in_scope(&req.to_string(), global_cfg, repo, scope)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(result["isError"], true);
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_triage_session_cannot_change_data_whatever_the_agent_says() {
+        let setup = database_setup();
+        let scope = |item| {
+            Some(WorkItemScope {
+                item,
+                workspace: Some("demo"),
+            })
+        };
+        // The unknown credential stops every query that gets past the rule.
+        let delete =
+            json!({ "workspace": "demo", "credential_id": "none", "query": "DELETE FROM orders" });
+        let claims_other_item = json!({
+            "workspace": "demo", "credential_id": "none", "query": "DELETE FROM orders",
+            "work_item_id": "FEAT-1"
+        });
+        let read = json!({ "workspace": "demo", "credential_id": "none", "query": "SELECT 1" });
+        for args in [&delete, &claims_other_item] {
+            let err = database_error(&setup, scope("BUG-10"), args.clone());
+            assert!(err.contains("strictly read-only"), "{err}");
+        }
+        for (item, args) in [
+            ("BUG-10", &read),
+            ("FEAT-1", &delete),
+            ("icm-item", &delete),
+        ] {
+            let err = database_error(&setup, scope(item), args.clone());
+            assert!(err.contains("`none` was not found"), "{item}: {err}");
+        }
+
+        // Only `other` has this item, and nothing in the request says so.
+        let ws = resolve_workspace(Some("other"), &setup.2, &setup.1).unwrap();
+        create_work_item(&ws, "BUG-11", "Only here", WorkType::Issue).unwrap();
+        let other = Some(WorkItemScope {
+            item: "BUG-11",
+            workspace: Some("other"),
+        });
+        let unnamed = json!({ "credential_id": "none", "query": "DELETE FROM orders" });
+        let err = database_error(&setup, other, unnamed);
+        assert!(err.contains("strictly read-only"), "{err}");
+
+        let readme = setup.0.path().join("demo/active-work/FEAT-1/README.md");
+        std::fs::write(readme, "damaged").unwrap();
+        let err = database_error(&setup, scope("FEAT-1"), delete);
+        assert!(!err.contains("was not found"), "{err}");
+    }
+
+    #[test]
+    fn a_session_uses_only_the_databases_of_its_workspace() {
+        let setup = database_setup();
+        let mut global = GlobalConfig::load(&setup.1).unwrap();
+        global.sql_mcp.credentials = vec![serde_json::from_value(json!({
+            "id": "db_1", "name": "orders", "db_type": "sqlite", "database": "orders.db",
+            "environment": "development", "projects": ["other"],
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap()];
+        global.save(&setup.1).unwrap();
+        let scope = Some(WorkItemScope {
+            item: "FEAT-1",
+            workspace: Some("demo"),
+        });
+        let query = |workspace: &str| json!({ "workspace": workspace, "credential_id": "db_1", "query": "SELECT 1" });
+        let err = database_error(&setup, scope, query("other"));
+        assert!(err.contains("cannot override its workspace"), "{err}");
+        for scope in [scope, None] {
+            let err = database_error(&setup, scope, query("demo"));
+            assert!(err.contains("is not bound to workspace"), "{err}");
+        }
+        // Both workspaces use the same repository, so the folder alone cannot tell.
+        let mut global = GlobalConfig::load(&setup.1).unwrap();
+        global.sql_mcp.credentials[0].projects = vec!["demo".into()];
+        global.save(&setup.1).unwrap();
+        let other = Some(WorkItemScope {
+            item: "FEAT-1",
+            workspace: Some("other"),
+        });
+        let unnamed = json!({ "credential_id": "db_1", "query": "SELECT 1" });
+        let err = database_error(&setup, other, unnamed);
+        assert!(err.contains("is not bound to workspace `other`"), "{err}");
+        let list = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "sql_list_databases", "arguments": {} }
+        });
+        let result = handle_line_in_scope(&list.to_string(), &setup.1, &setup.2, other)
+            .unwrap()
+            .result
+            .unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(r#""workspace": "other""#), "{text}");
+        assert!(!text.contains("db_1"), "{text}");
+        let err = database_error(&setup, None, query("made-up"));
+        assert!(err.contains("made-up"), "{err}");
+    }
+
+    #[test]
+    fn read_only_queries_cannot_hide_a_write() {
+        for query in [
+            "SELECT * FROM orders",
+            "-- note\nSELECT 1;",
+            "/* note */ WITH a AS (SELECT 1) SELECT * FROM a",
+        ] {
+            assert!(sql_bridge::is_read_only_sql(query), "{query}");
+        }
+        for query in [
+            "SELECT * INTO copy FROM orders",
+            "SELECT 1 INTO OUTFILE '/tmp/x'",
+            "/*!INSERT INTO orders*/ SELECT 1",
+            "/*M!INSERT INTO orders*/ SELECT 1",
+            "SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */",
+        ] {
+            assert!(!sql_bridge::is_read_only_sql(query), "{query}");
+        }
+    }
+
     #[test]
     fn work_item_session_rejects_cross_item_and_cross_workspace_submissions() {
         let tmp = TempDir::new().unwrap();
@@ -1288,6 +1443,39 @@ mod tests {
             .readme
             .body
             .contains("`brief.md` — Awaiting approval"));
+    }
+
+    #[test]
+    fn an_agent_cannot_deliver_work_that_was_not_verified() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            Some("true".to_string()),
+            &config,
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "FEAT-1", "Checked", WorkType::Feature).unwrap();
+        item.readme.meta.stage = Stage::Verification;
+        item.save_readme().unwrap();
+        let args = json!({ "id": "FEAT-1" });
+        let advance = || handle_advance(&args, Some("demo"), &config, tmp.path());
+
+        let err = advance().unwrap_err();
+        assert!(err.contains("`app` has not been verified"), "{err}");
+        let submit = json!({
+            "id": "FEAT-1", "file": "verification-report.md",
+            "content": "PASSED", "advance": true,
+        });
+        assert!(handle_submit_artifact(&submit, Some("demo"), &config, tmp.path()).is_err());
+
+        let result = handle_run_verification(&args, Some("demo"), &config, tmp.path()).unwrap();
+        assert_eq!(result["report"]["outcome"], "passed");
+        assert_eq!(advance().unwrap()["stage"], "delivery");
     }
 
     #[test]
