@@ -8,6 +8,8 @@ publish = false
 [features]
 default = []
 rag-fastembed = ["dep:fastembed", "dep:hf-hub"]
+# For the tests that generate the page's types.
+ts-types = ["dep:ts-rs"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -25,6 +27,7 @@ serde_yaml.workspace = true
 sha2 = "0.11.3"
 tempfile.workspace = true
 thiserror.workspace = true
+ts-rs = { workspace = true, optional = true }
 ureq.workspace = true
 
 [lints]

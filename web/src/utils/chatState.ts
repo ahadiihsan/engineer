@@ -1,3 +1,4 @@
+import type { ChatServerEvent } from "../generated/chat";
 import type {
   ChatApprovalLevel,
   ChatCitation,
@@ -39,50 +40,47 @@ export const EMPTY_CHAT: ChatState = {
   liveCitations: [],
 };
 
-/** What the server sends (`ChatServerEvent` in `chat/protocol.rs`). */
-export type ChatEvent = Record<string, unknown>;
+type FieldOf<T> = T extends unknown ? keyof T : never;
+type WithEveryField<T, All extends PropertyKey> = T extends unknown
+  ? T & { [Field in Exclude<All, keyof T>]?: undefined }
+  : never;
+
+/** What the server sends. Fields of other event types read as undefined. */
+export type ChatEvent = WithEveryField<ChatServerEvent, FieldOf<ChatServerEvent>>;
 
 const NOTHING_LIVE = { liveThinking: "", liveText: "", liveCitations: [] };
 
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const textOrNull = (value: unknown) => (typeof value === "string" ? value : null);
-const list = <T>(value: unknown) => (Array.isArray(value) ? (value as T[]) : []);
-
-function withMessage(state: ChatState, message: unknown): ChatMessage[] {
-  return message ? [...state.messages, message as ChatMessage] : state.messages;
-}
-
 /** Applies one server event to the chat. Events it does not know leave the chat unchanged. */
-export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
+export function reduceChat(state: ChatState, event: ChatServerEvent): ChatState {
   switch (event.type) {
     case "snapshot":
       return {
-        branch: textOrNull(event.branch) ?? undefined,
-        runner: textOrNull(event.runner) ?? state.runner,
-        messages: list(event.messages),
-        pendingApprovals: list(event.pending_approvals),
-        queuedPrompts: list(event.queued_prompts),
-        approvalLevel: (textOrNull(event.approval_level) as ChatApprovalLevel | null) ?? "ask",
-        currentModel: textOrNull(event.current_model),
-        availableModels: list(event.available_models),
-        thinkingLevel: textOrNull(event.current_thinking_level),
-        activeTurn: Boolean(event.active_turn),
-        liveThinking: text(event.live_thinking),
-        liveText: text(event.live_text),
-        liveCitations: list(event.live_citations),
+        branch: event.branch ?? undefined,
+        runner: event.runner,
+        messages: event.messages,
+        pendingApprovals: event.pending_approvals,
+        queuedPrompts: event.queued_prompts,
+        approvalLevel: event.approval_level,
+        currentModel: event.current_model,
+        availableModels: event.available_models,
+        thinkingLevel: event.current_thinking_level ?? null,
+        activeTurn: event.active_turn,
+        liveThinking: event.live_thinking,
+        liveText: event.live_text,
+        liveCitations: event.live_citations ?? [],
       };
     case "user_message":
-      return { ...state, ...NOTHING_LIVE, messages: withMessage(state, event.message) };
+      return { ...state, ...NOTHING_LIVE, messages: [...state.messages, event.message] };
     case "assistant_delta":
       return event.kind === "reasoning"
-        ? { ...state, liveThinking: state.liveThinking + text(event.delta) }
-        : { ...state, liveText: state.liveText + text(event.delta) };
+        ? { ...state, liveThinking: state.liveThinking + event.delta }
+        : { ...state, liveText: state.liveText + event.delta };
     case "citations_updated":
-      return { ...state, liveCitations: list(event.citations) };
+      return { ...state, liveCitations: event.citations };
     case "assistant_message":
       return {
         ...state,
-        messages: withMessage(state, event.message),
+        messages: [...state.messages, event.message],
         liveThinking: "",
         liveText: "",
         liveCitations: state.liveCitations.filter((citation) => citation.citation_marker),
@@ -92,28 +90,22 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
     case "activity_updated":
       return { ...state, messages: reduceActivity(state.messages, event) };
     case "approval_request":
-      return event.approval
-        ? { ...state, pendingApprovals: [...state.pendingApprovals, event.approval as PendingApproval] }
-        : state;
+      return { ...state, pendingApprovals: [...state.pendingApprovals, event.approval] };
     case "approval_resolved":
       return {
         ...state,
         pendingApprovals: state.pendingApprovals.filter((approval) => approval.request_id !== event.request_id),
       };
     case "queue_updated":
-      return { ...state, queuedPrompts: list(event.queued_prompts) };
+      return { ...state, queuedPrompts: event.queued_prompts };
     case "models_updated":
-      return {
-        ...state,
-        currentModel: textOrNull(event.current_model),
-        availableModels: list(event.available_models),
-      };
+      return { ...state, currentModel: event.current_model, availableModels: event.available_models };
     case "runner_switched":
       return {
         ...state,
         ...NOTHING_LIVE,
-        runner: textOrNull(event.runner) ?? state.runner,
-        messages: withMessage(state, event.message),
+        runner: event.runner,
+        messages: [...state.messages, event.message],
         pendingApprovals: [],
         activeTurn: false,
       };
@@ -121,26 +113,26 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
       return event.active_turn
         ? { ...state, activeTurn: true }
         : { ...state, ...NOTHING_LIVE, activeTurn: false };
-    case "error":
-      return {
-        ...state,
-        messages: withMessage(state, {
-          id: `err-${state.messages.filter(({ id }) => id.startsWith("err-")).length}`,
-          role: "system",
-          blocks: [{ type: "text", text: text(event.message) || "Chat session error." }],
-          created_at: "",
-        }),
+    case "error": {
+      const errors = state.messages.filter(({ id }) => id.startsWith("err-")).length;
+      const shown: ChatMessage = {
+        id: `err-${errors}`,
+        role: "system",
+        blocks: [{ type: "text", text: event.message || "Chat session error." }],
+        created_at: "",
       };
+      return { ...state, messages: [...state.messages, shown] };
+    }
     default:
       return state;
   }
 }
 
 /** The new title of a session, if this event carries one. */
-export function titleUpdate(event: ChatEvent): { sessionId: string; title: string } | null {
-  const title = text(event.title).trim();
-  const sessionId = text(event.session_id);
-  return event.type === "title_updated" && title && sessionId ? { sessionId, title } : null;
+export function titleUpdate(event: ChatServerEvent): { sessionId: string; title: string } | null {
+  if (event.type !== "title_updated") return null;
+  const title = event.title.trim();
+  return title ? { sessionId: event.session_id, title } : null;
 }
 
 /** Nothing can be running, waiting or queued while the connection is down. */

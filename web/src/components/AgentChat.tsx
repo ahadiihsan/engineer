@@ -1,4 +1,5 @@
 import type { Dispatch, SetStateAction } from "react";
+import type { ChatClientMsg } from "../generated/chat";
 import type { ChatState } from "../utils/chatState";
 import { AgentChatView, type AgentChatViewProps } from "./AgentChatView";
 
@@ -13,14 +14,14 @@ interface AgentChatProps extends Omit<AgentChatViewProps, Wired> {
   chat: ChatState;
   update: Dispatch<SetStateAction<ChatState>>;
   /** Sends a message to the server. False when there is no connection. */
-  send: (message: Record<string, unknown>) => boolean;
+  send: (message: ChatClientMsg) => boolean;
   onSent?: (text: string) => void;
   onModelChosen?: (model: string) => void;
 }
 
 /** The chat with an agent, the same on every page. */
 export function AgentChat({ chat, update, send, onSent, onModelChosen, ...view }: AgentChatProps) {
-  const set = (change: Partial<ChatState>, message: Record<string, unknown>) => {
+  const set = (change: Partial<ChatState>, message: ChatClientMsg) => {
     update((prev) => ({ ...prev, ...change }));
     send(message);
   };

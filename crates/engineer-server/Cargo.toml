@@ -24,8 +24,10 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+engineer-core = { path = "../engineer-core", features = ["ts-types"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
+ts-rs.workspace = true
 
 [lints]
 workspace = true

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use engineer_core::rag::ResourceSourceKind;
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EffortOption {
     pub value: String,
@@ -43,6 +44,7 @@ pub(crate) fn normalize_efforts(mut efforts: Vec<EffortOption>) -> Vec<EffortOpt
 }
 
 /// Approval policy for Chat Mode tool calls.
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelOption {
     pub id: String,
@@ -69,6 +71,7 @@ impl ModelOption {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatApprovalLevel {
@@ -96,6 +99,7 @@ impl ChatApprovalLevel {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatAttachmentRef {
     pub id: String,
@@ -106,6 +110,7 @@ pub struct ChatAttachmentRef {
     pub path: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptMode {
@@ -113,6 +118,7 @@ pub enum PromptMode {
     Steer,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueuedPrompt {
     pub id: String,
@@ -120,9 +126,11 @@ pub struct QueuedPrompt {
     pub attachments: Vec<ChatAttachmentRef>,
     pub order: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub mode: Option<PromptMode>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatCitationKind {
@@ -130,7 +138,9 @@ pub enum ChatCitationKind {
     Code,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(test, ts(optional_fields))]
 pub struct ChatCitation {
     pub id: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +193,7 @@ impl ChatCitation {
     }
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatBlock {
@@ -207,6 +218,7 @@ pub enum ChatBlock {
     ToolCall {
         call_id: String,
         name: String,
+        #[cfg_attr(test, ts(type = "unknown"))]
         input: serde_json::Value,
     },
     ToolResult {
@@ -228,20 +240,32 @@ pub enum ChatBlock {
     },
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+    System,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
-    pub role: String,
+    pub role: ChatRole,
     pub blocks: Vec<ChatBlock>,
     pub created_at: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatQuestion {
     pub title: String,
     pub options: Vec<String>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalQuestionOption {
     pub label: String,
@@ -249,6 +273,7 @@ pub struct ApprovalQuestionOption {
     pub description: String,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalQuestion {
     pub id: String,
@@ -260,20 +285,33 @@ pub struct ApprovalQuestion {
     pub options: Vec<ApprovalQuestionOption>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Permission,
+    Question,
+}
+
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingApproval {
     pub request_id: String,
-    pub kind: String,
+    pub kind: ApprovalKind,
     pub tool_name: String,
     pub summary: String,
+    #[cfg_attr(test, ts(type = "unknown"))]
     pub input: serde_json::Value,
     #[serde(default)]
     pub questions: Vec<ApprovalQuestion>,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatServerEvent {
+    /// Shows the page that the connection is still alive.
+    Heartbeat,
     ActivityUpdated {
         message: ChatMessage,
     },
@@ -285,6 +323,7 @@ pub enum ChatServerEvent {
         approval_level: ChatApprovalLevel,
         current_model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
         current_thinking_level: Option<String>,
         available_models: Vec<ModelOption>,
         messages: Vec<ChatMessage>,
@@ -330,6 +369,7 @@ pub enum ChatServerEvent {
     ToolCall {
         call_id: String,
         name: String,
+        #[cfg_attr(test, ts(type = "unknown"))]
         input: serde_json::Value,
     },
     ToolResult {
@@ -355,20 +395,24 @@ pub enum ChatServerEvent {
     },
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ChatClientMsg {
     SendMessage {
         text: String,
         #[serde(default)]
+        #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
         attachments: Vec<String>,
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         mode: Option<PromptMode>,
     },
     AnswerApproval {
         request_id: String,
         decision: String,
         #[serde(default)]
+        #[cfg_attr(test, ts(type = "unknown", optional))]
         answers: Option<serde_json::Value>,
     },
     SetApprovalLevel {
@@ -380,10 +424,12 @@ pub(crate) enum ChatClientMsg {
     SwitchRunner {
         runner: String,
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         model: Option<String>,
     },
     SetThinkingLevel {
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         level: Option<String>,
     },
     RemoveQueuedPrompt {

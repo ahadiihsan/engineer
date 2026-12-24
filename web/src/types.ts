@@ -1,3 +1,5 @@
+import type { ResourceSourceKind } from "./generated/chat";
+
 export type Stage =
   | "triage"
   | "brief"
@@ -102,12 +104,6 @@ export interface WorkspaceFilesResponse {
   total_size: number;
   files: WorkspaceFileItem[];
 }
-
-export type ResourceSourceKind =
-  | "uploaded"
-  | "workspace_file"
-  | "directory_file"
-  | "attachment";
 
 export type ResourceVectorStatus =
   | "unindexed"
@@ -424,123 +420,11 @@ export interface ProposedWorkItem {
   suggested_mode?: "draft" | "brief";
 }
 
-export type ChatApprovalLevel = "ask" | "auto_edits" | "auto";
-
-export interface ChatModelOption {
-  id: string;
-  name: string;
-  efforts?: EffortOption[];
-}
-
-export interface EffortOption {
-  value: string;
-  label?: string;
-  order?: number;
-}
-
-export interface ChatAttachmentRef {
-  id: string;
-  filename: string;
-  mime_type: string;
-  is_image: boolean;
-  url: string;
-  path?: string;
-}
-
-export type ChatPromptMode = "queue" | "steer";
-
-export interface ChatQueuedPrompt {
-  id: string;
-  text: string;
-  attachments: ChatAttachmentRef[];
-  order: number;
-  mode?: ChatPromptMode;
-}
-
-export type ChatCitationKind = "resource" | "code";
-
-export interface ChatCitation {
-  id: number;
-  citation_marker?: string;
-  symbol?: string;
-  kind: ChatCitationKind;
-  title: string;
-  excerpt?: string;
-  resource_id?: string;
-  source_kind?: ResourceSourceKind;
-  target_id?: string;
-  path?: string;
-  start_line?: number;
-  end_line?: number;
-  score?: number;
-  resolvable: boolean;
-}
-
-export interface ChatQuestion {
-  title: string;
-  options: string[];
-}
-
-export type ChatBlock =
-  | { type: "prompt_delivery"; mode: ChatPromptMode }
-  | { type: "questions"; questions: ChatQuestion[]; text: string }
-  | { type: "activity"; activity: import("./utils/chatActivity").Activity }
-  | { type: "text"; text: string; citations?: ChatCitation[] }
-  | { type: "reasoning"; text: string }
-  | { type: "tool_call"; call_id: string; name: string; input: unknown }
-  | {
-      type: "tool_result";
-      call_id: string;
-      name: string;
-      output: string;
-      is_error: boolean;
-      images?: ChatAttachmentRef[];
-    }
-  | { type: "image"; attachment: ChatAttachmentRef }
-  | {
-      type: "file_changes";
-      files_changed: number;
-      total_additions: number;
-      total_deletions: number;
-      files: TurnFileChange[];
-    };
-
-export interface TurnFileChange {
-  target_id: string;
-  path: string;
-  status: string;
-  additions: number;
-  deletions: number;
-}
-
-export interface ChatMessage {
-  id: string;
-  role: "user" | "assistant" | "system";
-  blocks: ChatBlock[];
-  created_at: string;
-}
-
-export interface ApprovalQuestionOption {
-  label: string;
-  description: string;
-}
-
-export interface ApprovalQuestion {
-  id: string;
-  header: string;
-  question: string;
-  multi_select: boolean;
-  options: ApprovalQuestionOption[];
-}
-
-export interface PendingApproval {
-  request_id: string;
-  kind: "permission" | "question";
-  tool_name: string;
-  summary: string;
-  input: unknown;
-  questions: ApprovalQuestion[];
-}
+export type {
+  ApprovalQuestion, ApprovalQuestionOption, ChatApprovalLevel, ChatAttachmentRef, ChatBlock, ChatCitation,
+  ChatCitationKind, ChatMessage, ChatQuestion, EffortOption, ModelOption as ChatModelOption, PendingApproval,
+  PromptMode as ChatPromptMode, QueuedPrompt as ChatQueuedPrompt, ResourceSourceKind, TurnFileChange,
+} from "./generated/chat";
 
 export type TicketStatus = "ready" | "in_progress" | "verification" | "done";
 

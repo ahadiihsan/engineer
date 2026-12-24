@@ -15,8 +15,8 @@ use crate::chat::drivers::queue::{
 use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
     apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve_acp,
-    AgentFolders, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig, ChatMessage,
-    DriverCommand, EffortOption, ModelOption, PendingApproval, PromptMode,
+    AgentFolders, ApprovalKind, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig,
+    ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption, PendingApproval, PromptMode,
 };
 
 async fn write_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
@@ -83,7 +83,7 @@ fn prompt_user_message(prompt: &PendingPrompt) -> ChatMessage {
     }
     ChatMessage {
         id: format!("user-{}", chrono::Local::now().timestamp_millis()),
-        role: "user".to_string(),
+        role: ChatRole::User,
         blocks,
         created_at: now_timestamp(),
     }
@@ -827,7 +827,7 @@ where
                                                     "user-seed-{}",
                                                     chrono::Local::now().timestamp_millis()
                                                 ),
-                                                role: "user".to_string(),
+                                                role: ChatRole::User,
                                                 blocks: vec![ChatBlock::Text {
                                                     text: seed.to_string(),
                                                     citations: Vec::new(),
@@ -972,7 +972,7 @@ where
                         emitter
                             .push_approval_request(PendingApproval {
                                 request_id: req_key,
-                                kind: "permission".to_string(),
+                                kind: ApprovalKind::Permission,
                                 tool_name: tool_name.clone(),
                                 summary: tool_name,
                                 input: params,
@@ -1730,7 +1730,7 @@ mod tests {
         assert_eq!(queued[0].id, "prompt-2");
         let messages = harness.state_messages().await;
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, ChatRole::User);
         assert!(message_text(&messages[0]).contains("turn A"));
         assert!(!message_text(&messages[0]).contains("prompt B"));
         let state = harness.running.state.lock().await;
@@ -1808,9 +1808,9 @@ mod tests {
         let messages = harness.state_messages().await;
         assert_eq!(messages.len(), 3);
         assert!(message_text(&messages[0]).contains("turn A"));
-        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].role, ChatRole::Assistant);
         assert!(message_text(&messages[1]).contains("answer A"));
-        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[2].role, ChatRole::User);
         assert!(message_text(&messages[2]).contains("prompt B"));
 
         let usage = harness.read_usage();
@@ -1978,10 +1978,10 @@ mod tests {
         assert!(harness.queued_prompts().await.is_empty());
         let messages = harness.state_messages().await;
         assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0].role, "user");
-        assert_eq!(messages[1].role, "system");
+        assert_eq!(messages[0].role, ChatRole::User);
+        assert_eq!(messages[1].role, ChatRole::System);
         assert!(message_text(&messages[1]).contains("runner boom"));
-        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[2].role, ChatRole::User);
         assert!(message_text(&messages[2]).contains("prompt B"));
     }
 

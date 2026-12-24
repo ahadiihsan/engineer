@@ -10,9 +10,10 @@ use tokio::sync::mpsc;
 
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
-    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalQuestion,
-    ApprovalQuestionOption, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig,
-    ChatMessage, DriverCommand, EffortOption, ModelOption, PendingApproval,
+    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalKind,
+    ApprovalQuestion, ApprovalQuestionOption, ChatAttachmentRef, ChatBlock, ChatEmitter,
+    ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
+    PendingApproval,
 };
 
 pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
@@ -246,7 +247,7 @@ pub async fn run_claude_driver(
     if let Some(seed) = &cfg.seed_prompt {
         let msg = ChatMessage {
             id: format!("user-seed-{}", chrono::Local::now().timestamp_millis()),
-            role: "user".to_string(),
+            role: ChatRole::User,
             blocks: vec![ChatBlock::Text {
                 text: seed.clone(),
                 citations: Vec::new(),
@@ -293,7 +294,7 @@ pub async fn run_claude_driver(
                         }
                         let msg = ChatMessage {
                             id: format!("user-{}", chrono::Local::now().timestamp_millis()),
-                            role: "user".to_string(),
+                            role: ChatRole::User,
                             blocks,
                             created_at: now_timestamp(),
                         };
@@ -525,7 +526,7 @@ pub async fn run_claude_driver(
                                 emitter
                                     .push_assistant_message(ChatMessage {
                                         id: msg_id,
-                                        role: "assistant".to_string(),
+                                        role: ChatRole::Assistant,
                                         blocks,
                                         created_at: now_timestamp(),
                                     })
@@ -613,7 +614,7 @@ pub async fn run_claude_driver(
                                     emitter
                                         .push_approval_request(PendingApproval {
                                             request_id,
-                                            kind: if is_question { "question".to_string() } else { "permission".to_string() },
+                                            kind: if is_question { ApprovalKind::Question } else { ApprovalKind::Permission },
                                             tool_name,
                                             summary,
                                             input,

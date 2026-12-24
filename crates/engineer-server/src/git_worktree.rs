@@ -363,6 +363,7 @@ pub struct TurnFileSnapshot {
     pub hash: u64,
 }
 
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct TurnFileChange {
     pub target_id: String,
