@@ -7,7 +7,7 @@ use engineer_core::sessions::{SessionMode, SessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chat::ChatMessage;
+use crate::chat::{ChatMessage, ChatRole};
 use crate::settings::build_agents_dto;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -352,7 +352,7 @@ fn session_usage_with_pricing(
                         match block {
                             crate::chat::ChatBlock::Text { text, .. }
                             | crate::chat::ChatBlock::Questions { text, .. } => {
-                                if msg.role == "user" {
+                                if msg.role == ChatRole::User {
                                     est_input_chars += text.len() as u64;
                                 } else {
                                     est_output_chars += text.len() as u64;

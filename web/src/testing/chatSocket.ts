@@ -1,5 +1,6 @@
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
+import type { ChatClientMsg, ChatMessage, ChatServerEvent, PendingApproval } from "../generated/chat";
 
 /** A stand-in for the chat connection. Tests play the server through it. */
 export class ChatSocket {
@@ -11,7 +12,7 @@ export class ChatSocket {
   onclose: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  sent: Record<string, unknown>[] = [];
+  sent: ChatClientMsg[] = [];
 
   constructor(readonly url: string) {
     ChatSocket.all.push(this);
@@ -26,14 +27,14 @@ export class ChatSocket {
   }
 
   send(data: string) {
-    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+    this.sent.push(JSON.parse(data) as ChatClientMsg);
   }
 
   close() {
     this.readyState = 3;
   }
 
-  receive(...events: Record<string, unknown>[]) {
+  receive(...events: object[]) {
     act(() => events.forEach((event) => this.onmessage?.({ data: JSON.stringify(event) })));
   }
 
@@ -45,18 +46,31 @@ export class ChatSocket {
   }
 }
 
-export const chatMessage = (id: string, role: string, text: string) => ({
+export const chatMessage = (id: string, role: ChatMessage["role"], text: string): ChatMessage => ({
   id, role, blocks: [{ type: "text", text }], created_at: "",
 });
 
-export const chatSnapshot = (sessionId: string, rest: Record<string, unknown> = {}) => ({
+export const chatApproval = (request_id: string): PendingApproval => ({
+  request_id, kind: "permission", tool_name: "Bash", summary: "", input: {}, questions: [],
+});
+
+type Snapshot = Extract<ChatServerEvent, { type: "snapshot" }>;
+
+export const chatSnapshot = (session_id: string, rest: object = {}): Snapshot => ({
   type: "snapshot",
-  session_id: sessionId,
+  session_id,
   runner: "claude",
-  messages: [],
-  active_turn: false,
+  branch: null,
+  status: "idle",
   approval_level: "ask",
+  current_model: null,
   available_models: [],
+  messages: [],
+  pending_approvals: [],
+  queued_prompts: [],
+  active_turn: false,
+  live_thinking: "",
+  live_text: "",
   ...rest,
 });
 

@@ -8,6 +8,8 @@ mod drivers;
 pub mod handoff;
 mod models;
 mod protocol;
+#[cfg(test)]
+mod protocol_types;
 mod transport;
 
 pub use models::{list_opencode_models, probe_runner_models};
@@ -380,7 +382,7 @@ impl RunningChat {
 
             let divider_msg = ChatMessage {
                 id: format!("switch-{}", chrono::Local::now().timestamp_millis()),
-                role: "system".to_string(),
+                role: ChatRole::System,
                 blocks: vec![ChatBlock::Text {
                     text: handoff::switch_divider_text(&from_runner, &new_runner),
                     citations: Vec::new(),
@@ -1017,7 +1019,7 @@ impl ChatEmitter {
         }
         self.push_assistant_message(ChatMessage {
             id: format!("asst-{}", chrono::Local::now().timestamp_millis()),
-            role: "assistant".to_string(),
+            role: ChatRole::Assistant,
             blocks,
             created_at: now_timestamp(),
         })
@@ -1027,7 +1029,7 @@ impl ChatEmitter {
     pub async fn push_tool_call(&self, call_id: String, name: String, input: serde_json::Value) {
         let msg = ChatMessage {
             id: format!("tool-{call_id}"),
-            role: "assistant".to_string(),
+            role: ChatRole::Assistant,
             blocks: vec![ChatBlock::ToolCall {
                 call_id: call_id.clone(),
                 name: name.clone(),
@@ -1063,7 +1065,7 @@ impl ChatEmitter {
         let display_output = activity::bounded(&output);
         let msg = ChatMessage {
             id: format!("toolres-{call_id}"),
-            role: "assistant".to_string(),
+            role: ChatRole::Assistant,
             blocks: vec![ChatBlock::ToolResult {
                 call_id: call_id.clone(),
                 name: name.clone(),
@@ -1140,7 +1142,7 @@ impl ChatEmitter {
                         let files_changed = changed.len() as u32;
                         let changes_msg = ChatMessage {
                             id: format!("changes-{}", chrono::Local::now().timestamp_millis()),
-                            role: "assistant".to_string(),
+                            role: ChatRole::Assistant,
                             blocks: vec![ChatBlock::FileChanges {
                                 files_changed,
                                 total_additions,
@@ -1198,7 +1200,7 @@ impl ChatEmitter {
         let message = message.into();
         let msg = ChatMessage {
             id: format!("err-{}", chrono::Local::now().timestamp_millis()),
-            role: "system".to_string(),
+            role: ChatRole::System,
             blocks: vec![ChatBlock::Text {
                 text: message.clone(),
                 citations: Vec::new(),
@@ -1592,8 +1594,10 @@ pub async fn attach_chat_socket(
                         let _ = ws_tx.send(Message::Close(None)).await;
                         break;
                     }
-                    if ws_tx.send(Message::Text(r#"{"type":"heartbeat"}"#.into())).await.is_err() {
-                        break;
+                    if let Ok(json) = serde_json::to_string(&ChatServerEvent::Heartbeat) {
+                        if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1846,7 +1850,7 @@ mod tests {
             emitter
                 .push_assistant_message(ChatMessage {
                     id: "assistant-message".into(),
-                    role: "assistant".into(),
+                    role: ChatRole::Assistant,
                     blocks: vec![ChatBlock::Text {
                         text: "Final answer".into(),
                         citations: Vec::new(),
@@ -2052,7 +2056,7 @@ read -r end
         let previous = test_running_chat(tmp.path(), &rec.id, "fixture");
         let message = ChatMessage {
             id: "previous-progress".to_string(),
-            role: "assistant".to_string(),
+            role: ChatRole::Assistant,
             blocks: vec![ChatBlock::Text {
                 text: format!(
                     "Original task progress. {}",
@@ -2115,7 +2119,7 @@ read -r end
         };
         emitter.persist_message(&ChatMessage {
             id: "assistant-1".into(),
-            role: "assistant".into(),
+            role: ChatRole::Assistant,
             blocks: vec![ChatBlock::Text {
                 text: "Earlier answer".into(),
                 citations: Vec::new(),
@@ -2371,8 +2375,8 @@ read -r end
         assert!(st.live_text.is_empty());
         assert!(st.available_models.is_empty());
         assert_eq!(st.messages.len(), 2);
-        assert_eq!(st.messages[0].role, "system");
-        assert_eq!(st.messages[1].role, "system");
+        assert_eq!(st.messages[0].role, ChatRole::System);
+        assert_eq!(st.messages[1].role, ChatRole::System);
         drop(st);
 
         let sessions = list_sessions(tmp.path()).unwrap();
@@ -2559,7 +2563,7 @@ read -r end
         emitter
             .push_user_message(ChatMessage {
                 id: "user-1".into(),
-                role: "user".into(),
+                role: ChatRole::User,
                 blocks: vec![ChatBlock::Text {
                     text: "taken".into(),
                     citations: Vec::new(),
@@ -3109,7 +3113,7 @@ read -r end
         emitter
             .push_user_message(ChatMessage {
                 id: "user-1".to_string(),
-                role: "user".to_string(),
+                role: ChatRole::User,
                 blocks: vec![ChatBlock::Text {
                     text: "hello".to_string(),
                     citations: Vec::new(),
@@ -3160,7 +3164,7 @@ read -r end
         emitter
             .push_assistant_message(ChatMessage {
                 id: "asst-direct".to_string(),
-                role: "assistant".to_string(),
+                role: ChatRole::Assistant,
                 blocks: vec![ChatBlock::Text {
                     text: "See [1].".to_string(),
                     citations: Vec::new(),

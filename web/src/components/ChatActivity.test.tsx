@@ -8,10 +8,16 @@ import {
   transcriptActivity,
   reduceActivity,
   type Activity,
+  type ActivityRow,
 } from "../utils/chatActivity";
-import type { ChatBlock, ChatMessage } from "../types";
+import type { ChatServerEvent } from "../generated/chat";
+import type { ChatAttachmentRef, ChatBlock, ChatMessage } from "../types";
 
 afterEach(cleanup);
+
+const row = (id: string, title: string, status: string, detail: string): ActivityRow => ({
+  id, title, status, detail, started_at: null, completed_at: null,
+});
 
 const agents: Activity = {
   kind: "agents",
@@ -20,13 +26,13 @@ const agents: Activity = {
   status: "",
   detail: "",
   rows: [
-    { id: "a", title: "Explorer", status: "completed", detail: "Inspected the routes" },
-    { id: "b", title: "Reviewer", status: "running", detail: "" },
-    { id: "attempt:3", title: "spawnAgent", status: "failed", detail: "Missing thread" },
+    row("a", "Explorer", "completed", "Inspected the routes"),
+    row("b", "Reviewer", "running", ""),
+    row("attempt:3", "spawnAgent", "failed", "Missing thread"),
   ],
 };
 
-function update(activity: Activity) {
+function update(activity: Activity): ChatServerEvent & { type: "activity_updated" } {
   return {
     type: "activity_updated",
     message: { id: "group", role: "assistant", created_at: "", blocks: [{ type: "activity", activity }] },
@@ -46,7 +52,7 @@ describe("chat activity", () => {
   });
   it("ignores duplicate and out-of-order snapshots without moving the activity", () => {
     const first = reduceActivity([], update(agents));
-    const next = reduceActivity(first, { type: "tool_call", call_id: "x", name: "test" });
+    const next = reduceActivity(first, { type: "tool_call", call_id: "x", name: "test", input: {} });
     const current = reduceActivity(next, update({ ...agents, revision: 2 }));
     expect(reduceActivity(current, update(agents))).toBe(current);
     expect(current.map((m) => m.id)).toEqual(["group", "tool-x"]);
@@ -63,7 +69,12 @@ describe("chat activity", () => {
       [legacy],
       update({ ...agents, kind: "progress", title: "x", rows: [], detail: "partial" }),
     );
-    const done = { type: "tool_result", call_id: "x", output: "final", images: [{ filename: "image.png" }] };
+    const image: ChatAttachmentRef = {
+      id: "i", filename: "image.png", mime_type: "image/png", is_image: true, url: "/i", path: "",
+    };
+    const done: ChatBlock & { type: "tool_result" } = {
+      type: "tool_result", call_id: "x", name: "cmd", output: "final", is_error: false, images: [image],
+    };
     const result = reduceActivity(reduceActivity(live, done), done);
     expect(result).toHaveLength(2);
     expect(result[0]).toEqual(legacy);
@@ -130,7 +141,7 @@ describe("buildChatEntries", () => {
       },
     ];
     const results = new Map<string, Extract<ChatBlock, { type: "tool_result" }>>([
-      ["c2", { type: "tool_result", call_id: "c2", name: "Bash", output: "err", is_error: true }],
+      ["c2", { type: "tool_result", call_id: "c2", name: "Bash", output: "err", is_error: true, images: [] }],
     ]);
 
     const entries = buildChatEntries(messages, results);

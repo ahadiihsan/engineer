@@ -1,52 +1,21 @@
-import type { ChatAttachmentRef, ChatBlock, ChatMessage } from "../types";
+import type { ChatServerEvent } from "../generated/chat";
+import type { ChatBlock, ChatMessage } from "../types";
 
-export interface ActivityRow {
-  id: string;
-  title: string;
-  status: string;
-  detail: string;
-  started_at?: number | null;
-  completed_at?: number | null;
-}
+export type { Activity, ActivityRow } from "../generated/chat";
 
-export interface Activity {
-  kind: "turn" | "notice" | "review" | "agents" | "plan" | "diff" | "progress";
-  title: string;
-  status: string;
-  detail: string;
-  rows: ActivityRow[];
-  revision: number;
-}
+type ActivityEvent = Extract<ChatServerEvent, { type: "activity_updated" | "tool_call" | "tool_result" }>;
 
 // Both chat surfaces consume the same stream. Keep the original position when
 // the server sends a newer revision or replays an event after a snapshot.
-export function reduceActivity(messages: ChatMessage[], event: Record<string, unknown>): ChatMessage[] {
+export function reduceActivity(messages: ChatMessage[], event: ActivityEvent): ChatMessage[] {
   let next: ChatMessage;
   if (event.type === "activity_updated") {
-    next = event.message as ChatMessage;
-    if (next?.blocks?.[0]?.type !== "activity") return messages;
+    next = event.message;
+    if (next.blocks[0]?.type !== "activity") return messages;
   } else {
-    if (typeof event.call_id !== "string") return messages;
-    const call_id = event.call_id;
-    const name = typeof event.name === "string" ? event.name : "tool";
+    const { call_id } = event;
     const result = event.type === "tool_result";
-    next = {
-      id: (result ? "toolres-" : "tool-") + call_id,
-      role: "assistant",
-      created_at: "",
-      blocks: [
-        result
-          ? {
-              type: "tool_result",
-              call_id,
-              name,
-              output: typeof event.output === "string" ? event.output : "",
-              is_error: Boolean(event.is_error),
-              images: Array.isArray(event.images) ? (event.images as ChatAttachmentRef[]) : [],
-            }
-          : { type: "tool_call", call_id, name, input: event.input },
-      ],
-    };
+    next = { id: (result ? "toolres-" : "tool-") + call_id, role: "assistant", created_at: "", blocks: [event] };
     if (result)
       messages = messages.filter((m) => {
         const b = m.blocks[0];

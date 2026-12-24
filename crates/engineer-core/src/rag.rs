@@ -25,6 +25,7 @@ pub const EXCLUDED_DIR_NAMES: &[&str] = &[
 ];
 
 /// Origin of a tracked Context Resource entry.
+#[cfg_attr(feature = "ts-types", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceSourceKind {
