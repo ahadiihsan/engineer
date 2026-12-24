@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineerError, Result};
-use crate::sql_mcp::SqlMcpConfig;
 
 /// Embedding backend selector for local Context Resources RAG.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,8 +342,9 @@ pub struct GlobalConfig {
     pub workspaces: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub github_issue_listener: bool,
-    #[serde(default)]
-    pub sql_mcp: SqlMcpConfig,
+    // Preserve retired settings across saves until their owning package imports them.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_yaml::Value>,
     #[serde(default)]
     pub gcloud: GcloudConfig,
     #[serde(default)]

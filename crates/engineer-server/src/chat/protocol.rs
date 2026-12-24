@@ -205,6 +205,8 @@ pub enum ChatBlock {
         text: String,
     },
     ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
         call_id: String,
         name: String,
         input: serde_json::Value,
@@ -328,6 +330,8 @@ pub enum ChatServerEvent {
         citations: Vec<ChatCitation>,
     },
     ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_server: Option<String>,
         call_id: String,
         name: String,
         input: serde_json::Value,
@@ -443,8 +447,6 @@ pub struct ChatLaunchConfig {
     pub resume: bool,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
-    pub sql_mcp_enabled: bool,
-    pub sql_mcp_internal: bool,
     /// Upstream agent session/thread ID persisted from a previous run, used
     /// to resolve the agent's real title. Captured live by drivers on new runs.
     pub agent_session_id: Option<String>,

@@ -33,8 +33,6 @@ pub struct PtyLaunchConfig {
     pub extra_source_dirs: Vec<PathBuf>,
     pub seed_prompt: Option<String>,
     pub resume: bool,
-    pub sql_mcp_enabled: bool,
-    pub sql_mcp_internal: bool,
 }
 
 pub struct RunningPty {
@@ -402,14 +400,6 @@ fn build_runner_command(cfg: &PtyLaunchConfig) -> RunnerWrapper {
         cmd.env_remove("ENGINEER_STAGE");
     }
     cmd.env("ENGINEER_SESSION_ID", &cfg.session_id);
-    cmd.env(
-        "ENGINEER_SQL_MCP_ENABLED",
-        if cfg.sql_mcp_enabled { "1" } else { "0" },
-    );
-    cmd.env(
-        "ENGINEER_SQL_MCP_INTERNAL",
-        if cfg.sql_mcp_internal { "1" } else { "0" },
-    );
     RunnerWrapper(cmd)
 }
 
@@ -431,8 +421,6 @@ mod tests {
             extra_source_dirs: Vec::new(),
             seed_prompt: Some("hello world".into()),
             resume,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
         }
     }
 

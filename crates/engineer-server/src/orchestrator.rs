@@ -458,8 +458,6 @@ impl Orchestrator {
             resume: false,
             model,
             thinking_level,
-            sql_mcp_enabled: global.sql_mcp.enabled,
-            sql_mcp_internal: global.sql_mcp.mcp_internal,
             agent_session_id: None,
         };
 
@@ -833,8 +831,6 @@ impl Orchestrator {
             resume: false,
             model,
             thinking_level,
-            sql_mcp_enabled: global.sql_mcp.enabled,
-            sql_mcp_internal: global.sql_mcp.mcp_internal,
             agent_session_id: None,
         };
         let (_running, turn_rx) =
@@ -979,8 +975,6 @@ impl Orchestrator {
                 resume: false,
                 model,
                 thinking_level,
-                sql_mcp_enabled: global.sql_mcp.enabled,
-                sql_mcp_internal: global.sql_mcp.mcp_internal,
                 agent_session_id: None,
             };
             let (_running, turn_rx) =

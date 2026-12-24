@@ -18,6 +18,12 @@ pub(crate) fn build(state: Arc<AppState>) -> Router {
         .merge(features::work_items::routes())
         .merge(features::sessions::routes())
         .merge(settings_routes())
+        .route("/api/chat/skills", get(crate::chat::skills::list))
+        .route("/api/plugins/catalog/{id}", post(crate::plugins::install))
+        .route(
+            "/api/plugins",
+            get(crate::plugins::list).post(crate::plugins::change),
+        )
         .merge(embeddings_routes())
         .merge(context_resources_routes())
         .merge(github_routes())
@@ -44,18 +50,6 @@ fn settings_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/settings/gcloud/login",
             post(settings::post_gcloud_login),
-        )
-        .route(
-            "/api/settings/sql-mcp/credentials",
-            post(settings::create_sql_credential),
-        )
-        .route(
-            "/api/settings/sql-mcp/credentials/{id}",
-            put(settings::update_sql_credential).delete(settings::delete_sql_credential),
-        )
-        .route(
-            "/api/settings/sql-mcp/credentials/{id}/test",
-            post(settings::test_sql_credential),
         )
         .route(
             "/api/workspaces/{workspace}",

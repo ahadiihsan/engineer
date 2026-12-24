@@ -1,18 +1,19 @@
 //! Stdio JSON-RPC 2.0 MCP server for IDE and CLI coding agents (`engineer-mcp`).
 //!
 //! Tool dispatch is partitioned by capability (`workflow` tools in this module,
-//! `context_resources` for workspace RAG/files, and `sql_bridge` for SQL MCP)
+//! `context_resources` for workspace RAG/files, and the plugin registry for MCP providers)
 //! so external/built-in tool providers can be registered cleanly.
 
 use std::path::{Path, PathBuf};
 
 use engineer_core::citations::{CodeCitationSource, CODE_CITATION_PROMPT};
-use engineer_core::config::{resolve_workspace, GlobalConfig, WorkspaceConfig};
+use engineer_core::config::{resolve_workspace, WorkspaceConfig};
 use engineer_core::domain::paths::{
     is_protected_control_plane_path, sanitize_relative_path as core_sanitize_relative_path,
 };
 use engineer_core::execution::{load_execution_state, save_execution_state, ExecState};
 use engineer_core::manifest::build_context_manifest;
+use engineer_core::plugins::Registry;
 use engineer_core::rewind::request_rewind;
 use engineer_core::state::{
     advance_work_item, append_revision_log, list_work_items, load_work_item,
@@ -25,7 +26,6 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod context_resources;
-mod sql_bridge;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -164,7 +164,7 @@ fn handle_line_in_scope(
     }
 }
 
-fn tool_definitions(global_config_path: &Path) -> Value {
+fn core_tools(workspace_session: bool) -> Value {
     let mut tools = json!([
         {
             "name": "list_work_items",
@@ -318,7 +318,7 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         }
     ]);
 
-    if is_workspace_session() {
+    if workspace_session {
         if let Some(arr) = tools.as_array_mut() {
             arr.push(json!({
                 "name": "propose_branch_switch",
@@ -362,14 +362,24 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         }));
     }
 
-    if let Ok(global) = GlobalConfig::load(global_config_path) {
-        if global.sql_mcp.enabled && global.sql_mcp.mcp_internal {
-            if let Some(arr) = tools.as_array_mut() {
-                arr.extend(sql_bridge::sql_tool_definitions());
-            }
-        }
-    }
+    tools
+}
 
+pub fn reserved_tool_names() -> Vec<String> {
+    core_tools(true)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn tool_definitions(global_config_path: &Path) -> Value {
+    let mut tools = core_tools(is_workspace_session());
+    tools
+        .as_array_mut()
+        .unwrap()
+        .extend(Registry::open(global_config_path).tools());
     tools
 }
 
@@ -382,7 +392,10 @@ fn call_tool(
 ) -> Value {
     let ws_override = args.get("workspace").and_then(|v| v.as_str());
     let scope_check = scope.map_or(Ok(()), |scope| scope.validate(name, args, ws_override));
-    let result = scope_check.and_then(|()| match name {
+    if let Err(err) = scope_check {
+        return json!({"content": [{ "type": "text", "text": err }], "isError": true});
+    }
+    let result = match name {
         "list_work_items" => handle_list(ws_override, global_config_path, cwd),
         "get_stage_context" => handle_get_context(args, ws_override, global_config_path, cwd),
         "submit_stage_artifact" => {
@@ -405,11 +418,11 @@ fn call_tool(
         | "remove_context_resource"
         | "search_context_resources" => resolve_ws(ws_override, global_config_path, cwd)
             .and_then(|ws| context_resources::handle_tool(name, args, &ws, global_config_path)),
-        sql_name if sql_name.starts_with("sql_") => {
-            sql_bridge::handle_sql_tool(sql_name, args, global_config_path, cwd)
-        }
-        unknown => Err(format!("Unknown tool: {unknown}")),
-    });
+        _ => match Registry::open(global_config_path).call(name, args, cwd) {
+            Ok(result) => return result,
+            Err(error) => Err(error),
+        },
+    };
 
     match result {
         Ok(payload) => json!({
@@ -900,6 +913,7 @@ fn sanitize_relative_path(raw: &str) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use engineer_core::config::init_workspace;
+    use engineer_core::config::GlobalConfig;
     use engineer_core::state::{create_work_item, WorkType};
     use tempfile::TempDir;
 
@@ -977,101 +991,6 @@ mod tests {
     }
 
     #[test]
-    fn sql_mcp_tools_respect_enabled_and_internal_flags_and_project_binding() {
-        use chrono::Utc;
-        use engineer_core::sql_mcp::{
-            encrypt_secret, load_or_create_master_key, DbCredentialRecord, DbType, SslMode,
-        };
-
-        let tmp = TempDir::new().unwrap();
-        let global_cfg = tmp.path().join("config.yaml");
-        let artifacts = tmp.path().join("artifacts");
-        let repo = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).unwrap();
-
-        let key = load_or_create_master_key(&global_cfg).unwrap();
-        let enc = encrypt_secret(&key, "supersecret").unwrap();
-
-        let mut global = GlobalConfig::load(&global_cfg).unwrap();
-        global.sql_mcp.enabled = true;
-        global.sql_mcp.mcp_internal = true;
-        global.sql_mcp.credentials.push(DbCredentialRecord {
-            id: "db_demo".to_string(),
-            name: "Demo DB".to_string(),
-            db_type: DbType::Postgres,
-            host: "localhost".to_string(),
-            port: Some(5432),
-            database: "demo_dev".to_string(),
-            username: "postgres".to_string(),
-            ssl_mode: SslMode::Prefer,
-            environment: "development".to_string(),
-            projects: vec!["demo".to_string()],
-            extra_params: None,
-            encrypted_password: Some(enc.clone()),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
-        global.sql_mcp.credentials.push(DbCredentialRecord {
-            id: "db_other".to_string(),
-            name: "Other Project DB".to_string(),
-            db_type: DbType::Postgres,
-            host: "localhost".to_string(),
-            port: Some(5432),
-            database: "other_prod".to_string(),
-            username: "postgres".to_string(),
-            ssl_mode: SslMode::Require,
-            environment: "production".to_string(),
-            projects: vec!["other".to_string()],
-            extra_params: None,
-            encrypted_password: Some(enc),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
-        global.save(&global_cfg).unwrap();
-
-        // Expose the six SQL tools when the internal bridge is enabled.
-        let list_resp = handle_line(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
-            &global_cfg,
-            &repo,
-        )
-        .unwrap();
-        let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 20);
-
-        // sql_list_databases filters to "demo" workspace and hides password
-        let db_resp = handle_line(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sql_list_databases","arguments":{}}}"#,
-            &global_cfg,
-            &repo,
-        )
-        .unwrap();
-        let text = db_resp.result.unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(text.contains("db_demo"));
-        assert!(!text.contains("db_other"));
-        assert!(!text.contains("supersecret"));
-
-        // Disabling the internal bridge leaves only the built-in tools.
-        global.sql_mcp.mcp_internal = false;
-        global.save(&global_cfg).unwrap();
-        let list_resp2 = handle_line(
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
-            &global_cfg,
-            &repo,
-        )
-        .unwrap();
-        let tools2 = list_resp2.result.unwrap()["tools"]
-            .as_array()
-            .unwrap()
-            .len();
-        assert_eq!(tools2, 14);
-    }
-
-    #[test]
     fn triage_evidence_auto_lists_in_brief_and_enforces_read_only() {
         let tmp = TempDir::new().unwrap();
         let global_cfg = tmp.path().join("config.yaml");
@@ -1086,9 +1005,6 @@ mod tests {
         let mut global = GlobalConfig::load(&global_cfg).unwrap();
         global.gcloud.enabled = true;
         global.gcloud.read_only = false;
-        global.sql_mcp.enabled = true;
-        global.sql_mcp.mcp_internal = true;
-        global.sql_mcp.enable_write_operations = true;
         global.save(&global_cfg).unwrap();
 
         // Triage stage always enforces GCloud read-only rule even if gcloud.read_only is false.
@@ -1142,20 +1058,6 @@ mod tests {
         assert!(brief.contains("- [evidence/01-logs.md](evidence/01-logs.md)"));
         assert!(brief.contains("- [evidence/02-timeline.md](evidence/02-timeline.md)"));
         assert!(brief.contains("- [evidence/03-db-orders.md](evidence/03-db-orders.md)"));
-
-        // Mutating SQL is rejected at triage stage even when enable_write_operations is true.
-        let sql_resp = handle_line(
-            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sql_execute_query","arguments":{"work_item_id":"BUG-10","db_type":"sqlite","connection_string":":memory:","query":"DELETE FROM orders"}}}"#,
-            &global_cfg,
-            &repo,
-        )
-        .unwrap();
-        let sql_result = sql_resp.result.unwrap();
-        assert_eq!(sql_result["isError"], true);
-        assert!(sql_result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("strictly read-only"));
     }
 
     #[test]

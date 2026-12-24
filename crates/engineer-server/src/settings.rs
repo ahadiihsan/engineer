@@ -10,21 +10,9 @@ use engineer_core::config::{
     init_standalone_workspace, init_workspace, GitHubProject, GlobalConfig, TargetRepo,
     WorkspaceConfig,
 };
-use engineer_core::sql_mcp::{
-    decrypt_secret, encrypt_secret, load_or_create_master_key, new_credential_id,
-    redact_connection_secrets, DbCredentialRecord, DbCredentialView, DbType, SslMode,
-};
 use serde::{Deserialize, Serialize};
 
 use crate::{github, github_project, load_ws, ApiError, AppState};
-
-#[derive(Serialize)]
-pub struct SqlMcpSettingsDto {
-    pub enabled: bool,
-    pub mcp_internal: bool,
-    pub enable_write_operations: bool,
-    pub credentials: Vec<DbCredentialView>,
-}
 
 #[derive(Serialize)]
 pub struct GcloudSettingsDto {
@@ -48,7 +36,6 @@ pub struct AgentSettingDto {
 pub struct Settings {
     github_issue_listener: bool,
     github_error: Option<String>,
-    sql_mcp: SqlMcpSettingsDto,
     gcloud: GcloudSettingsDto,
     agents: Vec<AgentSettingDto>,
 }
@@ -56,9 +43,6 @@ pub struct Settings {
 #[derive(Deserialize)]
 pub struct ListenerSetting {
     github_issue_listener: Option<bool>,
-    sql_mcp_enabled: Option<bool>,
-    sql_mcp_internal: Option<bool>,
-    sql_mcp_enable_write_operations: Option<bool>,
     gcloud_enabled: Option<bool>,
     gcloud_read_only: Option<bool>,
     agents_enabled: Option<BTreeMap<String, bool>>,
@@ -130,20 +114,6 @@ pub(crate) fn build_agents_dto(global: &GlobalConfig) -> Vec<AgentSettingDto> {
         .collect()
 }
 
-fn build_sql_mcp_dto(global: &GlobalConfig) -> SqlMcpSettingsDto {
-    SqlMcpSettingsDto {
-        enabled: global.sql_mcp.enabled,
-        mcp_internal: global.sql_mcp.mcp_internal,
-        enable_write_operations: global.sql_mcp.enable_write_operations,
-        credentials: global
-            .sql_mcp
-            .credentials
-            .iter()
-            .map(DbCredentialView::from)
-            .collect(),
-    }
-}
-
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Settings>, ApiError> {
     let global = GlobalConfig::load(&state.global_config_path)?;
     Ok(Json(Settings {
@@ -153,7 +123,6 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> Result<Json<Set
         } else {
             None
         },
-        sql_mcp: build_sql_mcp_dto(&global),
         gcloud: GcloudSettingsDto {
             enabled: global.gcloud.enabled,
             read_only: global.gcloud.read_only,
@@ -173,15 +142,6 @@ pub async fn put_settings(
             global.github_issue_listener = v;
             *crate::http::lock_unpoisoned(&state.github_error) = None;
             state.github_changed.notify_one();
-        }
-        if let Some(v) = body.sql_mcp_enabled {
-            global.sql_mcp.enabled = v;
-        }
-        if let Some(v) = body.sql_mcp_internal {
-            global.sql_mcp.mcp_internal = v;
-        }
-        if let Some(v) = body.sql_mcp_enable_write_operations {
-            global.sql_mcp.enable_write_operations = v;
         }
         if let Some(v) = body.gcloud_enabled {
             global.gcloud.enabled = v;
@@ -242,375 +202,6 @@ pub async fn get_agent_models(
         cache.insert(id.clone(), models.clone());
     }
     Ok(Json(serde_json::json!({ "id": id, "models": models })))
-}
-
-fn default_env() -> String {
-    "development".to_string()
-}
-
-#[derive(Deserialize)]
-pub struct CreateSqlCredentialBody {
-    pub name: String,
-    pub db_type: DbType,
-    #[serde(default)]
-    pub host: String,
-    pub port: Option<u16>,
-    pub database: String,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub ssl_mode: SslMode,
-    #[serde(default = "default_env")]
-    pub environment: String,
-    #[serde(default)]
-    pub projects: Vec<String>,
-    pub extra_params: Option<String>,
-    pub password: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct UpdateSqlCredentialBody {
-    pub name: String,
-    pub db_type: DbType,
-    #[serde(default)]
-    pub host: String,
-    pub port: Option<u16>,
-    pub database: String,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub ssl_mode: SslMode,
-    #[serde(default = "default_env")]
-    pub environment: String,
-    #[serde(default)]
-    pub projects: Vec<String>,
-    pub extra_params: Option<String>,
-    pub replace_password: Option<String>,
-}
-
-fn normalize_projects(projects: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for p in projects {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-fn validate_credential_fields(
-    name: &str,
-    db_type: DbType,
-    host: &str,
-    database: &str,
-    environment: &str,
-) -> Result<(), ApiError> {
-    if name.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "Credential name is required.".to_string(),
-        ));
-    }
-    if environment.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "Environment is required.".to_string(),
-        ));
-    }
-    if database.trim().is_empty() {
-        return Err(ApiError::bad_request(if db_type == DbType::Sqlite {
-            "SQLite database file path is required.".to_string()
-        } else {
-            "Database name is required.".to_string()
-        }));
-    }
-    if db_type != DbType::Sqlite && host.trim().is_empty() {
-        return Err(ApiError::bad_request("Host is required.".to_string()));
-    }
-    Ok(())
-}
-
-pub async fn create_sql_credential(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateSqlCredentialBody>,
-) -> Result<(StatusCode, Json<SqlMcpSettingsDto>), ApiError> {
-    validate_credential_fields(
-        &body.name,
-        body.db_type,
-        &body.host,
-        &body.database,
-        &body.environment,
-    )?;
-
-    let _guard = crate::http::lock_unpoisoned(&state.mutations);
-    let mut global = GlobalConfig::load(&state.global_config_path)?;
-    let encrypted_password = match body.password {
-        Some(pw) if !pw.is_empty() => {
-            let key = load_or_create_master_key(&state.global_config_path)?;
-            Some(encrypt_secret(&key, &pw)?)
-        }
-        _ => None,
-    };
-
-    let now = Utc::now();
-    let record = DbCredentialRecord {
-        id: new_credential_id(),
-        name: body.name.trim().to_string(),
-        db_type: body.db_type,
-        host: body.host.trim().to_string(),
-        port: body.port,
-        database: body.database.trim().to_string(),
-        username: body.username.trim().to_string(),
-        ssl_mode: body.ssl_mode,
-        environment: body.environment.trim().to_string(),
-        projects: normalize_projects(body.projects),
-        extra_params: body
-            .extra_params
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        encrypted_password,
-        created_at: now,
-        updated_at: now,
-    };
-    global.sql_mcp.credentials.push(record);
-    global.save(&state.global_config_path)?;
-    Ok((StatusCode::CREATED, Json(build_sql_mcp_dto(&global))))
-}
-
-pub async fn update_sql_credential(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateSqlCredentialBody>,
-) -> Result<Json<SqlMcpSettingsDto>, ApiError> {
-    validate_credential_fields(
-        &body.name,
-        body.db_type,
-        &body.host,
-        &body.database,
-        &body.environment,
-    )?;
-
-    let _guard = crate::http::lock_unpoisoned(&state.mutations);
-    let mut global = GlobalConfig::load(&state.global_config_path)?;
-    let new_encrypted_password = match body.replace_password {
-        Some(pw) if !pw.is_empty() => {
-            let key = load_or_create_master_key(&state.global_config_path)?;
-            Some(encrypt_secret(&key, &pw)?)
-        }
-        _ => None,
-    };
-
-    let record = global
-        .sql_mcp
-        .credentials
-        .iter_mut()
-        .find(|c| c.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("Credential `{id}` not found")))?;
-
-    record.name = body.name.trim().to_string();
-    record.db_type = body.db_type;
-    record.host = body.host.trim().to_string();
-    record.port = body.port;
-    record.database = body.database.trim().to_string();
-    record.username = body.username.trim().to_string();
-    record.ssl_mode = body.ssl_mode;
-    record.environment = body.environment.trim().to_string();
-    record.projects = normalize_projects(body.projects);
-    record.extra_params = body
-        .extra_params
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(enc) = new_encrypted_password {
-        record.encrypted_password = Some(enc);
-    }
-    record.updated_at = Utc::now();
-
-    global.save(&state.global_config_path)?;
-    Ok(Json(build_sql_mcp_dto(&global)))
-}
-
-pub async fn delete_sql_credential(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<SqlMcpSettingsDto>, ApiError> {
-    let _guard = crate::http::lock_unpoisoned(&state.mutations);
-    let mut global = GlobalConfig::load(&state.global_config_path)?;
-    let before = global.sql_mcp.credentials.len();
-    global.sql_mcp.credentials.retain(|c| c.id != id);
-    if global.sql_mcp.credentials.len() == before {
-        return Err(ApiError::not_found(format!("Credential `{id}` not found")));
-    }
-    global.save(&state.global_config_path)?;
-    Ok(Json(build_sql_mcp_dto(&global)))
-}
-
-#[derive(Serialize)]
-pub struct TestConnectionResult {
-    pub ok: bool,
-    pub message: String,
-    pub latency_ms: u128,
-}
-
-pub async fn test_sql_credential(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<Json<TestConnectionResult>, ApiError> {
-    let global = GlobalConfig::load(&state.global_config_path)?;
-    let cred = global
-        .sql_mcp
-        .credentials
-        .iter()
-        .find(|c| c.id == id)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found(format!("Credential `{id}` not found")))?;
-
-    let password = if let Some(enc) = &cred.encrypted_password {
-        let key = load_or_create_master_key(&state.global_config_path)?;
-        Some(decrypt_secret(&key, enc)?)
-    } else {
-        None
-    };
-    let db_type = cred.db_type.as_str().to_string();
-    let connection_string = cred.build_connection_string(password.as_deref());
-    let redact_dsn = connection_string.clone();
-
-    let started = std::time::Instant::now();
-    let outcome =
-        tokio::task::spawn_blocking(move || run_sql_mcp_ping(&db_type, &connection_string))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-    let latency_ms = started.elapsed().as_millis();
-
-    match outcome {
-        Ok(()) => Ok(Json(TestConnectionResult {
-            ok: true,
-            message: "Connection succeeded".to_string(),
-            latency_ms,
-        })),
-        Err(err) => Ok(Json(TestConnectionResult {
-            ok: false,
-            message: redact_connection_secrets(&err, &redact_dsn, password.as_deref()),
-            latency_ms,
-        })),
-    }
-}
-
-fn run_sql_mcp_ping(db_type: &str, connection_string: &str) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
-
-    let mut cmd = if let Ok(bin) = std::env::var("ENGINEER_SQL_MCP_BIN") {
-        if bin.ends_with(".js") || bin.ends_with(".mjs") {
-            let mut c = Command::new("node");
-            c.arg(bin);
-            c
-        } else {
-            Command::new(bin)
-        }
-    } else if Command::new("which")
-        .arg("sql-mcp")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
-        Command::new("sql-mcp")
-    } else {
-        let mut c = Command::new("npx");
-        c.arg("-y").arg("@adetxt/sql-mcp");
-        c
-    };
-
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed to start @adetxt/sql-mcp: {e}"))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open sql-mcp stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to open sql-mcp stdout".to_string())?;
-
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "engineer-server", "version": env!("CARGO_PKG_VERSION") }
-        }
-    });
-    let init_notif = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let call_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": "execute_query",
-            "arguments": {
-                "db_type": db_type,
-                "connection_string": connection_string,
-                "query": "SELECT 1"
-            }
-        }
-    });
-
-    for msg in [&init_req, &init_notif, &call_req] {
-        let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        writeln!(stdin, "{line}").map_err(|e| format!("Failed writing to sql-mcp: {e}"))?;
-    }
-    let _ = stdin.flush();
-    drop(stdin);
-
-    let reader = BufReader::new(stdout);
-    let mut tool_response: Option<serde_json::Value> = None;
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("Failed reading sql-mcp output: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                tool_response = Some(val);
-                break;
-            }
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let resp =
-        tool_response.ok_or_else(|| "sql-mcp exited without returning a response".to_string())?;
-    if let Some(err) = resp.get("error") {
-        return Err(err.to_string());
-    }
-    let result = resp
-        .get("result")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-        let msg = result
-            .get("content")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("Connection failed");
-        return Err(msg.to_string());
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -706,10 +297,6 @@ pub async fn delete_workspace(
     }
     if global.active_workspace.as_deref() == Some(workspace.as_str()) {
         global.active_workspace = global.workspaces.keys().next().cloned();
-    }
-    // Delist the deleted workspace from all SQL credential project bindings.
-    for cred in &mut global.sql_mcp.credentials {
-        cred.projects.retain(|p| p != &workspace);
     }
     global.save(&state.global_config_path)?;
     state.github_changed.notify_one();
@@ -1349,7 +936,6 @@ pub async fn post_gcloud_login(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engineer_core::sql_mcp::{decrypt_secret, load_or_create_master_key};
     use std::collections::HashSet;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -1380,129 +966,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sql_mcp_settings_and_credential_lifecycle_encrypts_and_replaces_password() {
-        let tmp = TempDir::new().unwrap();
-        let cfg_path = tmp.path().join("config.yaml");
-        let state = test_state(cfg_path.clone());
-
-        // Toggle SQL MCP enabled & internal flag
-        let updated = put_settings(
-            State(Arc::clone(&state)),
-            Json(ListenerSetting {
-                github_issue_listener: None,
-                sql_mcp_enabled: Some(true),
-                sql_mcp_internal: Some(false),
-                sql_mcp_enable_write_operations: Some(true),
-                gcloud_enabled: None,
-                gcloud_read_only: None,
-                agents_enabled: None,
-                agents_default_models: None,
-                agents_default_thinking_levels: None,
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(updated.0.sql_mcp.enabled);
-        assert!(!updated.0.sql_mcp.mcp_internal);
-        assert!(updated.0.sql_mcp.enable_write_operations);
-
-        // Create encrypted credential bound to projects
-        let (_, created) = create_sql_credential(
-            State(Arc::clone(&state)),
-            Json(CreateSqlCredentialBody {
-                name: "Primary DB".to_string(),
-                db_type: DbType::Postgres,
-                host: "db.local".to_string(),
-                port: Some(5432),
-                database: "app".to_string(),
-                username: "app_user".to_string(),
-                ssl_mode: SslMode::Require,
-                environment: "staging".to_string(),
-                projects: vec!["acme".to_string(), "engineer".to_string()],
-                extra_params: Some("connect_timeout=10".to_string()),
-                password: Some("initial-secret".to_string()),
-            }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(created.0.credentials.len(), 1);
-        let cred_id = created.0.credentials[0].id.clone();
-        assert!(created.0.credentials[0].has_password);
-        assert_eq!(created.0.credentials[0].environment, "staging");
-        assert_eq!(created.0.credentials[0].projects, vec!["acme", "engineer"]);
-
-        // Edit metadata without replacing password -> keeps existing encrypted password (with custom environment)
-        let edited = update_sql_credential(
-            State(Arc::clone(&state)),
-            Path(cred_id.clone()),
-            Json(UpdateSqlCredentialBody {
-                name: "Primary DB Updated".to_string(),
-                db_type: DbType::Postgres,
-                host: "db2.local".to_string(),
-                port: Some(5433),
-                database: "app_v2".to_string(),
-                username: "app_admin".to_string(),
-                ssl_mode: SslMode::VerifyFull,
-                environment: "qa-sandbox".to_string(),
-                projects: vec!["acme".to_string()],
-                extra_params: None,
-                replace_password: None,
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(edited.0.credentials[0].host, "db2.local");
-        assert_eq!(edited.0.credentials[0].port, Some(5433));
-        assert_eq!(edited.0.credentials[0].username, "app_admin");
-        assert_eq!(edited.0.credentials[0].ssl_mode, SslMode::VerifyFull);
-        assert_eq!(edited.0.credentials[0].environment, "qa-sandbox");
-        assert!(edited.0.credentials[0].has_password);
-
-        let global = GlobalConfig::load(&cfg_path).unwrap();
-        let key = load_or_create_master_key(&cfg_path).unwrap();
-        let stored = global.sql_mcp.credentials[0]
-            .encrypted_password
-            .as_ref()
-            .unwrap();
-        assert_eq!(decrypt_secret(&key, stored).unwrap(), "initial-secret");
-
-        // Replace password
-        let _ = update_sql_credential(
-            State(Arc::clone(&state)),
-            Path(cred_id.clone()),
-            Json(UpdateSqlCredentialBody {
-                name: "Primary DB Updated".to_string(),
-                db_type: DbType::Postgres,
-                host: "db2.local".to_string(),
-                port: Some(5433),
-                database: "app_v2".to_string(),
-                username: "app_admin".to_string(),
-                ssl_mode: SslMode::VerifyFull,
-                environment: "qa-sandbox".to_string(),
-                projects: vec!["acme".to_string()],
-                extra_params: None,
-                replace_password: Some("rotated-secret".to_string()),
-            }),
-        )
-        .await
-        .unwrap();
-
-        let global2 = GlobalConfig::load(&cfg_path).unwrap();
-        let stored2 = global2.sql_mcp.credentials[0]
-            .encrypted_password
-            .as_ref()
-            .unwrap();
-        assert_eq!(decrypt_secret(&key, stored2).unwrap(), "rotated-secret");
-
-        // Delete credential
-        let after_delete = delete_sql_credential(State(state), Path(cred_id))
-            .await
-            .unwrap();
-        assert!(after_delete.0.credentials.is_empty());
-    }
-
-    #[tokio::test]
     async fn gcloud_settings_toggle_and_read_only_persist() {
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.yaml");
@@ -1516,9 +979,6 @@ mod tests {
             State(Arc::clone(&state)),
             Json(ListenerSetting {
                 github_issue_listener: None,
-                sql_mcp_enabled: None,
-                sql_mcp_internal: None,
-                sql_mcp_enable_write_operations: None,
                 gcloud_enabled: Some(true),
                 gcloud_read_only: Some(false),
                 agents_enabled: None,
@@ -1582,9 +1042,6 @@ mod tests {
             State(Arc::clone(&state)),
             Json(ListenerSetting {
                 github_issue_listener: None,
-                sql_mcp_enabled: None,
-                sql_mcp_internal: None,
-                sql_mcp_enable_write_operations: None,
                 gcloud_enabled: None,
                 gcloud_read_only: None,
                 agents_enabled: Some(map),

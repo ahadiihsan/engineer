@@ -73,6 +73,12 @@ pub fn run_layer1_verify_with_output(
         source,
     })?;
 
+    crate::plugins::events::committed(
+        &item.dir,
+        &item.readme.meta.id,
+        "verify_finished",
+        serde_json::json!({"result":if layer1_passed{"passed"}else{"failed"}}),
+    );
     Ok(report)
 }
 

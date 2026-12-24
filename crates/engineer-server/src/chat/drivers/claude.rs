@@ -180,6 +180,7 @@ pub async fn run_claude_driver(
         "--include-partial-messages",
         "--verbose",
     ]);
+    let _skill_dir = emitter.claude_skills(&mut cmd).await;
     configure_resume(&mut cmd, cfg.resume, cfg.agent_session_id.as_deref());
     if let Some(model) = &cfg.model {
         cmd.args(["--model", model]);
@@ -254,7 +255,11 @@ pub async fn run_claude_driver(
             created_at: now_timestamp(),
         };
         emitter.push_user_message(msg).await;
-        write_ndjson(&mut stdin, &build_user_message_json(seed, &[])).await?;
+        write_ndjson(
+            &mut stdin,
+            &build_user_message_json(&emitter.seed_wire_text(seed).await, &[]),
+        )
+        .await?;
     } else {
         emitter.set_turn_active(false, "idle").await;
     }
@@ -407,6 +412,7 @@ pub async fn run_claude_driver(
                             let req_id = resp.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
                             if req_id == init_id {
                                 let payload = resp.get("response").unwrap_or(resp);
+                                emitter.commands(&payload["commands"]).await;
                                 if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
                                     let models = parse_claude_models(arr);
                                     if selected_model.is_none() {
@@ -507,7 +513,7 @@ pub async fn run_claude_driver(
                                         if !call_id.is_empty() {
                                             tool_names.insert(call_id.clone(), name.clone());
                                         }
-                                        emitter.push_tool_call(call_id, name, input).await;
+                                        emitter.push_tool_call(call_id, name, input, None).await;
                                     }
                                     _ => {}
                                 }

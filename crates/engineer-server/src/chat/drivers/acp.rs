@@ -418,12 +418,24 @@ pub async fn run_acp_driver(
     emitter: ChatEmitter,
     cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
 ) -> Result<(), String> {
+    let plugin_skills = emitter.running.hub.plugin_skills().await;
     let mut cmd = if cfg.runner == "opencode" {
         let mut c = Command::new("opencode");
+        if let Some(config) = crate::chat::skills::opencode_config(
+            std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+            &plugin_skills,
+        ) {
+            c.env("OPENCODE_CONFIG_CONTENT", config);
+            emitter.register_loaded(&plugin_skills).await;
+        }
         c.arg("acp");
         c
     } else if cfg.runner == "commandcode" {
         let mut c = Command::new("command-code");
+        for skill in &plugin_skills {
+            c.arg("--skill").arg(skill.file.parent().unwrap());
+        }
+        emitter.register_loaded(&plugin_skills).await;
         c.arg("acp");
         c
     } else {
@@ -837,7 +849,7 @@ where
                                         let seed_prompt = PendingPrompt {
                                             id: String::new(),
                                             text: seed.to_string(),
-                                            wire_text: None,
+                                            wire_text: Some(emitter.seed_wire_text(seed).await),
                                             attachments: Vec::new(),
                                             mode: None,
                                         };
@@ -986,6 +998,14 @@ where
                     let update = params.get("update").unwrap_or(&params);
                     let kind = update.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
                     match kind {
+                        "available_commands_update" => {
+                            // ACP also advertises built-ins such as /clear. A name alone
+                            // cannot establish that a command invokes a skill.
+                            let skills: Vec<_> = update["availableCommands"].as_array().into_iter().flatten()
+                                .filter(|cmd| cmd["kind"] == "skill" || cmd["_meta"]["kind"] == "skill")
+                                .collect();
+                            emitter.commands(&json!(skills)).await;
+                        }
                         "agent_message_chunk" => {
                             if let Some(t) = update.pointer("/content/text").and_then(|v| v.as_str()) {
                                 turn.buffered_text.push_str(t);
@@ -1018,7 +1038,7 @@ where
                                 turn.tool_titles.insert(call_id.clone(), title.clone());
                             }
                             let input = acp_tool_call_input(update).unwrap_or(Value::Null);
-                            emitter.push_tool_call(call_id, title, input).await;
+                            emitter.push_tool_call(call_id, title, input, None).await;
                         }
                         "tool_call_update" => {
                             let call_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -1036,7 +1056,7 @@ where
                                 .or_else(|| turn.tool_titles.get(&call_id).cloned())
                                 .unwrap_or_else(|| "tool".to_string());
                             if let Some(input) = acp_tool_call_input(update) {
-                                emitter.push_tool_call(call_id.clone(), title.clone(), input).await;
+                                emitter.push_tool_call(call_id.clone(), title.clone(), input, None).await;
                             }
                             let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             if matches!(status, "completed" | "failed") {
@@ -1308,8 +1328,6 @@ mod tests {
             resume: false,
             model: None,
             thinking_level: None,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
             agent_session_id: None,
         }
     }
@@ -1342,6 +1360,7 @@ mod tests {
             turn_tx,
             state: Mutex::new(ChatRuntimeState {
                 runner: cfg.runner.clone(),
+                skills: Default::default(),
                 pending_handoff: false,
                 handoff_from: None,
                 messages: Vec::new(),

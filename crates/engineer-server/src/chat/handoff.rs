@@ -164,6 +164,7 @@ fn render_message(msg: &ChatMessage) -> Option<String> {
                         call_id,
                         name,
                         input,
+                        ..
                     } => {
                         let arg = summarize_tool_input(input);
                         let status = match results_by_id.get(call_id.as_str()) {
@@ -347,6 +348,7 @@ mod tests {
                         text: "SECRET INTERNAL CHAIN OF THOUGHT".to_string(),
                     },
                     ChatBlock::ToolCall {
+                        mcp_server: None,
                         call_id: "c1".to_string(),
                         name: "read_file".to_string(),
                         input: json!({ "path": "src/lib.rs" }),
@@ -359,6 +361,7 @@ mod tests {
                         images: Vec::new(),
                     },
                     ChatBlock::ToolCall {
+                        mcp_server: None,
                         call_id: "c2".to_string(),
                         name: "run_command".to_string(),
                         input: json!({ "command": "cargo test" }),

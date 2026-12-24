@@ -23,6 +23,7 @@ mod http;
 mod instance;
 mod mentions;
 mod orchestrator;
+mod plugins;
 mod pty;
 mod settings;
 mod usage;
@@ -55,7 +56,7 @@ pub fn build_router(global_config_path: PathBuf) -> Router {
 }
 
 pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
-    let chat_hub = Arc::new(chat::ChatHub::default());
+    let chat_hub = Arc::new(chat::ChatHub::with_plugins(global_config_path.clone()));
     let orchestrator = Arc::new(orchestrator::Orchestrator::new(
         global_config_path.clone(),
         Arc::clone(&chat_hub),
@@ -85,6 +86,7 @@ pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
 pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), std::io::Error> {
     let (listener, _pid_guard) = instance::bind_with_takeover(&global_config_path, addr).await?;
     println!("Control Plane UI running at http://{addr}");
+    engineer_core::plugins::events::start(global_config_path.clone());
     let state = app_state(global_config_path);
     state.orchestrator.recover_on_startup().await;
     let github_listener = tokio::spawn(github::listen(state.clone()));

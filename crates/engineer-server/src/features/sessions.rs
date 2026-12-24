@@ -389,8 +389,6 @@ pub(crate) struct PreparedSession {
     pub(crate) resume: bool,
     pub(crate) effective_model: Option<String>,
     pub(crate) effective_thinking_level: Option<String>,
-    pub(crate) sql_mcp_enabled: bool,
-    pub(crate) sql_mcp_internal: bool,
     pub(crate) agent_session_id: Option<String>,
 }
 
@@ -570,8 +568,6 @@ pub(crate) fn prepare_session_launch(
         resume: (previous.is_some() && !previous_empty) || q.resume.unwrap_or(false),
         effective_model,
         effective_thinking_level,
-        sql_mcp_enabled: global.sql_mcp.enabled,
-        sql_mcp_internal: global.sql_mcp.mcp_internal,
         agent_session_id: if previous_empty {
             None
         } else {
@@ -639,6 +635,13 @@ async fn ws_pty(
         SessionMode::Terminal,
         "shell",
     )?;
+    let seed_prompt = if prep.resume {
+        None
+    } else if let Some(skills) = state.chat_hub.skill_instructions(&prep.seed_prompt).await {
+        Some(format!("{skills}\n\n{}", prep.seed_prompt))
+    } else {
+        Some(prep.seed_prompt)
+    };
     let cfg = pty::PtyLaunchConfig {
         workspace: prep.workspace_name,
         cwd: prep.cwd,
@@ -649,10 +652,8 @@ async fn ws_pty(
         item_dir: prep.item_dir,
         artifacts_dir: prep.artifacts_dir,
         extra_source_dirs: prep.extra_source_dirs,
-        seed_prompt: (!prep.resume).then_some(prep.seed_prompt),
+        seed_prompt,
         resume: prep.resume,
-        sql_mcp_enabled: prep.sql_mcp_enabled,
-        sql_mcp_internal: prep.sql_mcp_internal,
     };
     let hub = Arc::clone(&state.hub);
 
@@ -861,8 +862,6 @@ async fn ws_chat(
             resume: previous.is_some(),
             model,
             thinking_level,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
             agent_session_id: None,
         };
         return Ok(ws_upgrade.on_upgrade(move |socket| async move {
@@ -1000,8 +999,6 @@ async fn ws_chat(
         resume: prep.resume,
         model: prep.effective_model,
         thinking_level: prep.effective_thinking_level,
-        sql_mcp_enabled: prep.sql_mcp_enabled,
-        sql_mcp_internal: prep.sql_mcp_internal,
         agent_session_id: prep.agent_session_id,
     };
     let chat_hub = Arc::clone(&state.chat_hub);

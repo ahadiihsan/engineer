@@ -1,7 +1,6 @@
 //! Shared AES-256-GCM key storage and secret sealing utilities.
 //!
-//! Used by SQL MCP credentials (`master.key`), embedding API keys (`embeddings.key`),
-//! and designed as the shared encryption seam for future plugin secrets.
+//! Used by plugin secrets (`master.key`) and embedding API keys (`embeddings.key`).
 
 use std::fs::OpenOptions;
 use std::io::Write;

@@ -21,3 +21,6 @@ docs/superpowers/
 master.key
 
 .commandcode/
+
+# Local checkouts of independently maintained plugin packages
+/plugins/

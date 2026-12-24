@@ -74,7 +74,10 @@ async fn write_rpc(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
     write_json_line(stdin, val, "codex").await
 }
 
-fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value> {
+pub(in crate::chat) fn build_codex_input(
+    text: &str,
+    attachments: &[ChatAttachmentRef],
+) -> Vec<Value> {
     let mut input = Vec::new();
     let mut extra_refs = Vec::new();
     for att in attachments {
@@ -95,6 +98,13 @@ fn build_codex_input(text: &str, attachments: &[ChatAttachmentRef]) -> Vec<Value
         }));
     }
     input
+}
+
+fn codex_mcp_server(item: &Value) -> Option<String> {
+    if item["type"] == "mcpToolCall" {
+        return item["server"].as_str().map(str::to_owned);
+    }
+    None
 }
 
 fn codex_tool_call_input(item: &Value, kind: &str) -> Value {
@@ -736,6 +746,8 @@ pub(in crate::chat) async fn run_app_server(
     let mut active_turn_id: Option<String> = None;
     let mut thread_start_req_id: Option<u64> = None;
     let mut model_list_req_id: Option<u64> = None;
+    let mut skills_req_id = None;
+    let mut roots_req_id = None;
     let mut selected_model: Option<String> = cfg.model.clone();
     let mut selected_effort: Option<String> =
         crate::chat::sanitize_thinking_level(cfg.thinking_level.as_deref());
@@ -746,7 +758,7 @@ pub(in crate::chat) async fn run_app_server(
     batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut buffered_thinking = String::new();
     let mut sent_seed = false;
-    let mut pending_prompts: Vec<(String, Vec<ChatAttachmentRef>)> = Vec::new();
+    let mut pending_prompts: Vec<(String, String, Vec<ChatAttachmentRef>)> = Vec::new();
 
     loop {
         tokio::select! {
@@ -777,9 +789,9 @@ pub(in crate::chat) async fn run_app_server(
                             blocks,
                             created_at: now_timestamp(),
                         }).await;
-                        let prompt_text = wire_text.unwrap_or(text);
+                        let prompt_text = wire_text.unwrap_or_else(||text.clone());
                         let Some(tid) = &thread_id else {
-                            pending_prompts.push((prompt_text, attachments));
+                            pending_prompts.push((text, prompt_text, attachments));
                             emitter.set_turn_active(true, "starting").await;
                             continue;
                         };
@@ -788,7 +800,7 @@ pub(in crate::chat) async fn run_app_server(
                         let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                         let mut turn_params = json!({
                             "threadId": tid,
-                            "input": build_codex_input(&prompt_text, &attachments),
+                            "input": emitter.codex_input(&text,&prompt_text, &attachments).await,
                         });
                         if let Some(m) = &selected_model {
                             if let Some(obj) = turn_params.as_object_mut() {
@@ -914,6 +926,17 @@ pub(in crate::chat) async fn run_app_server(
                                     "params": { "limit": 50 }
                                 }),
                             ).await?;
+                            let plugins=emitter.running.hub.plugin_skills().await;
+                            if !plugins.is_empty(){
+                                let roots:Vec<_>=plugins.iter().filter_map(|skill|skill.file.parent()).collect();
+                                let id=next_id.fetch_add(1,Ordering::Relaxed);
+                                roots_req_id=Some(id);
+                                emitter.register_loaded(&plugins).await;
+                                write_rpc(&mut stdin,&json!({"jsonrpc":"2.0","id":id,"method":"skills/extraRoots/set","params":{"extraRoots":roots}})).await?;
+                            }
+                            let skill_id=next_id.fetch_add(1,Ordering::Relaxed);
+                            skills_req_id=Some(skill_id);
+                            write_rpc(&mut stdin,&json!({"jsonrpc":"2.0","id":skill_id,"method":"skills/list","params":{"cwds":[cfg.cwd]}})).await?;
                             let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                             thread_start_req_id = Some(req_id);
                             write_rpc(
@@ -928,6 +951,12 @@ pub(in crate::chat) async fn run_app_server(
                                     }
                                 }),
                             ).await?;
+                        } else if id.as_u64() == roots_req_id {
+                            // Older app-servers can reject extra roots. Keep the prompt fallback.
+                        } else if id.as_u64() == skills_req_id {
+                            if let Some(result)=val.get("result"){
+                                emitter.running.state.lock().await.skills.codex=Some(crate::chat::skills::codex_list(result));
+                            }
                         } else if id.as_u64() == model_list_req_id {
                             if let Some(arr) = val
                                 .pointer("/result/data")
@@ -992,7 +1021,7 @@ pub(in crate::chat) async fn run_app_server(
                                     let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                                     let mut params = json!({
                                         "threadId": tid_val,
-                                        "input": build_codex_input(seed, &[]),
+                                        "input": emitter.codex_input(seed,&emitter.seed_wire_text(seed).await, &[]).await,
                                     });
                                     if let Some(m) = &selected_model {
                                         params["model"] = json!(m);
@@ -1010,13 +1039,13 @@ pub(in crate::chat) async fn run_app_server(
                                         }),
                                     ).await?;
                                 } else if let (Some(tid_val), false) = (tid.as_deref(), pending_prompts.is_empty()) {
-                                    for (queued_text, queued_atts) in pending_prompts.drain(..) {
+                                    for (raw_text,queued_text, queued_atts) in pending_prompts.drain(..) {
                                         activities.text.clear();
                                         buffered_thinking.clear();
                                         let req_id = next_id.fetch_add(1, Ordering::Relaxed);
                                         let mut params = json!({
                                             "threadId": tid_val,
-                                            "input": build_codex_input(&queued_text, &queued_atts),
+                                            "input": emitter.codex_input(&raw_text,&queued_text, &queued_atts).await,
                                         });
                                         if let Some(m) = &selected_model {
                                             params["model"] = json!(m);
@@ -1051,6 +1080,12 @@ pub(in crate::chat) async fn run_app_server(
                 // Server-initiated request or notification
                 let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
+                if method=="skills/changed" {
+                    let id=next_id.fetch_add(1,Ordering::Relaxed);
+                    skills_req_id=Some(id);
+                    write_rpc(&mut stdin,&json!({"jsonrpc":"2.0","id":id,"method":"skills/list","params":{"cwds":[cfg.cwd],"forceReload":true}})).await?;
+                    continue;
+                }
                 if let Some(rpc_id) = val.get("id").cloned() {
                     let level = emitter.approval_level().await;
                     let info = classify_codex_server_request(method, &params);
@@ -1176,7 +1211,7 @@ pub(in crate::chat) async fn run_app_server(
                                     let (name, _) = codex_tool_call_details(item, kind);
                                     let input = codex_tool_call_input(item, kind);
                                     emitter
-                                        .push_tool_call(activities.call_id(&call_id), name, input)
+                                        .push_tool_call(activities.call_id(&call_id), name, input, codex_mcp_server(item))
                                         .await;
                                 }
                             }
@@ -1258,7 +1293,7 @@ pub(in crate::chat) async fn run_app_server(
                                     if !activities.started.contains(&call_id) || has_mcp_args {
                                         let input = codex_tool_call_input(item, kind);
                                         emitter
-                                            .push_tool_call(key.clone(), name.clone(), input)
+                                            .push_tool_call(key.clone(), name.clone(), input, codex_mcp_server(item))
                                             .await;
                                     }
                                     emitter
@@ -1550,6 +1585,7 @@ mod tests {
             "status": "completed"
         });
 
+        assert_eq!(codex_mcp_server(&item).as_deref(), Some("engineer"));
         let (name, output) = codex_tool_call_details(&item, "mcpToolCall");
         assert_eq!(name, "search_context_resources");
         let serialized: Value = serde_json::from_str(&output).unwrap();

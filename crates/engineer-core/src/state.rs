@@ -164,7 +164,26 @@ impl WorkItem {
 
     /// Saves `README.md` back to disk.
     pub fn save_readme(&self) -> Result<()> {
-        crate::config::write_atomic(&self.readme_path(), self.readme.render()?.as_bytes())
+        use crate::plugins::events;
+        let path = self.readme_path();
+        let previous = if events::listening() && path.exists() {
+            Document::<WorkItemMeta>::read_from(&path)
+                .ok()
+                .map(|doc| doc.meta.stage)
+        } else {
+            None
+        };
+        crate::config::write_atomic(&path, self.readme.render()?.as_bytes())?;
+        let meta = &self.readme.meta;
+        if events::listening() && previous != Some(meta.stage) {
+            events::committed(
+                &self.dir,
+                &meta.id,
+                "stage_entered",
+                serde_json::json!({"previous_stage":previous,"new_stage":meta.stage}),
+            );
+        }
+        Ok(())
     }
 
     /// Lists all `tickets/*.md` files sorted by filename.
@@ -657,8 +676,17 @@ pub fn transition_ticket(
         });
     }
     let mut doc = Document::<TicketMeta>::read_from(&ticket_path)?;
+    let previous = doc.meta.status;
     doc.meta.status = new_status;
     doc.write_to(&ticket_path)?;
+    if new_status == TicketStatus::Done && previous != new_status {
+        crate::plugins::events::committed(
+            &item.dir,
+            &item.readme.meta.id,
+            "ticket_done",
+            serde_json::json!({"ticket_id":doc.meta.id,"previous_status":previous,"new_status":new_status}),
+        );
+    }
 
     if new_status == TicketStatus::InProgress || new_status == TicketStatus::Verification {
         item.readme.meta.active_ticket = Some(ticket_file.to_string());
@@ -952,6 +980,12 @@ fn archive_work_item(ws: &WorkspaceConfig, item: &mut WorkItem) -> Result<()> {
         source,
     })?;
     item.dir = dest;
+    crate::plugins::events::committed(
+        &item.dir,
+        &id,
+        "delivered",
+        serde_json::json!({"previous_status":"active","new_status":"delivered"}),
+    );
     Ok(())
 }
 

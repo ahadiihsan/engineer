@@ -7,6 +7,7 @@ mod drivers;
 pub mod handoff;
 mod models;
 mod protocol;
+pub(crate) mod skills;
 mod transport;
 
 pub use models::{list_opencode_models, probe_runner_models};
@@ -37,6 +38,7 @@ struct ActiveDriver {
 struct ChatRuntimeState {
     runner: String,
     pending_handoff: bool,
+    skills: skills::Index,
     handoff_from: Option<String>,
     messages: Vec<ChatMessage>,
     pending_approvals: Vec<PendingApproval>,
@@ -288,6 +290,7 @@ impl RunningChat {
             st.pending_handoff = true;
             st.current_model = model;
             st.available_models.clear();
+            st.skills = Default::default();
             st.pending_approvals.clear();
             st.queued_prompts.clear();
             if std::mem::replace(&mut st.active_turn, false) {
@@ -375,7 +378,9 @@ impl RunningChat {
                 None,
             )
             .await;
-            let wire_text = self.prepare_turn_prompt(wire_text, &text, instruction.as_deref());
+            let wire_text = self
+                .prepare_turn_prompt(wire_text, &text, instruction.as_deref())
+                .await;
             let id = self.next_prompt_id();
             let sent = tx
                 .send(DriverCommand::SendPrompt {
@@ -458,7 +463,9 @@ impl RunningChat {
                 None
             }
         });
-        let wire_text = self.prepare_turn_prompt(wire_text, &text, instruction.as_deref());
+        let wire_text = self
+            .prepare_turn_prompt(wire_text, &text, instruction.as_deref())
+            .await;
 
         let _lifecycle = self.driver_lifecycle.lock().await;
         if !self.alive.load(Ordering::SeqCst)
@@ -526,7 +533,7 @@ impl RunningChat {
         self.send_driver_cmd(DriverCommand::SetThinkingLevel { level: cleaned });
     }
 
-    fn prepare_turn_prompt(
+    async fn prepare_turn_prompt(
         &self,
         wire_text: Option<String>,
         text: &str,
@@ -547,7 +554,8 @@ impl RunningChat {
                 cfg.item_dir.display()
             ));
         }
-        prepend_system_instruction(wire_text, text, &instruction)
+        let wire = prepend_system_instruction(wire_text, text, &instruction);
+        self.skill_prompt(text, wire).await
     }
 
     pub async fn send_prompt(self: &Arc<Self>, text: impl Into<String>) -> bool {
@@ -596,10 +604,50 @@ fn prepend_system_instruction(
 
 #[derive(Default)]
 pub struct ChatHub {
+    plugin_config: Option<PathBuf>,
     sessions: StdMutex<HashMap<String, Arc<RunningChat>>>,
 }
 
 impl ChatHub {
+    pub(crate) fn with_plugins(path: PathBuf) -> Self {
+        Self {
+            plugin_config: Some(path),
+            ..Self::default()
+        }
+    }
+
+    // Advertise metadata only. The runner reads the selected SKILL.md on demand
+    // using its normal file permissions. Never write instructions into a checkout.
+    pub(crate) async fn skill_instructions(&self, prompt: &str) -> Option<String> {
+        let requested = prompt
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix('$'))
+            .map(str::to_owned);
+        let config = self.plugin_config.clone()?;
+        tokio::task::spawn_blocking(move || {
+            let skills = engineer_core::plugins::Registry::open(&config).skills();
+            if skills.is_empty() {
+                return None;
+            }
+            let invocation = skills.iter().find(|s| Some(&s.name) == requested.as_ref())
+                .map(|s| format!("The user selected ${}. Read that skill's SKILL.md and apply it to this request.\n", s.name))
+                .unwrap_or_default();
+            let entries: Vec<_> = skills.into_iter().map(|skill| serde_json::json!({
+                "name": skill.name,
+                "description": skill.description,
+                "file": skill.file,
+            })).collect();
+            let metadata = serde_json::Value::Array(entries).to_string()
+                .replace('<', "\\u003c").replace('>', "\\u003e");
+            Some(format!(
+                "{invocation}Enabled Engineer plugin skills for this turn. When a skill is requested by name \
+                 or matches the task, read its SKILL.md before proceeding. Resolve scripts and \
+                 assets relative to that file. Follow normal permission and workspace restrictions.\n{metadata}"
+            ))
+        }).await.ok().flatten()
+    }
+
     pub fn key(workspace: &str, item_id: &str, session_id: &str) -> String {
         format!("{workspace}:{item_id}:{session_id}")
     }
@@ -740,6 +788,13 @@ pub(crate) struct ChatEmitter {
 }
 
 impl ChatEmitter {
+    async fn seed_wire_text(&self, seed: &str) -> String {
+        self.running
+            .skill_prompt(seed, None)
+            .await
+            .unwrap_or_else(|| seed.to_owned())
+    }
+
     fn persist_message(&self, msg: &ChatMessage) {
         self.running.write_if_alive(|| {
             if let Ok(mut file) = OpenOptions::new()
@@ -870,11 +925,18 @@ impl ChatEmitter {
         .await;
     }
 
-    pub async fn push_tool_call(&self, call_id: String, name: String, input: serde_json::Value) {
+    pub async fn push_tool_call(
+        &self,
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+        mcp_server: Option<String>,
+    ) {
         let msg = ChatMessage {
             id: format!("tool-{call_id}"),
             role: "assistant".to_string(),
             blocks: vec![ChatBlock::ToolCall {
+                mcp_server: mcp_server.clone(),
                 call_id: call_id.clone(),
                 name: name.clone(),
                 input: input.clone(),
@@ -891,6 +953,7 @@ impl ChatEmitter {
         self.running.publish(
             &st,
             &ChatServerEvent::ToolCall {
+                mcp_server,
                 call_id,
                 name,
                 input,
@@ -1218,14 +1281,6 @@ pub(crate) fn apply_common_env(cmd: &mut tokio::process::Command, cfg: &ChatLaun
     } else {
         cmd.env_remove("ENGINEER_THINKING_LEVEL");
     }
-    cmd.env(
-        "ENGINEER_SQL_MCP_ENABLED",
-        if cfg.sql_mcp_enabled { "1" } else { "0" },
-    );
-    cmd.env(
-        "ENGINEER_SQL_MCP_INTERNAL",
-        if cfg.sql_mcp_internal { "1" } else { "0" },
-    );
 }
 
 pub(crate) fn should_auto_approve(level: ChatApprovalLevel, tool_name: &str) -> bool {
@@ -1346,6 +1401,7 @@ fn launch_chat_with_turns(
         turn_tx,
         state: Mutex::new(ChatRuntimeState {
             runner: cfg.runner.clone(),
+            skills: Default::default(),
             pending_handoff: start_deferred,
             handoff_from: cold_handoff_from,
             messages: initial_messages,
@@ -1630,7 +1686,7 @@ mod tests {
     }
 
     fn test_running_chat(item_dir: &Path, session_id: &str, runner: &str) -> Arc<RunningChat> {
-        let hub = Arc::new(ChatHub::default());
+        let hub = Arc::new(ChatHub::with_plugins(item_dir.join("config.yaml")));
         let key = ChatHub::key("ws", "item", session_id);
         let cfg = ChatLaunchConfig {
             workspace: "ws".to_string(),
@@ -1649,8 +1705,6 @@ mod tests {
             resume: false,
             model: None,
             thinking_level: None,
-            sql_mcp_enabled: false,
-            sql_mcp_internal: false,
             agent_session_id: None,
         };
         let (tx, _rx) = broadcast::channel::<String>(32);
@@ -1671,6 +1725,7 @@ mod tests {
             turn_tx,
             state: Mutex::new(ChatRuntimeState {
                 runner: runner.to_string(),
+                skills: Default::default(),
                 pending_handoff: false,
                 handoff_from: None,
                 messages: Vec::new(),
@@ -1846,9 +1901,11 @@ read -r init
 echo '{"id":1,"result":{}}'
 read -r initialized
 read -r models
+read -r skills
 read -r thread
 echo '{"id":2,"result":{"data":[]}}'
-echo '{"id":3,"result":{"thread":{"id":"parent"}}}'
+echo '{"id":3,"result":{"data":[]}}'
+echo '{"id":4,"result":{"thread":{"id":"parent"}}}'
 read -r input
 cat <<'EVENTS'
 {"method":"turn/started","params":{"threadId":"parent","turn":{"id":"a"}}}
@@ -2246,6 +2303,144 @@ read -r end
             prepend_system_instruction(wire.clone(), "hello", "   "),
             wire
         );
+    }
+
+    #[tokio::test]
+    async fn skill_selection_is_translated_at_the_runner_boundary() {
+        let tmp = TempDir::new().unwrap();
+        let running = test_running_chat(tmp.path(), "skill", "codex");
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        let path = tmp.path().join("skills/story/SKILL.md");
+        running.state.lock().await.skills.codex = Some(skills::codex_list(
+            &serde_json::json!({"data":[{"skills":[
+                {"name":"story","description":"Write stories","enabled":true,"path":path,"scope":"user"}
+            ]}]}),
+        ));
+        let input = emitter
+            .codex_input("$story begin", "binding\n$story begin", &[])
+            .await;
+        assert_eq!(input[0]["text"], "binding\n$story begin");
+        assert_eq!(
+            input[1],
+            serde_json::json!({"type":"skill","name":"story","path":path})
+        );
+        assert_eq!(emitter.codex_input("/story", "/story", &[]).await.len(), 1);
+
+        let dir = tmp.path().join(".claude/skills/demo-example");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: demo-example\ndescription: Example\n---\nTest.",
+        )
+        .unwrap();
+        let chat = test_running_chat(tmp.path(), "skill", "claude");
+        let emitter = ChatEmitter {
+            running: chat.clone(),
+        };
+        emitter
+            .commands(&serde_json::json!([{"name":"demo-example"}]))
+            .await;
+        let wire = chat
+            .prepare_turn_prompt(None, "$demo-example start", None)
+            .await
+            .unwrap();
+        assert!(wire.starts_with("/demo-example "));
+        assert!(wire.contains("bound to work item"));
+        assert!(!wire.contains("$demo-example"));
+        assert!(wire.ends_with("start"));
+    }
+
+    #[tokio::test]
+    async fn approved_skills_reach_driver_prompts_without_changing_chat_text() {
+        use engineer_core::plugins::{Change, Registry};
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source");
+        let dir = source.join("skills/story");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            source.join("plugin.yaml"),
+            r#"
+id: author
+name: Author
+version: '1'
+permissions: {}
+contributes:
+  skills: [{path: skills/story}]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: story\ndescription: Write stories\n---\nOnly load this on demand.",
+        )
+        .unwrap();
+        let mut registry = Registry::open(&tmp.path().join("config.yaml"));
+        let list = registry
+            .change(Change::Install { path: source }, &[])
+            .unwrap();
+        let digest = list["plugins"][0]["digest"].as_str().unwrap().to_owned();
+        let running = test_running_chat(tmp.path(), "skill", "claude");
+        let emitter = ChatEmitter {
+            running: running.clone(),
+        };
+        assert_eq!(emitter.seed_wire_text("start").await, "start");
+        registry
+            .change(
+                Change::Enable {
+                    id: "author".into(),
+                    digest,
+                },
+                &[],
+            )
+            .unwrap();
+        let seed = emitter.seed_wire_text("start").await;
+        assert!(seed.contains("Write stories"));
+        assert!(emitter
+            .seed_wire_text("$story begin")
+            .await
+            .contains("user selected $story"));
+        assert!(!emitter
+            .seed_wire_text("$storyboard")
+            .await
+            .contains("user selected"));
+        assert!(!emitter
+            .seed_wire_text("$story/file")
+            .await
+            .contains("user selected"));
+        assert!(!seed.contains("Only load this on demand."));
+        let (cmd_tx, mut rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 1,
+            cmd_tx,
+        });
+        for enabled in [true, false] {
+            if !enabled {
+                registry
+                    .change(
+                        Change::Disable {
+                            id: "author".into(),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+            }
+            assert!(running.send_user_prompt("my message".into(), vec![]).await);
+            let DriverCommand::SendPrompt {
+                text,
+                wire_text: Some(wire),
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("Expected a prompt with work item context");
+            };
+            assert_eq!(text, "my message");
+            assert!(wire.contains("bound to work item"));
+            assert_eq!(wire.contains("SKILL.md"), enabled);
+            assert_eq!(wire.contains("Write stories"), enabled);
+            assert!(!wire.contains("Only load this on demand."));
+        }
     }
 
     #[tokio::test]

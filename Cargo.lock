@@ -866,6 +866,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "ureq 2.12.1",
 ]
 
@@ -892,6 +893,7 @@ dependencies = [
  "chrono",
  "dirs 7.0.0",
  "engineer-core",
+ "engineer-mcp",
  "futures-util",
  "mime_guess",
  "notify",
@@ -899,6 +901,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
