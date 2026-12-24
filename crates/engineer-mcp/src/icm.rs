@@ -33,10 +33,10 @@ use engineer_icm::engine::{CompleteNodeInput, NodeAction, RunCommand, Waiver};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, ManagedTaskStatus, NodeExecStatus,
-    TaskExecRecord, TaskExecStatus, TrunkVerification, VerificationOutcome,
+    RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkVerification, VerificationOutcome,
 };
 use engineer_icm::validate::forward_ancestors;
-use engineer_icm::{validate_slug, IcmStore, NewTask, OpenRun, TaskChanges, Workplace};
+use engineer_icm::{validate_slug, IcmStore, NewTask, TaskChanges, Workplace};
 use serde_json::{json, Value};
 
 use crate::WorkItemScope;
@@ -776,13 +776,17 @@ fn handle_submit_artifact(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let open = store
-        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    // Loads only what this needs, so that a damaged task cannot keep a result from being stored.
+    let _lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
-    let node = open
-        .workflow
-        .required_node(node_id)
+    let run = store
+        .load_run(work_item_id, run_id)
         .map_err(|e| e.to_string())?;
+    let workflow = store
+        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+        .map_err(|e| e.to_string())?;
+    let node = workflow.required_node(node_id).map_err(|e| e.to_string())?;
     if matches!(
         node.participant,
         engineer_icm::model::ParticipantSpec::Human { .. }
@@ -792,8 +796,7 @@ fn handle_submit_artifact(
         ))
         .to_string());
     }
-    let latest = open
-        .run
+    let latest = run
         .latest_attempt(node_id, expected_attempt)
         .map_err(|e| e.to_string())?;
     let status = latest.status;
@@ -1219,16 +1222,16 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
 
 /// Saves what ecplane itself saw, so finishing the step does not rest on what the
 /// agent writes in its report. Without a trunk there is no merged work to check.
-fn record_verification(
-    open: &mut OpenRun<'_>,
+fn with_verification(
+    execution: &RunExecutionState,
     repo: &str,
     check: TrunkVerification,
-) -> Result<(), String> {
-    let mut execution = open.execution.clone();
-    if let Some(trunk) = execution.trunks.get_mut(repo) {
+) -> RunExecutionState {
+    let mut recorded = execution.clone();
+    if let Some(trunk) = recorded.trunks.get_mut(repo) {
         trunk.verification = Some(check);
     }
-    open.save_execution(execution).map_err(|e| e.to_string())
+    recorded
 }
 
 /// The commit a trunk is on now. The check runs on exactly this commit.
@@ -1254,11 +1257,14 @@ fn handle_run_verification(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let mut open = store
-        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    // Loads only what this needs, so that a damaged task cannot keep a result from being stored.
+    let _lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
-    let latest = open
-        .run
+    let run = store
+        .load_run(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let latest = run
         .latest_attempt(node_id, expected_attempt)
         .map_err(|e| e.to_string())?;
     let status = latest.status;
@@ -1320,13 +1326,14 @@ fn handle_run_verification(
         ));
     };
 
-    let epoch = open.run.epoch;
-    let trunk_opt = open.execution.trunks.get(&target.name).cloned();
+    let execution = store
+        .load_execution_state(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let trunk_opt = execution.trunks.get(&target.name);
     let commit = trunk_opt
-        .as_ref()
         .map(|trunk| trunk_commit(&target.path, &trunk.trunk_branch))
         .transpose()?;
-    let mut record = |outcome, command: Option<&str>, exit_code| {
+    let record = |outcome, command: Option<&str>, exit_code| {
         let Some(commit) = commit.clone() else {
             return Ok(());
         };
@@ -1337,7 +1344,10 @@ fn handle_run_verification(
             exit_code,
             checked_at: Utc::now(),
         };
-        record_verification(&mut open, &target.name, check)
+        let recorded = with_verification(&execution, &target.name, check);
+        store
+            .save_execution_state(work_item_id, run_id, &recorded)
+            .map_err(|e| e.to_string())
     };
 
     let Some(cmd) = target
@@ -1388,7 +1398,7 @@ fn handle_run_verification(
     };
     let output_excerpt = truncate_tail(combined.trim(), VERIFY_OUTPUT_MAX_CHARS);
 
-    let (diff_label, diff_stat) = if let Some(trunk) = &trunk_opt {
+    let (diff_label, diff_stat) = if let Some(trunk) = trunk_opt {
         let range = format!("{}...{}", trunk.base_branch, trunk.trunk_branch);
         let stat = Command::new("git")
             .args(["diff", "--stat", &range])
@@ -1421,10 +1431,9 @@ fn handle_run_verification(
          - Result: **{}** (exit code `{exit_code}`)\n\n\
          ## Diff Summary (`git diff --stat {diff_label}`)\n```\n{}\n```\n\n\
          ## Command Output\n```\n{}\n```\n",
-        epoch,
+        run.epoch,
         target.name,
         trunk_opt
-            .as_ref()
             .map(|t| t.trunk_branch.as_str())
             .unwrap_or("(base checkout)"),
         if passed { "PASSED" } else { "FAILED" },
@@ -2712,6 +2721,23 @@ mod tests {
         assert!(revs
             .iter()
             .any(|r| r["target_node_id"] == "draft" && r["source"] == "edge"));
+    }
+
+    #[test]
+    fn results_can_be_handed_in_while_a_task_file_is_damaged() {
+        let (_tmp, global_cfg, repo, _ws, store) = setup_icm_env();
+        let tasks = store.run_dir("wi-1", "run-1").expect("dir").join("tasks");
+        fs::create_dir_all(&tasks).expect("tasks dir");
+        fs::write(tasks.join("t-1.md"), "---\nid: [\n---\n").expect("damage");
+        assert!(store.list_managed_tasks("wi-1", "run-1").is_err());
+        let args = json!({
+            "work_item_id": "wi-1", "run_id": "run-1", "node_id": "draft", "expected_attempt": 1,
+            "path": "notes.md", "content": "Done",
+        });
+        for tool in ["icm_submit_artifact", "icm_run_verification"] {
+            let (is_err, _, err_text) = call_rpc(&global_cfg, &repo, 1, tool, args.clone());
+            assert!(!is_err, "{tool}: {err_text}");
+        }
     }
 
     #[test]

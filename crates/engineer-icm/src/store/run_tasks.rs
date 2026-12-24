@@ -160,7 +160,7 @@ impl OpenRun<'_> {
             self.ensure_settings_open(task)?;
         }
         if let Some(status) = changes.status {
-            ensure_status_allowed(task, status)?;
+            self.ensure_status_allowed(task, status)?;
         }
         let changed = changes.apply_to(task, now)?;
         if changed.meta.depends_on != task.meta.depends_on {
@@ -195,7 +195,9 @@ impl OpenRun<'_> {
         existing: &[ManagedTask],
         now: DateTime<Utc>,
     ) -> Result<ManagedTask> {
-        let is_taken = |id: &str| existing.iter().any(|task| task.meta.id == id);
+        // Each task is a file named after its ID, and many file systems ignore case.
+        let is_same = |task: &ManagedTask, id: &str| task.meta.id.eq_ignore_ascii_case(id);
+        let is_taken = |id: &str| existing.iter().any(|task| is_same(task, id));
         let id = match not_blank(new_task.id) {
             Some(id) => id,
             None => free_id(now, is_taken),
@@ -221,8 +223,12 @@ impl OpenRun<'_> {
             origin_epoch: self.run.epoch,
             executor_node_id: not_blank(new_task.executor_node_id),
             task_group: not_blank(new_task.task_group),
-            target_repo: new_task.target_repo,
-            target_paths: new_task.target_paths,
+            target_repo: new_task.target_repo.map(|repo| repo.trim().to_owned()),
+            target_paths: new_task
+                .target_paths
+                .iter()
+                .map(|path| path.trim().to_owned())
+                .collect(),
             depends_on: normalize_task_depends_on(new_task.depends_on),
             retained_in_epoch: None,
             scope_exceptions: Vec::new(),
@@ -271,6 +277,25 @@ impl OpenRun<'_> {
         )))
     }
 
+    fn ensure_status_allowed(&self, task: &ManagedTask, status: ManagedTaskStatus) -> Result<()> {
+        let id = &task.meta.id;
+        let needs_reconciling = task.meta.status == ManagedTaskStatus::ReconciliationRequired;
+        if needs_reconciling && status != ManagedTaskStatus::ReconciliationRequired {
+            return Err(IcmError::InvalidTransition(format!(
+                "task '{id}' has to be reconciled before its status can change"
+            )));
+        }
+        // A task may leave its repository out, but once an agent has a branch there is work to merge.
+        let record = self.execution.tasks.get(id);
+        let has_branch = record.is_some_and(|record| record.branch.is_some());
+        if status == ManagedTaskStatus::Done && (task.meta.target_repo.is_some() || has_branch) {
+            return Err(IcmError::InvalidTransition(format!(
+                "coding task '{id}' is done once it is merged, which checks its scope and the trunk"
+            )));
+        }
+        Ok(())
+    }
+
     /// Stores a task as it is given.
     pub fn save_task(&mut self, task: &ManagedTask) -> Result<()> {
         self.store
@@ -281,22 +306,6 @@ impl OpenRun<'_> {
         }
         Ok(())
     }
-}
-
-fn ensure_status_allowed(task: &ManagedTask, status: ManagedTaskStatus) -> Result<()> {
-    let id = &task.meta.id;
-    let needs_reconciling = task.meta.status == ManagedTaskStatus::ReconciliationRequired;
-    if needs_reconciling && status != ManagedTaskStatus::ReconciliationRequired {
-        return Err(IcmError::InvalidTransition(format!(
-            "task '{id}' has to be reconciled before its status can change"
-        )));
-    }
-    if status == ManagedTaskStatus::Done && task.meta.target_repo.is_some() {
-        return Err(IcmError::InvalidTransition(format!(
-            "coding task '{id}' is done once it is merged, which checks its scope and the trunk"
-        )));
-    }
-    Ok(())
 }
 
 fn free_id(now: DateTime<Utc>, is_taken: impl Fn(&str) -> bool) -> String {

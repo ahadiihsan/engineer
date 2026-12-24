@@ -766,7 +766,8 @@ async fn runner_loop_tick(
     let _inproc = lock.lock().await;
     let mut open = match store.open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS) {
         Ok(open) => open,
-        Err(IcmError::LockBusy(_)) => return true,
+        // Somebody else is changing the run, or the disk did not answer: try again.
+        Err(IcmError::LockBusy(_) | IcmError::Io { .. }) => return true,
         Err(err) => {
             eprintln!("icm: the runner of '{run_id}' step '{node_id}' stopped: {err}");
             return false;
