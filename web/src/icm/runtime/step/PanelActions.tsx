@@ -141,7 +141,12 @@ function useCompletion(step: Step) {
       const parsed = parseResultData(data);
       setError(parsed ? "" : "Result data must be a JSON object.");
       if (!parsed) return;
-      void step.complete({ outcome: (presetOutcome ?? outcome).trim() || "done", data: parsed, summary: summary.trim() });
+      void step.complete({
+        outcome: (presetOutcome ?? outcome).trim() || "done",
+        data: parsed,
+        summary: summary.trim(),
+        role: step.actor.role.trim(),
+      });
     },
     fields: <>
       <TextField label="Completion summary (optional)" size="small" rows={2} placeholder="Brief note on what was completed…" value={summary} onChange={setSummary} />

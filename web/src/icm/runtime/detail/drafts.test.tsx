@@ -132,6 +132,32 @@ it("does not offer an old draft over a document that has changed since", async (
   expect(editor().value).toBe("Newer text");
 });
 
+it("shows the newer text when the document changed while another step was open", async () => {
+  show();
+  await screen.findByText("Saved draft");
+  press("Edit");
+  write("Half a thought");
+  press(/Plan/);
+  await screen.findByText("Saved plan");
+
+  files["draft/1/draft.md"] = "Written by the agent";
+  press(/Draft/);
+  await screen.findByText("Written by the agent");
+  expect(screen.queryByLabelText("Editor")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+it("keeps the editor open when the document changes while it is being written in", async () => {
+  const { rerender } = show();
+  await screen.findByText("Saved draft");
+  press("Edit");
+  write("Half a thought");
+  files["draft/1/draft.md"] = "Written by the agent";
+  rerender(<WorkItemDetail workspaceId="demo" itemId="wi-1" runId="run-1" change={1} actors={[]} onClose={() => {}} />);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(editor().value).toBe("Half a thought");
+});
+
 function finishDraft() {
   executions = [execution("draft", 1, "completed"), execution("plan", 1, "pending")];
 }
@@ -161,6 +187,13 @@ it("keeps the text when the reopened step cannot be started yet", async () => {
   fireEvent.click((await screen.findAllByRole("button", { name: /Draft/ }))[0]);
   await screen.findByText("Saved draft");
   press("Reopen & edit");
-  await waitFor(() => expect(posts).toHaveLength(2));
-  await waitFor(() => expect(editor().value).toBe("Saved draft"));
+  // Nothing can be saved to a step that has not started, so the editor waits until it has.
+  const [start] = await screen.findAllByRole("button", { name: "Start step" });
+  expect(screen.queryByLabelText("Editor")).toBeNull();
+
+  startStatus = 200;
+  fireEvent.click(start);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Write" })).not.toBeNull());
+  press("Write");
+  expect(editor().value).toBe("Saved draft");
 });

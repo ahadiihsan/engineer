@@ -19,7 +19,10 @@ export function StepView(props: StepViewProps) {
   return <>
     <StepPage
       step={step}
-      onOpenDetails={() => setPanelOpen(true)}
+      onOpenDetails={() => {
+        step.reloadContext();
+        setPanelOpen(true);
+      }}
       onOpenAgent={props.onOpenAgent}
       onRequestRewindPrompt={props.onRequestRewindPrompt}
       draft={props.draft}

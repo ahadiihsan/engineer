@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { NodeDef } from "../../types";
 import type { EditRoute } from "./access";
 import { carryDraft, closeDraft, discardDraft, type DraftStore, openDraft, writeDraft } from "./drafts";
@@ -17,7 +17,11 @@ export function useStepDocuments(step: Step, { editRoute, proposeEdit, draft, on
   const { workspaceId, run, node, query, context, digest, isAwaitingApproval } = step;
   const { attempt } = step.execution;
   const own = draft?.attempt === attempt ? draft : undefined;
-  const editingPath = own?.openPath ?? null;
+  const openPath = own?.openPath ?? null;
+  // An editor left open on an earlier visit. It opens again once the saved text is known to be the
+  // one it was started from, so that it cannot overwrite what was written in the meantime.
+  const [resumingPath, setResumingPath] = useState(openPath);
+  const editingPath = openPath === resumingPath ? null : openPath;
   const [modes, setModes] = useState<Record<string, DocumentMode>>({});
   const [toggled, setToggled] = useState<Record<string, { open: boolean; version: string }>>({});
 
@@ -31,12 +35,25 @@ export function useStepDocuments(step: Step, { editRoute, proposeEdit, draft, on
   const isOpen = (path: string) => {
     const choice = toggled[path];
     if (choice?.version === digest) return choice.open;
-    return path === editingPath || path === (existing[0] ?? paths[0]) || isAwaitingApproval;
+    return path === openPath || path === (existing[0] ?? paths[0]) || isAwaitingApproval;
   };
   const { bodies, setText } = useArtifactBodies({
     workspaceId, run, nodeId: node.id, query, version: digest,
     paths: existing.filter((path) => isAwaitingApproval || isOpen(path)),
   });
+
+  const resumed = resumingPath === null ? undefined : bodies[resumingPath];
+  const savedText = resumingPath === null || !context ? null
+    : !existing.includes(resumingPath) ? ""
+    : resumed && "text" in resumed ? resumed.text : null;
+  useEffect(() => {
+    if (resumingPath === null || savedText === null) return;
+    const canWrite = editRoute === "direct" || editRoute === "propose";
+    if (!canWrite || !paths.includes(resumingPath) || own?.texts[resumingPath]?.base !== savedText) {
+      onDraftChange(closeDraft(resumingPath));
+    }
+    setResumingPath(null);
+  }, [resumingPath, savedText, editRoute, paths, own, onDraftChange]);
 
   const setMode = (path: string, mode: DocumentMode) => setModes((prev) => ({ ...prev, [path]: mode }));
 

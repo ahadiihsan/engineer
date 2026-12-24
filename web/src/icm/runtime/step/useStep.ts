@@ -28,6 +28,7 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
   const actor = useActor(workspaceId, node.assignee, suggestedRole(node));
   const [loaded, setLoaded] = useState<NodeContextResponse | null>(null);
   const [contextError, setContextError] = useState<unknown>(null);
+  const [contextRequest, setContextRequest] = useState(0);
   const { attempt } = execution;
   const query = useMemo(() => ({ work_item_id: run.work_item_id, attempt }), [run.work_item_id, attempt]);
 
@@ -38,7 +39,7 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
       (err: unknown) => { if (active) setContextError(err); },
     );
     return () => { active = false; };
-  }, [workspaceId, run, node.id, query]);
+  }, [workspaceId, run, node.id, query, contextRequest]);
 
   const targets = useMemo(() => revisionTargets(run, node), [run, node]);
   const context = loaded?.attempt === attempt ? loaded : null;
@@ -89,6 +90,8 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
     /** Sending back a submission decides on it, so it takes someone who may decide. */
     canSendBack: Boolean(actorId) && (!isAwaitingApproval || canDecide),
 
+    /** Loads the context again: agents write documents without the run itself changing. */
+    reloadContext: () => setContextRequest((count) => count + 1),
     start: () => action.perform(() => icmApi.startNode(...ref, at, query)),
     retry: () => action.perform(() => icmApi.retryNode(...ref, at, query)),
     reopen: () => action.perform(() => icmApi.reopenNode(...ref, at, query)),
@@ -104,14 +107,15 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
         // The step is reopened either way. It then shows as ready, and its own Start says what is wrong.
       }
     }),
-    complete: (result: { outcome: string; data?: Record<string, unknown>; summary?: string }) =>
+    /** `role` replaces the role derived from who the actor is, where only a chosen one may be recorded. */
+    complete: (result: { outcome: string; data?: Record<string, unknown>; summary?: string; role?: string }) =>
       action.perform(() => icmApi.completeNode(...ref, {
         ...at,
         outcome: result.outcome,
         data: result.data ?? {},
         summary: result.summary ?? "",
         actor_id: actorId || null,
-        actor_role: actorRole || null,
+        actor_role: (result.role ?? actorRole) || null,
       }, query)),
     decide,
     sendBack: ({ targetId, reason, comment }: { targetId: string; reason: string; comment: string }) =>
@@ -130,7 +134,7 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
     )),
     runAutomation: (onOutput: (preview: string) => void) => action.perform(async () => {
       const result = await icmApi.runNodeAutomation(...ref, {
-        ...at, actor_id: actorId || null, actor_role: actorRole || null,
+        ...at, actor_id: actorId || null, actor_role: actor.role.trim() || null,
       }, query);
       onOutput(result.output_preview);
     }),

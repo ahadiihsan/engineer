@@ -24,9 +24,17 @@ export function openDraft(attempt: number, path: string, saved: string): DraftCh
   };
 }
 
-/** Carries text over to the attempt that reopening a step begins, where nothing is saved yet. */
+/**
+ * Carries unsaved text over to the attempt that reopening a step begins, where nothing is saved
+ * yet, and opens `path` with `text`.
+ */
 export function carryDraft(attempt: number, path: string, text: string): DraftChange {
-  return () => ({ attempt, openPath: path, texts: { [path]: { text, base: "" } } });
+  return (draft) => {
+    const unsaved = Object.entries(draft?.texts ?? {})
+      .filter(([, written]) => written.text !== written.base)
+      .map(([other, written]) => [other, { text: written.text, base: "" }]);
+    return { attempt, openPath: path, texts: { ...Object.fromEntries(unsaved), [path]: { text, base: "" } } };
+  };
 }
 
 export function writeDraft(path: string, text: string): DraftChange {

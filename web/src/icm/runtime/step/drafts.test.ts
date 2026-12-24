@@ -29,6 +29,14 @@ it("carries text into a new attempt that has nothing saved", () => {
   expect(openDraft(2, "a.md", "")(carried)?.texts["a.md"].text).toBe("mine");
 });
 
+it("carries other unsaved text along, but not text that was saved", () => {
+  const other = writeDraft("b.md", "other")(openDraft(1, "b.md", "")(started));
+  expect(carryDraft(2, "a.md", "saved")(other)?.texts).toEqual({
+    "a.md": { text: "saved", base: "" }, "b.md": { text: "other", base: "" },
+  });
+  expect(carryDraft(2, "b.md", "other")(other)?.texts).toEqual({ "b.md": { text: "other", base: "" } });
+});
+
 it("ignores writing to a document that is not open", () => {
   expect(writeDraft("a.md", "late")(undefined)).toBeUndefined();
   expect(discardDraft("a.md")(undefined)).toBeUndefined();
