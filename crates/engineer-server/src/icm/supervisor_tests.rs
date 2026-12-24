@@ -22,6 +22,7 @@ use tower::ServiceExt as _;
 
 use crate::chat::test_support::{chat_in_a_turn, end_turn};
 use crate::icm::chat_sessions::AgentChoice;
+use crate::icm::git::task_worktree_dir;
 use crate::icm::recover_interrupted_tasks;
 use crate::icm::supervisor::{register_agent, schedule, Agent, AgentGuard, RunKey, Schedule};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
@@ -135,10 +136,14 @@ fn finish(open: &mut OpenRun<'_>, node_id: &str, attempt: u32) {
 }
 
 fn send_back(open: &mut OpenRun<'_>, node_id: &str, attempt: u32) {
+    send_back_as("mcp", open, node_id, attempt);
+}
+
+fn send_back_as(who: &str, open: &mut OpenRun<'_>, node_id: &str, attempt: u32) {
     let action = NodeAction::Revise {
         target_node_id: "spec".into(),
         reason: "unclear".into(),
-        actor_id: "mcp".into(),
+        actor_id: who.into(),
     };
     let command = RunCommand::node(node_id, attempt, action);
     let applied = open.apply(command, Utc::now()).expect("send back");
@@ -165,7 +170,7 @@ impl Env {
     }
 
     fn worktree(&self, task_id: &str) -> PathBuf {
-        self.tmp.path().join("worktrees").join(task_id)
+        task_worktree_dir(&self.tmp.path().join("repo"), "run-1", task_id)
     }
 
     /// Puts an agent to work, on a task of `build` or on a step itself.
@@ -393,6 +398,102 @@ async fn agents_are_stopped_while_the_run_is_held_or_a_file_is_damaged() {
 }
 
 #[tokio::test]
+async fn only_the_worktree_of_the_task_itself_is_ever_moved() {
+    let env = setup();
+    env.running_task("t-1");
+    env.running_task("t-2");
+    let repo = env.tmp.path().join("repo");
+    let elsewhere = env.tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("mkdir");
+    // t-1 names the repository itself, and the worktree of t-2 was replaced by a link.
+    fs::remove_dir_all(env.worktree("t-2")).expect("remove");
+    std::os::unix::fs::symlink(&elsewhere, env.worktree("t-2")).expect("link");
+    env.change(|open| {
+        let mut records = open.execution.clone();
+        let record = records.tasks.get_mut("t-1").expect("record");
+        record.worktree_path = Some(repo.to_string_lossy().into_owned());
+        open.save_execution(records).expect("save");
+        send_back(open, "review", 1);
+    });
+    let (status, _) = env
+        .post("nodes/spec/start", json!({ "expected_attempt": 2 }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(repo.exists() && env.worktree("t-1").exists());
+    assert!(env.worktree("t-2").is_symlink() && elsewhere.exists());
+    let records = env.records();
+    assert_eq!(records.tasks["t-1"].status, TaskExecStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn a_person_who_sends_a_step_back_stops_its_agent_at_once() {
+    let env = setup();
+    let (_guard, chat) = env.agent("review", None);
+    env.change(|open| send_back_as("ada", open, "review", 1));
+    eventually("it is stopped", || async { !env.is_alive(&chat) }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_record_that_could_not_be_saved_is_saved_later() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = setup();
+    env.running_task("t-1");
+    let run_dir = env.store().run_dir("wi-1", "run-1").expect("dir");
+    let allow = |mode| fs::set_permissions(&run_dir, fs::Permissions::from_mode(mode));
+    let (guard, _) = env.agent("build", Some("t-1"));
+    allow(0o500).expect("forbid writing");
+    drop(guard);
+    after_a_check().await;
+    allow(0o700).expect("allow writing");
+    assert_eq!(env.records().tasks["t-1"].status, TaskExecStatus::Running);
+    eventually("its record is corrected", || async {
+        env.records().tasks["t-1"].status == TaskExecStatus::Interrupted
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_agent_cannot_put_off_its_end_by_keeping_its_turn_going() {
+    let env = setup();
+    env.change(|open| send_back(open, "review", 1));
+    let store = env.store();
+    let mut run = store.load_run("wi-1", "run-1").expect("run");
+    run.revisions[0].requested_at -= chrono::TimeDelta::minutes(6);
+    store.save_run(&run).expect("save");
+    let (_guard, chat) = env.agent("review", None);
+    eventually("it is stopped", || async { !env.is_alive(&chat) }).await;
+}
+
+#[tokio::test]
+async fn stop_reaches_every_chat_even_while_the_run_is_held() {
+    let env = setup();
+    env.running_task("t-1");
+    let (_guard, agent) = env.agent("build", Some("t-1"));
+    let item_dir = env.store().run_dir("wi-1", "run-1").expect("dir");
+    let opened = "run-1:build:attempt-0";
+    let hub = &env.state.chat_hub;
+    chat_in_a_turn(hub, "demo", "wi-1", opened, &item_dir, "claude");
+
+    let store = env.store();
+    let held = store.acquire_run_lock("wi-1", "run-1", 0).expect("lock");
+    let (state, key) = (Arc::clone(&env.state), env.key.clone());
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let is_alive = |id: &str| state.chat_hub.is_alive(&key.chat_key(id));
+        let left = [agent.as_str(), opened].map(is_alive);
+        drop(held);
+        left
+    });
+    let (status, reply) = env
+        .post("execution/stop", json!({ "node_id": "build" }))
+        .await;
+    let still_alive = holder.join().expect("holder");
+    assert_eq!(still_alive, [false, false], "agent, opened chat");
+    assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
 async fn a_task_that_counts_as_running_without_an_agent_can_run_again() {
     let env = setup();
     env.running_task("t-1");
@@ -424,6 +525,9 @@ async fn the_end_of_a_turn_is_recorded_once_the_damaged_file_is_repaired() {
     fs::write(&file, "---\nid: [\n---\n").expect("damage");
     turns.send((false, "idle".to_owned())).expect("send");
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The session ending must not make finished work look interrupted.
+    turns.send((false, "closed".to_owned())).expect("send");
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(env.records().tasks["t-1"].status, TaskExecStatus::Running);
 
     fs::write(&file, intact).expect("repair");

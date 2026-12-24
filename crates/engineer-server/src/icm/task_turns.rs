@@ -23,6 +23,8 @@ use crate::{load_ws, AppState};
 
 /// How long to wait before saving a turn again that could not be saved.
 const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// How often that is tried once the agent is gone.
+const MAX_FAILURES: u32 = 150;
 
 /// Identifies one attempt at a managed task.
 pub(super) struct TaskSession {
@@ -55,37 +57,48 @@ pub(super) fn follow_task_session(
     let on_the_books = register_agent(&state, &session.run, agent);
     tokio::spawn(async move {
         let _on_the_books = on_the_books;
-        // The last change that could not be saved. Without it a task could count as running for
-        // as long as its agent waits for the next message.
+        // The last change until it is saved. Without it a task could count as running for as long
+        // as its agent waits for the next message.
         let mut unsaved: Option<(bool, String)> = None;
-        loop {
-            let received = tokio::select! {
-                turn = turns.recv() => Some(turn),
+        let mut failures = 0;
+        let mut is_over = false;
+        while !is_over || unsaved.is_some() {
+            let change = tokio::select! {
+                turn = turns.recv(), if !is_over => match turn {
+                    Ok(turn) => Some(turn),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => Some((false, "closed".to_owned())),
+                },
                 () = tokio::time::sleep(SAVE_RETRY_INTERVAL), if unsaved.is_some() => None,
             };
-            let is_retry = received.is_none();
-            let (active, status) = match received {
-                Some(Ok(turn)) => turn,
-                Some(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Some(Err(broadcast::error::RecvError::Closed)) => (false, "closed".to_owned()),
-                None => unsaved.take().unwrap_or_default(),
+            if let Some((active, status)) = change {
+                is_over = has_ended(&status);
+                // A reopened agent reports being idle before it is given anything to do.
+                let is_news = active || in_turn || is_over;
+                // How a turn ended says more than that the session is over.
+                let is_known = is_over && matches!(unsaved, Some((false, _)));
+                in_turn = active;
+                failures = 0;
+                if is_news && !is_known {
+                    unsaved = Some((active, status));
+                }
+            }
+            let Some((active, status)) = &unsaved else {
+                continue;
             };
-            let ended = has_ended(&status);
-            // A reopened agent reports being idle before it is given anything to do.
-            if active || in_turn || ended || is_retry {
-                let recorded = record_turn(&state, &session, active, &status).await;
-                if let (Err(err), false) = (&recorded, is_retry) {
+            match record_turn(&state, &session, *active, status).await {
+                Ok(()) => unsaved = None,
+                Err(err) if failures == 0 => {
                     eprintln!(
                         "icm: could not record a turn of task '{}': {err}",
                         session.task_id
                     );
+                    failures += 1;
                 }
-                unsaved = recorded.err().map(|_| (active, status));
+                // Without its agent, the task is marked as interrupted when the run can be read.
+                Err(_) if is_over && failures >= MAX_FAILURES => break,
+                Err(_) => failures += 1,
             }
-            if ended {
-                break;
-            }
-            in_turn = active;
         }
     });
 }

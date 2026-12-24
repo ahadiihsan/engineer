@@ -29,7 +29,7 @@ use crate::icm::git::{
 };
 use crate::icm::handlers_runs::{open_run, RUN_LOCK_TIMEOUT_MS};
 use crate::icm::settle::has_running_task;
-use crate::icm::supervisor::{schedule, stop_agents, RunKey, Schedule};
+use crate::icm::supervisor::{mark_unsettled, schedule, stop_agents, RunKey, Schedule};
 use crate::icm::task_recovery::{record_launch_failure, requeue_stopped_tasks};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, workplace_of};
@@ -581,21 +581,32 @@ pub(super) async fn stop_execution(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let (work_item_id, run_id) = (key.work_item_id.as_str(), key.run_id.as_str());
 
-    // Loads only what stopping needs: a damaged task must not keep agents running.
     let lock = state.icm.run_lock(key).await;
     let _inproc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
 
+    // Agents stop first, whatever becomes of the records: neither a damaged file nor somebody
+    // who holds on to the run may keep them going.
     let is_target =
         |node_id: Option<&str>| target_node_id.is_none() || target_node_id.as_deref() == node_id;
     let supervisor = &state.icm.supervisor;
     supervisor.unschedule(key, target_node_id.as_deref());
     let mut agents = supervisor.agents(key);
     agents.retain(|agent| is_target(Some(&agent.node_id)));
+    if !agents.is_empty() {
+        mark_unsettled(state, key);
+    }
     stop_agents(state, key, &agents);
+    // This includes chats that somebody opened on work that was called off.
+    let chats = match target_node_id.as_deref() {
+        Some(node_id) => format!("{run_id}:{node_id}:"),
+        None => format!("{run_id}:"),
+    };
+    state.chat_hub.kill_prefix(&key.chat_key(&chats));
 
+    // Loads only what it needs, because a damaged task has no say in this.
+    let _file_lock = store
+        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
     let mut exec_state = store
         .load_execution_state(work_item_id, run_id)
         .map_err(icm_err_to_api)?;

@@ -87,13 +87,18 @@ pub fn ensure_run_trunk(repo: &Path, base_branch: &str, trunk_branch: &str) -> R
 ///
 /// Git still ties the branch to the old location, so a new worktree for it would
 /// be refused. Commits stay on the branch and uncommitted files stay in `moved_dir`.
+///
+/// Runs no hooks: this happens without anybody asking, in a folder an agent worked in.
 pub fn release_moved_worktree(moved_dir: &Path) -> Result<(), String> {
-    run_git(moved_dir, &["worktree", "repair"])?;
-    let head = run_git(moved_dir, &["rev-parse", "HEAD"])?;
-    run_git(
-        moved_dir,
-        &["update-ref", "--no-deref", "HEAD", head.trim()],
-    )?;
+    let git = |args: &[&str]| {
+        run_git(
+            moved_dir,
+            &[&["-c", "core.hooksPath=/dev/null"], args].concat(),
+        )
+    };
+    git(&["worktree", "repair"])?;
+    let head = git(&["rev-parse", "HEAD"])?;
+    git(&["update-ref", "--no-deref", "HEAD", head.trim()])?;
     Ok(())
 }
 

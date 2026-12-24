@@ -1,6 +1,6 @@
 //! Brings the records and worktrees of a run in line with what happened to it. Done whenever
-//! ecplane opens a run for a change, so it does not matter who changed the run before, or whether
-//! ecplane was running at the time.
+//! ecplane loads a whole run to change it, so it does not matter who changed the run before, or
+//! whether ecplane was running at the time.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,11 +9,11 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use engineer_icm::model::{ManagedTask, ManagedTaskStatus, RunExecutionState, TaskExecStatus};
-use engineer_icm::OpenRun;
+use engineer_icm::{validate_slug, OpenRun};
 
-use crate::icm::git::release_moved_worktree;
-use crate::icm::supervisor::{agents_called_off, stop_agents, RunKey};
-use crate::AppState;
+use crate::icm::git::{release_moved_worktree, task_worktree_dir};
+use crate::icm::supervisor::{agents_called_off, mark_unsaved, stop_agents, RunKey};
+use crate::{load_ws, AppState};
 
 const QUARANTINE_DIR_NAME: &str = ".icm-quarantine";
 const CALLED_OFF: &str = "The agent was stopped because its work was called off.";
@@ -24,7 +24,7 @@ const AGENT_GONE: &str = "The agent is no longer running.";
 /// must hold the run's lock inside this process too.
 ///
 /// Problems are logged rather than returned: whatever the run was opened for can still go ahead,
-/// and the next one to open it tries again.
+/// and it is tried again later.
 pub(super) async fn settle(
     state: &Arc<AppState>,
     key: &RunKey,
@@ -66,8 +66,17 @@ pub(super) async fn settle(
             continue;
         }
         let moved_to = record.worktree_path.as_deref().and_then(|path| {
-            let run_dir = open.dir().ok()?;
-            set_aside_worktree(&run_dir, Path::new(path), open.run.epoch, task_id)
+            let worktree = Path::new(path);
+            if is_set_aside(worktree) || !worktree.exists() {
+                return None;
+            }
+            let moved = check_worktree(state, key, worktree, task_id)
+                .and_then(|()| set_aside(open, worktree, task_id));
+            moved
+                .map_err(|why| {
+                    eprintln!("icm: the worktree of task '{task_id}' stays where it is: {why}");
+                })
+                .ok()
         });
         if let Some(path) = moved_to {
             record.worktree_path = Some(path.to_string_lossy().into_owned());
@@ -78,10 +87,13 @@ pub(super) async fn settle(
 
     if settled != open.execution {
         if let Err(err) = open.save_execution(settled) {
-            eprintln!(
-                "icm: could not record what the agents of run '{}' did: {err}",
-                key.run_id
-            );
+            if mark_unsaved(state, key) {
+                eprintln!(
+                    "icm: could not record what the agents of run '{}' did: {err}",
+                    key.run_id
+                );
+            }
+            return;
         }
     }
     supervisor.mark_settled(key);
@@ -96,36 +108,54 @@ fn find<'t>(tasks: &'t [ManagedTask], id: &str) -> Option<&'t ManagedTask> {
     tasks.iter().find(|task| task.meta.id == id)
 }
 
-/// Moves the worktree of a task out of the way, so that a new attempt starts clean and nothing in
-/// the old one is lost. Returns where it is now, or nothing if it stayed where it was.
-fn set_aside_worktree(
-    run_dir: &Path,
+fn is_set_aside(worktree: &Path) -> bool {
+    let mut parts = worktree.components();
+    parts.any(|part| part.as_os_str() == QUARANTINE_DIR_NAME)
+}
+
+/// Makes sure that `worktree` is the folder ecplane made for this task. The path comes from a file
+/// that others can write, and moving any other folder could take away somebody's work.
+fn check_worktree(
+    state: &AppState,
+    key: &RunKey,
     worktree: &Path,
-    epoch: u32,
     task_id: &str,
-) -> Option<PathBuf> {
-    let is_set_aside = worktree
-        .components()
-        .any(|part| part.as_os_str() == QUARANTINE_DIR_NAME);
-    if is_set_aside || !worktree.exists() {
-        return None;
+) -> Result<(), String> {
+    validate_slug(task_id).map_err(|err| err.to_string())?;
+    let ws = load_ws(state, &key.workspace).map_err(|err| err.to_string())?;
+    let is_folder = fs::symlink_metadata(worktree).is_ok_and(|found| found.is_dir());
+    let is_own = |repo: &Path| {
+        let repo = repo.canonicalize()?;
+        let own = task_worktree_dir(&repo, &key.run_id, task_id);
+        std::io::Result::Ok(worktree.canonicalize()? == own)
+    };
+    let mut repos = ws.targets.iter().map(|target| target.path.as_path());
+    if is_folder && repos.any(|repo| is_own(repo).unwrap_or(false)) {
+        return Ok(());
     }
+    Err(format!("'{}' is not its worktree", worktree.display()))
+}
+
+/// Moves the worktree of a task out of the way, so that a new attempt starts clean and nothing in
+/// the old one is lost. Returns where it is now.
+fn set_aside(open: &OpenRun<'_>, worktree: &Path, task_id: &str) -> Result<PathBuf, String> {
+    let run_dir = open.dir().map_err(|err| err.to_string())?;
     // A folder can only be renamed within one file system, so the second place is next to it.
-    let roots = [Some(run_dir), worktree.parent()];
+    let roots = [Some(run_dir.as_path()), worktree.parent()];
     let mut problem = String::new();
     for root in roots.into_iter().flatten() {
-        match move_into(&root.join(QUARANTINE_DIR_NAME), worktree, epoch, task_id) {
+        let root = root.join(QUARANTINE_DIR_NAME);
+        match move_into(&root, worktree, open.run.epoch, task_id) {
             Ok(moved) => {
                 if let Err(err) = release_moved_worktree(&moved) {
                     eprintln!("icm: could not free the branch of task '{task_id}': {err}");
                 }
-                return Some(moved);
+                return Ok(moved);
             }
             Err(err) => problem = err.to_string(),
         }
     }
-    eprintln!("icm: could not set aside the worktree of task '{task_id}': {problem}");
-    None
+    Err(problem)
 }
 
 fn move_into(root: &Path, worktree: &Path, epoch: u32, task_id: &str) -> std::io::Result<PathBuf> {

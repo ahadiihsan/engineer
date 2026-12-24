@@ -160,6 +160,9 @@ pub struct ApprovalRecord {
     pub decided_at: DateTime<Utc>,
 }
 
+/// The [`RevisionRecord::actor_id`] of an agent that sends work back through the MCP tools.
+pub const MCP_ACTOR_ID: &str = "mcp";
+
 /// Audit entry recorded whenever an upstream revision increments `run.epoch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionRecord {
@@ -266,26 +269,23 @@ impl WorkflowRun {
     }
 
     /// Whether nobody should work on this attempt any more, because it was cancelled or because
-    /// work was sent back past it. That never changes back. Reopening a step replaces its attempt
-    /// too, but the work on it goes on, so then the attempt that replaced it decides.
+    /// work was sent back past it. Retrying or reopening a step replaces its attempt too, but the
+    /// work goes on, so then the last attempt before the next send-back decides.
     pub fn is_called_off(&self, node_id: &str, attempt: u32) -> bool {
+        let is_off = |e: &NodeExecution| {
+            matches!(
+                e.status,
+                NodeExecStatus::Superseded | NodeExecStatus::Cancelled
+            )
+        };
         let of_node = || self.executions.iter().filter(|e| e.node_id == node_id);
         let Some(asked) = of_node().find(|e| e.attempt == attempt) else {
             return false;
         };
-        match asked.status {
-            NodeExecStatus::Cancelled => true,
-            NodeExecStatus::Superseded => of_node()
-                .filter(|e| e.epoch == asked.epoch)
-                .max_by_key(|e| e.attempt)
-                .is_some_and(|last| {
-                    matches!(
-                        last.status,
-                        NodeExecStatus::Superseded | NodeExecStatus::Cancelled
-                    )
-                }),
-            _ => false,
-        }
+        let last = of_node()
+            .filter(|e| e.epoch == asked.epoch)
+            .max_by_key(|e| e.attempt);
+        asked.status == NodeExecStatus::Cancelled || last.is_some_and(is_off)
     }
 
     /// Returns a mutable reference to the execution with the highest `attempt` for `node_id`.

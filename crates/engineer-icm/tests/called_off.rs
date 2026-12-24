@@ -101,7 +101,7 @@ fn sending_work_back_calls_off_the_attempts_it_replaces() {
 }
 
 #[test]
-fn a_cancelled_attempt_stays_called_off_after_a_retry_and_a_failed_one_never_is() {
+fn a_retry_continues_a_failed_attempt_but_not_a_cancelled_one() {
     let (wf, mut run) = spec_and_dev();
     cancel_node(&mut run, &wf, "spec", 1, Utc::now()).expect("cancel");
     assert!(run.is_called_off("spec", 1));
@@ -114,6 +114,13 @@ fn a_cancelled_attempt_stays_called_off_after_a_retry_and_a_failed_one_never_is(
     fail_node(&mut run, &wf, "spec", 2, "broke".into(), Utc::now()).expect("fail");
     retry_node(&mut run, &wf, "spec", 2, Utc::now()).expect("retry");
     assert!(!run.is_called_off("spec", 2));
+
+    start_node(&mut run, &wf, "spec", 3, &[], Utc::now()).expect("start");
+    finish(&mut run, &wf, "spec", 3);
+    start_node(&mut run, &wf, "dev", 1, &[], Utc::now()).expect("start dev");
+    assert!(!run.is_called_off("spec", 2));
+    send_back_to_spec(&mut run, &wf, 1);
+    assert!(run.is_called_off("spec", 2), "sent back with its retry");
 }
 
 #[test]

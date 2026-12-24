@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use engineer_icm::error::IcmError;
-use engineer_icm::model::{ManagedTask, ManagedTaskStatus, WorkflowRun};
+use engineer_icm::model::{ManagedTask, ManagedTaskStatus, WorkflowRun, MCP_ACTOR_ID};
 use tokio::sync::Notify;
 
 use crate::chat::ChatHub;
@@ -28,6 +28,8 @@ use crate::{load_ws, AppState};
 
 /// How long a change made by another process can go unnoticed.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long an agent may go on after it sent its own step back.
+const LAST_WORDS: TimeDelta = TimeDelta::minutes(5);
 
 /// Names one run of one workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,6 +79,7 @@ struct Supervision {
     schedules: BTreeMap<String, Schedule>,
     /// The records on disk may not say yet what happened to an agent.
     is_unsettled: bool,
+    is_saving_failing: bool,
     wake: Arc<Notify>,
 }
 
@@ -111,7 +114,10 @@ impl Supervisor {
     }
 
     pub(super) fn mark_settled(&self, key: &RunKey) {
-        self.with(key, |run| run.is_unsettled = false);
+        self.with(key, |run| {
+            run.is_unsettled = false;
+            run.is_saving_failing = false;
+        });
     }
 
     fn is_unsettled(&self, key: &RunKey) -> bool {
@@ -136,7 +142,7 @@ impl Supervisor {
     }
 }
 
-/// Keeps an agent on the books. Dropped when whoever follows its session has recorded its end.
+/// Keeps an agent on the books. Whoever follows its session drops it when the session is over.
 pub(super) struct AgentGuard {
     icm: Arc<IcmService>,
     key: RunKey,
@@ -193,8 +199,20 @@ pub(super) fn schedule(state: &Arc<AppState>, key: &RunKey, node_id: &str, sched
 }
 
 /// Has the records compared with the agents again, because one of them may be out of date.
-fn mark_unsettled(state: &Arc<AppState>, key: &RunKey) {
+pub(super) fn mark_unsettled(state: &Arc<AppState>, key: &RunKey) {
     update(state, key, |run| run.is_unsettled = true);
+}
+
+/// Has the records saved later, because that failed just now. Returns whether this is news.
+pub(super) fn mark_unsaved(state: &Arc<AppState>, key: &RunKey) -> bool {
+    // Waking the task that does it would make it try again without a pause.
+    if !state.icm.supervisor.is_unsettled(key) {
+        mark_unsettled(state, key);
+    }
+    let supervisor = &state.icm.supervisor;
+    !supervisor.with(key, |run| {
+        std::mem::replace(&mut run.is_saving_failing, true)
+    })
 }
 
 /// Stops `agents` and takes them off the books at once, without waiting for their processes.
@@ -235,7 +253,8 @@ pub(super) async fn agents_called_off(
     called_off
 }
 
-/// An agent that sends its own step back calls itself off. It may finish what it is saying.
+/// An agent that sends its own step back calls itself off. It may finish what it is saying, unless
+/// it works on a task: then its worktree is set aside at once.
 async fn is_reporting_back(
     state: &AppState,
     key: &RunKey,
@@ -244,7 +263,10 @@ async fn is_reporting_back(
 ) -> bool {
     let sent_it_back = agent.task_id.is_none()
         && run.revisions.last().is_some_and(|revision| {
-            revision.from_node_id == agent.node_id && revision.from_attempt == agent.attempt
+            revision.actor_id == MCP_ACTOR_ID
+                && revision.from_node_id == agent.node_id
+                && revision.from_attempt == agent.attempt
+                && Utc::now() - revision.requested_at < LAST_WORDS
         });
     match state.chat_hub.get(&key.chat_key(&agent.session_id)) {
         Some(chat) if sent_it_back => chat.active_turn().await,
@@ -304,7 +326,9 @@ async fn check(state: &Arc<AppState>, key: &RunKey) {
         Err(IcmError::LockBusy(_) | IcmError::Io { .. }) => return,
         Err(err) => return give_up(&err),
     };
-    settle(state, key, &mut open, Utc::now()).await;
+    if supervisor.is_unsettled(key) {
+        settle(state, key, &mut open, Utc::now()).await;
+    }
     let mut is_done_with_some = false;
     for (node_id, schedule) in supervisor.schedules(key) {
         if !launch_due_tasks(state, key, &ws, &store, &mut open, &node_id, &schedule) {

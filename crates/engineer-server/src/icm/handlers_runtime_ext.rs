@@ -513,9 +513,9 @@ async fn ws_node_chat(
         .map(|e| e.status)
         .unwrap_or(engineer_icm::model::NodeExecStatus::Pending);
 
-    let chat_key = ChatHub::key(&ws.id, &work_item_id, &session_id);
+    let chat_key = ChatHub::key(&workspace, &work_item_id, &session_id);
     if let Some(running) = state.chat_hub.get(&chat_key) {
-        let ws_name = ws.id.clone();
+        let ws_name = workspace.clone();
         return Ok(ws_upgrade.on_upgrade(move |socket| {
             chat::attach_chat_socket(socket, running, ws_name, work_item_id)
         }));
@@ -552,7 +552,7 @@ async fn ws_node_chat(
         .and_then(|rec| rec.agent_session_id);
 
     let cfg = ChatLaunchConfig {
-        workspace: ws.id.clone(),
+        workspace: workspace.clone(),
         cwd,
         runner: agent.runner,
         session_id,
@@ -843,9 +843,9 @@ async fn ws_task_chat(
     });
 
     if let Some(ref sid) = sid_opt {
-        let chat_key = ChatHub::key(&ws.id, &work_item_id, sid);
+        let chat_key = ChatHub::key(&workspace, &work_item_id, sid);
         if let Some(running) = state.chat_hub.get(&chat_key) {
-            let ws_name = ws.id.clone();
+            let ws_name = workspace.clone();
             return Ok(ws_upgrade.on_upgrade(move |socket| {
                 chat::attach_chat_socket(socket, running, ws_name, work_item_id)
             }));
@@ -936,7 +936,7 @@ async fn ws_task_chat(
                 item_dir: item_dir.clone(),
             });
         let cfg = ChatLaunchConfig {
-            workspace: ws.id.clone(),
+            workspace: workspace.clone(),
             cwd,
             runner: sess_rec.runner,
             session_id: sess_rec.id,

@@ -1126,6 +1126,7 @@ async fn resolve_reconciliation_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icm::git::task_worktree_dir;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::init_workspace;
@@ -1142,7 +1143,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     struct TestEnv {
-        tmp: TempDir,
+        _tmp: TempDir,
         ws: WorkspaceConfig,
         repo: PathBuf,
         router: Router,
@@ -1164,7 +1165,7 @@ mod tests {
         let state = crate::app_state(global_cfg);
         let router = crate::http::router::routes(Arc::clone(&state));
         TestEnv {
-            tmp,
+            _tmp: tmp,
             ws,
             repo,
             router,
@@ -2023,7 +2024,7 @@ mod tests {
 
         // Seed a managed task + merged trunk commit + live worktree
         let now = Utc::now();
-        let wt_dir = env.tmp.path().join("wt-task-1");
+        let wt_dir = task_worktree_dir(&env.repo, "run-rev", "task-1");
         fs::create_dir_all(&wt_dir).expect("create fake wt");
         fs::write(wt_dir.join("dirty.txt"), "wip").expect("write dirty");
 

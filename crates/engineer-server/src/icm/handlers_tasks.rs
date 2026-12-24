@@ -2482,9 +2482,31 @@ mod tests {
             let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
             assert_eq!(rec.status, TaskExecStatus::Failed);
             // The runner must not keep relaunching a task that fails.
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
             let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
             assert_eq!(rec.task_exec_attempt, attempt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_that_has_to_wait_starts_when_there_is_room() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        for (id, path) in [
+            ("t-1", "src/a.rs"),
+            ("t-2", "src/b.rs"),
+            ("t-3", "src/c.rs"),
+        ] {
+            create_build_task(&env, &run_id, id, json!([path])).await;
+        }
+        let start = run_url(&env, &run_id, "execution/start");
+        let body = json!({ "node_id": "build", "runner": NO_SUCH_AGENT });
+        let (st, started) = send_json(&env.router, "POST", &start, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "start: {started}");
+        assert_eq!(started["scheduled_tasks"], json!(["t-1", "t-2"]));
+        for id in ["t-1", "t-2", "t-3"] {
+            let rec = wait_until_stopped(&env, &wi_id, &run_id, id, 1).await;
+            assert_eq!(rec.status, TaskExecStatus::Failed, "{id}");
         }
     }
 
