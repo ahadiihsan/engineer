@@ -4,6 +4,7 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import mermaid from "mermaid";
 import type { ChatCitation } from "../types";
+import { citationMarker } from "../utils/chatCopy";
 import { CitationPopover, citationAriaLabel } from "./CitationPopover";
 
 marked.setOptions({
@@ -285,7 +286,7 @@ export function RichMarkdown({
   const citationMap = useMemo(() => {
     const map = new Map<string, ChatCitation>();
     for (const citation of citations ?? []) {
-      map.set(citation.citation_marker ?? `[${citation.id}]`, citation);
+      map.set(citationMarker(citation), citation);
     }
     return map;
   }, [citations]);
