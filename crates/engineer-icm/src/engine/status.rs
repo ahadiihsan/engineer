@@ -45,7 +45,7 @@ pub(super) fn resolve_reconciliation(
 /// - zero `reconciliation_items` are unresolved.
 ///
 /// Historical replaced `Failed` / `Superseded` / `Cancelled` attempts never block completion, and
-/// neither does a failed or cancelled branch whose join went on without it.
+/// neither does a failed, cancelled or unreached branch whose join went on without it.
 pub(super) fn recompute_run_status(run: &mut WorkflowRun, wf: &WorkflowDef) {
     let mut end_completed = false;
     let mut waiting_human = false;
@@ -67,7 +67,10 @@ pub(super) fn recompute_run_status(run: &mut WorkflowRun, wf: &WorkflowDef) {
         }
 
         match latest.status {
-            NodeExecStatus::Failed | NodeExecStatus::Cancelled | NodeExecStatus::Superseded
+            NodeExecStatus::Pending
+            | NodeExecStatus::Failed
+            | NodeExecStatus::Cancelled
+            | NodeExecStatus::Superseded
                 if is_left_behind(run, wf, &node.id) => {}
             NodeExecStatus::WaitingHuman | NodeExecStatus::AwaitingApproval => {
                 waiting_human = true;

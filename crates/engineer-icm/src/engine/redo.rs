@@ -9,7 +9,7 @@ use crate::engine::attempt::{
 };
 use crate::engine::command::RunFacts;
 use crate::engine::finish::collect_completed_artifacts;
-use crate::engine::join::settle_downstream_joins;
+use crate::engine::join::{needs_given_up_branches, settle_downstream_joins, was_given_up};
 use crate::engine::propagate::{handle_activated_target, handle_not_taken_target, propagate};
 use crate::engine::status::{is_left_behind, recompute_run_status};
 use crate::error::{IcmError, Result};
@@ -181,22 +181,73 @@ pub(super) fn reopen_completed_node(
     Ok(new_attempt)
 }
 
-/// Brings back cancelled nodes that matter again because an earlier step was reopened or sent
-/// back. Without this a join could wait for a branch that nobody can work on.
+/// Brings back cancelled nodes when the step `redone` before them is being done again.
 ///
 /// Returns the IDs of the nodes that can be started again.
-pub(super) fn revive_cancelled_branches(
+pub(super) fn revive_cancelled_steps(
+    run: &mut WorkflowRun,
+    facts: &RunFacts<'_>,
+    redone: &str,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let wf = facts.workflow;
+    let after = forward_descendants(wf, redone);
+    let is_needed = |node: &&NodeDef| {
+        let reason = run
+            .latest_execution(&node.id)
+            .and_then(|exec| exec.cancel_reason);
+        match reason {
+            Some(CancelReason::JoinSatisfied) => {
+                after.contains(&node.id) && !is_left_behind(run, wf, &node.id)
+            }
+            Some(CancelReason::UserCancelled) => wf
+                .incoming_forward_edges(&node.id)
+                .iter()
+                .all(|edge| run.edge_states.get(&edge.id) == Some(&EdgeState::Pending)),
+            _ => false,
+        }
+    };
+    let cancelled = wf.nodes.iter().filter(is_needed).collect();
+    revive(run, facts, cancelled, now)
+}
+
+/// Brings back the branches that a join gave up, once it cannot be satisfied without them: the
+/// step that made them unnecessary was done again and did not succeed this time. Not earlier, or
+/// they could make that step unnecessary while somebody is redoing it.
+///
+/// Returns the IDs of the nodes that can be started again.
+pub(super) fn revive_given_up_branches(
     run: &mut WorkflowRun,
     facts: &RunFacts<'_>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let wf = facts.workflow;
-    let cancelled: Vec<&NodeDef> = wf
-        .nodes
-        .iter()
-        .filter(|node| is_cancelled_for_nothing(run, wf, node))
-        .collect();
-    for node in &cancelled {
+    let mut ready = Vec::new();
+    for join in &wf.nodes {
+        if !needs_given_up_branches(run, wf, join) {
+            continue;
+        }
+        let before = forward_ancestors(wf, &join.id);
+        let given_up = wf.nodes.iter().filter(|node| {
+            before.contains(&node.id)
+                && was_given_up(run, &node.id)
+                && !is_left_behind(run, wf, &node.id)
+        });
+        let given_up = given_up.collect();
+        ready.extend(revive(run, facts, given_up, now));
+    }
+    ready
+}
+
+/// Gives every one of `nodes` a new attempt and lets the steps before them count again.
+fn revive(
+    run: &mut WorkflowRun,
+    facts: &RunFacts<'_>,
+    nodes: Vec<&NodeDef>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let wf = facts.workflow;
+    for node in &nodes {
         let attempt = run.latest_execution(&node.id).map_or(1, |e| e.attempt + 1);
         run.executions.push(make_execution(
             node,
@@ -211,7 +262,7 @@ pub(super) fn revive_cancelled_branches(
     // reached again here: nothing else would do it.
     let mut ready = Vec::new();
     let mut queue = VecDeque::new();
-    for node in cancelled {
+    for node in nodes {
         for edge in wf.incoming_forward_edges(&node.id) {
             match run.edge_states.get(&edge.id) {
                 Some(EdgeState::Activated) => {
@@ -243,22 +294,6 @@ pub(super) fn revive_cancelled_branches(
         now,
     ));
     ready
-}
-
-/// Whether a cancelled node is needed after all: a join gave it up but is open again, or somebody
-/// cancelled it and the step before it is being done again.
-fn is_cancelled_for_nothing(run: &WorkflowRun, wf: &WorkflowDef, node: &NodeDef) -> bool {
-    let Some(exec) = run.latest_execution(&node.id) else {
-        return false;
-    };
-    match exec.cancel_reason {
-        Some(CancelReason::JoinSatisfied) => !is_left_behind(run, wf, &node.id),
-        Some(CancelReason::UserCancelled) => wf
-            .incoming_forward_edges(&node.id)
-            .iter()
-            .all(|edge| run.edge_states.get(&edge.id) == Some(&EdgeState::Pending)),
-        _ => false,
-    }
 }
 
 /// The result and decision that a finished node hands to the nodes after it. Splits and decisions

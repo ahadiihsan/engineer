@@ -8,7 +8,8 @@ use crate::engine::command::{Applied, NodeAction, RunCommand, RunEffect, RunFact
 use crate::engine::finish::{complete_node, decide_node, record_sent_back};
 use crate::engine::next_actions::next_actions;
 use crate::engine::redo::{
-    reopen_completed_node, request_revision, retry_node, revive_cancelled_branches,
+    reopen_completed_node, request_revision, retry_node, revive_cancelled_steps,
+    revive_given_up_branches,
 };
 use crate::engine::status::{recompute_run_status, resolve_reconciliation};
 use crate::engine::work::{
@@ -31,7 +32,7 @@ pub fn apply(
     now: DateTime<Utc>,
 ) -> Result<Applied> {
     let mut next = run.clone();
-    let effects = match command {
+    let mut effects = match command {
         RunCommand::Node {
             node_id,
             attempt,
@@ -46,6 +47,7 @@ pub fn apply(
             Vec::new()
         }
     };
+    effects.extend(nodes_ready(revive_given_up_branches(&mut next, facts, now)));
     recompute_run_status(&mut next, facts.workflow);
     ensure_next_action(&next, facts)?;
     Ok(Applied { run: next, effects })
@@ -139,7 +141,9 @@ fn apply_to_node(
             let new_attempt = reopen_completed_node(run, wf, node_id, attempt, now)?;
             Ok(attempt_created(node_id, new_attempt)
                 .into_iter()
-                .chain(revive_branches(run, facts, now))
+                .chain(nodes_ready(revive_cancelled_steps(
+                    run, facts, node_id, now,
+                )))
                 .collect())
         }
         NodeAction::Fail { reason } => fail_node(run, facts, node_id, attempt, reason, now)
@@ -204,7 +208,7 @@ fn revise(
         .map(|(task, _)| RunEffect::TaskChanged {
             task: Box::new(task),
         });
-    let revived = revive_branches(run, facts, now);
+    let revived = nodes_ready(revive_cancelled_steps(run, facts, target_node_id, now));
     Ok(attempt_created(target_node_id, new_attempt)
         .into_iter()
         .chain([RunEffect::WorkSuperseded {
@@ -213,14 +217,6 @@ fn revise(
         .chain(changed)
         .chain(revived)
         .collect())
-}
-
-fn revive_branches(
-    run: &mut WorkflowRun,
-    facts: &RunFacts<'_>,
-    now: DateTime<Utc>,
-) -> impl Iterator<Item = RunEffect> {
-    nodes_ready(revive_cancelled_branches(run, facts, now))
 }
 
 fn record_waiver(run: &mut WorkflowRun, node_id: &str, task_id: &str, waiver: Waiver) {

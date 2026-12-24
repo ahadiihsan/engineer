@@ -20,7 +20,7 @@ use serde_json::json;
 
 /// Enough for every build. Ask for a longer hunt with `ICM_RANDOM_RUNS=first..last`.
 ///
-/// About one workflow in a million contradicts itself, such as a quorum that needs the same
+/// A few workflows in a million contradict themselves, such as a quorum that needs the same
 /// approval to be given and refused. Read the workflow in the report before blaming the engine.
 const EVERYDAY_SEEDS: Range<u64> = 1..4_000;
 const WALK_LENGTH: usize = 40;

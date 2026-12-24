@@ -4,11 +4,13 @@ use std::collections::{BTreeSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 
+use crate::engine::attempt::ensure_current_epoch_execution;
 use crate::engine::command::RunFacts;
 use crate::engine::finish::collect_completed_artifacts;
 use crate::engine::propagate::{
     expr_references_governance_decision, propagate, skip_outgoing_edges, PropItem,
 };
+use crate::engine::status::is_left_behind;
 use crate::model::{
     CancelReason, EdgeDef, EdgeState, GovernanceState, JoinPolicy, NodeDef, NodeExecStatus,
     NodeKind, WorkflowDef, WorkflowRun,
@@ -83,7 +85,8 @@ fn classify_incoming_branch(run: &WorkflowRun, wf: &WorkflowDef, edge: &EdgeDef)
 
 /// Returns `true` if there exists a forward path from any `Start` node to
 /// `target` avoiding `NotTaken` edges and `Skipped` nodes. When
-/// `ignore_failures` is `false`, `Failed | Cancelled` nodes also block the path.
+/// `ignore_failures` is `false`, `Failed | Cancelled` nodes also block the path,
+/// except for a branch that was given up but can still be brought back.
 fn has_viable_path_from_start(
     run: &WorkflowRun,
     wf: &WorkflowDef,
@@ -92,7 +95,11 @@ fn has_viable_path_from_start(
 ) -> bool {
     let node_blocked = |nid: &str| match run.latest_execution(nid).map(|e| e.status) {
         Some(NodeExecStatus::Skipped) => true,
-        Some(NodeExecStatus::Failed | NodeExecStatus::Cancelled) => !ignore_failures,
+        Some(NodeExecStatus::Failed) => !ignore_failures,
+        Some(NodeExecStatus::Cancelled) => {
+            let can_come_back = was_given_up(run, nid) && !is_left_behind(run, wf, nid);
+            !ignore_failures && !can_come_back
+        }
         _ => false,
     };
 
@@ -133,6 +140,74 @@ fn has_viable_path_from_start(
     false
 }
 
+/// How the branches into a join stand.
+#[derive(Default)]
+struct Tally {
+    succeeded: usize,
+    /// Includes the branches that were given up.
+    failed_or_cancelled: usize,
+    still_possible: usize,
+    /// Cancelled only because the join had enough without them.
+    given_up: usize,
+    uncompleted_sources: Vec<String>,
+}
+
+fn tally(run: &WorkflowRun, wf: &WorkflowDef, join_id: &str) -> Tally {
+    let mut tally = Tally::default();
+    for edge in wf.incoming_forward_edges(join_id) {
+        match classify_incoming_branch(run, wf, edge) {
+            BranchState::Succeeded => tally.succeeded += 1,
+            BranchState::FailedOrCancelled => {
+                tally.failed_or_cancelled += 1;
+                if was_given_up(run, &edge.from) {
+                    tally.given_up += 1;
+                }
+            }
+            BranchState::NotSelected => {}
+            BranchState::StillPossible => {
+                tally.still_possible += 1;
+                tally.uncompleted_sources.push(edge.from.clone());
+            }
+        }
+    }
+    tally
+}
+
+pub(super) fn was_given_up(run: &WorkflowRun, node_id: &str) -> bool {
+    run.latest_execution(node_id)
+        .is_some_and(|exec| exec.cancel_reason == Some(CancelReason::JoinSatisfied))
+}
+
+/// Whether a join that is not satisfied yet could be, if every one of `possible` branches succeeds.
+fn can_be_reached_with(policy: &JoinPolicy, succeeded: usize, possible: usize) -> bool {
+    match *policy {
+        JoinPolicy::AllActivated => possible > 0,
+        JoinPolicy::Any { .. } => succeeded == 0 && possible > 0,
+        JoinPolicy::Quorum { count, .. } => succeeded < count && succeeded + possible >= count,
+    }
+}
+
+/// Whether an open join can only be satisfied with a branch that it gave up earlier.
+pub(super) fn needs_given_up_branches(run: &WorkflowRun, wf: &WorkflowDef, node: &NodeDef) -> bool {
+    let NodeKind::Join { policy } = &node.kind else {
+        return false;
+    };
+    let is_open = run
+        .latest_execution(&node.id)
+        .is_some_and(|exec| exec.status == NodeExecStatus::Pending);
+    let Tally {
+        succeeded,
+        still_possible,
+        given_up,
+        ..
+    } = tally(run, wf, &node.id);
+    is_open
+        && given_up > 0
+        && can_be_reached_with(policy, succeeded, still_possible + given_up)
+        && !can_be_reached_with(policy, succeeded, still_possible)
+        && !is_left_behind(run, wf, &node.id)
+}
+
 pub(super) fn evaluate_join(
     run: &mut WorkflowRun,
     wf: &WorkflowDef,
@@ -150,23 +225,13 @@ pub(super) fn evaluate_join(
         return;
     }
 
-    let incoming = wf.incoming_forward_edges(join_id);
-    let mut succeeded = 0usize;
-    let mut failed_or_cancelled = 0usize;
-    let mut still_possible = 0usize;
-    let mut uncompleted_sources = Vec::new();
-
-    for edge in &incoming {
-        match classify_incoming_branch(run, wf, edge) {
-            BranchState::Succeeded => succeeded += 1,
-            BranchState::FailedOrCancelled => failed_or_cancelled += 1,
-            BranchState::NotSelected => {}
-            BranchState::StillPossible => {
-                still_possible += 1;
-                uncompleted_sources.push(edge.from.clone());
-            }
-        }
-    }
+    let Tally {
+        succeeded,
+        failed_or_cancelled,
+        still_possible,
+        given_up,
+        uncompleted_sources,
+    } = tally(run, wf, join_id);
 
     enum JoinDecision {
         Wait,
@@ -176,6 +241,10 @@ pub(super) fn evaluate_join(
     }
 
     let decision = match *policy {
+        // `revive_given_up_branches` brings them back when nothing else is left to wait for.
+        _ if given_up > 0 && can_be_reached_with(policy, succeeded, still_possible + given_up) => {
+            JoinDecision::Wait
+        }
         JoinPolicy::AllActivated => {
             if still_possible > 0 {
                 JoinDecision::Wait
@@ -372,14 +441,7 @@ fn evaluate_latest_join(
     let NodeKind::Join { policy } = &node.kind else {
         return;
     };
-    let latest = run
-        .executions
-        .iter()
-        .enumerate()
-        .filter(|(_, exec)| exec.node_id == node.id)
-        .max_by_key(|(_, exec)| exec.attempt)
-        .map(|(idx, _)| idx);
-    if let Some(idx) = latest {
+    if let Some(idx) = ensure_current_epoch_execution(run, node, NodeExecStatus::Pending) {
         evaluate_join(run, wf, &node.id, idx, policy, queue, now);
     }
 }

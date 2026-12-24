@@ -1232,6 +1232,9 @@ async fn approve_node_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
     let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
+    let artifact_digests = open
+        .artifact_digests(&node_id, body.expected_attempt)
+        .map_err(icm_err_to_api)?;
     let (actor_id, actor_role) = validate_approver(&open.workflow, &node_id, &body)?;
     let now = Utc::now();
     let action = NodeAction::Decide {
@@ -1245,9 +1248,7 @@ async fn approve_node_handler(
             comment: body.comment,
             decided_at: now,
         },
-        artifact_digests: open
-            .artifact_digests(&node_id, body.expected_attempt)
-            .map_err(icm_err_to_api)?,
+        artifact_digests,
     };
     let command = RunCommand::node(&node_id, body.expected_attempt, action);
     let applied = open.apply(command, now).map_err(icm_err_to_api)?;

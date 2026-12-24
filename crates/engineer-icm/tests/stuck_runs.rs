@@ -264,7 +264,7 @@ fn reopening_a_step_brings_back_what_a_join_had_cancelled_after_it() {
 }
 
 #[test]
-fn reopening_a_step_brings_back_the_branch_that_lost_against_it() {
+fn the_branch_that_lost_against_a_step_comes_back_when_that_step_fails() {
     let wf = workflow(
         &[("join", any(true))],
         &[
@@ -282,9 +282,10 @@ fn reopening_a_step_brings_back_the_branch_that_lost_against_it() {
     assert_eq!(story.status("b"), NodeExecStatus::Cancelled);
 
     story.reopen("a").expect("reopen");
-    assert_eq!(story.status("b"), NodeExecStatus::Ready);
+    assert_eq!(story.status("b"), NodeExecStatus::Cancelled);
     story.start("a");
     story.fail("a").expect("fail");
+    assert_eq!(story.status("b"), NodeExecStatus::Ready);
     story.work("b");
     story.work("c");
     assert_eq!(story.run.status, RunStatus::Completed);
@@ -323,6 +324,8 @@ fn a_join_that_comes_back_notices_what_ended_while_it_was_cancelled() {
     story.work("b");
 
     story.reopen("c").expect("reopen");
+    story.start("c");
+    story.fail("c").expect("fail");
     assert_eq!(story.status("inner"), NodeExecStatus::Completed);
     story.work("d");
     assert_eq!(story.run.status, RunStatus::Completed);
@@ -430,5 +433,158 @@ fn retrying_one_step_does_not_reopen_a_join_that_another_step_failed() {
     story.retry("a").expect("retry");
     assert_eq!(story.status("strict"), NodeExecStatus::Failed);
     story.work("a");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+/// `a` and `b` race for a join, and `c` after it may send the run back to `a`.
+fn race(cancel_remaining: bool) -> Story {
+    Story::of(workflow(
+        &[("join", any(cancel_remaining))],
+        &[
+            "start > a",
+            "start > b",
+            "a > join",
+            "b > join",
+            "join > c",
+            "c > end",
+        ],
+    ))
+}
+
+impl Story {
+    fn send_back(&mut self, from: &str, to: &str) {
+        let attempt = self.attempt(from);
+        request_revision(
+            &mut self.run,
+            &self.wf,
+            &mut [],
+            &RunExecutionState::default(),
+            from,
+            attempt,
+            to,
+            "again".into(),
+            "alice".into(),
+            now(),
+        )
+        .expect("send back");
+    }
+}
+
+#[test]
+fn a_step_that_was_sent_back_has_to_be_done_again() {
+    let mut story = race(true);
+    story.work("a");
+    story.start("c");
+    story.send_back("c", "a");
+    assert_eq!(story.status("a"), NodeExecStatus::Ready);
+    assert_eq!(story.status("b"), NodeExecStatus::Cancelled);
+
+    story.work("a");
+    story.work("c");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn the_other_branch_takes_over_when_the_step_that_was_sent_back_fails() {
+    for cancel_remaining in [true, false] {
+        let mut story = race(cancel_remaining);
+        story.work("a");
+        if !cancel_remaining {
+            story.work("b");
+        }
+        story.start("c");
+        story.send_back("c", "a");
+        story.start("a");
+        story.fail("a").expect("fail");
+        if cancel_remaining {
+            story.work("b");
+        }
+        story.work("c");
+        assert_eq!(story.run.status, RunStatus::Completed);
+    }
+}
+
+#[test]
+fn an_answer_that_no_way_on_accepts_is_refused_and_can_be_changed() {
+    let mut story = Story::of(workflow(
+        &[("choice", NodeKind::Decision)],
+        &["start > a", "a > choice", "choice > b if yes", "b > end"],
+    ));
+    story.start("a");
+    let before = story.run.clone();
+    let refusal = story.complete("a", "no").unwrap_err().to_string();
+    assert!(
+        refusal.contains("'choice'") && refusal.contains("'b'"),
+        "{refusal}"
+    );
+    assert_eq!(story.run, before);
+
+    story.complete("a", "yes").expect("yes fits");
+    story.work("b");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn a_step_that_is_out_of_play_does_not_keep_the_run_open() {
+    let all = NodeKind::Join {
+        policy: JoinPolicy::AllActivated,
+    };
+    let mut story = Story::of(workflow(
+        &[("both", all), ("first", any(true))],
+        &[
+            "start > a",
+            "start > b",
+            "a > both",
+            "b > both",
+            "both > c",
+            "a > first",
+            "c > first",
+            "first > d",
+            "d > end",
+        ],
+    ));
+    story.work("a");
+    story.start("d");
+    story.send_back("d", "a");
+    story.work("a");
+    story.work("d");
+    assert_eq!(story.run.status, RunStatus::Completed);
+}
+
+#[test]
+fn a_join_waits_for_an_earlier_join_whose_branch_comes_back() {
+    let two = NodeKind::Join {
+        policy: JoinPolicy::Quorum {
+            count: 2,
+            cancel_remaining: false,
+        },
+    };
+    let mut story = Story::of(workflow(
+        &[("first", any(true)), ("two", two)],
+        &[
+            "start > a",
+            "start > b",
+            "a > first if no",
+            "b > first",
+            "a > two if no",
+            "start > two",
+            "first > two",
+            "a > c",
+            "c > end1",
+            "two > d",
+            "d > end2",
+        ],
+    ));
+    story.start("a");
+    story.complete("a", "no").expect("complete");
+    assert_eq!(story.status("b"), NodeExecStatus::Cancelled);
+    story.start("d");
+    story.send_back("d", "a");
+    story.start("a");
+    story.complete("a", "yes").expect("complete");
+    assert_eq!(story.status("two"), NodeExecStatus::Pending);
+    for id in ["b", "c", "d"] {
+        story.work(id);
+    }
     assert_eq!(story.run.status, RunStatus::Completed);
 }

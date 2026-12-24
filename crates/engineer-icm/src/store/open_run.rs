@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::context::sha256_digest;
 use crate::engine::{apply, Applied, CompleteNodeInput, NodeAction, RunCommand, RunFacts};
-use crate::error::Result;
+use crate::error::{IcmError, Result};
 use crate::model::{IcmWorkItem, ManagedTask, RunExecutionState, WorkflowDef, WorkflowRun};
 use crate::store::{IcmStore, RunFileLock};
 
@@ -106,11 +106,23 @@ impl OpenRun<'_> {
         self.apply(RunCommand::node(node_id, attempt, action), now)
     }
 
+    /// Digests of what the latest attempt has written. Any other attempt is refused.
     pub fn artifact_digests(
         &self,
         node_id: &str,
         attempt: u32,
     ) -> Result<BTreeMap<String, String>> {
+        let latest = self
+            .run
+            .latest_execution(node_id)
+            .ok_or_else(|| IcmError::NotFound(format!("node '{node_id}' not found in the run")))?;
+        if latest.attempt != attempt {
+            return Err(IcmError::StaleAttempt {
+                node_id: node_id.to_owned(),
+                expected: attempt,
+                current: latest.attempt,
+            });
+        }
         self.store
             .artifact_digests(&self.run.work_item_id, &self.run.id, node_id, attempt)
     }
