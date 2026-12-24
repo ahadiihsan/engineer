@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { RiArrowDownSLine, RiSearchLine } from "@remixicon/react";
 import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { cx } from "@/utils/cx";
@@ -250,6 +250,7 @@ export function ModelSelector({
   const [localEffort, setLocalEffort] = useState<EffortKey>("medium");
 
   const [query, setQuery] = useState("");
+  const valueId = useId();
 
   const groups = useMemo(() => groupModels(availableModels), [availableModels]);
   const showSearch = groups.length >= SEARCH_MIN_GROUPS;
@@ -394,7 +395,7 @@ export function ModelSelector({
         type="button"
         disabled={disabled || (availableModels.length === 0 && !defaultLabel)}
         aria-label={ariaLabelledBy ? undefined : "Model and thinking level"}
-        aria-labelledby={ariaLabelledBy}
+        aria-labelledby={ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined}
         className={cx(
           "inline-flex max-w-52 items-center gap-1 transition-colors cursor-pointer",
           "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
@@ -405,10 +406,12 @@ export function ModelSelector({
           triggerClassName
         )}
       >
-        <span className="truncate">{triggerLabel}</span>
-        {triggerEffortLabel && (
-          <span className="shrink-0 text-text-tertiary">· {triggerEffortLabel}</span>
-        )}
+        <span id={valueId} className="inline-flex min-w-0 flex-1 items-center gap-1">
+          <span className="truncate">{triggerLabel}</span>
+          {triggerEffortLabel && (
+            <span className="shrink-0 text-text-tertiary">· {triggerEffortLabel}</span>
+          )}
+        </span>
         {availableModels.length > 0 && (
           <RiArrowDownSLine
             aria-hidden

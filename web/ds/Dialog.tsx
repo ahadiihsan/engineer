@@ -48,7 +48,7 @@ export function Dialog({
   };
   const content = (
     <>
-      {children && <div className="min-h-0 overflow-y-auto px-5 pb-5">{children}</div>}
+      {children && <div className="min-h-0 overflow-y-auto px-5 pt-1 pb-5">{children}</div>}
       {footer && <div className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-5 py-3">{footer}</div>}
     </>
   );
@@ -70,7 +70,7 @@ export function Dialog({
         )}
       >
         <AriaDialog role={isAlert ? "alertdialog" : "dialog"} className="flex min-h-0 flex-1 flex-col outline-none">
-          <div className="flex shrink-0 items-start gap-3 py-4 ps-5 pe-3">
+          <div className="flex shrink-0 items-start gap-3 pt-4 pb-3 ps-5 pe-3">
             <div className="flex min-w-0 flex-1 flex-col gap-1 pt-1">
               <Heading slot="title" className="wrap-anywhere text-heading">{title}</Heading>
               {description && <p className="wrap-anywhere text-body text-ink-soft">{description}</p>}

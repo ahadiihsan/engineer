@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Tab, TabList, TabPanel, Tabs as AriaTabs } from "react-aria-components";
 import { cx } from "./cx";
 import { focusRing } from "./styles";
@@ -25,6 +25,12 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
   const [visited, setVisited] = useState<readonly Id[]>([value]);
   if (!visited.includes(value)) setVisited([...visited, value]);
 
+  // On a narrow screen the open tab could sit outside the visible part of the strip.
+  const strip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [value]);
+
   return (
     <AriaTabs
       selectedKey={value}
@@ -34,7 +40,7 @@ export function Tabs<Id extends string>({ label, tabs, value, onChange }: TabsPr
       }}
       className="flex min-h-0 flex-1 flex-col"
     >
-      <TabList aria-label={label} className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-4">
+      <TabList ref={strip} aria-label={label} className="flex shrink-0 gap-1 overflow-x-auto border-b border-line px-4">
         {tabs.map(({ id, label: text, count }) => (
           <Tab
             key={id}

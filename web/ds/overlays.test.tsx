@@ -7,7 +7,12 @@ import { Select } from "./Select";
 import { Tabs } from "./Tabs";
 import { TextField } from "./TextField";
 
-beforeEach(() => vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (text: string) => text }));
+const scrollIntoView = vi.fn<(this: Element) => void>();
+beforeEach(() => {
+  vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (text: string) => text });
+  // jsdom has no layout, so it can't scroll.
+  Element.prototype.scrollIntoView = scrollIntoView;
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -95,6 +100,7 @@ test("Tabs shows one part and keeps what was typed where asked", () => {
 
   rerender(<Tabs label="Workspace" tabs={tabs} value="files" onChange={onChange} />);
   expect(screen.getByText("Two files")).toBeTruthy();
+  expect(scrollIntoView.mock.contexts.at(-1)).toBe(screen.getByRole("tab", { name: /Files/ }));
   expect(screen.getByRole("textbox", { name: "Name" }).closest("[data-inert]")).toBeTruthy();
   rerender(<Tabs label="Workspace" tabs={tabs} value="settings" onChange={onChange} />);
   expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("draft");
