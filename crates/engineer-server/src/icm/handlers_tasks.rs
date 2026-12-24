@@ -35,8 +35,9 @@ use crate::icm::dto::{
     UpdateManagedTaskRequest,
 };
 use crate::icm::git::{
-    compute_task_diff, integrate_trunk_to_base, merge_task_branch, remove_task_worktree,
-    run_trunk_branch, task_branch_name, task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
+    branch_commit, compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base,
+    merge_task_branch, remove_merged_task_worktree, run_trunk_branch, task_branch_name,
+    task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
     build_run_detail, compute_artifact_digests, generate_slug, resolve_work_item_id, run_lock_key,
@@ -143,8 +144,14 @@ fn compute_diff_for_task(
     };
     let excluded = effective_excluded_patterns(snapshot, repo_name);
 
-    compute_task_diff(git_dir, trunk_branch, &task_branch, &allowed_paths, &excluded)
-        .map_err(ApiError::conflict)
+    compute_task_diff(
+        git_dir,
+        trunk_branch,
+        &task_branch,
+        &allowed_paths,
+        &excluded,
+    )
+    .map_err(ApiError::conflict)
 }
 
 fn validate_non_empty<'a>(value: &'a str, field: &str) -> Result<&'a str, ApiError> {
@@ -255,7 +262,10 @@ async fn create_task_handler(
     let task_id = match body.id {
         Some(raw) => {
             validate_slug(&raw).map_err(icm_err_to_api)?;
-            if store.load_managed_task(&work_item_id, &run_id, &raw).is_ok() {
+            if store
+                .load_managed_task(&work_item_id, &run_id, &raw)
+                .is_ok()
+            {
                 return Err(ApiError::conflict(format!(
                     "Managed task '{raw}' already exists in run '{run_id}'"
                 )));
@@ -869,7 +879,9 @@ async fn merge_task_handler(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    let work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     let mut task = store
         .load_managed_task(&work_item_id, &run_id, &task_id)
         .map_err(icm_err_to_api)?;
@@ -908,6 +920,16 @@ async fn merge_task_handler(
             expected: body.expected_task_exec_attempt,
             current: current_exec_attempt,
         }));
+    }
+
+    if exec_state
+        .tasks
+        .get(&task_id)
+        .is_some_and(|r| r.status == TaskExecStatus::Running)
+    {
+        return Err(ApiError::conflict(format!(
+            "task '{task_id}' is still running; wait for it to finish or stop it before merging"
+        )));
     }
 
     let snapshot = resolve_node_snapshot(&store, &ws, &run, &owner, body.expected_attempt)?;
@@ -958,6 +980,8 @@ async fn merge_task_handler(
         )));
     }
 
+    ensure_worktree_fully_committed(&wt_dir, &task_branch).map_err(ApiError::conflict)?;
+
     let strategy = body.strategy.unwrap_or(ws.dev_execution.merge_strategy);
     let outcome = merge_task_branch(&repo_path, &trunk_branch, &task_branch, strategy)
         .map_err(ApiError::conflict)?;
@@ -977,8 +1001,11 @@ async fn merge_task_handler(
         )));
     }
 
-    // Best-effort removal of task worktree after clean merge into trunk.
-    let _ = remove_task_worktree(&repo_path, &wt_dir);
+    // The merge has landed, so a failed cleanup must not fail the request. Keep the
+    // worktree on record instead, so whatever is left in it stays findable.
+    let cleanup_error = remove_merged_task_worktree(&repo_path, &wt_dir)
+        .err()
+        .map(|err| format!("merged, but the task worktree was kept: {err}"));
 
     let trunk = exec_state
         .trunks
@@ -990,10 +1017,15 @@ async fn merge_task_handler(
             merged_tasks: Vec::new(),
             integrated: false,
             handoff_pr_url: None,
+            verification: None,
         });
     if !trunk.merged_tasks.contains(&task_id) {
         trunk.merged_tasks.push(task_id.clone());
     }
+    // What was verified, integrated or handed off before does not include this merge.
+    trunk.verification = None;
+    trunk.integrated = false;
+    trunk.handoff_pr_url = None;
     let trunk_snapshot = trunk.clone();
 
     let updated_rec = {
@@ -1001,7 +1033,9 @@ async fn merge_task_handler(
             ApiError::internal(format!("missing execution record for task '{task_id}'"))
         })?;
         rec.status = TaskExecStatus::Merged;
-        rec.worktree_path = None;
+        if cleanup_error.is_none() {
+            rec.worktree_path = None;
+        }
         rec.dirty_worktree = false;
         rec.scope_violations.clear();
         rec.diff_stats = Some(TaskDiffStats {
@@ -1009,7 +1043,7 @@ async fn merge_task_handler(
             additions: diff.additions,
             deletions: diff.deletions,
         });
-        rec.last_error = None;
+        rec.last_error = cleanup_error;
         rec.updated_at = Some(now);
         rec.clone()
     };
@@ -1148,7 +1182,17 @@ async fn integrate_trunk_handler(
             merged_tasks: Vec::new(),
             integrated: false,
             handoff_pr_url: None,
+            verification: None,
         });
+    if let Some(check) = &trunk.verification {
+        let head = branch_commit(&repo_path, &trunk.trunk_branch).map_err(ApiError::conflict)?;
+        if check.commit != head {
+            return Err(ApiError::conflict(format!(
+                "'{}' changed after it was verified; run the verification again before integrating",
+                trunk.trunk_branch
+            )));
+        }
+    }
 
     match body.mode {
         IntegrateMode::Merge => {
@@ -1180,9 +1224,7 @@ async fn integrate_trunk_handler(
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
                 .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "handoff_pr_url is required when mode is 'pr_export'",
-                    )
+                    ApiError::bad_request("handoff_pr_url is required when mode is 'pr_export'")
                 })?;
             trunk.handoff_pr_url = Some(pr_url.to_owned());
             trunk.integrated = true;
@@ -1203,10 +1245,11 @@ async fn integrate_trunk_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icm::git::ensure_run_trunk;
+    use crate::icm::task_turns::{follow_task_session, record_turn, TaskSession};
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::init_workspace;
-    use crate::icm::git::ensure_run_trunk;
     use engineer_icm::model::{
         ContextPolicyDef, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec, ManagedTaskPolicy,
         NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
@@ -1250,8 +1293,11 @@ mod tests {
         fs::create_dir_all(repo.join("src/backend")).expect("mkdir backend");
         fs::create_dir_all(repo.join("src/frontend")).expect("mkdir frontend");
         fs::write(repo.join("src/backend/mod.rs"), "pub fn api() {}\n").expect("write be");
-        fs::write(repo.join("src/frontend/app.tsx"), "export const App = () => null;\n")
-            .expect("write fe");
+        fs::write(
+            repo.join("src/frontend/app.tsx"),
+            "export const App = () => null;\n",
+        )
+        .expect("write fe");
         fs::write(repo.join(".env"), "SECRET=1\n").expect("write env");
 
         git(&repo, &["init", "-b", "main"]);
@@ -1495,7 +1541,10 @@ mod tests {
         let (st, ctx) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/run-1/nodes/build/start", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/run-1/nodes/build/start",
+                env.ws_id
+            ),
             Some(json!({ "expected_attempt": 1 })),
         )
         .await;
@@ -1530,7 +1579,9 @@ mod tests {
         git(&wt, &["add", "."]);
         git(&wt, &["commit", "-m", &format!("implement {task_id}")]);
 
-        let mut exec_state = store.load_execution_state(wi_id, run_id).expect("load exec");
+        let mut exec_state = store
+            .load_execution_state(wi_id, run_id)
+            .expect("load exec");
         exec_state
             .trunks
             .entry("app".to_owned())
@@ -1541,6 +1592,7 @@ mod tests {
                 merged_tasks: Vec::new(),
                 integrated: false,
                 handoff_pr_url: None,
+                verification: None,
             });
         exec_state.tasks.insert(
             task_id.to_owned(),
@@ -1606,7 +1658,10 @@ mod tests {
         let (st, diff) = send_json(
             &env.router,
             "GET",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/diff", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/diff",
+                env.ws_id
+            ),
             None,
         )
         .await;
@@ -1617,7 +1672,10 @@ mod tests {
         let (st, stale) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge",
+                env.ws_id
+            ),
             Some(json!({
                 "expected_attempt": 1,
                 "expected_task_exec_attempt": 1,
@@ -1632,7 +1690,10 @@ mod tests {
         let (st, blocked) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge",
+                env.ws_id
+            ),
             Some(json!({
                 "expected_attempt": 1,
                 "expected_task_exec_attempt": 2,
@@ -1664,7 +1725,11 @@ mod tests {
             })),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "hard_exclude rejected: {hard_err}");
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "hard_exclude rejected: {hard_err}"
+        );
 
         // revise-scope allows governed expansion inside node allowed_paths (src/**).
         let (st, revised) = send_json(
@@ -1685,13 +1750,22 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "revise scope: {revised}");
         assert_eq!(revised["diff"]["scope_violations"], json!([]));
-        assert_eq!(revised["task"]["meta"]["scope_exceptions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            revised["task"]["meta"]["scope_exceptions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Merge now succeeds and records trunk integrated=false until explicit /integrate.
         let (st, merged) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-be/merge",
+                env.ws_id
+            ),
             Some(json!({
                 "expected_attempt": 1,
                 "expected_task_exec_attempt": 2,
@@ -1710,7 +1784,10 @@ mod tests {
         let (st, integrated) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/trunks/app/integrate", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/trunks/app/integrate",
+                env.ws_id
+            ),
             Some(json!({
                 "mode": "merge",
                 "actor_id": "alice"
@@ -1756,7 +1833,10 @@ mod tests {
         let (st, merged) = send_json(
             &env.router,
             "POST",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-gov/merge", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-gov/merge",
+                env.ws_id
+            ),
             Some(json!({
                 "expected_attempt": 1,
                 "expected_task_exec_attempt": 1,
@@ -1783,6 +1863,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_refuses_to_drop_work_the_task_branch_does_not_contain() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        let (st, created) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-wip",
+                "title": "Backend change",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {created}");
+        seed_task_branch_with_files(
+            &env,
+            &wi_id,
+            &run_id,
+            "t-wip",
+            &[("src/backend/mod.rs", "pub fn api() -> u8 { 1 }\n")],
+            1,
+        );
+        let wt = task_worktree_dir(&env.repo, &run_id, "t-wip");
+        let merge_uri = format!(
+            "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-wip/merge",
+            env.ws_id
+        );
+        let merge_body = json!({
+            "expected_attempt": 1,
+            "expected_task_exec_attempt": 1,
+            "actor_id": "alice",
+            "actor_role": "lead"
+        });
+
+        // An untracked, in-scope file was never committed by the agent.
+        let unsaved = wt.join("src/backend/unsaved.rs");
+        fs::write(&unsaved, "pub fn unsaved() {}\n").expect("write unsaved");
+        let (st, err) = send_json(&env.router, "POST", &merge_uri, Some(merge_body.clone())).await;
+        assert_eq!(st, StatusCode::CONFLICT, "dirty merge: {err}");
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+        assert!(unsaved.exists(), "refused merge must keep the file");
+
+        // Committed, but on a detached HEAD the task branch does not contain.
+        git(&wt, &["checkout", "--detach"]);
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "stray commit"]);
+        let (st, err) = send_json(&env.router, "POST", &merge_uri, Some(merge_body.clone())).await;
+        assert_eq!(st, StatusCode::CONFLICT, "stray commit merge: {err}");
+        assert!(unsaved.exists());
+
+        // Once the branch holds everything, the merge lands and cleans up.
+        let branch = task_branch_name(&run_id, "t-wip");
+        git(&wt, &["checkout", "-B", &branch]);
+        let (st, merged) = send_json(&env.router, "POST", &merge_uri, Some(merge_body)).await;
+        assert_eq!(st, StatusCode::OK, "merge ok: {merged}");
+        assert!(!wt.exists(), "clean worktree is removed after the merge");
+        git(
+            &env.repo,
+            &[
+                "cat-file",
+                "-e",
+                &format!("{}:src/backend/unsaved.rs", run_trunk_branch(&run_id)),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_while_the_task_agent_is_running() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        let (st, created) = send_json(
+            &env.router,
+            "POST",
+            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks", env.ws_id),
+            Some(json!({
+                "id": "t-run",
+                "title": "Backend change",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": ["src/backend/**"]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {created}");
+        seed_task_branch_with_files(
+            &env,
+            &wi_id,
+            &run_id,
+            "t-run",
+            &[("src/backend/mod.rs", "pub fn api() -> u8 { 1 }\n")],
+            1,
+        );
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut exec_state = store
+            .load_execution_state(&wi_id, &run_id)
+            .expect("load exec");
+        exec_state.tasks.get_mut("t-run").expect("record").status = TaskExecStatus::Running;
+        store
+            .save_execution_state(&wi_id, &run_id, &exec_state)
+            .expect("save exec");
+
+        let (st, err) = send_json(
+            &env.router,
+            "POST",
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-run/merge",
+                env.ws_id
+            ),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 1,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "running merge: {err}");
+        assert!(task_worktree_dir(&env.repo, &run_id, "t-run").exists());
+    }
+
+    #[tokio::test]
     async fn reconcile_task_handles_retain_rework_and_cancel() {
         let env = setup_task_env();
         let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
@@ -1806,9 +2017,13 @@ mod tests {
 
         let ws = load_ws(&env.state, &env.ws_id).expect("ws");
         let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
-        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        let mut task = store
+            .load_managed_task(&wi_id, &run_id, "t-rec")
+            .expect("load");
         task.meta.status = ManagedTaskStatus::ReconciliationRequired;
-        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save");
 
         let (st, retained) = send_json(
             &env.router,
@@ -1825,9 +2040,13 @@ mod tests {
         assert_eq!(retained["meta"]["retained_in_epoch"], 1);
 
         // Rework resets a non-running exec record to Idle and keeps task retained.
-        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        let mut task = store
+            .load_managed_task(&wi_id, &run_id, "t-rec")
+            .expect("load");
         task.meta.status = ManagedTaskStatus::ReconciliationRequired;
-        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save");
         let mut exec_state = store.load_execution_state(&wi_id, &run_id).expect("exec");
         exec_state.tasks.insert(
             "t-rec".to_owned(),
@@ -1869,9 +2088,13 @@ mod tests {
         assert!(exec_after.tasks["t-rec"].scope_violations.is_empty());
 
         // Cancel clears retained_in_epoch and marks task Cancelled.
-        let mut task = store.load_managed_task(&wi_id, &run_id, "t-rec").expect("load");
+        let mut task = store
+            .load_managed_task(&wi_id, &run_id, "t-rec")
+            .expect("load");
         task.meta.status = ManagedTaskStatus::ReconciliationRequired;
-        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save");
         let (st, cancelled) = send_json(
             &env.router,
             "POST",
@@ -1888,7 +2111,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_guards_reconciliation_done_and_owner_policy_and_merge_rejects_cancelled_or_done() {
+    async fn patch_guards_reconciliation_done_and_owner_policy_and_merge_rejects_cancelled_or_done()
+    {
         let env = setup_task_env();
         let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
 
@@ -1914,7 +2138,10 @@ mod tests {
         let (st, err) = send_json(
             &env.router,
             "PATCH",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard",
+                env.ws_id
+            ),
             Some(json!({ "status": "done" })),
         )
         .await;
@@ -1924,7 +2151,10 @@ mod tests {
         let (st, err) = send_json(
             &env.router,
             "PATCH",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard",
+                env.ws_id
+            ),
             Some(json!({ "executor_node_id": "nonexistent" })),
         )
         .await;
@@ -1934,23 +2164,37 @@ mod tests {
         let (st, err) = send_json(
             &env.router,
             "PATCH",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard",
+                env.ws_id
+            ),
             Some(json!({ "executor_node_id": "end" })),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "reassigned scope violation: {err}");
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "reassigned scope violation: {err}"
+        );
 
         // 4. PATCH cannot transition out of ReconciliationRequired.
         let ws = load_ws(&env.state, &env.ws_id).expect("ws");
         let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
-        let mut task = store.load_managed_task(&wi_id, &run_id, "t-guard").expect("load");
+        let mut task = store
+            .load_managed_task(&wi_id, &run_id, "t-guard")
+            .expect("load");
         task.meta.status = ManagedTaskStatus::ReconciliationRequired;
-        store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save");
 
         let (st, err) = send_json(
             &env.router,
             "PATCH",
-            &format!("/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard", env.ws_id),
+            &format!(
+                "/api/icm/workspaces/{}/runs/{run_id}/tasks/t-guard",
+                env.ws_id
+            ),
             Some(json!({ "status": "open" })),
         )
         .await;
@@ -1966,9 +2210,13 @@ mod tests {
             1,
         );
         for blocked_status in [ManagedTaskStatus::Cancelled, ManagedTaskStatus::Done] {
-            let mut task = store.load_managed_task(&wi_id, &run_id, "t-guard").expect("load");
+            let mut task = store
+                .load_managed_task(&wi_id, &run_id, "t-guard")
+                .expect("load");
             task.meta.status = blocked_status;
-            store.save_managed_task(&wi_id, &run_id, &task).expect("save");
+            store
+                .save_managed_task(&wi_id, &run_id, &task)
+                .expect("save");
 
             let (st, err) = send_json(
                 &env.router,
@@ -2137,9 +2385,13 @@ mod tests {
         // Lock settings once task A moves to InProgress.
         let ws = load_ws(&env.state, &env.ws_id).expect("ws");
         let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
-        let mut task_a = store.load_managed_task(&wi_id, &run_id, "t-a").expect("load");
+        let mut task_a = store
+            .load_managed_task(&wi_id, &run_id, "t-a")
+            .expect("load");
         task_a.meta.status = ManagedTaskStatus::InProgress;
-        store.save_managed_task(&wi_id, &run_id, &task_a).expect("save");
+        store
+            .save_managed_task(&wi_id, &run_id, &task_a)
+            .expect("save");
 
         let (st, err) = send_json(
             &env.router,
@@ -2171,7 +2423,9 @@ mod tests {
                 updated_at: Some(Utc::now()),
             },
         );
-        store.save_execution_state(&wi_id, &run_id, &exec_state).expect("save exec");
+        store
+            .save_execution_state(&wi_id, &run_id, &exec_state)
+            .expect("save exec");
 
         let (st, err) = send_json(
             &env.router,
@@ -2181,5 +2435,361 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "locked by exec record: {err}");
+    }
+
+    const NO_SUCH_AGENT: &str = "not-an-agent";
+
+    fn run_url(env: &TaskTestEnv, run_id: &str, rest: &str) -> String {
+        format!("/api/icm/workspaces/{}/runs/{run_id}/{rest}", env.ws_id)
+    }
+
+    async fn create_build_task(env: &TaskTestEnv, run_id: &str, task_id: &str, paths: Value) {
+        let (st, body) = send_json(
+            &env.router,
+            "POST",
+            &run_url(env, run_id, "tasks"),
+            Some(json!({
+                "id": task_id,
+                "title": "Build it",
+                "origin_node_id": "build",
+                "expected_attempt": 1,
+                "executor_node_id": "build",
+                "task_group": "backend",
+                "target_repo": "app",
+                "target_paths": paths,
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create task: {body}");
+    }
+
+    /// Waits until the task has stopped running at `exec_attempt` or later.
+    async fn wait_until_stopped(
+        env: &TaskTestEnv,
+        wi_id: &str,
+        run_id: &str,
+        task_id: &str,
+        exec_attempt: u32,
+    ) -> TaskExecRecord {
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        for _ in 0..200 {
+            let state = store.load_execution_state(wi_id, run_id).expect("state");
+            if let Some(rec) = state.tasks.get(task_id) {
+                if rec.status != TaskExecStatus::Running && rec.task_exec_attempt >= exec_attempt {
+                    return rec.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("task '{task_id}' never stopped running");
+    }
+
+    #[tokio::test]
+    async fn a_trunk_that_changed_after_its_check_is_not_integrated() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let files = [("src/a.rs", "pub fn a() {}\n")];
+        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        let merge = json!({
+            "expected_attempt": 1,
+            "expected_task_exec_attempt": 1,
+            "actor_id": "alice",
+            "actor_role": "lead"
+        });
+        let uri = run_url(&env, &run_id, "tasks/t-1/merge");
+        let (st, merged) = send_json(&env.router, "POST", &uri, Some(merge)).await;
+        assert_eq!(st, StatusCode::OK, "merge: {merged}");
+
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let head = |branch: &str| branch_commit(&env.repo, branch).expect("branch commit");
+        for (commit, expected) in [
+            (head("main"), StatusCode::CONFLICT),
+            (head(&run_trunk_branch(&run_id)), StatusCode::OK),
+        ] {
+            let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
+            state.trunks.get_mut("app").expect("trunk").verification =
+                Some(engineer_icm::model::TrunkVerification {
+                    outcome: engineer_icm::model::VerificationOutcome::Passed,
+                    commit,
+                    command: None,
+                    exit_code: Some(0),
+                    checked_at: Utc::now(),
+                });
+            store
+                .save_execution_state(&wi_id, &run_id, &state)
+                .expect("save");
+            let body = json!({ "mode": "merge", "actor_id": "alice" });
+            let uri = run_url(&env, &run_id, "trunks/app/integrate");
+            let (st, reply) = send_json(&env.router, "POST", &uri, Some(body)).await;
+            assert_eq!(st, expected, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn merging_more_work_means_the_trunk_must_be_integrated_again() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let files = [("src/a.rs", "pub fn a() {}\n")];
+        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
+        let trunk = state.trunks.get_mut("app").expect("trunk");
+        trunk.integrated = true;
+        trunk.handoff_pr_url = Some("https://example.com/pull/1".to_owned());
+        trunk.verification = Some(engineer_icm::model::TrunkVerification {
+            outcome: engineer_icm::model::VerificationOutcome::Passed,
+            commit: "abc".to_owned(),
+            command: None,
+            exit_code: Some(0),
+            checked_at: Utc::now(),
+        });
+        store
+            .save_execution_state(&wi_id, &run_id, &state)
+            .expect("save");
+
+        let (st, merged) = send_json(
+            &env.router,
+            "POST",
+            &run_url(&env, &run_id, "tasks/t-1/merge"),
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_task_exec_attempt": 1,
+                "actor_id": "alice",
+                "actor_role": "lead"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merge: {merged}");
+        assert_eq!(merged["trunk"]["integrated"], false);
+        assert_eq!(merged["trunk"]["handoff_pr_url"], Value::Null);
+        assert_eq!(merged["trunk"]["verification"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_failed_task_can_change_agent_and_run_again() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let execute = run_url(&env, &run_id, "tasks/t-1/execute");
+        let body = json!({ "expected_attempt": 1, "runner": NO_SUCH_AGENT });
+
+        let (st, started) = send_json(&env.router, "POST", &execute, Some(body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "execute: {started}");
+        let failed = wait_until_stopped(&env, &wi_id, &run_id, "t-1", 1).await;
+        assert_eq!(failed.status, TaskExecStatus::Failed);
+        assert!(failed.last_error.is_some_and(|e| e.contains(NO_SUCH_AGENT)));
+
+        let (st, changed) = send_json(
+            &env.router,
+            "PATCH",
+            &run_url(&env, &run_id, "tasks/t-1"),
+            Some(json!({ "agent_config": { "mode": "custom", "agent": "codex" } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "change agent: {changed}");
+
+        let (st, again) = send_json(&env.router, "POST", &execute, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "run again: {again}");
+        assert_eq!(again["task_exec_attempt"], 2);
+        wait_until_stopped(&env, &wi_id, &run_id, "t-1", 2).await;
+    }
+
+    #[tokio::test]
+    async fn a_task_follows_its_session_after_an_interruption_or_a_correction() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let files = [("src/a.rs", "pub fn a() {}\n")];
+        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let mut task = store
+            .load_managed_task(&wi_id, &run_id, "t-1")
+            .expect("task");
+        task.meta.status = ManagedTaskStatus::InProgress;
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save task");
+        let session = |task_exec_attempt| TaskSession {
+            workspace: env.ws_id.clone(),
+            work_item_id: wi_id.clone(),
+            run_id: run_id.clone(),
+            task_id: "t-1".to_owned(),
+            node_attempt: 1,
+            task_exec_attempt,
+        };
+        let status = || {
+            let state = store.load_execution_state(&wi_id, &run_id).expect("state");
+            state.tasks["t-1"].status
+        };
+
+        for (active, turn, expected) in [
+            (true, "running", TaskExecStatus::Running),
+            (false, "interrupted", TaskExecStatus::Interrupted),
+            (true, "running", TaskExecStatus::Running),
+            (false, "idle", TaskExecStatus::AwaitingReview),
+            (false, "closed", TaskExecStatus::AwaitingReview),
+        ] {
+            record_turn(&env.state, &session(1), active, turn)
+                .await
+                .expect("record");
+            assert_eq!(status(), expected, "after {turn}");
+        }
+        // The agent may change its own task's status while it works. Its turn must
+        // still end, or the task would count as running for good.
+        record_turn(&env.state, &session(1), true, "running")
+            .await
+            .expect("record");
+        task.meta.status = ManagedTaskStatus::InReview;
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save task");
+        for (active, turn, expected) in [
+            (false, "idle", TaskExecStatus::AwaitingReview),
+            (true, "running", TaskExecStatus::Running),
+            (false, "idle", TaskExecStatus::AwaitingReview),
+        ] {
+            record_turn(&env.state, &session(1), active, turn)
+                .await
+                .expect("record");
+            assert_eq!(status(), expected, "in review, after {turn}");
+        }
+        // Nobody can start work on a finished task through its old chat.
+        task.meta.status = ManagedTaskStatus::Done;
+        store
+            .save_managed_task(&wi_id, &run_id, &task)
+            .expect("save task");
+        record_turn(&env.state, &session(1), true, "running")
+            .await
+            .expect("record");
+        assert_eq!(status(), TaskExecStatus::AwaitingReview);
+
+        // An older attempt has no say in the current one.
+        record_turn(&env.state, &session(0), true, "running")
+            .await
+            .expect("record");
+        assert_eq!(status(), TaskExecStatus::AwaitingReview);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_fails_before_its_first_turn_does_not_leave_the_task_running() {
+        for (was_given_work, expected) in [
+            (true, TaskExecStatus::Failed),
+            // A reopened chat that has not been asked anything changes nothing.
+            (false, TaskExecStatus::Running),
+        ] {
+            let env = setup_task_env();
+            let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+            create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+            let files = [("src/a.rs", "pub fn a() {}\n")];
+            seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+            let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+            let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+            let mut task = store
+                .load_managed_task(&wi_id, &run_id, "t-1")
+                .expect("task");
+            task.meta.status = ManagedTaskStatus::InProgress;
+            store
+                .save_managed_task(&wi_id, &run_id, &task)
+                .expect("save task");
+            let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
+            state.tasks.get_mut("t-1").expect("record").status = TaskExecStatus::Running;
+            store
+                .save_execution_state(&wi_id, &run_id, &state)
+                .expect("save state");
+
+            let (tx, turns) = tokio::sync::broadcast::channel(4);
+            let session = TaskSession {
+                workspace: env.ws_id.clone(),
+                work_item_id: wi_id.clone(),
+                run_id: run_id.clone(),
+                task_id: "t-1".to_owned(),
+                node_attempt: 1,
+                task_exec_attempt: 1,
+            };
+            follow_task_session(env.state.clone(), session, was_given_work, turns);
+            tx.send((false, "failed".to_owned())).expect("send");
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let state = store.load_execution_state(&wi_id, &run_id).expect("state");
+            assert_eq!(state.tasks["t-1"].status, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn starting_execution_picks_up_stopped_tasks_once() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let start = run_url(&env, &run_id, "execution/start");
+        let body = json!({ "node_id": "build", "runner": NO_SUCH_AGENT });
+
+        for attempt in 1..=2 {
+            let (st, started) = send_json(&env.router, "POST", &start, Some(body.clone())).await;
+            assert_eq!(st, StatusCode::OK, "start: {started}");
+            assert_eq!(started["scheduled_tasks"], json!(["t-1"]));
+            let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
+            assert_eq!(rec.status, TaskExecStatus::Failed);
+            // The runner must not keep relaunching a task that fails.
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", attempt).await;
+            assert_eq!(rec.task_exec_attempt, attempt);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_the_runner_cannot_launch_says_why() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        // Something else already sits where the task's worktree belongs.
+        let occupied = task_worktree_dir(&env.repo, &run_id, "t-1");
+        fs::create_dir_all(&occupied).expect("occupy worktree dir");
+
+        let (st, started) = send_json(
+            &env.router,
+            "POST",
+            &run_url(&env, &run_id, "execution/start"),
+            Some(json!({ "node_id": "build", "runner": NO_SUCH_AGENT })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "start: {started}");
+        let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", 0).await;
+        assert_eq!(rec.status, TaskExecStatus::Failed);
+        assert!(rec
+            .last_error
+            .is_some_and(|e| e.contains("not a git worktree")));
+    }
+
+    #[tokio::test]
+    async fn a_result_is_kept_while_another_process_holds_the_run_lock() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+
+        let (st, started) = send_json(
+            &env.router,
+            "POST",
+            &run_url(&env, &run_id, "tasks/t-1/execute"),
+            Some(json!({ "expected_attempt": 1, "runner": NO_SUCH_AGENT })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "execute: {started}");
+        // Tests run on one thread, so the agent cannot have finished before this line.
+        let held = store.acquire_run_lock(&wi_id, &run_id, 0).expect("lock");
+        tokio::time::sleep(std::time::Duration::from_millis(
+            RUN_LOCK_TIMEOUT_MS + 1_000,
+        ))
+        .await;
+        drop(held);
+
+        let rec = wait_until_stopped(&env, &wi_id, &run_id, "t-1", 1).await;
+        assert_eq!(rec.status, TaskExecStatus::Failed);
     }
 }

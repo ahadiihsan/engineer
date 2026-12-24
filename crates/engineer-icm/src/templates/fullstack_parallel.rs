@@ -18,7 +18,8 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
             id: "icm-backend-scoped".to_owned(),
             scope: PolicyScope::Global,
             name: "ICM Backend Scoped".to_owned(),
-            description: "Read-write repository scope limited to Rust crates under crates/.".to_owned(),
+            description: "Read-write repository scope limited to Rust crates under crates/."
+                .to_owned(),
             version: 0,
             mount: Vec::new(),
             reference: Vec::new(),
@@ -30,9 +31,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
                 allowed_paths: vec!["crates/".to_owned()],
                 excluded_paths: Vec::new(),
             }],
-            instruction_constraints: vec![
-                "Only modify backend files under crates/.".to_owned(),
-            ],
+            instruction_constraints: vec!["Only modify backend files under crates/.".to_owned()],
             updated_at: None,
         },
         ContextPolicyDef {
@@ -51,9 +50,7 @@ pub fn fullstack_parallel_template() -> WorkflowTemplateBundle {
                 allowed_paths: vec!["web/".to_owned()],
                 excluded_paths: Vec::new(),
             }],
-            instruction_constraints: vec![
-                "Only modify frontend files under web/.".to_owned(),
-            ],
+            instruction_constraints: vec!["Only modify frontend files under web/.".to_owned()],
             updated_at: None,
         },
         ContextPolicyDef {

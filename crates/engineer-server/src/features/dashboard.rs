@@ -506,7 +506,13 @@ async fn sse_events(
                                 // written while serving a context read.
                                 matches!(
                                     path.file_name().and_then(|name| name.to_str()),
-                                    Some("work_item.yaml" | "run.yaml" | "execution_state.yaml" | "decisions.md" | "context_snapshot.yaml")
+                                    Some(
+                                        "work_item.yaml"
+                                            | "run.yaml"
+                                            | "execution_state.yaml"
+                                            | "decisions.md"
+                                            | "context_snapshot.yaml"
+                                    )
                                 ) || relative.components().any(|part| {
                                     matches!(part.as_os_str().to_str(), Some("tasks" | "artifacts"))
                                 })

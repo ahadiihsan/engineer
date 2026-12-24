@@ -11,18 +11,21 @@ use std::time::Duration;
 
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
-use engineer_icm::context::{resolve_context_snapshot, validate_task_target_subset, ResolveContextInput};
+use engineer_icm::context::{
+    resolve_context_snapshot, validate_task_target_subset, ResolveContextInput,
+};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     ContextSnapshot, EnforcementLevel, ExecutionProfile, ManagedTask, ManagedTaskAgentMode,
-    ManagedTaskStatus, NodeDef, NodeExecStatus, RunExecutionState, TaskDiffStats, TaskExecRecord,
-    TaskExecStatus, TrunkState, WorkflowDef, WorkflowRun,
+    ManagedTaskStatus, NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus,
+    TrunkState, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::IcmStore;
 use tokio::sync::watch;
 
-use crate::chat::{launch_headless_chat_with_turns, ChatApprovalLevel, ChatHub, ChatLaunchConfig};
+use crate::chat::{launch_headless_chat_with_turns, ChatApprovalLevel, ChatLaunchConfig};
 use crate::http::ApiError;
+use crate::icm::chat_sessions::{choose_agent, constraints_instruction, open_session, AgentChoice};
 use crate::icm::dto::ExecutionControlResponse;
 use crate::icm::git::{
     create_task_worktree, ensure_run_trunk, inspect_task_worktree, run_trunk_branch,
@@ -31,6 +34,8 @@ use crate::icm::git::{
 use crate::icm::handlers_runs::{
     load_pinned_policies_for_node, node_lock_key, run_lock_key, RUN_LOCK_TIMEOUT_MS,
 };
+use crate::icm::task_recovery::{record_launch_failure, requeue_stopped_tasks};
+use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, repo_roots_for};
 use crate::{load_ws, AppState};
 
@@ -116,7 +121,9 @@ pub fn select_eligible_tasks(
             if let Some(rec) = exec.tasks.get(&task.meta.id) {
                 if matches!(
                     rec.status,
-                    TaskExecStatus::Running | TaskExecStatus::AwaitingReview | TaskExecStatus::Merged
+                    TaskExecStatus::Running
+                        | TaskExecStatus::AwaitingReview
+                        | TaskExecStatus::Merged
                 ) {
                     return false;
                 }
@@ -136,7 +143,12 @@ pub fn select_eligible_tasks(
             .rank()
             .cmp(&b.meta.priority.rank())
             .then_with(|| a.meta.severity.rank().cmp(&b.meta.severity.rank()))
-            .then_with(|| a.meta.order.unwrap_or(u32::MAX).cmp(&b.meta.order.unwrap_or(u32::MAX)))
+            .then_with(|| {
+                a.meta
+                    .order
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.meta.order.unwrap_or(u32::MAX))
+            })
             .then_with(|| a.meta.id.cmp(&b.meta.id))
     });
 
@@ -209,7 +221,10 @@ pub fn build_task_prompt(
     let (repo, effective_allowed) = resolve_task_allowed_paths(task, snapshot)?;
 
     let mut out = String::new();
-    out.push_str(&format!("# ICM Task: {} — {}\n\n", task.meta.id, task.meta.title));
+    out.push_str(&format!(
+        "# ICM Task: {} — {}\n\n",
+        task.meta.id, task.meta.title
+    ));
     out.push_str(&format!("- Branch: `{branch}`\n"));
     out.push_str(&format!("- Authorized Repository: `{repo}`\n"));
     out.push_str(&format!(
@@ -253,7 +268,10 @@ pub fn build_task_prompt(
     if !snapshot.mounted_files.is_empty() {
         out.push_str("\n## Mounted Context\n");
         for file in &snapshot.mounted_files {
-            out.push_str(&format!("- `{}` (sha256: `{}`)\n", file.logical_source, file.sha256));
+            out.push_str(&format!(
+                "- `{}` (sha256: `{}`)\n",
+                file.logical_source, file.sha256
+            ));
         }
     }
 
@@ -271,6 +289,10 @@ pub fn build_task_prompt(
         out.push_str(task.body.trim());
         out.push('\n');
     }
+
+    out.push_str(&format!(
+        "\n## Finishing\nWhen the work is done, commit every change for this task to branch `{branch}`, including relevant changes from earlier attempts. Stay on that branch. Uncommitted work cannot be merged.\n"
+    ));
 
     Ok(out)
 }
@@ -304,7 +326,10 @@ pub fn inspect_interrupted_task_worktree(
 /// 1. Explicit `task.meta.executor_node_id`
 /// 2. Unique `Execution` node whose `managed_tasks.task_group` matches `task.meta.task_group`
 /// 3. Fallback to `task.meta.origin_node_id` if no execution node matches
-pub(crate) fn find_owning_node<'a>(wf: &'a WorkflowDef, task: &ManagedTask) -> Result<&'a NodeDef, ApiError> {
+pub(crate) fn find_owning_node<'a>(
+    wf: &'a WorkflowDef,
+    task: &ManagedTask,
+) -> Result<&'a NodeDef, ApiError> {
     if let Some(ref exec_id) = task.meta.executor_node_id {
         if let Some(node) = wf.node(exec_id) {
             return Ok(node);
@@ -401,10 +426,13 @@ pub(crate) fn resolve_ws_target(
     Ok((target.path.clone(), target.base_branch.clone()))
 }
 
+/// Task agents edit files in their own worktree without asking.
+const TASK_APPROVAL_LEVEL: ChatApprovalLevel = ChatApprovalLevel::AutoEdits;
+
 /// Launches execution of a single managed task (caller must hold both in-process
 /// and cross-process run locks).
 ///
-/// If the task's previous [`TaskExecRecord`] was [`TaskExecStatus::Interrupted`],
+/// If the task's previous [`TaskExecRecord`] failed or was interrupted,
 /// this inspects the existing worktree/branch via [`inspect_interrupted_task_worktree`]
 /// before incrementing `task_exec_attempt` and spawning the headless agent session.
 #[allow(clippy::too_many_arguments)]
@@ -470,13 +498,14 @@ pub(crate) fn launch_task_execution(
             merged_tasks: Vec::new(),
             integrated: false,
             handoff_pr_url: None,
+            verification: None,
         });
 
     let mut dirty_worktree = false;
     let mut existing_commits = Vec::new();
     let prev_attempt = match exec_state.tasks.get_mut(&task.meta.id) {
         Some(prev) => {
-            if prev.status == TaskExecStatus::Interrupted {
+            if prev.status.is_stopped() {
                 let inspection = inspect_interrupted_task_worktree(
                     &repo_path,
                     &run.id,
@@ -498,6 +527,50 @@ pub(crate) fn launch_task_execution(
 
     let now = Utc::now();
     let next_exec_attempt = prev_attempt + 1;
+    let custom_agent = &task.meta.agent_config;
+    let agent = choose_agent(
+        AgentChoice::new(runner_override, model_override, thinking_override),
+        None,
+        &[
+            if custom_agent.mode == ManagedTaskAgentMode::Custom {
+                AgentChoice::new(
+                    custom_agent.agent.clone(),
+                    custom_agent.model.clone(),
+                    custom_agent.thinking_level.clone(),
+                )
+            } else {
+                AgentChoice::default()
+            },
+            // The step sets how hard to think, but not which agent runs its tasks.
+            AgentChoice::new(
+                None,
+                None,
+                AgentChoice::of_participant(&node.participant).thinking_level,
+            ),
+            AgentChoice::of_workspace(ws),
+        ],
+    );
+    let session_id = format!(
+        "{}:{}:{}:exec-{next_exec_attempt}",
+        run.id, node.id, task.meta.id
+    );
+    let item_dir = store
+        .run_dir(&run.work_item_id, &run.id)
+        .map_err(icm_err_to_api)?;
+    // The previous agent may still be connected; two must never share a worktree.
+    if let Some(prev_node) = exec_state
+        .tasks
+        .get(&task.meta.id)
+        .and_then(|prev| prev.executor_node_id.as_deref())
+    {
+        let prev_key = node_lock_key(workspace, &run.work_item_id, &run.id, prev_node);
+        state
+            .chat_hub
+            .kill_prefix(&format!("{prev_key}:{}:", task.meta.id));
+    }
+    // Record the chat first: if that fails, the task must not be left marked as running.
+    open_session(&item_dir, &session_id, &agent, Some(TASK_APPROVAL_LEVEL))?;
+
     let record = TaskExecRecord {
         task_id: task.meta.id.clone(),
         status: TaskExecStatus::Running,
@@ -518,7 +591,9 @@ pub(crate) fn launch_task_execution(
     task.meta.status = ManagedTaskStatus::InProgress;
     task.meta.executor_node_id = Some(node.id.clone());
     task.meta.updated_at = now;
-    exec_state.tasks.insert(task.meta.id.clone(), record.clone());
+    exec_state
+        .tasks
+        .insert(task.meta.id.clone(), record.clone());
     exec_state.active = true;
 
     store
@@ -530,46 +605,10 @@ pub(crate) fn launch_task_execution(
 
     // Launch a fresh headless ChatHub session keyed under `node_lock_key` so
     // `cleanup_superseded_execution`'s `chat_hub.kill_prefix(&nkey)` cancels it cleanly.
-    let custom_agent = if task.meta.agent_config.mode == ManagedTaskAgentMode::Custom {
-        Some(&task.meta.agent_config)
-    } else {
-        None
-    };
-    let runner_name = runner_override
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| custom_agent.and_then(|c| c.agent.clone()).filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| ws.dev_execution.default_agent.agent.clone());
-    let model = model_override
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| custom_agent.and_then(|c| c.model.clone()).filter(|s| !s.trim().is_empty()))
-        .or_else(|| ws.dev_execution.default_agent.model.clone());
-    let thinking_level = thinking_override
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            custom_agent
-                .and_then(|c| c.thinking_level.clone())
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| match &node.participant {
-            engineer_icm::model::ParticipantSpec::Agent { thinking_level, .. }
-            | engineer_icm::model::ParticipantSpec::HumanAgent { thinking_level, .. } => {
-                thinking_level.clone()
-            }
-            _ => None,
-        })
-        .or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
-    let session_id = format!(
-        "{}:{}:{}:exec-{next_exec_attempt}",
-        run.id, node.id, task.meta.id
-    );
-    let item_dir = store
-        .run_dir(&run.work_item_id, &run.id)
-        .map_err(icm_err_to_api)?;
-
     let cfg = ChatLaunchConfig {
         workspace: workspace.to_owned(),
         cwd: wt_dir,
-        runner: runner_name,
+        runner: agent.runner,
         session_id: session_id.clone(),
         item_id: run.work_item_id.clone(),
         stage: Some(node.id.clone()),
@@ -579,169 +618,32 @@ pub(crate) fn launch_task_execution(
         mention_targets: vec![(repo_name, repo_path)],
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: Some(prompt),
-        system_instruction: if snapshot.instruction_constraints.is_empty() {
-            None
-        } else {
-            Some(snapshot.instruction_constraints.join("\n"))
-        },
+        system_instruction: constraints_instruction(&snapshot),
         resume: false,
-        model,
-        thinking_level,
+        model: agent.model,
+        thinking_level: agent.thinking_level,
         sql_mcp_enabled: false,
         sql_mcp_internal: false,
         agent_session_id: None,
     };
 
-    let (_chat, mut turn_rx) = launch_headless_chat_with_turns(
-        cfg,
-        Arc::clone(&state.chat_hub),
-        ChatApprovalLevel::AutoEdits,
+    let (_chat, turns) =
+        launch_headless_chat_with_turns(cfg, Arc::clone(&state.chat_hub), TASK_APPROVAL_LEVEL);
+    follow_task_session(
+        state,
+        TaskSession {
+            workspace: workspace.to_owned(),
+            work_item_id: run.work_item_id.clone(),
+            run_id: run.id.clone(),
+            task_id: task.meta.id.clone(),
+            node_attempt,
+            task_exec_attempt: next_exec_attempt,
+        },
+        true,
+        turns,
     );
 
-    let chat_key = ChatHub::key(workspace, &run.work_item_id, &session_id);
-    let ws_name = workspace.to_owned();
-    let wi_id = run.work_item_id.clone();
-    let run_id = run.id.clone();
-    let node_id = node.id.clone();
-    let task_id = task.meta.id.clone();
-    let state_clone = Arc::clone(&state);
-
-    tokio::spawn(async move {
-        let outcome = loop {
-            match turn_rx.recv().await {
-                Ok((active, status)) => {
-                    if !active {
-                        break Some(status);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
-            }
-        };
-
-        let _ = state_clone.chat_hub.get(&chat_key);
-        finalize_task_execution_callback(
-            &state_clone,
-            &ws_name,
-            &wi_id,
-            &run_id,
-            &node_id,
-            node_attempt,
-            &task_id,
-            next_exec_attempt,
-            outcome,
-        )
-        .await;
-    });
-
     Ok(record)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finalize_task_execution_callback(
-    state: &AppState,
-    workspace: &str,
-    work_item_id: &str,
-    run_id: &str,
-    _node_id: &str,
-    expected_executor_attempt: u32,
-    task_id: &str,
-    expected_task_exec_attempt: u32,
-    outcome: Option<String>,
-) {
-    let Ok(ws) = load_ws(state, workspace) else {
-        return;
-    };
-    let store = state.icm.store_for(&state.global_config_path, &ws);
-    let lkey = run_lock_key(workspace, work_item_id, run_id);
-    let lock = state.icm.run_lock(&lkey).await;
-    let _inproc = lock.lock().await;
-    let Ok(_file_lock) = store.acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS) else {
-        return;
-    };
-    let Ok(mut exec_state) = store.load_execution_state(work_item_id, run_id) else {
-        return;
-    };
-
-    // Best-effort diff stats capture before updating the execution record.
-    let computed_stats = (|| -> Option<(TaskDiffStats, Vec<String>)> {
-        let task = store.load_managed_task(work_item_id, run_id, task_id).ok()?;
-        let rec = exec_state.tasks.get(task_id)?;
-        let repo_name = rec.repo.as_deref().or(task.meta.target_repo.as_deref())?;
-        let (repo_path, _) = resolve_ws_target(&ws, repo_name).ok()?;
-        let trunk_branch = exec_state
-            .trunks
-            .get(repo_name)
-            .map(|t| t.trunk_branch.clone())
-            .unwrap_or_else(|| run_trunk_branch(run_id));
-        let task_branch = rec
-            .branch
-            .clone()
-            .unwrap_or_else(|| task_branch_name(run_id, task_id));
-        let wt_dir = rec
-            .worktree_path
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| task_worktree_dir(&repo_path, run_id, task_id));
-        let git_dir = if wt_dir.exists() && wt_dir.join(".git").exists() {
-            wt_dir.as_path()
-        } else {
-            repo_path.as_path()
-        };
-        let summary = crate::icm::git::compute_task_diff(
-            git_dir,
-            &trunk_branch,
-            &task_branch,
-            &task.meta.target_paths,
-            &[],
-        )
-        .ok()?;
-        Some((
-            TaskDiffStats {
-                files_changed: summary.files_changed,
-                additions: summary.additions,
-                deletions: summary.deletions,
-            },
-            summary.scope_violations,
-        ))
-    })();
-
-    let Some(rec) = exec_state.tasks.get_mut(task_id) else {
-        return;
-    };
-    // Reject stale callbacks from earlier retries or superseded node attempts.
-    if rec.task_exec_attempt != expected_task_exec_attempt
-        || rec.executor_attempt != expected_executor_attempt
-        || rec.status != TaskExecStatus::Running
-    {
-        return;
-    }
-
-    if let Some((stats, _)) = computed_stats {
-        rec.diff_stats = Some(stats);
-    }
-
-    let now = Utc::now();
-    match outcome.as_deref() {
-        Some("killed") => {
-            rec.status = TaskExecStatus::Interrupted;
-            rec.last_error = Some("execution cancelled".to_owned());
-        }
-        Some(err) if err.starts_with("error:") => {
-            rec.status = TaskExecStatus::Failed;
-            rec.last_error = Some(err.trim_start_matches("error:").to_owned());
-        }
-        _ => {
-            rec.status = TaskExecStatus::AwaitingReview;
-            rec.last_error = None;
-        }
-    }
-    rec.updated_at = Some(now);
-    exec_state.active = exec_state
-        .tasks
-        .values()
-        .any(|r| r.status == TaskExecStatus::Running);
-    let _ = store.save_execution_state(work_item_id, run_id, &exec_state);
 }
 
 /// Starts the standalone execution runner loop for `target_node_id` (or all
@@ -776,7 +678,7 @@ pub(crate) async fn start_execution_loop(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    let tasks = store
+    let mut tasks = store
         .list_managed_tasks(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
     let mut exec_state = store
@@ -825,6 +727,14 @@ pub(crate) async fn start_execution_loop(
         };
         if latest.status != NodeExecStatus::Running {
             continue;
+        }
+        for queued in requeue_stopped_tasks(&tasks, &exec_state, node, Utc::now()) {
+            store
+                .save_managed_task(&work_item_id, &run_id, &queued)
+                .map_err(icm_err_to_api)?;
+            if let Some(task) = tasks.iter_mut().find(|t| t.meta.id == queued.meta.id) {
+                *task = queued;
+            }
         }
         let policy = node.task_policy.managed_tasks.as_ref();
         let task_group = policy.and_then(|p| p.task_group.as_deref());
@@ -1032,7 +942,9 @@ async fn runner_loop_tick(
         return false;
     }
 
-    let Ok(wf) = store.load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version) else {
+    let Ok(wf) =
+        store.load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
+    else {
         return false;
     };
     let Some(node) = wf.node(node_id) else {
@@ -1063,7 +975,7 @@ async fn runner_loop_tick(
     let mut launched_any = false;
     for task_id in eligible {
         if let Some(task) = tasks.iter_mut().find(|t| t.meta.id == task_id) {
-            if launch_task_execution(
+            let launched = launch_task_execution(
                 Arc::clone(&state),
                 workspace,
                 &ws,
@@ -1076,18 +988,35 @@ async fn runner_loop_tick(
                 runner_override.map(str::to_owned),
                 model_override.map(str::to_owned),
                 thinking_override.map(str::to_owned),
-            )
-            .is_ok()
-            {
-                launched_any = true;
+            );
+            match launched {
+                Ok(_) => launched_any = true,
+                Err(err) => {
+                    record_launch_failure(
+                        task,
+                        &mut exec_state,
+                        node,
+                        expected_node_attempt,
+                        format!("The task could not start: {err}"),
+                        Utc::now(),
+                    );
+                    let saved = store
+                        .save_managed_task(work_item_id, run_id, task)
+                        .and_then(|()| {
+                            store.save_execution_state(work_item_id, run_id, &exec_state)
+                        });
+                    if let Err(err) = saved {
+                        eprintln!("icm: could not record why '{task_id}' did not start: {err}");
+                        return false;
+                    }
+                }
             }
         }
     }
 
-    let still_running = exec_state
-        .tasks
-        .values()
-        .any(|r| r.status == TaskExecStatus::Running && r.executor_node_id.as_deref() == Some(node_id));
+    let still_running = exec_state.tasks.values().any(|r| {
+        r.status == TaskExecStatus::Running && r.executor_node_id.as_deref() == Some(node_id)
+    });
 
     if !launched_any && !still_running {
         exec_state.active = exec_state
@@ -1111,7 +1040,10 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
 
-    #[expect(clippy::too_many_arguments, reason = "test fixture builder for ManagedTask")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder for ManagedTask"
+    )]
     fn make_task(
         id: &str,
         status: ManagedTaskStatus,
@@ -1353,8 +1285,7 @@ mod tests {
         );
 
         // Epoch 2, max_parallel = 3, with 1 already Running => capacity 2.
-        let picked =
-            select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 3);
+        let picked = select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 3);
         assert_eq!(picked, vec!["be-dep-blocked", "be-retained"]);
 
         // Frontend group only claims frontend tasks, never backend tasks.
@@ -1363,8 +1294,7 @@ mod tests {
         assert_eq!(fe_picked, vec!["fe-1"]);
 
         // max_parallel = 1 when 1 is already Running => capacity 0.
-        let capped =
-            select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 1);
+        let capped = select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 1);
         assert!(capped.is_empty());
 
         // Without task_group, matches executor_node_id strictly.
@@ -1451,7 +1381,13 @@ mod tests {
         t_minor_ord0.meta.order = Some(0);
 
         let picked = select_eligible_tasks(
-            &[t_manual, t_minor_unord, t_minor_ord1, t_major_ord2, t_minor_ord0],
+            &[
+                t_manual,
+                t_minor_unord,
+                t_minor_ord1,
+                t_major_ord2,
+                t_minor_ord0,
+            ],
             &RunExecutionState::default(),
             "dev",
             None,
@@ -1488,11 +1424,16 @@ mod tests {
             Some("api"),
             &["src/backend/mod.rs"],
         );
-        let prompt = build_task_prompt(&ok_task, &snapshot, "icm/run-1/t-ok").expect("valid prompt");
+        let prompt =
+            build_task_prompt(&ok_task, &snapshot, "icm/run-1/t-ok").expect("valid prompt");
         assert!(prompt.contains("src/backend/mod.rs"));
         assert!(prompt.contains("icm/run-1/t-ok"));
         assert!(prompt.contains(".env"));
         assert!(prompt.contains("Keep changes minimal"));
+        assert!(
+            prompt.contains("commit every change for this task to branch `icm/run-1/t-ok`"),
+            "agents must be told to commit: {prompt}"
+        );
 
         let bad_scope = make_task(
             "t-bad",

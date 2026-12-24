@@ -229,6 +229,13 @@ pub enum TaskExecStatus {
     Merged,
 }
 
+impl TaskExecStatus {
+    /// The last attempt ended without a result, so the task can run again.
+    pub fn is_stopped(self) -> bool {
+        matches!(self, Self::Interrupted | Self::Failed)
+    }
+}
+
 /// Compact diff summary stored on a task execution record.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDiffStats {
@@ -285,14 +292,17 @@ pub fn normalize_task_depends_on(ids: Vec<String>) -> Vec<String> {
 
 /// Returns `true` when scheduling/execution settings on `task` must be locked.
 ///
-/// Settings are editable only while the task is `Open` or `Assigned` and no runner
+/// Settings are editable while the task is `Open` or `Assigned` and no runner
 /// attempt is actively `Running`, `AwaitingReview`, in `Conflict`, or `Merged`.
+/// They are also editable after an attempt stopped without a result, because
+/// running again may need another agent or a corrected description.
 pub fn is_task_settings_locked(task: &ManagedTask, exec: Option<&TaskExecRecord>) -> bool {
     if !matches!(
         task.meta.status,
         ManagedTaskStatus::Open | ManagedTaskStatus::Assigned
     ) {
-        return true;
+        return task.meta.status != ManagedTaskStatus::InProgress
+            || !exec.is_some_and(|rec| rec.status.is_stopped());
     }
     exec.is_some_and(|rec| {
         matches!(
@@ -336,9 +346,7 @@ pub fn validate_task_dependencies(tasks: &[ManagedTask]) -> Result<(), String> {
                 return Err(format!("task '{tid}' cannot depend on itself"));
             }
             if !by_id.contains_key(dep_id) {
-                return Err(format!(
-                    "task '{tid}' depends on unknown task '{dep_id}'"
-                ));
+                return Err(format!("task '{tid}' depends on unknown task '{dep_id}'"));
             }
         }
     }
@@ -398,6 +406,49 @@ pub struct TrunkState {
     pub integrated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_pr_url: Option<String>,
+    /// The latest check of this trunk, recorded by ecplane and not by the agent
+    /// that asked for it. Merging more work clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<TrunkVerification>,
+}
+
+impl TrunkState {
+    /// Whether the trunk's changes reached the base branch or a pull request.
+    pub fn is_delivered(&self) -> bool {
+        self.integrated || self.handoff_pr_url.is_some()
+    }
+
+    /// Whether the merged work was checked and nothing failed. A trunk without
+    /// merged work has nothing to check.
+    pub fn is_verified(&self) -> bool {
+        self.merged_tasks.is_empty()
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|check| check.outcome != VerificationOutcome::Failed)
+    }
+}
+
+/// What ecplane saw when it ran the repository's verification command on a trunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkVerification {
+    pub outcome: VerificationOutcome,
+    /// The trunk commit that was checked.
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationOutcome {
+    Passed,
+    Failed,
+    /// The repository has no verification command, so there was nothing to run.
+    NoCommand,
 }
 
 /// Top-level standalone execution runner state persisted in `execution_state.yaml`.

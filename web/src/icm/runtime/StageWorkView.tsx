@@ -26,7 +26,7 @@ import { MarkdownEditor } from "../../components/MarkdownEditor";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { cx } from "@/utils/cx";
 import * as icmApi from "../api";
-import { Choice, readable } from "../fields";
+import { Choice, ErrorNotice, readable } from "../fields";
 import type {
   ActorProfile,
   IntegrateMode,
@@ -40,7 +40,10 @@ import type {
 import { DeliveryModal } from "./ManagedTaskPanel";
 import { NodeDetailDrawer } from "./NodeDetailDrawer";
 import { NodeStatus } from "./RunGraphCanvas";
-import { ActionError, latestExecutions, useActor, useRunAction } from "./runActions";
+import {
+  ActionError, ActorFields, approverRole, latestExecutions, rememberActor, useActor, useRunAction,
+} from "./runActions";
+import { useArtifactBodies } from "./useArtifactBodies";
 
 export function findDownstreamActiveNode(
   run: RunDetailDto,
@@ -164,16 +167,15 @@ export function StageWorkView({
   const actor = useActor(
     workspaceId,
     node.assignee,
-    node.governance.approver_roles[0]
-      ?? (node.participant.kind === "human" ? node.participant.role ?? "" : node.participant.kind === "human_agent" ? node.participant.human_role ?? "" : ""),
+    node.governance.approver_roles.length
+      ? ""
+      : node.participant.kind === "human" ? node.participant.role ?? "" : node.participant.kind === "human_agent" ? node.participant.human_role ?? "" : "",
   );
 
   const [context, setContext] = useState<NodeContextResponse | null>(null);
   const [contextError, setContextError] = useState<unknown>(null);
-  const [artifactBodies, setArtifactBodies] = useState<Record<string, string>>({});
-  const [artifactLoadingMap, setArtifactLoadingMap] = useState<Record<string, boolean>>({});
   const [artifactModes, setArtifactModes] = useState<Record<string, "preview" | "raw">>({});
-  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+  const [toggledPaths, setToggledPaths] = useState<Record<string, { open: boolean; version: string }>>({});
   const [editingPath, setEditingPath] = useState<string | null>(null);
   const [artifactDraft, setArtifactDraft] = useState("");
 
@@ -200,9 +202,10 @@ export function StageWorkView({
       (err: unknown) => { if (active) setContextError(err); },
     );
     return () => { active = false; };
-  }, [workspaceId, run.id, node.id, query]);
+  }, [workspaceId, run, node.id, query]);
 
   const current = context?.attempt === execution.attempt ? context : null;
+  const digest = execution.result?.candidate_digest ?? current?.candidate_digest ?? "";
   const artifactList = useMemo(() => {
     const names = new Set<string>(current?.artifacts ?? []);
     for (const out of node.outputs) names.add(out.path);
@@ -211,36 +214,25 @@ export function StageWorkView({
 
   const existingArtifacts = current?.artifacts ?? [];
   const defaultExpandedPath = existingArtifacts[0] ?? artifactList[0] ?? null;
-  const isPathExpanded = (path: string) => expandedPaths[path] ?? (path === defaultExpandedPath);
+  // Every submitted document starts open, and a new submission opens them all again, so none
+  // can be approved without having been shown.
+  const isPathExpanded = (path: string) => {
+    const toggled = toggledPaths[path];
+    if (toggled?.version === digest) return toggled.open;
+    return path === editingPath || path === defaultExpandedPath || execution.status === "awaiting_approval";
+  };
   const getPathMode = (path: string) => artifactModes[path] ?? "preview";
   const toggleExpanded = (path: string) => {
-    setExpandedPaths((prev) => ({
-      ...prev,
-      [path]: !(prev[path] ?? (path === defaultExpandedPath)),
-    }));
+    const open = !isPathExpanded(path);
+    setToggledPaths((prev) => ({ ...prev, [path]: { open, version: digest } }));
   };
 
-  useEffect(() => {
-    let active = true;
-    const toLoad = existingArtifacts.filter((path) => isPathExpanded(path));
-    for (const path of toLoad) {
-      if (path in artifactBodies) continue;
-      setArtifactLoadingMap((prev) => ({ ...prev, [path]: true }));
-      icmApi.getArtifact(workspaceId, run.id, node.id, path, query).then(
-        (text) => {
-          if (!active) return;
-          setArtifactBodies((prev) => ({ ...prev, [path]: text }));
-          setArtifactLoadingMap((prev) => ({ ...prev, [path]: false }));
-        },
-        () => {
-          if (!active) return;
-          setArtifactBodies((prev) => ({ ...prev, [path]: "" }));
-          setArtifactLoadingMap((prev) => ({ ...prev, [path]: false }));
-        },
-      );
-    }
-    return () => { active = false; };
-  }, [workspaceId, run.id, node.id, existingArtifacts.join("|"), expandedPaths, defaultExpandedPath, query]);
+  const loadedPaths = existingArtifacts.filter(
+    (path) => execution.status === "awaiting_approval" || isPathExpanded(path),
+  );
+  const { bodies: artifactBodies, setText: setArtifactText } = useArtifactBodies({
+    workspaceId, run, nodeId: node.id, query, paths: loadedPaths, version: digest,
+  });
 
   const revisionTargets = useMemo(() => getRevisionTargets(run, node), [run, node]);
   const outcomeOptions = useMemo(() => getDecisionOutcomeOptions(run, node), [run, node]);
@@ -254,9 +246,20 @@ export function StageWorkView({
   const isHumanOnly = node.participant.kind === "human";
   const isAgentOnly = node.participant.kind === "agent";
   const isShielded = isWaitingApproval || isCompleted || isFailed || execution.status === "cancelled" || execution.status === "superseded";
-  const digest = execution.result?.candidate_digest ?? current?.candidate_digest ?? "";
-  const effectiveActorId = actor.actorId.trim() || actors[0]?.id || "user";
-  const effectiveRole = actor.role.trim() || node.governance.approver_roles[0] || actors[0]?.roles[0] || "reviewer";
+  const actorId = actor.actorId.trim();
+  const approverRoles = node.governance.approver_roles;
+  const actorRole = approverRole(actor.role, actors.find(({ id }) => id === actorId), approverRoles);
+  const approverKnown = Boolean(actorId) && (Boolean(actorRole) || !approverRoles.length);
+  const [askActor, setAskActor] = useState(!actorId);
+  // An approval covers one exact version, so that version has to be the one on screen.
+  const submittedBodies = existingArtifacts.map((path) => artifactBodies[path]);
+  const reviewFailed = submittedBodies.some((body) => body && "error" in body);
+  const submissionChanged = isWaitingApproval && Boolean(current?.submission_changed);
+  const reviewReady = Boolean(digest)
+    && !submissionChanged
+    && current?.candidate_digest === digest
+    && editingPath === null
+    && submittedBodies.every((body) => body && "text" in body && body.version === digest);
   // Participant write rules:
   // - agent: written by agent only (human intervenes via session / review)
   // - human_agent: collaborative (both agent and human may edit)
@@ -320,7 +323,7 @@ export function StageWorkView({
       { workItemId: run.work_item_id, actorKind: "human" },
     ));
     if (ok) {
-      setArtifactBodies((prev) => ({ ...prev, [path]: artifactDraft }));
+      setArtifactText(path, artifactDraft);
       setEditingPath(null);
     }
   }
@@ -335,13 +338,11 @@ export function StageWorkView({
         query,
       ));
       if (!ok) return;
-      setExpandedPaths((prev) => ({ ...prev, [path]: true }));
       setArtifactModes((prev) => ({ ...prev, [path]: "raw" }));
       setArtifactDraft(body);
       setEditingPath(path);
       return;
     }
-    setExpandedPaths((prev) => ({ ...prev, [path]: true }));
     setArtifactModes((prev) => ({ ...prev, [path]: "raw" }));
     setArtifactDraft(body);
     setEditingPath(path);
@@ -360,7 +361,7 @@ export function StageWorkView({
   }
 
   async function decide(decision: "approved" | "rejected") {
-    if (!digest) return;
+    if (!digest || !approverKnown || (decision === "approved" && !reviewReady)) return;
     const ok = await action.perform(() => icmApi.approveNode(
       workspaceId,
       run.id,
@@ -368,14 +369,33 @@ export function StageWorkView({
       {
         expected_attempt: execution.attempt,
         expected_candidate_digest: digest,
-        actor_id: effectiveActorId,
-        actor_role: effectiveRole,
+        actor_id: actorId,
+        actor_role: actorRole,
         decision: { decision },
         comment: comment.trim(),
       },
       query,
     ));
-    if (ok) setComment("");
+    if (!ok) return;
+    rememberActor(workspaceId, actorId);
+    setComment("");
+  }
+
+  async function submitAgain() {
+    await action.perform(() => icmApi.completeNode(
+      workspaceId,
+      run.id,
+      node.id,
+      {
+        expected_attempt: execution.attempt,
+        outcome: execution.result?.outcome ?? "done",
+        data: execution.result?.data ?? {},
+        summary: execution.result?.summary ?? "",
+        actor_id: actorId || null,
+        actor_role: actorRole || null,
+      },
+      query,
+    ));
   }
 
   return (
@@ -482,8 +502,10 @@ export function StageWorkView({
                   const exists = existingArtifacts.includes(path);
                   const expanded = isPathExpanded(path);
                   const mode = getPathMode(path);
-                  const body = artifactBodies[path] ?? "";
-                  const loading = Boolean(artifactLoadingMap[path]);
+                  const loaded = artifactBodies[path];
+                  const body = loaded && "text" in loaded ? loaded.text : "";
+                  const loadError = loaded && "error" in loaded ? loaded.error : "";
+                  const loading = exists && !loaded;
                   const isEditing = editingPath === path;
 
                   return (
@@ -573,7 +595,7 @@ export function StageWorkView({
                                     size="small"
                                     variant="secondary"
                                     leadingIcon={RiEditLine}
-                                    disabled={action.busy}
+                                    disabled={action.busy || loading || Boolean(loadError)}
                                     onClick={() => void startEditing(path, body)}
                                   >
                                     {canReopenToEdit
@@ -604,6 +626,19 @@ export function StageWorkView({
                         ) : loading ? (
                           <div className="grid place-items-center py-10">
                             <Spinner size="sm" aria-label={`Loading ${path}`} />
+                          </div>
+                        ) : loadError ? (
+                          <div className="flex flex-col items-start gap-3 p-5">
+                            <ErrorNotice message={`Could not load ${path}: ${loadError}`} />
+                            <Button
+                              size="small"
+                              variant="secondary"
+                              leadingIcon={RiRefreshLine}
+                              disabled={action.busy}
+                              onClick={() => void action.reload()}
+                            >
+                              Try again
+                            </Button>
                           </div>
                         ) : exists && body.trim() ? (
                           mode === "raw" ? (
@@ -757,16 +792,17 @@ export function StageWorkView({
                     onChange={setReply}
                     isDisabled={action.busy}
                   />
+                  {askActor && <ActorFields actors={actors} actor={actor} disabled={action.busy} />}
                   <div className="flex justify-end">
                     <Button
                       size="small"
-                      disabled={action.busy || !reply.trim()}
+                      disabled={action.busy || !reply.trim() || !actorId}
                       onClick={async () => {
                         const ok = await action.perform(() => icmApi.submitHumanInput(
                           workspaceId,
                           run.id,
                           node.id,
-                          { expected_attempt: execution.attempt, actor_id: effectiveActorId, content: reply.trim() },
+                          { expected_attempt: execution.attempt, actor_id: actorId, content: reply.trim() },
                           query,
                         ));
                         if (ok) setReply("");
@@ -861,9 +897,26 @@ export function StageWorkView({
                 <Chip variant="caption" color="yellow">Action required</Chip>
               </div>
               <p className="text-caption-1-regular text-text-secondary">
-                Review the deliverable above and approve to advance the workflow.
+                {submissionChanged
+                  ? "A deliverable changed after it was submitted. Submit it again to review the new version."
+                  : editingPath !== null
+                  ? "Switch the open editor to Preview to see the submitted version."
+                  : reviewFailed
+                  ? "A deliverable could not be loaded, so it cannot be approved yet."
+                  : digest && !reviewReady
+                    ? "Loading the submitted version…"
+                    : "Review the deliverable above and approve to advance the workflow."}
+                {approverKnown && !askActor && (
+                  <>
+                    {` Recorded as ${actorId}${actorRole ? ` (${actorRole})` : ""}. `}
+                    <button type="button" className="cursor-pointer underline" onClick={() => setAskActor(true)}>Change</button>
+                  </>
+                )}
               </p>
             </div>
+            {(askActor || !approverKnown) && (
+              <ActorFields actors={actors} actor={actor} showRole roles={approverRoles} disabled={action.busy} />
+            )}
             <textarea
               rows={2}
               placeholder="Add optional review comment or reason…"
@@ -887,7 +940,7 @@ export function StageWorkView({
                   size="small"
                   variant="secondary"
                   leadingIcon={RiCloseLine}
-                  disabled={action.busy || !digest}
+                  disabled={action.busy || !digest || !approverKnown}
                   onClick={() => void decide("rejected")}
                 >
                   Reject
@@ -903,10 +956,21 @@ export function StageWorkView({
                     Send back
                   </Button>
                 )}
+                {submissionChanged && (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    leadingIcon={RiRefreshLine}
+                    disabled={action.busy}
+                    onClick={() => void submitAgain()}
+                  >
+                    Submit again
+                  </Button>
+                )}
                 <Button
                   size="small"
                   leadingIcon={RiCheckLine}
-                  disabled={action.busy || !digest}
+                  disabled={action.busy || !reviewReady || !approverKnown}
                   onClick={() => void decide("approved")}
                 >
                   Approve
@@ -964,8 +1028,8 @@ export function StageWorkView({
                       outcome: (selectedOutcome ?? outcomeOptions[0] ?? "done"),
                       data: {},
                       summary: "",
-                      actor_id: effectiveActorId,
-                      actor_role: effectiveRole,
+                      actor_id: actorId || null,
+                      actor_role: actorRole || null,
                     },
                     query,
                   ))}
@@ -1039,11 +1103,12 @@ export function StageWorkView({
               onChange={setReviseReason}
               isDisabled={action.busy}
             />
+            {askActor && <ActorFields actors={actors} actor={actor} disabled={action.busy} />}
           </ModalBody>
           <ModalFooter>
             <Button variant="secondary" disabled={action.busy} onClick={() => setReviseOpen(false)}>Cancel</Button>
             <Button
-              disabled={action.busy || !reviseTargetId || !reviseReason.trim()}
+              disabled={action.busy || !reviseTargetId || !reviseReason.trim() || !actorId}
               onClick={async () => {
                 if (!reviseTargetId) return;
                 const ok = await action.perform(() => icmApi.requestRevision(
@@ -1054,7 +1119,7 @@ export function StageWorkView({
                     expected_attempt: execution.attempt,
                     target_node_id: reviseTargetId,
                     reason: reviseReason.trim(),
-                    actor_id: effectiveActorId,
+                    actor_id: actorId,
                   },
                   query,
                 ));

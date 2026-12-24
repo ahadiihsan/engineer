@@ -13,6 +13,8 @@
 //! - `tasks.has_open` (`bool` — `true` iff `tasks.open_count > 0`)
 //! - `trunks.all_integrated` (`bool` — `true` when `trunks` is `None`, empty, or every trunk has
 //!   `integrated || handoff_pr_url.is_some()`)
+//! - `trunks.all_verified` (`bool` — `true` when every trunk with merged tasks has a recorded
+//!   check that did not fail; a repository without a verification command counts as checked)
 //!
 //! Missing-field semantics:
 //! - `ConditionOp::Exists` returns `false`; `ConditionOp::NotExists` returns `true`.
@@ -107,15 +109,8 @@ fn resolve_field(field: &str, ctx: &EvalContext<'_>) -> Option<Value> {
         }
         "tasks.open_count" => Some(Value::from(count_open_tasks(ctx.tasks))),
         "tasks.has_open" => Some(Value::Bool(count_open_tasks(ctx.tasks) > 0)),
-        "trunks.all_integrated" => {
-            let all_integrated = match ctx.trunks {
-                None => true,
-                Some(trunks) => trunks
-                    .values()
-                    .all(|t| t.integrated || t.handoff_pr_url.is_some()),
-            };
-            Some(Value::Bool(all_integrated))
-        }
+        "trunks.all_integrated" => Some(Value::Bool(all_trunks(ctx, TrunkState::is_delivered))),
+        "trunks.all_verified" => Some(Value::Bool(all_trunks(ctx, TrunkState::is_verified))),
         _ => {
             if let Some(key) = field.strip_prefix("work_item.metadata.") {
                 if key.is_empty() {
@@ -157,7 +152,10 @@ fn evaluate_op(actual: Option<&Value>, op: ConditionOp, expected: Option<&Value>
             _ => false,
         },
         ConditionOp::Gt => {
-            matches!(compare_opt_values(actual, expected), Some(Ordering::Greater))
+            matches!(
+                compare_opt_values(actual, expected),
+                Some(Ordering::Greater)
+            )
         }
         ConditionOp::Gte => matches!(
             compare_opt_values(actual, expected),
@@ -201,13 +199,19 @@ fn compare_json_numbers(a: &Number, b: &Number) -> Option<Ordering> {
     a.as_f64()?.partial_cmp(&b.as_f64()?)
 }
 
+fn all_trunks(ctx: &EvalContext<'_>, meets: fn(&TrunkState) -> bool) -> bool {
+    ctx.trunks.is_none_or(|trunks| trunks.values().all(meets))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use serde_json::json;
 
-    use crate::model::{ManagedTaskMeta, ManagedTaskPriority};
+    use crate::model::{
+        ManagedTaskMeta, ManagedTaskPriority, TrunkVerification, VerificationOutcome,
+    };
 
     fn ts() -> DateTime<Utc> {
         "2026-12-19T00:00:00Z".parse().expect("valid timestamp")
@@ -342,7 +346,11 @@ mod tests {
             &ConditionExpr::All {
                 conditions: vec![
                     ConditionExpr::Always,
-                    cmp("work_item.work_type", ConditionOp::Eq, Some(json!("feature"))),
+                    cmp(
+                        "work_item.work_type",
+                        ConditionOp::Eq,
+                        Some(json!("feature"))
+                    ),
                 ],
             },
             &ctx
@@ -393,12 +401,20 @@ mod tests {
         for (state, expected) in cases {
             let ctx = make_ctx(&wi, Some(&res), state, &[], None, &no_artifacts);
             assert!(evaluate_condition(
-                &cmp("governance.decision", ConditionOp::Eq, Some(json!(expected))),
+                &cmp(
+                    "governance.decision",
+                    ConditionOp::Eq,
+                    Some(json!(expected))
+                ),
                 &ctx
             ));
             // Result outcome remains intact regardless of governance state.
             assert!(evaluate_condition(
-                &cmp("result.outcome", ConditionOp::Eq, Some(json!("needs_review"))),
+                &cmp(
+                    "result.outcome",
+                    ConditionOp::Eq,
+                    Some(json!("needs_review"))
+                ),
                 &ctx
             ));
             for (_, other) in cases {
@@ -431,7 +447,11 @@ mod tests {
             &no_artifacts,
         );
         assert!(evaluate_condition(
-            &cmp("work_item.work_type", ConditionOp::Eq, Some(json!("feature"))),
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::Eq,
+                Some(json!("feature"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
@@ -439,19 +459,35 @@ mod tests {
             &ctx
         ));
         assert!(!evaluate_condition(
-            &cmp("work_item.tags", ConditionOp::Contains, Some(json!("mobile"))),
+            &cmp(
+                "work_item.tags",
+                ConditionOp::Contains,
+                Some(json!("mobile"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
-            &cmp("work_item.metadata.tier", ConditionOp::Eq, Some(json!("gold"))),
+            &cmp(
+                "work_item.metadata.tier",
+                ConditionOp::Eq,
+                Some(json!("gold"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
-            &cmp("work_item.metadata.components", ConditionOp::Contains, Some(json!("api"))),
+            &cmp(
+                "work_item.metadata.components",
+                ConditionOp::Contains,
+                Some(json!("api"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
-            &cmp("result.outcome", ConditionOp::Eq, Some(json!("needs_review"))),
+            &cmp(
+                "result.outcome",
+                ConditionOp::Eq,
+                Some(json!("needs_review"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
@@ -463,11 +499,19 @@ mod tests {
             &ctx
         ));
         assert!(evaluate_condition(
-            &cmp("result.data.labels", ConditionOp::Contains, Some(json!("urgent"))),
+            &cmp(
+                "result.data.labels",
+                ConditionOp::Contains,
+                Some(json!("urgent"))
+            ),
             &ctx
         ));
         assert!(evaluate_condition(
-            &cmp("result.data.summary", ConditionOp::Contains, Some(json!("failing checks"))),
+            &cmp(
+                "result.data.summary",
+                ConditionOp::Contains,
+                Some(json!("failing checks"))
+            ),
             &ctx
         ));
         assert!(!evaluate_condition(
@@ -507,11 +551,30 @@ mod tests {
         let wi = sample_work_item();
         let no_artifacts = |_: &str| false;
 
-        let empty_ctx = make_ctx(&wi, None, GovernanceState::NotRequired, &[], None, &no_artifacts);
-        assert!(evaluate_condition(&cmp("tasks.count", ConditionOp::Eq, Some(json!(0))), &empty_ctx));
-        assert!(evaluate_condition(&cmp("tasks.done_count", ConditionOp::Eq, Some(json!(0))), &empty_ctx));
-        assert!(evaluate_condition(&cmp("tasks.open_count", ConditionOp::Eq, Some(json!(0))), &empty_ctx));
-        assert!(evaluate_condition(&cmp("tasks.has_open", ConditionOp::Eq, Some(json!(false))), &empty_ctx));
+        let empty_ctx = make_ctx(
+            &wi,
+            None,
+            GovernanceState::NotRequired,
+            &[],
+            None,
+            &no_artifacts,
+        );
+        assert!(evaluate_condition(
+            &cmp("tasks.count", ConditionOp::Eq, Some(json!(0))),
+            &empty_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.done_count", ConditionOp::Eq, Some(json!(0))),
+            &empty_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.open_count", ConditionOp::Eq, Some(json!(0))),
+            &empty_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.has_open", ConditionOp::Eq, Some(json!(false))),
+            &empty_ctx
+        ));
 
         let tasks = vec![
             make_task("T-1", ManagedTaskStatus::Open),
@@ -524,11 +587,30 @@ mod tests {
             make_task("T-8", ManagedTaskStatus::Done),
             make_task("T-9", ManagedTaskStatus::Cancelled),
         ];
-        let ctx = make_ctx(&wi, None, GovernanceState::NotRequired, &tasks, None, &no_artifacts);
-        assert!(evaluate_condition(&cmp("tasks.count", ConditionOp::Eq, Some(json!(9))), &ctx));
-        assert!(evaluate_condition(&cmp("tasks.done_count", ConditionOp::Eq, Some(json!(2))), &ctx));
-        assert!(evaluate_condition(&cmp("tasks.open_count", ConditionOp::Eq, Some(json!(6))), &ctx));
-        assert!(evaluate_condition(&cmp("tasks.has_open", ConditionOp::Eq, Some(json!(true))), &ctx));
+        let ctx = make_ctx(
+            &wi,
+            None,
+            GovernanceState::NotRequired,
+            &tasks,
+            None,
+            &no_artifacts,
+        );
+        assert!(evaluate_condition(
+            &cmp("tasks.count", ConditionOp::Eq, Some(json!(9))),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.done_count", ConditionOp::Eq, Some(json!(2))),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.open_count", ConditionOp::Eq, Some(json!(6))),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.has_open", ConditionOp::Eq, Some(json!(true))),
+            &ctx
+        ));
 
         let terminal_only = vec![
             make_task("T-1", ManagedTaskStatus::Done),
@@ -542,10 +624,22 @@ mod tests {
             None,
             &no_artifacts,
         );
-        assert!(evaluate_condition(&cmp("tasks.count", ConditionOp::Eq, Some(json!(2))), &terminal_ctx));
-        assert!(evaluate_condition(&cmp("tasks.done_count", ConditionOp::Eq, Some(json!(1))), &terminal_ctx));
-        assert!(evaluate_condition(&cmp("tasks.open_count", ConditionOp::Eq, Some(json!(0))), &terminal_ctx));
-        assert!(evaluate_condition(&cmp("tasks.has_open", ConditionOp::Eq, Some(json!(false))), &terminal_ctx));
+        assert!(evaluate_condition(
+            &cmp("tasks.count", ConditionOp::Eq, Some(json!(2))),
+            &terminal_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.done_count", ConditionOp::Eq, Some(json!(1))),
+            &terminal_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.open_count", ConditionOp::Eq, Some(json!(0))),
+            &terminal_ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("tasks.has_open", ConditionOp::Eq, Some(json!(false))),
+            &terminal_ctx
+        ));
     }
 
     #[test]
@@ -554,7 +648,14 @@ mod tests {
         let no_artifacts = |_: &str| false;
 
         // None -> true
-        let ctx_none = make_ctx(&wi, None, GovernanceState::NotRequired, &[], None, &no_artifacts);
+        let ctx_none = make_ctx(
+            &wi,
+            None,
+            GovernanceState::NotRequired,
+            &[],
+            None,
+            &no_artifacts,
+        );
         assert!(evaluate_condition(
             &cmp("trunks.all_integrated", ConditionOp::Eq, Some(json!(true))),
             &ctx_none
@@ -586,6 +687,7 @@ mod tests {
                 merged_tasks: vec!["T-1".into()],
                 integrated: true,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         ok_trunks.insert(
@@ -597,6 +699,7 @@ mod tests {
                 merged_tasks: vec!["T-2".into()],
                 integrated: false,
                 handoff_pr_url: Some("https://example.invalid/pr/1".into()),
+                verification: None,
             },
         );
         let ctx_ok = make_ctx(
@@ -623,6 +726,7 @@ mod tests {
                 merged_tasks: vec!["T-3".into()],
                 integrated: false,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         let ctx_pending = make_ctx(
@@ -640,6 +744,59 @@ mod tests {
     }
 
     #[test]
+    fn trunks_are_verified_once_every_trunk_with_work_has_an_acceptable_check() {
+        let wi = sample_work_item();
+        let no_artifacts = |_: &str| false;
+        let trunk = |merged: &[&str], outcome: Option<VerificationOutcome>| TrunkState {
+            repo: "api".into(),
+            base_branch: "main".into(),
+            trunk_branch: "icm/trunk/r1".into(),
+            merged_tasks: merged.iter().map(ToString::to_string).collect(),
+            integrated: false,
+            handoff_pr_url: None,
+            verification: outcome.map(|outcome| TrunkVerification {
+                outcome,
+                commit: "abc".into(),
+                command: None,
+                exit_code: None,
+                checked_at: chrono::DateTime::UNIX_EPOCH,
+            }),
+        };
+        for (merged, outcome, expected) in [
+            (&["T-1"][..], Some(VerificationOutcome::Passed), true),
+            (&["T-1"][..], Some(VerificationOutcome::NoCommand), true),
+            (&["T-1"][..], Some(VerificationOutcome::Failed), false),
+            (&["T-1"][..], None, false),
+            // Nothing was merged, so there is nothing to verify.
+            (&[][..], None, true),
+        ] {
+            let trunks = BTreeMap::from([
+                ("api".to_owned(), trunk(merged, outcome)),
+                (
+                    "web".to_owned(),
+                    trunk(&["T-2"], Some(VerificationOutcome::Passed)),
+                ),
+            ]);
+            let ctx = make_ctx(
+                &wi,
+                None,
+                GovernanceState::NotRequired,
+                &[],
+                Some(&trunks),
+                &no_artifacts,
+            );
+            assert_eq!(
+                evaluate_condition(
+                    &cmp("trunks.all_verified", ConditionOp::Eq, Some(json!(true))),
+                    &ctx
+                ),
+                expected,
+                "{merged:?} {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn all_comparison_operators_and_missing_field_rules() {
         let wi = sample_work_item();
         let res = sample_result();
@@ -654,56 +811,268 @@ mod tests {
         );
 
         // Eq / Neq
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Eq, Some(json!(2))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Eq, None), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Neq, Some(json!(3))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Neq, Some(json!(2))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Neq, None), &ctx));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Eq,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.metadata.priority", ConditionOp::Eq, None),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Neq,
+                Some(json!(3))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Neq,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.metadata.priority", ConditionOp::Neq, None),
+            &ctx
+        ));
         // Missing field must return false for Neq and NotIn.
-        assert!(!evaluate_condition(&cmp("work_item.metadata.missing", ConditionOp::Neq, Some(json!("x"))), &ctx));
-        assert!(!evaluate_condition(&cmp("unknown.field", ConditionOp::Neq, Some(json!("x"))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.missing", ConditionOp::NotIn, Some(json!(["x"]))), &ctx));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.missing",
+                ConditionOp::Neq,
+                Some(json!("x"))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("unknown.field", ConditionOp::Neq, Some(json!("x"))),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.missing",
+                ConditionOp::NotIn,
+                Some(json!(["x"]))
+            ),
+            &ctx
+        ));
 
         // Exists / NotExists
-        assert!(evaluate_condition(&cmp("work_item.metadata.tier", ConditionOp::Exists, None), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.tier", ConditionOp::NotExists, None), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.missing", ConditionOp::Exists, None), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.missing", ConditionOp::NotExists, None), &ctx));
+        assert!(evaluate_condition(
+            &cmp("work_item.metadata.tier", ConditionOp::Exists, None),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.metadata.tier", ConditionOp::NotExists, None),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.metadata.missing", ConditionOp::Exists, None),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("work_item.metadata.missing", ConditionOp::NotExists, None),
+            &ctx
+        ));
 
         // In / NotIn
-        assert!(evaluate_condition(&cmp("work_item.work_type", ConditionOp::In, Some(json!(["feature", "spike"]))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.work_type", ConditionOp::In, Some(json!(["bug"]))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.work_type", ConditionOp::In, Some(json!("feature"))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.work_type", ConditionOp::NotIn, Some(json!(["bug", "chore"]))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.work_type", ConditionOp::NotIn, Some(json!(["feature", "bug"]))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.work_type", ConditionOp::NotIn, Some(json!("bug"))), &ctx));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::In,
+                Some(json!(["feature", "spike"]))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.work_type", ConditionOp::In, Some(json!(["bug"]))),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::In,
+                Some(json!("feature"))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::NotIn,
+                Some(json!(["bug", "chore"]))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::NotIn,
+                Some(json!(["feature", "bug"]))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.work_type",
+                ConditionOp::NotIn,
+                Some(json!("bug"))
+            ),
+            &ctx
+        ));
 
         // Numeric comparisons (int, float, mixed, negative vs u64::MAX)
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Gt, Some(json!(1))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Gt, Some(json!(2))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Gte, Some(json!(2))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Lt, Some(json!(3))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Lt, Some(json!(2))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Lte, Some(json!(2))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.score", ConditionOp::Gt, Some(json!(8))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.score", ConditionOp::Lt, Some(json!(9.0))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.big_neg", ConditionOp::Lt, Some(json!(u64::MAX))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.big_pos", ConditionOp::Gt, Some(json!(-1))), &ctx));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Gt,
+                Some(json!(1))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Gt,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Gte,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Lt,
+                Some(json!(3))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Lt,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Lte,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp("work_item.metadata.score", ConditionOp::Gt, Some(json!(8))),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.score",
+                ConditionOp::Lt,
+                Some(json!(9.0))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.big_neg",
+                ConditionOp::Lt,
+                Some(json!(u64::MAX))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.big_pos",
+                ConditionOp::Gt,
+                Some(json!(-1))
+            ),
+            &ctx
+        ));
         // Exact u64 comparison above 2^53 precision threshold.
-        assert!(evaluate_condition(&cmp("work_item.metadata.big_pos", ConditionOp::Gt, Some(json!(u64::MAX - 1))), &ctx));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.big_pos",
+                ConditionOp::Gt,
+                Some(json!(u64::MAX - 1))
+            ),
+            &ctx
+        ));
 
         // String ordering
-        assert!(evaluate_condition(&cmp("work_item.metadata.tier", ConditionOp::Gt, Some(json!("bronze"))), &ctx));
-        assert!(evaluate_condition(&cmp("work_item.metadata.tier", ConditionOp::Lt, Some(json!("platinum"))), &ctx));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.tier",
+                ConditionOp::Gt,
+                Some(json!("bronze"))
+            ),
+            &ctx
+        ));
+        assert!(evaluate_condition(
+            &cmp(
+                "work_item.metadata.tier",
+                ConditionOp::Lt,
+                Some(json!("platinum"))
+            ),
+            &ctx
+        ));
 
         // Non-orderable / mismatched types return false
-        assert!(!evaluate_condition(&cmp("work_item.metadata.flag", ConditionOp::Gt, Some(json!(false))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Gt, Some(json!("1"))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.metadata.missing", ConditionOp::Lt, Some(json!(10))), &ctx));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.flag",
+                ConditionOp::Gt,
+                Some(json!(false))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Gt,
+                Some(json!("1"))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.missing",
+                ConditionOp::Lt,
+                Some(json!(10))
+            ),
+            &ctx
+        ));
 
         // Contains type mismatch returns false
-        assert!(!evaluate_condition(&cmp("work_item.metadata.priority", ConditionOp::Contains, Some(json!(2))), &ctx));
-        assert!(!evaluate_condition(&cmp("work_item.work_type", ConditionOp::Contains, Some(json!(1))), &ctx));
+        assert!(!evaluate_condition(
+            &cmp(
+                "work_item.metadata.priority",
+                ConditionOp::Contains,
+                Some(json!(2))
+            ),
+            &ctx
+        ));
+        assert!(!evaluate_condition(
+            &cmp("work_item.work_type", ConditionOp::Contains, Some(json!(1))),
+            &ctx
+        ));
     }
 
     #[test]
@@ -721,6 +1090,7 @@ mod tests {
                 merged_tasks: vec!["T-1".into()],
                 integrated: true,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         let artifacts = |k: &str| k == "delivery/delivery-record.md";
@@ -735,7 +1105,11 @@ mod tests {
 
         let ready_to_deliver = ConditionExpr::All {
             conditions: vec![
-                cmp("governance.decision", ConditionOp::Eq, Some(json!("approved"))),
+                cmp(
+                    "governance.decision",
+                    ConditionOp::Eq,
+                    Some(json!("approved")),
+                ),
                 cmp("tasks.has_open", ConditionOp::Eq, Some(json!(false))),
                 cmp("trunks.all_integrated", ConditionOp::Eq, Some(json!(true))),
                 ConditionExpr::ArtifactExists {

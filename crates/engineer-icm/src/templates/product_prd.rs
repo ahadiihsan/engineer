@@ -17,7 +17,8 @@ pub fn product_prd_template() -> WorkflowTemplateBundle {
         id: "icm-product-context".to_owned(),
         scope: PolicyScope::Global,
         name: "ICM Product Context".to_owned(),
-        description: "Non-coding product discovery and PRD policy with zero repository targets.".to_owned(),
+        description: "Non-coding product discovery and PRD policy with zero repository targets."
+            .to_owned(),
         version: 0,
         mount: Vec::new(),
         reference: Vec::new(),
@@ -266,7 +267,12 @@ pub fn product_prd_template() -> WorkflowTemplateBundle {
         forward_edge("e_eng_join", "eng_feasibility", "review_join"),
         forward_edge("e_join_approval", "review_join", "final_approval"),
         forward_edge("e_approval_end", "final_approval", "end"),
-        revision_edge("rev_approval_prd", "final_approval", "prd_draft", "revise PRD"),
+        revision_edge(
+            "rev_approval_prd",
+            "final_approval",
+            "prd_draft",
+            "revise PRD",
+        ),
     ];
 
     WorkflowTemplateBundle {

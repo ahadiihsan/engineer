@@ -422,8 +422,12 @@ where
     }
 
     // Precompute unconditional reachability from Start for Rule 11 warnings.
-    let unconditionally_reachable =
-        compute_unconditionally_reachable(&start_nodes, &node_map, &valid_forward_edges, &out_forward_by_node);
+    let unconditionally_reachable = compute_unconditionally_reachable(
+        &start_nodes,
+        &node_map,
+        &valid_forward_edges,
+        &out_forward_by_node,
+    );
 
     // -------------------------------------------------------------------------
     // Rule 4: IMPLICIT_CONVERGENCE_NOT_ALLOWED
@@ -478,7 +482,10 @@ where
 
         // Rules 7 & 8: Decision outgoing edges.
         if matches!(node.kind, NodeKind::Decision) {
-            let outgoing = out_forward_by_node.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let outgoing = out_forward_by_node
+                .get(id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if outgoing.is_empty() {
                 issues.push(ValidationIssue::error(
                     "DECISION_NO_OUTGOING",
@@ -506,10 +513,7 @@ where
                     ));
                 }
 
-                let conditional_count = outgoing
-                    .iter()
-                    .filter(|e| is_conditional_edge(e))
-                    .count();
+                let conditional_count = outgoing.iter().filter(|e| is_conditional_edge(e)).count();
                 if default_edges.is_empty() && conditional_count > 1 {
                     issues.push(ValidationIssue::warning(
                         "DECISION_MISSING_FALLBACK",
@@ -618,9 +622,7 @@ where
                         "INVALID_PARTICIPANT_FOR_KIND",
                         Some(id.to_string()),
                         None,
-                        format!(
-                            "Approval node '{id}' must use a Human or HumanAgent participant"
-                        ),
+                        format!("Approval node '{id}' must use a Human or HumanAgent participant"),
                     ));
                 }
             }
@@ -634,9 +636,7 @@ where
                         "INVALID_PARTICIPANT_FOR_KIND",
                         Some(id.to_string()),
                         None,
-                        format!(
-                            "structural node '{id}' should use the System participant"
-                        ),
+                        format!("structural node '{id}' should use the System participant"),
                     ));
                 }
             }
@@ -758,9 +758,7 @@ fn reachable_without(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        ArtifactRef, ConditionOp, PolicyScope, TargetAccessMode, TargetAccessRule,
-    };
+    use crate::model::{ArtifactRef, ConditionOp, PolicyScope, TargetAccessMode, TargetAccessRule};
     use serde_json::json;
 
     fn node(id: &str, kind: NodeKind) -> NodeDef {
@@ -1069,11 +1067,9 @@ mod tests {
         );
         let issues = validate_workflow(&workflow, all_policies);
         assert!(has_code(&issues, "UNREACHABLE_NODE", IssueSeverity::Error));
-        assert!(
-            issues
-                .iter()
-                .any(|i| i.code == "UNREACHABLE_NODE" && i.node_id.as_deref() == Some("island"))
-        );
+        assert!(issues
+            .iter()
+            .any(|i| i.code == "UNREACHABLE_NODE" && i.node_id.as_deref() == Some("island")));
     }
 
     #[test]
@@ -1418,7 +1414,10 @@ mod tests {
             (p.scope == PolicyScope::Workspace && p.id == "repo-access" && p.version == Some(1))
                 .then(|| policy_with_targets.clone())
         });
-        assert!(issues_ok.is_empty(), "expected no issues, got: {issues_ok:?}");
+        assert!(
+            issues_ok.is_empty(),
+            "expected no issues, got: {issues_ok:?}"
+        );
 
         let mut policy_without_targets = policy_with_targets;
         policy_without_targets.targets.clear();
@@ -1574,16 +1573,16 @@ mod tests {
             ],
         );
         let issues = validate_workflow(&workflow, all_policies);
-        assert!(
-            issues.iter().any(|i| i.code == "INVALID_PARTICIPANT_FOR_KIND"
+        assert!(issues
+            .iter()
+            .any(|i| i.code == "INVALID_PARTICIPANT_FOR_KIND"
                 && i.severity == IssueSeverity::Error
-                && i.node_id.as_deref() == Some("approve"))
-        );
-        assert!(
-            issues.iter().any(|i| i.code == "INVALID_PARTICIPANT_FOR_KIND"
+                && i.node_id.as_deref() == Some("approve")));
+        assert!(issues
+            .iter()
+            .any(|i| i.code == "INVALID_PARTICIPANT_FOR_KIND"
                 && i.severity == IssueSeverity::Warning
-                && i.node_id.as_deref() == Some("d"))
-        );
+                && i.node_id.as_deref() == Some("d")));
     }
 
     #[test]
@@ -1610,10 +1609,7 @@ mod tests {
             ["b", "start"].into_iter().map(String::from).collect()
         );
         let desc_a = forward_descendants(&workflow, "a");
-        assert_eq!(
-            desc_a,
-            ["b", "end"].into_iter().map(String::from).collect()
-        );
+        assert_eq!(desc_a, ["b", "end"].into_iter().map(String::from).collect());
         assert!(forward_ancestors(&workflow, "unknown").is_empty());
         assert!(forward_descendants(&workflow, "unknown").is_empty());
     }

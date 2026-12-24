@@ -63,6 +63,8 @@ type PanelProps = {
 type PanelAction = ReturnType<typeof useRunAction>;
 
 const immutableTaskStates = new Set(["done", "cancelled", "reconciliation_required"]);
+/** The last attempt ended without a result, so the task can run again. */
+const stoppedExecStates = new Set(["failed", "interrupted"]);
 const lockingExecStates = new Set(["running", "awaiting_review", "conflict", "merged"]);
 
 const priorityRank: Record<ManagedTaskPriority, number> = {
@@ -118,9 +120,13 @@ function sortTasksBySchedule(tasks: ManagedTask[]): ManagedTask[] {
   });
 }
 
+function isTaskStopped(task: ManagedTask, record?: TaskExecRecord): boolean {
+  return task.meta.status === "in_progress" && Boolean(record && stoppedExecStates.has(record.status));
+}
+
 function isTaskLocked(task: ManagedTask, record?: TaskExecRecord): boolean {
   if (task.meta.status !== "open" && task.meta.status !== "assigned") {
-    return true;
+    return !isTaskStopped(task, record);
   }
   return Boolean(record && lockingExecStates.has(record.status));
 }
@@ -980,8 +986,10 @@ function ManagedTaskCard({
   const agentConfig = effectiveAgentConfig(task);
   const blockingDeps = useMemo(() => getBlockingDeps(task, tasksById), [task, tasksById]);
   const hasBlockingDeps = blockingDeps.length > 0;
+  const stopped = isTaskStopped(task, record);
+  const waitingToRun = meta.status === "open" || meta.status === "assigned";
   const canRun = Boolean(
-    meta.status === "open"
+    (waitingToRun || stopped)
       && execution
       && owner?.profile === "execution"
       && execution.status === "running"
@@ -1145,7 +1153,7 @@ function ManagedTaskCard({
               title={!hasSession ? "No active session recorded for this task" : undefined}
               onClick={onWatch}
             >
-              Active Session
+              {stopped ? "Task Session" : "Active Session"}
             </Button>
           ) : showDoneSession ? (
             <Button
@@ -1158,7 +1166,8 @@ function ManagedTaskCard({
             >
               Task Session
             </Button>
-          ) : meta.status === "open" ? (
+          ) : null}
+          {(waitingToRun || stopped) && (
             <Button
               variant="secondary"
               size="small"
@@ -1173,9 +1182,9 @@ function ManagedTaskCard({
                 }
               }}
             >
-              Run
+              {stopped ? "Run again" : "Run"}
             </Button>
-          ) : null}
+          )}
           {record?.branch && (
             <Button variant="secondary" size="small" leadingIcon={RiGitBranchLine} onClick={onReview}>
               {record.status === "awaiting_review" || record.status === "conflict" ? "View Diff & Merge" : "View Diff"}

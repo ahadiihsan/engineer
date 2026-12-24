@@ -128,9 +128,8 @@ impl IcmStore {
         }
         draft.scope = scope;
 
-        let issues = validate_workflow_with_policies(&draft, |pref| {
-            self.resolve_policy_ref(pref).ok()
-        });
+        let issues =
+            validate_workflow_with_policies(&draft, |pref| self.resolve_policy_ref(pref).ok());
         if has_errors(&issues) {
             let details: Vec<String> = issues
                 .iter()

@@ -65,10 +65,34 @@ export function ActionError({ error, refresh, busy }: {
   );
 }
 
+const defaultActorKey = (workspaceId: string) => `engineer.icm.defaultActor.${workspaceId}`;
+
+/** Keeps the actor for next time, unless a default was already chosen. */
+export function rememberActor(workspaceId: string, actorId: string) {
+  try {
+    if (!localStorage.getItem(defaultActorKey(workspaceId))) {
+      localStorage.setItem(defaultActorKey(workspaceId), actorId);
+    }
+  } catch {
+    // Storage is unavailable: the actor is simply asked for again next time.
+  }
+}
+
+/**
+ * The role a decision is recorded under: the chosen one, else one that follows from who the
+ * actor is. Empty when it would be a guess, or when the role may not approve this step.
+ */
+export function approverRole(chosen: string, profile: ActorProfile | undefined, approverRoles: string[]) {
+  const allowed = (role: string) => !approverRoles.length || approverRoles.includes(role);
+  if (chosen.trim()) return allowed(chosen.trim()) ? chosen.trim() : "";
+  if (profile) return profile.roles.find(allowed) ?? "";
+  return approverRoles.length === 1 ? approverRoles[0] : "";
+}
+
 export function useActor(workspaceId: string, suggestedId?: string | null, suggestedRole = "") {
   const [actorId, setActorId] = useState(() => {
     try {
-      return suggestedId || localStorage.getItem(`engineer.icm.defaultActor.${workspaceId}`) || "";
+      return suggestedId || localStorage.getItem(defaultActorKey(workspaceId)) || "";
     } catch {
       return suggestedId ?? "";
     }
@@ -89,7 +113,8 @@ export function ActorFields({ actors, actor, showRole, disabled, roles = [] }: {
   disabled?: boolean;
   roles?: string[];
 }) {
-  const roleOptions = [...new Set([...roles, ...(actors.find(({ id }) => id === actor.actorId)?.roles ?? [])])];
+  // A step that names its approver roles accepts no others, so only those are offered.
+  const roleOptions = roles.length ? roles : actors.find(({ id }) => id === actor.actorId)?.roles ?? [];
   return (
     <div className="flex flex-col gap-2">
       <Chip variant="caption" color="yellow" className="self-start">AdvisoryLocal</Chip>
@@ -104,7 +129,7 @@ export function ActorFields({ actors, actor, showRole, disabled, roles = [] }: {
       {showRole && <>
         {!!roleOptions.length && <Choice label="Local role" value={roleOptions.includes(actor.role) ? actor.role : null}
           placeholder="Choose a role" options={roleOptions.map((role) => [role, role])} disabled={disabled} onChange={actor.setRole} />}
-        <Input label="Actor role" size="small" value={actor.role} onChange={actor.setRole} isDisabled={disabled} />
+        {!roles.length && <Input label="Actor role" size="small" value={actor.role} onChange={actor.setRole} isDisabled={disabled} />}
       </>}
     </div>
   );

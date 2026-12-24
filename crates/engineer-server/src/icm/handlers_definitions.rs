@@ -290,7 +290,9 @@ async fn put_workflow_draft(
     let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     workflow.scope = scope;
     workflow.updated_at = Some(Utc::now());
-    store.save_workflow_draft(&workflow).map_err(icm_err_to_api)?;
+    store
+        .save_workflow_draft(&workflow)
+        .map_err(icm_err_to_api)?;
     Ok(Json(workflow))
 }
 
@@ -328,9 +330,7 @@ async fn publish_workflow_handler(
     let scope = parse_scope(&scope_raw)?;
     let (_ws, store) = resolve_def_store(&state, &query.workspace, Some(scope))?;
     Ok(Json(
-        store
-            .publish_workflow(scope, &id)
-            .map_err(icm_err_to_api)?,
+        store.publish_workflow(scope, &id).map_err(icm_err_to_api)?,
     ))
 }
 
@@ -474,7 +474,9 @@ fn has_node_artifact_source(
             .any(|src| matches!(src, ContextSource::NodeArtifact { .. }))
 }
 
-pub(crate) fn enforcement_summary(session_isolation: EnforcementLevel) -> Vec<EnforcementBoundarySummary> {
+pub(crate) fn enforcement_summary(
+    session_isolation: EnforcementLevel,
+) -> Vec<EnforcementBoundarySummary> {
     let (session_level, session_label) = match session_isolation {
         EnforcementLevel::Enforced => ("enforced", "Enforced"),
         EnforcementLevel::Advisory => ("advisory", "Advisory"),
@@ -540,13 +542,10 @@ async fn preview_policy(
 
     let scratch = ScratchDir::new("engineer-icm-preview")?;
     let synthetic_run_id = body.run_id.as_deref().unwrap_or("preview").to_owned();
-    let synthetic_wi_id = body
-        .work_item_id
-        .as_deref()
-        .unwrap_or("preview")
-        .to_owned();
+    let synthetic_wi_id = body.work_item_id.as_deref().unwrap_or("preview").to_owned();
 
-    let (run, work_item_dir, run_dir, attempt, _cleanup) = match (&body.work_item_id, &body.run_id) {
+    let (run, work_item_dir, run_dir, attempt, _cleanup) = match (&body.work_item_id, &body.run_id)
+    {
         (Some(wi_id), Some(run_id)) => {
             let loaded_run = store.load_run(wi_id, run_id).map_err(icm_err_to_api)?;
             let wi_dir = store.work_item_dir(wi_id).map_err(icm_err_to_api)?;
@@ -1035,7 +1034,7 @@ async fn put_global_workflow_assignment(
 
     // Block changing the global default if any workspace inheriting global has in-flight items not at Start/End.
     let mut all_blockers = Vec::new();
-    for (_ws_id, ws_path) in &global.workspaces {
+    for ws_path in global.workspaces.values() {
         if let Ok(ws) = WorkspaceConfig::load_from_dir(ws_path) {
             if ws.icm_workflow.is_none() {
                 let (_, blockers) = find_blocking_items_for_ws(&state, &ws);
@@ -1159,29 +1158,30 @@ async fn get_workspace_board(
     let work_items = store.list_work_items().map_err(icm_err_to_api)?;
     let mut items = Vec::with_capacity(work_items.len());
     for work_item in work_items {
-        let (run, workflow, execution_state, tasks) = if let Some(ref run_id) = work_item.active_run_id {
-            match store.load_run(&work_item.id, run_id) {
-                Ok(run) => {
-                    let wf = store
-                        .load_workflow_version(
-                            run.workflow_scope,
-                            &run.workflow_id,
-                            run.workflow_version,
-                        )
-                        .ok();
-                    let exec_state = store
-                        .load_execution_state(&work_item.id, run_id)
-                        .unwrap_or_default();
-                    let tasks = store
-                        .list_managed_tasks(&work_item.id, run_id)
-                        .unwrap_or_default();
-                    (Some(run), wf, exec_state, tasks)
+        let (run, workflow, execution_state, tasks) =
+            if let Some(ref run_id) = work_item.active_run_id {
+                match store.load_run(&work_item.id, run_id) {
+                    Ok(run) => {
+                        let wf = store
+                            .load_workflow_version(
+                                run.workflow_scope,
+                                &run.workflow_id,
+                                run.workflow_version,
+                            )
+                            .ok();
+                        let exec_state = store
+                            .load_execution_state(&work_item.id, run_id)
+                            .unwrap_or_default();
+                        let tasks = store
+                            .list_managed_tasks(&work_item.id, run_id)
+                            .unwrap_or_default();
+                        (Some(run), wf, exec_state, tasks)
+                    }
+                    Err(_) => (None, None, RunExecutionState::default(), Vec::new()),
                 }
-                Err(_) => (None, None, RunExecutionState::default(), Vec::new()),
-            }
-        } else {
-            (None, None, RunExecutionState::default(), Vec::new())
-        };
+            } else {
+                (None, None, RunExecutionState::default(), Vec::new())
+            };
         items.push(BoardWorkItemEntry {
             work_item,
             run,
@@ -1232,8 +1232,8 @@ mod tests {
         std::fs::write(repo.join("README.md"), "# Demo Repo\n").expect("write readme");
         std::fs::write(repo.join(".env"), "SECRET=123\n").expect("write env");
 
-        let ws =
-            init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg).expect("ws");
+        let ws = init_workspace("demo", &artifacts, "app", &repo, "main", None, &global_cfg)
+            .expect("ws");
         std::fs::write(ws.artifacts_dir.join("guide.md"), "# Workspace Guide\n")
             .expect("write guide");
         let state = crate::app_state(global_cfg.clone());
@@ -1323,8 +1323,13 @@ mod tests {
         assert_eq!(installed["reused_policies"], json!([]));
 
         // Verify list workflows and versions/{version}
-        let (list_status, list_body) =
-            send_json(&env.router, "GET", "/api/icm/workflows?workspace=demo", None).await;
+        let (list_status, list_body) = send_json(
+            &env.router,
+            "GET",
+            "/api/icm/workflows?workspace=demo",
+            None,
+        )
+        .await;
         assert_eq!(list_status, StatusCode::OK);
         assert_eq!(list_body.as_array().expect("array").len(), 1);
         assert_eq!(list_body[0]["latest_version"], 1);
@@ -1461,16 +1466,14 @@ mod tests {
             id: "missing-pol".to_owned(),
             version: None,
         });
-        exec_node
-            .inputs
-            .push(engineer_icm::model::ArtifactRef {
-                node_id: "ghost".to_owned(),
-                path: "out.md".to_owned(),
-                required: true,
-                require_approved: false,
-                allow_if_branch_not_taken: false,
-                allow_rejected_evidence: false,
-            });
+        exec_node.inputs.push(engineer_icm::model::ArtifactRef {
+            node_id: "ghost".to_owned(),
+            path: "out.md".to_owned(),
+            required: true,
+            require_approved: false,
+            allow_if_branch_not_taken: false,
+            allow_rejected_evidence: false,
+        });
 
         let broken = WorkflowDef {
             id: "broken_flow".to_owned(),
@@ -1985,7 +1988,10 @@ mod tests {
             .load_execution_state("wi-1", "run-1")
             .expect("load recovered");
         assert!(!recovered.active);
-        assert_eq!(recovered.tasks["t-running"].status, TaskExecStatus::Interrupted);
+        assert_eq!(
+            recovered.tasks["t-running"].status,
+            TaskExecStatus::Interrupted
+        );
         assert!(recovered.tasks["t-running"].updated_at.is_some());
         assert_eq!(recovered.tasks["t-merged"].status, TaskExecStatus::Merged);
     }

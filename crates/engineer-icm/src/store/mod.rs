@@ -23,7 +23,10 @@ pub struct IcmStore {
 impl IcmStore {
     /// Creates a store using `global_root` (e.g. `~/.engineer/icm`) and
     /// `workspace_artifacts_dir.join("icm")`.
-    pub fn new(global_root: impl Into<PathBuf>, workspace_artifacts_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        global_root: impl Into<PathBuf>,
+        workspace_artifacts_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             global_root: global_root.into(),
             workspace_root: workspace_artifacts_dir.into().join("icm"),
@@ -166,7 +169,10 @@ mod tests {
         assert_eq!(std_fs::read_to_string(&target).expect("read"), "first: 1\n");
 
         atomic_write(&target, b"second: 2\n").expect("overwrite");
-        assert_eq!(std_fs::read_to_string(&target).expect("read"), "second: 2\n");
+        assert_eq!(
+            std_fs::read_to_string(&target).expect("read"),
+            "second: 2\n"
+        );
 
         let parent_entries: Vec<String> = std_fs::read_dir(target.parent().expect("parent"))
             .expect("read_dir")
@@ -176,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn run_file_lock_enforces_mutual_exclusion_times_out_and_cleans_up_on_drop() {
+    fn run_file_lock_enforces_mutual_exclusion_times_out_and_releases_on_drop() {
         let dir = TempDir::new().expect("tempdir");
         let run_dir = dir.path().join("run-1");
 
@@ -186,16 +192,17 @@ mod tests {
         assert!(lock_contents.contains("acquired_at="));
 
         let err = RunFileLock::acquire(&run_dir, 40).expect_err("second acquire must fail");
-        assert!(matches!(err, IcmError::LockBusy(_)), "unexpected err: {err:?}");
+        assert!(
+            matches!(err, IcmError::LockBusy(_)),
+            "unexpected err: {err:?}"
+        );
 
         let lock_path = lock.path().to_path_buf();
         drop(lock);
-        assert!(!lock_path.exists(), "lockfile should be removed on Drop");
 
         // Re-acquiring succeeds immediately after Drop.
         let lock2 = RunFileLock::acquire(&run_dir, 100).expect("re-acquire lock");
-        drop(lock2);
-        assert!(!lock_path.exists());
+        assert_eq!(lock2.path(), lock_path);
     }
 
     #[test]
@@ -219,7 +226,104 @@ mod tests {
         drop(lock);
 
         handle.join().expect("waiter thread finished");
-        assert!(!run_dir.join(".run.lock").exists());
+        RunFileLock::acquire(&run_dir, 0).expect("free once the waiter is done");
+    }
+
+    #[test]
+    fn run_file_lock_ignores_a_lockfile_nobody_holds() {
+        let dir = TempDir::new().expect("tempdir");
+        let run_dir = dir.path().join("run-crashed");
+        std_fs::create_dir_all(&run_dir).expect("run dir");
+        std_fs::write(
+            run_dir.join(".run.lock"),
+            "pid=1\nacquired_at=2026-12-19T00:00:00+00:00\npadding from a longer record\n",
+        )
+        .expect("leftover lockfile");
+
+        let lock = RunFileLock::acquire(&run_dir, 0).expect("leftover file is not a lock");
+        let contents = std_fs::read_to_string(lock.path()).expect("read lockfile");
+        assert!(contents.contains(&format!("pid={}", std::process::id())));
+        assert!(!contents.contains("padding"), "old record is replaced");
+    }
+
+    const LOCK_CHILD_ENV: &str = "ENGINEER_ICM_TEST_LOCK_DIR";
+
+    /// Not a test by itself: the process `run_file_lock_is_released_when_holder_is_killed` kills.
+    #[test]
+    #[ignore = "helper process for run_file_lock_is_released_when_holder_is_killed"]
+    fn run_file_lock_child_holds_until_killed() {
+        let Ok(run_dir) = std::env::var(LOCK_CHILD_ENV) else {
+            return;
+        };
+        let _lock = RunFileLock::acquire(std::path::Path::new(&run_dir), 0).expect("child lock");
+        thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn run_file_lock_is_released_when_holder_is_killed() {
+        let dir = TempDir::new().expect("tempdir");
+        let run_dir = dir.path().join("run-killed");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["run_file_lock_child_holds_until_killed", "--ignored"])
+            .env(LOCK_CHILD_ENV, &run_dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+
+        let child_pid = format!("pid={}\n", child.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std_fs::read_to_string(run_dir.join(".run.lock"))
+            .is_ok_and(|text| text.contains(&child_pid))
+        {
+            assert!(std::time::Instant::now() < deadline, "child never locked");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let while_held = RunFileLock::acquire(&run_dir, 20);
+        child.kill().expect("kill child");
+        child.wait().expect("reap child");
+
+        assert!(
+            matches!(while_held, Err(IcmError::LockBusy(_))),
+            "another process holds the lock: {while_held:?}"
+        );
+        RunFileLock::acquire(&run_dir, 0).expect("lock died with its holder");
+    }
+
+    #[test]
+    fn create_work_item_lets_exactly_one_concurrent_caller_win() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = IcmStore::new(dir.path().join("global"), dir.path().join("workspace"));
+        let barrier = Barrier::new(8);
+        let winners: Vec<String> = thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|n| {
+                    let (store, barrier) = (&store, &barrier);
+                    scope.spawn(move || {
+                        let item = IcmWorkItem {
+                            id: "WI-1".into(),
+                            title: format!("caller {n}"),
+                            objective: String::new(),
+                            work_type: "feature".into(),
+                            tags: Vec::new(),
+                            metadata: BTreeMap::new(),
+                            active_run_id: None,
+                            created_at: ts("2026-12-19T00:00:00Z"),
+                            updated_at: ts("2026-12-19T00:00:00Z"),
+                        };
+                        barrier.wait();
+                        store.create_work_item(&item).ok().map(|()| item.title)
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .filter_map(|caller| caller.join().expect("caller thread"))
+                .collect()
+        });
+
+        assert_eq!(winners.len(), 1);
+        let saved = store.load_work_item("WI-1").expect("saved item");
+        assert_eq!(saved.title, winners[0]);
     }
 
     #[test]
@@ -235,7 +339,9 @@ mod tests {
         assert_eq!(g_v1.version, 1);
 
         g_pol.name = "Global Shared v2".into();
-        store.save_policy_draft(&g_pol).expect("save global draft v2");
+        store
+            .save_policy_draft(&g_pol)
+            .expect("save global draft v2");
         let g_v2 = store
             .publish_policy(PolicyScope::Global, "shared")
             .expect("publish global v2");
@@ -375,7 +481,9 @@ mod tests {
         // Invalid workflow (no End node) fails publish_workflow.
         let mut invalid_wf = sample_workflow(PolicyScope::Workspace, "no_end", Vec::new());
         invalid_wf.nodes.retain(|n| n.kind != NodeKind::End);
-        store.save_workflow_draft(&invalid_wf).expect("save invalid wf");
+        store
+            .save_workflow_draft(&invalid_wf)
+            .expect("save invalid wf");
         assert!(matches!(
             store.publish_workflow(PolicyScope::Workspace, "no_end"),
             Err(IcmError::ValidationFailed(_))
@@ -390,7 +498,10 @@ mod tests {
         let (_dir, store) = make_store();
 
         // Actors default when missing, then round-trip.
-        assert_eq!(store.load_actors().expect("default actors"), ActorDirectory::default());
+        assert_eq!(
+            store.load_actors().expect("default actors"),
+            ActorDirectory::default()
+        );
         let actors = ActorDirectory {
             enforcement: AuthorityEnforcement::AdvisoryLocal,
             actors: vec![ActorProfile {
@@ -416,8 +527,14 @@ mod tests {
             updated_at: ts("2026-12-19T00:00:00Z"),
         };
         store.save_work_item(&item).expect("save work item");
-        assert_eq!(store.load_work_item("WI-001").expect("load work item"), item);
-        assert_eq!(store.list_work_items().expect("list work items"), vec![item]);
+        assert_eq!(
+            store.load_work_item("WI-001").expect("load work item"),
+            item
+        );
+        assert_eq!(
+            store.list_work_items().expect("list work items"),
+            vec![item]
+        );
 
         // Run round-trip.
         let run = WorkflowRun {
@@ -602,6 +719,7 @@ mod tests {
                 merged_tasks: vec!["T-001".into()],
                 integrated: false,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         let mut tasks_exec = BTreeMap::new();
@@ -644,7 +762,13 @@ mod tests {
     fn write_artifact_rejects_path_traversal_and_invalid_identifiers() {
         let (_dir, store) = make_store();
 
-        for bad in ["../escape.md", "sub/../../escape.md", "/etc/passwd", "a\\b.md", ""] {
+        for bad in [
+            "../escape.md",
+            "sub/../../escape.md",
+            "/etc/passwd",
+            "a\\b.md",
+            "",
+        ] {
             assert!(
                 matches!(
                     store.write_artifact("WI-001", "run-1", "draft", 1, bad, b"nope"),

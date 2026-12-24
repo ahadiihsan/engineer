@@ -3,13 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useThemeMode } from "@/components/application/theme/theme-toggle";
 import { Button } from "@/components/base/buttons/button";
 import { AgentChatView, type AgentChatSuggestion } from "../../components/AgentChatView";
-import type {
-  ChatApprovalLevel,
-  ChatMessage,
-  ChatModelOption,
-  ChatQueuedPrompt,
-  PendingApproval,
-} from "../../types";
+import { disconnectChat, EMPTY_CHAT, reduceChat, type ChatEvent } from "../../utils/chatState";
 
 interface IcmLiveChatPanelProps {
   workspace: string;
@@ -40,23 +34,14 @@ export function IcmLiveChatPanel({
   const wsRef = useRef<WebSocket | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
-  const [approvalLevel, setApprovalLevel] = useState<ChatApprovalLevel>("auto_edits");
-  const [currentModel, setCurrentModel] = useState<string | null>(null);
-  const [availableModels, setAvailableModels] = useState<ChatModelOption[]>([]);
-  const [currentRunner, setCurrentRunner] = useState<string>("claude");
-  const [thinkingLevel, setThinkingLevel] = useState<string | null>(null);
-  const [activeTurn, setActiveTurn] = useState(false);
-  const [liveThinking, setLiveThinking] = useState("");
-  const [liveText, setLiveText] = useState("");
-  const [queuedPrompts, setQueuedPrompts] = useState<ChatQueuedPrompt[]>([]);
+  const [chat, setChat] = useState(EMPTY_CHAT);
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const onTurnFinishedRef = useRef(onTurnFinished);
   onTurnFinishedRef.current = onTurnFinished;
 
   useEffect(() => {
     let closed = false;
+    let turnActive = false;
     setError(null);
     setConnected(false);
 
@@ -66,85 +51,25 @@ export function IcmLiveChatPanel({
     socket.onopen = () => {
       if (!closed) setConnected(true);
     };
-    socket.onerror = () => {
-      if (!closed) setError("Could not connect to agent session WebSocket.");
-    };
     socket.onclose = () => {
-      if (!closed) {
-        setConnected(false);
-        setActiveTurn(false);
-      }
+      if (closed) return;
+      setConnected(false);
+      setChat(disconnectChat);
+      setError("The connection to the agent session was lost.");
     };
     socket.onmessage = (ev) => {
       if (closed) return;
+      let event: ChatEvent;
       try {
-        const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-        switch (msg.type) {
-          case "snapshot":
-            setMessages((msg.messages as ChatMessage[]) ?? []);
-            setPendingApprovals((msg.pending_approvals as PendingApproval[]) ?? []);
-            setQueuedPrompts((msg.queued_prompts as ChatQueuedPrompt[]) ?? []);
-            if (typeof msg.approval_level === "string") {
-              setApprovalLevel(msg.approval_level as ChatApprovalLevel);
-            }
-            if (typeof msg.runner === "string") setCurrentRunner(msg.runner);
-            setCurrentModel((msg.current_model as string | null) ?? null);
-            setThinkingLevel((msg.current_thinking_level as string | null) ?? null);
-            setAvailableModels((msg.available_models as ChatModelOption[]) ?? []);
-            setActiveTurn(Boolean(msg.active_turn));
-            setLiveThinking(typeof msg.live_thinking === "string" ? msg.live_thinking : "");
-            setLiveText(typeof msg.live_text === "string" ? msg.live_text : "");
-            break;
-          case "message":
-            if (msg.message) {
-              setMessages((prev) => [...prev, msg.message as ChatMessage]);
-              setLiveThinking("");
-              setLiveText("");
-            }
-            break;
-          case "delta":
-            if (msg.kind === "thinking" && typeof msg.delta === "string") {
-              setLiveThinking((prev) => prev + msg.delta);
-            } else if (typeof msg.delta === "string") {
-              setLiveText((prev) => prev + msg.delta);
-            }
-            break;
-          case "approval_request":
-            if (msg.approval) {
-              setPendingApprovals((prev) => [...prev, msg.approval as PendingApproval]);
-            }
-            break;
-          case "approval_resolved":
-            if (typeof msg.request_id === "string") {
-              setPendingApprovals((prev) => prev.filter((a) => a.request_id !== msg.request_id));
-            }
-            break;
-          case "queued_prompts":
-            setQueuedPrompts((msg.queued_prompts as ChatQueuedPrompt[]) ?? []);
-            break;
-          case "models":
-            setAvailableModels((msg.models as ChatModelOption[]) ?? []);
-            if (typeof msg.current_model === "string") setCurrentModel(msg.current_model);
-            break;
-          case "turn_state": {
-            const active = Boolean(msg.active_turn);
-            setActiveTurn((prev) => {
-              if (prev && !active) onTurnFinishedRef.current?.();
-              return active;
-            });
-            if (!active) {
-              setLiveThinking("");
-              setLiveText("");
-            }
-            break;
-          }
-          case "error":
-            if (typeof msg.message === "string") setError(msg.message);
-            break;
-        }
+        event = JSON.parse(String(ev.data)) as ChatEvent;
       } catch {
-        // Ignore malformed non-JSON frames.
+        return; // Not a chat event.
       }
+      setChat((prev) => reduceChat(prev, event));
+      if (event.type !== "snapshot" && event.type !== "turn_state") return;
+      const finished = turnActive && !event.active_turn;
+      turnActive = Boolean(event.active_turn);
+      if (finished) onTurnFinishedRef.current?.();
     };
 
     return () => {
@@ -174,7 +99,7 @@ export function IcmLiveChatPanel({
             </Button>
             <Button
               size="xs"
-              disabled={!connected || activeTurn}
+              disabled={!connected || chat.activeTurn}
               onClick={() => {
                 send({ type: "send_message", text: pendingPrompt.text });
                 pendingPrompt.onDismiss();
@@ -193,26 +118,28 @@ export function IcmLiveChatPanel({
           </Button>
         </div>
       )}
-      <div className="min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 flex-col">
         <AgentChatView
           workspace={workspace}
           itemId={itemId}
           sessionId={sessionId}
           theme={theme}
-          messages={messages}
-          pendingApprovals={pendingApprovals}
-          approvalLevel={approvalLevel}
-          currentModel={currentModel}
-          availableModels={availableModels}
-          currentRunner={currentRunner}
+          branch={chat.branch}
+          messages={chat.messages}
+          pendingApprovals={chat.pendingApprovals}
+          approvalLevel={chat.approvalLevel}
+          currentModel={chat.currentModel}
+          availableModels={chat.availableModels}
+          currentRunner={chat.runner}
           availableRunners={["claude", "codex", "gemini", "opencode"]}
-          thinkingLevel={thinkingLevel}
-          activeTurn={activeTurn}
-          liveThinking={liveThinking}
-          liveText={liveText}
+          thinkingLevel={chat.thinkingLevel}
+          activeTurn={chat.activeTurn}
+          liveThinking={chat.liveThinking}
+          liveText={chat.liveText}
+          liveCitations={chat.liveCitations}
           connected={connected}
           readOnly={readOnly}
-          queuedPrompts={queuedPrompts}
+          queuedPrompts={chat.queuedPrompts}
           suggestions={suggestions}
           renderToolCall={renderToolCall}
           onSendMessage={(text, attachments, mode) =>
@@ -222,19 +149,18 @@ export function IcmLiveChatPanel({
             send({ type: "answer_approval", request_id, decision, answers })
           }
           onChangeApprovalLevel={(level) => {
-            setApprovalLevel(level);
+            setChat((prev) => ({ ...prev, approvalLevel: level }));
             send({ type: "set_approval_level", level });
           }}
           onChangeModel={(model) => {
-            setCurrentModel(model);
+            setChat((prev) => ({ ...prev, currentModel: model }));
             send({ type: "set_model", model });
           }}
           onChangeRunner={(runner) => {
-            setCurrentRunner(runner);
             send({ type: "switch_runner", runner });
           }}
           onChangeThinkingLevel={(level) => {
-            setThinkingLevel(level);
+            setChat((prev) => ({ ...prev, thinkingLevel: level }));
             send({ type: "set_thinking_level", level });
           }}
           onRemoveQueuedPrompt={(id) => send({ type: "remove_queued_prompt", id })}

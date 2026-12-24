@@ -5,10 +5,10 @@
 use serde_json::json;
 
 use crate::model::{
-    ArtifactContract, ArtifactRef, ConditionExpr, ConditionOp, ContextPolicyDef,
-    ExecutionProfile, GovernanceSpec, JoinPolicy, ManagedTaskCompletionRule, ManagedTaskPolicy,
-    NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyScope, TargetAccessMode,
-    TargetAccessRule, TaskPolicy, WorkflowDef,
+    ArtifactContract, ArtifactRef, ConditionExpr, ConditionOp, ContextPolicyDef, ExecutionProfile,
+    GovernanceSpec, JoinPolicy, ManagedTaskCompletionRule, ManagedTaskPolicy, NodeContextSpec,
+    NodeDef, NodeKind, ParticipantSpec, PolicyScope, TargetAccessMode, TargetAccessRule,
+    TaskPolicy, WorkflowDef,
 };
 use crate::templates::{
     cmp_expr, conditional_edge, default_edge, forward_edge, policy_ref, revision_edge,
@@ -386,7 +386,7 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
             id: "verification".to_owned(),
             name: "Verification".to_owned(),
             description: "Verify the work item trunk branch against tests, acceptance criteria, and regressions before delivery.".to_owned(),
-            instructions: "Inspect the run trunk diff against the base branch, run verification checks on the work item trunk via `icm_run_verification`, and write verification-report.md summarizing evidence and findings.".to_owned(),
+            instructions: "Inspect the run trunk diff against the base branch, run verification checks on the work item trunk via `icm_run_verification`, and write verification-report.md summarizing evidence and findings. ecplane records each result itself, and delivery only starts once every repository with merged work has passed; if a check fails, request a revision.".to_owned(),
             instruction_constraints: Vec::new(),
             kind: NodeKind::Task,
             context: NodeContextSpec {
@@ -508,7 +508,14 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
         forward_edge("e_tickets_dev_join", "tickets", "dev_join"),
         forward_edge("e_dev_join_dev", "dev_join", "dev"),
         forward_edge("e_dev_verification", "dev", "verification"),
-        forward_edge("e_verification_delivery", "verification", "delivery"),
+        conditional_edge(
+            "e_verification_delivery",
+            "verification",
+            "delivery",
+            "verified",
+            0,
+            cmp_expr("trunks.all_verified", ConditionOp::Eq, json!(true)),
+        ),
         conditional_edge(
             "e_delivery_end",
             "delivery",
@@ -528,7 +535,12 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
         revision_edge("rev_spec_brief", "spec", "brief", "revise brief"),
         revision_edge("rev_design_brief", "design", "brief", "revise brief"),
         revision_edge("rev_design_spec", "design", "spec", "revise spec"),
-        revision_edge("rev_verification_dev", "verification", "dev", "fix implementation"),
+        revision_edge(
+            "rev_verification_dev",
+            "verification",
+            "dev",
+            "fix implementation",
+        ),
     ];
 
     WorkflowTemplateBundle {
@@ -543,5 +555,28 @@ pub fn builtin_parity_template() -> WorkflowTemplateBundle {
             edges,
             updated_at: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_only_starts_from_a_verified_trunk() {
+        let workflow = builtin_parity_template().workflow;
+        let edge = workflow
+            .edges
+            .iter()
+            .find(|edge| edge.from == "verification" && edge.to == "delivery")
+            .expect("edge");
+        assert_eq!(
+            edge.condition,
+            Some(cmp_expr(
+                "trunks.all_verified",
+                ConditionOp::Eq,
+                json!(true)
+            ))
+        );
     }
 }

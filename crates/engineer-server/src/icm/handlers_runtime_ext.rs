@@ -20,23 +20,28 @@ use chrono::Utc;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::rag::ContextResourcesRegistry;
 use engineer_icm::context::{resolve_context_snapshot, ResolveContextInput};
-use engineer_icm::engine::runtime::{complete_node_with_trunks, start_run, CompleteNodeInput};
+use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     AutomationCapability, ContextSnapshot, EnforcementLevel, ExecutionProfile, IcmWorkItem,
     NodeDef, NodeExecStatus, PolicyScope, WorkflowRun,
 };
-use engineer_icm::validate_slug;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::chat::{self, ChatHub, ChatLaunchConfig};
+use crate::features::sessions::session_is_empty;
 use crate::http::ApiError;
+use crate::icm::chat_sessions::{
+    choose_agent, constraints_instruction, open_session, parse_session_id, session_status,
+    AgentChoice,
+};
 use crate::icm::dto::{RunDetailDto, RunLookupQuery};
 use crate::icm::handlers_runs::{
     build_run_detail, compute_artifact_digests, load_pinned_policies_for_node,
     resolve_work_item_id, run_lock_key, verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
 };
+use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, repo_roots_for};
 use crate::{load_ws, AppState};
 
@@ -150,10 +155,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/icm/workspaces/{workspace}/intake/chat",
             get(ws_intake_chat),
-        )
-        .route(
-            "/api/icm/workspaces/{workspace}/work-items/batch",
-            post(batch_create_work_items),
         )
         .route(
             "/api/icm/workspaces/{workspace}/work-items/{work_item_id}",
@@ -324,8 +325,10 @@ fn build_node_system_instruction(
         out.push('\n');
     }
 
-    if !matches!(node.participant, engineer_icm::model::ParticipantSpec::Human { .. })
-        && !status.is_terminal()
+    if !matches!(
+        node.participant,
+        engineer_icm::model::ParticipantSpec::Human { .. }
+    ) && !status.is_terminal()
         && status != engineer_icm::model::NodeExecStatus::AwaitingApproval
     {
         out.push_str(&format!(
@@ -351,7 +354,10 @@ fn build_node_system_instruction(
     out
 }
 
-fn parse_icm_session_meta(run_id: &str, session_id: &str) -> (Option<String>, Option<u32>, Option<String>) {
+fn parse_icm_session_meta(
+    run_id: &str,
+    session_id: &str,
+) -> (Option<String>, Option<u32>, Option<String>) {
     let prefix = format!("{run_id}:");
     let Some(rest) = session_id.strip_prefix(&prefix) else {
         return (None, None, None);
@@ -378,15 +384,23 @@ async fn list_run_sessions_handler(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, q.work_item_id.as_deref())?;
-    let item_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
-    let records = engineer_core::sessions::list_sessions(&item_dir).unwrap_or_default();
+    let item_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
+    let records = engineer_core::sessions::list_sessions(&item_dir)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     let out = records
         .into_iter()
-        .map(|rec| {
+        .filter_map(|rec| {
             let (node_id, attempt, task_id) = parse_icm_session_meta(&run_id, &rec.id);
             let chat_key = ChatHub::key(&ws.id, &work_item_id, &rec.id);
             let is_active = state.chat_hub.get(&chat_key).is_some();
-            RunSessionSummaryDto {
+            let empty = session_is_empty(&item_dir, &rec);
+            // Opening a chat records it, so leave out the ones nobody wrote in.
+            if empty && !is_active {
+                return None;
+            }
+            Some(RunSessionSummaryDto {
                 id: rec.id,
                 node_id,
                 attempt,
@@ -395,28 +409,43 @@ async fn list_run_sessions_handler(
                 model: rec.model,
                 title: rec.title,
                 created_at: rec.created_at,
-                status: format!("{:?}", rec.status).to_lowercase(),
+                status: session_status(rec.status, is_active).to_owned(),
                 is_active,
                 archived: rec.archived,
-                empty: rec.empty,
-            }
+                empty,
+            })
         })
         .collect();
     Ok(Json(out))
 }
 
-/// Attaches to the running chat for `cfg`, starting it first when none is live.
-///
-/// The hub is checked again here because another socket may have started the
-/// same session while this one was still upgrading.
+/// Attaches to the running chat for `cfg`, starting it first when none is live. Another socket
+/// may be opening the same session, so only one of them starts it.
 async fn start_or_attach_chat(socket: WebSocket, cfg: ChatLaunchConfig, hub: Arc<ChatHub>) {
     let workspace = cfg.workspace.clone();
     let item_id = cfg.item_id.clone();
     let key = ChatHub::key(&workspace, &item_id, &cfg.session_id);
-    let running = match hub.get(&key) {
-        Some(running) => running,
-        None => chat::start_chat(cfg, hub),
-    };
+    let running = hub.get_or_start(&key, || chat::start_chat(cfg, Arc::clone(&hub)));
+    chat::attach_chat_socket(socket, running, workspace, item_id).await;
+}
+
+/// Like [`start_or_attach_chat`], for the chat of a task's current attempt: what
+/// the agent does from here on counts for the task.
+async fn start_or_attach_task_chat(
+    socket: WebSocket,
+    cfg: ChatLaunchConfig,
+    state: Arc<AppState>,
+    session: TaskSession,
+) {
+    let workspace = cfg.workspace.clone();
+    let item_id = cfg.item_id.clone();
+    let key = ChatHub::key(&workspace, &item_id, &cfg.session_id);
+    let hub = Arc::clone(&state.chat_hub);
+    let running = hub.get_or_start(&key, || {
+        let (running, turns) = chat::start_chat_with_turns(cfg, Arc::clone(&hub));
+        follow_task_session(state, session, false, turns);
+        running
+    });
     chat::attach_chat_socket(socket, running, workspace, item_id).await;
 }
 
@@ -429,7 +458,9 @@ async fn ws_node_chat(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, q.work_item_id.as_deref())?;
-    let run = store.load_run(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
@@ -437,7 +468,9 @@ async fn ws_node_chat(
         .node(&node_id)
         .ok_or_else(|| ApiError::not_found(format!("Node `{node_id}` not found in workflow")))?;
 
-    let item_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let item_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let requested_sid = q
         .session_id
         .as_deref()
@@ -446,6 +479,7 @@ async fn ws_node_chat(
     let session_id = requested_sid
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{run_id}:{node_id}:attempt-{}", q.attempt));
+    let session_id = parse_session_id(session_id)?;
     let existing_session = engineer_core::sessions::get_session_record(&item_dir, &session_id);
     let should_resume = existing_session.is_some();
 
@@ -472,8 +506,11 @@ async fn ws_node_chat(
     let snapshot = match store.load_context_snapshot(&work_item_id, &run_id, &node_id, q.attempt) {
         Ok(snap) => snap,
         Err(_) => {
-            let policies = load_pinned_policies_for_node(&store, &run, node).map_err(icm_err_to_api)?;
-            let run_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+            let policies =
+                load_pinned_policies_for_node(&store, &run, node).map_err(icm_err_to_api)?;
+            let run_dir = store
+                .run_dir(&work_item_id, &run_id)
+                .map_err(icm_err_to_api)?;
             let wi_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
             let repo_roots = repo_roots_for(&ws);
             resolve_context_snapshot(ResolveContextInput {
@@ -493,41 +530,14 @@ async fn ws_node_chat(
         }
     };
 
-    let runner = q
-        .runner
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| match &node.participant {
-            engineer_icm::model::ParticipantSpec::Agent { runner, .. }
-            | engineer_icm::model::ParticipantSpec::HumanAgent { runner, .. }
-                if !runner.trim().is_empty() =>
-            {
-                Some(runner.clone())
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| ws.dev_execution.default_agent.agent.clone());
-
-    let model = q
-        .model
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| match &node.participant {
-            engineer_icm::model::ParticipantSpec::Agent { model, .. }
-            | engineer_icm::model::ParticipantSpec::HumanAgent { model, .. } => model.clone(),
-            _ => None,
-        })
-        .or_else(|| ws.dev_execution.default_agent.model.clone());
-
-    let thinking_level = q
-        .thinking_level
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| match &node.participant {
-            engineer_icm::model::ParticipantSpec::Agent { thinking_level, .. }
-            | engineer_icm::model::ParticipantSpec::HumanAgent { thinking_level, .. } => {
-                thinking_level.clone()
-            }
-            _ => None,
-        })
-        .or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
+    let agent = choose_agent(
+        AgentChoice::new(q.runner, q.model, q.thinking_level),
+        existing_session.as_ref(),
+        &[
+            AgentChoice::of_participant(&node.participant),
+            AgentChoice::of_workspace(&ws),
+        ],
+    );
 
     let cwd = ws
         .targets
@@ -539,12 +549,17 @@ async fn ws_node_chat(
         .iter()
         .map(|t| (t.name.clone(), t.path.clone()))
         .collect();
-    let system_instruction = build_node_system_instruction(&run, node, q.attempt, exec_status, &snapshot);
+    let system_instruction =
+        build_node_system_instruction(&run, node, q.attempt, exec_status, &snapshot);
+    open_session(&item_dir, &session_id, &agent, None)?;
+    let agent_session_id = existing_session
+        .filter(|rec| rec.runner == agent.runner)
+        .and_then(|rec| rec.agent_session_id);
 
     let cfg = ChatLaunchConfig {
         workspace: ws.id.clone(),
         cwd,
-        runner,
+        runner: agent.runner,
         session_id,
         item_id: work_item_id,
         stage: Some(node.id.clone()),
@@ -556,11 +571,11 @@ async fn ws_node_chat(
         seed_prompt: None,
         system_instruction: Some(system_instruction),
         resume: should_resume,
-        model,
-        thinking_level,
+        model: agent.model,
+        thinking_level: agent.thinking_level,
         sql_mcp_enabled: false,
         sql_mcp_internal: false,
-        agent_session_id: existing_session.and_then(|s| s.agent_session_id),
+        agent_session_id,
     };
 
     let hub = Arc::clone(&state.chat_hub);
@@ -579,36 +594,16 @@ struct IntakeChatQuery {
     thinking_level: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct BatchWorkItemInput {
-    #[serde(default)]
-    id: Option<String>,
-    title: String,
-    #[serde(default)]
-    objective: String,
-    #[serde(default)]
-    work_type: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default = "default_true_bool")]
-    start_run: bool,
-}
-
-fn default_true_bool() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-struct BatchCreateWorkItemsRequest {
-    items: Vec<BatchWorkItemInput>,
-}
-
-fn resolve_applied_workflow(
+pub(super) fn resolve_applied_workflow(
     global: &GlobalConfig,
     ws: &WorkspaceConfig,
     store: &engineer_icm::IcmStore,
 ) -> Result<Option<(PolicyScope, String, String, u32)>, ApiError> {
-    let Some(binding) = ws.icm_workflow.as_ref().or(global.icm_default_workflow.as_ref()) else {
+    let Some(binding) = ws
+        .icm_workflow
+        .as_ref()
+        .or(global.icm_default_workflow.as_ref())
+    else {
         return Ok(None);
     };
     let scope = crate::icm::parse_scope(&binding.scope)?;
@@ -646,7 +641,8 @@ async fn ws_intake_chat(
     let session_id = q
         .session_id
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("icm-intake-{}-{}", ws.id, Utc::now().timestamp_millis()));
+        .unwrap_or_else(|| format!("icm-intake-{}", Utc::now().timestamp_millis()));
+    let session_id = parse_session_id(session_id)?;
     let item_id = "__icm_intake__".to_owned();
     let chat_key = ChatHub::key(&ws.id, &item_id, &session_id);
     if let Some(running) = state.chat_hub.get(&chat_key) {
@@ -663,14 +659,23 @@ async fn ws_intake_chat(
             let names: Vec<String> = def
                 .nodes
                 .iter()
-                .filter(|n| matches!(n.kind, engineer_icm::model::NodeKind::Task | engineer_icm::model::NodeKind::Approval))
+                .filter(|n| {
+                    matches!(
+                        n.kind,
+                        engineer_icm::model::NodeKind::Task
+                            | engineer_icm::model::NodeKind::Approval
+                    )
+                })
                 .map(|n| n.name.clone())
                 .collect();
             if !names.is_empty() {
                 stages = format!("\nWorkflow stages: {}", names.join(" → "));
             }
         }
-        wf_summary = format!("Applied workflow for workspace `{}`: **{wf_name}** (`{wf_id}` v{ver}).{stages}", ws.id);
+        wf_summary = format!(
+            "Applied workflow for workspace `{}`: **{wf_name}** (`{wf_id}` v{ver}).{stages}",
+            ws.id
+        );
     }
 
     let system_instruction = format!(
@@ -684,21 +689,18 @@ async fn ws_intake_chat(
         ws.id
     );
 
-    let runner = q
-        .runner
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| ws.dev_execution.default_agent.agent.clone());
-    let model = q
-        .model
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| ws.dev_execution.default_agent.model.clone());
-    let thinking_level = q
-        .thinking_level
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| ws.dev_execution.default_agent.thinking_level.clone());
-
     let item_dir = ws.artifacts_dir.join("icm").join("intake-sessions");
-    std::fs::create_dir_all(&item_dir).map_err(|e| ApiError::internal(e.to_string()))?;
+    let existing_session = engineer_core::sessions::get_session_record(&item_dir, &session_id);
+    let agent = choose_agent(
+        AgentChoice::new(q.runner, q.model, q.thinking_level),
+        existing_session.as_ref(),
+        &[AgentChoice::of_workspace(&ws)],
+    );
+    open_session(&item_dir, &session_id, &agent, None)?;
+    let agent_session_id = existing_session
+        .as_ref()
+        .filter(|rec| rec.runner == agent.runner)
+        .and_then(|rec| rec.agent_session_id.clone());
     let cwd = ws
         .targets
         .first()
@@ -713,7 +715,7 @@ async fn ws_intake_chat(
     let cfg = ChatLaunchConfig {
         workspace: ws.id.clone(),
         cwd,
-        runner,
+        runner: agent.runner,
         session_id,
         item_id,
         stage: None,
@@ -724,93 +726,16 @@ async fn ws_intake_chat(
         mention_issue_cache: Arc::clone(&state.mention_issues),
         seed_prompt: None,
         system_instruction: Some(system_instruction),
-        resume: false,
-        model,
-        thinking_level,
+        resume: existing_session.is_some(),
+        model: agent.model,
+        thinking_level: agent.thinking_level,
         sql_mcp_enabled: false,
         sql_mcp_internal: false,
-        agent_session_id: None,
+        agent_session_id,
     };
 
     let hub = Arc::clone(&state.chat_hub);
     Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)))
-}
-
-async fn batch_create_work_items(
-    State(state): State<Arc<AppState>>,
-    AxumPath(workspace): AxumPath<String>,
-    Json(body): Json<BatchCreateWorkItemsRequest>,
-) -> Result<Json<Value>, ApiError> {
-    if body.items.is_empty() {
-        return Err(ApiError::bad_request("`items` must contain at least one work item"));
-    }
-    let global = GlobalConfig::load(&state.global_config_path)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let ws = load_ws(&state, &workspace)?;
-    let store = state.icm.store_for(&state.global_config_path, &ws);
-    let applied = resolve_applied_workflow(&global, &ws, &store)?;
-
-    let now = Utc::now();
-    let mut created = Vec::with_capacity(body.items.len());
-    for (idx, raw) in body.items.into_iter().enumerate() {
-        let title = raw.title.trim().to_owned();
-        if title.is_empty() {
-            return Err(ApiError::bad_request(format!("items[{idx}].title is required")));
-        }
-        let item_id = match raw.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => {
-                validate_slug(id).map_err(icm_err_to_api)?;
-                id.to_owned()
-            }
-            None => format!("wi-{}-{}", now.timestamp_millis(), idx),
-        };
-        let work_type = raw
-            .work_type
-            .as_deref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| matches!(s.as_str(), "feature" | "issue" | "product"))
-            .unwrap_or_else(|| "feature".to_owned());
-
-        let mut item = IcmWorkItem {
-            id: item_id.clone(),
-            title,
-            objective: raw.objective.trim().to_owned(),
-            work_type,
-            tags: raw.tags,
-            metadata: BTreeMap::new(),
-            active_run_id: None,
-            created_at: now,
-            updated_at: now,
-        };
-        store.save_work_item(&item).map_err(icm_err_to_api)?;
-
-        let mut started_run_id = None;
-        if raw.start_run {
-            let Some((scope, ref wf_id, _, ver)) = applied else {
-                return Err(ApiError::bad_request(format!(
-                    "Workspace '{}' has no applied workflow to start a run",
-                    ws.id
-                )));
-            };
-            let wf = store
-                .load_workflow_version(scope, wf_id, ver)
-                .map_err(icm_err_to_api)?;
-            let pinned_policies = store.resolve_pinned_policies(&wf).map_err(icm_err_to_api)?;
-            let run_id = format!("run-{}-{idx}", now.timestamp_millis());
-            let run = start_run(run_id.clone(), &mut item, &wf, pinned_policies, now)
-                .map_err(icm_err_to_api)?;
-            store.save_run(&run).map_err(icm_err_to_api)?;
-            store.save_work_item(&item).map_err(icm_err_to_api)?;
-            started_run_id = Some(run_id);
-        }
-
-        created.push(json!({
-            "work_item": item,
-            "run_id": started_run_id,
-        }));
-    }
-
-    Ok(Json(json!({ "items": created })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -838,7 +763,9 @@ async fn update_work_item_handler(
 ) -> Result<Json<IcmWorkItem>, ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
-    let mut item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let mut item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     if let Some(tags) = body.tags {
         item.tags = normalize_icm_tags(tags);
     }
@@ -896,9 +823,12 @@ async fn ws_task_chat(
         .map_err(icm_err_to_api)?;
     let record = exec_state.tasks.get(&task_id);
     let sid_opt = record.and_then(|rec| {
-        rec.executor_node_id
-            .as_deref()
-            .map(|exec_node_id| format!("{run_id}:{exec_node_id}:{task_id}:exec-{}", rec.task_exec_attempt))
+        rec.executor_node_id.as_deref().map(|exec_node_id| {
+            format!(
+                "{run_id}:{exec_node_id}:{task_id}:exec-{}",
+                rec.task_exec_attempt
+            )
+        })
     });
 
     if let Some(ref sid) = sid_opt {
@@ -911,7 +841,9 @@ async fn ws_task_chat(
         }
     }
 
-    let item_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let item_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let persisted = sid_opt
         .as_deref()
         .and_then(|sid| engineer_core::sessions::get_session_record(&item_dir, sid))
@@ -931,10 +863,13 @@ async fn ws_task_chat(
             "No live or saved session found for task `{task_id}`"
         )));
     };
-    let task_opt = store.load_managed_task(&work_item_id, &run_id, &task_id).ok();
-    let is_resumable = task_opt.as_ref().is_some_and(|t| {
-        t.meta.status == engineer_icm::model::ManagedTaskStatus::InProgress
-    }) && record.is_none_or(|r| r.status != engineer_icm::model::TaskExecStatus::Merged);
+    let task_opt = store
+        .load_managed_task(&work_item_id, &run_id, &task_id)
+        .ok();
+    let is_resumable = task_opt
+        .as_ref()
+        .is_some_and(|t| t.meta.status == engineer_icm::model::ManagedTaskStatus::InProgress)
+        && record.is_none_or(|r| r.status != engineer_icm::model::TaskExecStatus::Merged);
 
     if is_resumable {
         let task = task_opt.as_ref();
@@ -944,10 +879,14 @@ async fn ws_task_chat(
         let matched_target = target_repo_name
             .and_then(|name| ws.targets.iter().find(|t| t.name == name))
             .or_else(|| ws.targets.first());
-        let cwd = record
+        let worktree = record
             .and_then(|r| r.worktree_path.as_deref())
             .map(PathBuf::from)
-            .filter(|p| p.exists())
+            .filter(|p| p.exists());
+        // An agent only finds its own session in the folder it was started in. Without that
+        // folder it gets the saved transcript instead.
+        let agent_session_id = sess_rec.agent_session_id.filter(|_| worktree.is_some());
+        let cwd = worktree
             .or_else(|| matched_target.map(|t| t.path.clone()))
             .unwrap_or_else(|| item_dir.clone());
         let mention_targets = ws
@@ -958,6 +897,25 @@ async fn ws_task_chat(
         let stage = record
             .and_then(|r| r.executor_node_id.clone())
             .or_else(|| task.and_then(|t| t.meta.executor_node_id.clone()));
+        let system_instruction = record
+            .zip(stage.as_deref())
+            .and_then(|(rec, node_id)| {
+                store
+                    .load_context_snapshot(&work_item_id, &run_id, node_id, rec.executor_attempt)
+                    .ok()
+            })
+            .and_then(|snapshot| constraints_instruction(&snapshot));
+        // A chat saved by an earlier attempt has no say in the current one.
+        let current_session = record
+            .filter(|_| sid_opt.as_deref() == Some(sess_rec.id.as_str()))
+            .map(|rec| TaskSession {
+                workspace: ws.id.clone(),
+                work_item_id: work_item_id.clone(),
+                run_id: run_id.clone(),
+                task_id: task_id.clone(),
+                node_attempt: rec.executor_attempt,
+                task_exec_attempt: rec.task_exec_attempt,
+            });
         let cfg = ChatLaunchConfig {
             workspace: ws.id.clone(),
             cwd,
@@ -971,14 +929,18 @@ async fn ws_task_chat(
             mention_targets,
             mention_issue_cache: Arc::clone(&state.mention_issues),
             seed_prompt: None,
-            system_instruction: None,
+            system_instruction,
             resume: true,
             model: sess_rec.model,
             thinking_level: sess_rec.thinking_level,
             sql_mcp_enabled: false,
             sql_mcp_internal: false,
-            agent_session_id: sess_rec.agent_session_id,
+            agent_session_id,
         };
+        if let Some(session) = current_session {
+            return Ok(ws_upgrade
+                .on_upgrade(move |socket| start_or_attach_task_chat(socket, cfg, state, session)));
+        }
         let hub = Arc::clone(&state.chat_hub);
         return Ok(ws_upgrade.on_upgrade(move |socket| start_or_attach_chat(socket, cfg, hub)));
     }
@@ -999,11 +961,9 @@ fn execute_automation_capability(
 ) -> Result<(i32, String, String), ApiError> {
     match cap {
         AutomationCapability::VerifyTarget { repo } => {
-            let target = ws
-                .targets
-                .iter()
-                .find(|t| t.name == *repo)
-                .ok_or_else(|| ApiError::bad_request(format!("Target repository `{repo}` not found")))?;
+            let target = ws.targets.iter().find(|t| t.name == *repo).ok_or_else(|| {
+                ApiError::bad_request(format!("Target repository `{repo}` not found"))
+            })?;
             let cmd = target
                 .verify_cmd
                 .as_deref()
@@ -1019,7 +979,9 @@ fn execute_automation_capability(
                 .arg(cmd)
                 .current_dir(&target.path)
                 .output()
-                .map_err(|err| ApiError::internal(format!("Failed to execute verify_cmd: {err}")))?;
+                .map_err(|err| {
+                    ApiError::internal(format!("Failed to execute verify_cmd: {err}"))
+                })?;
             let code = output.status.code().unwrap_or(-1);
             let combined = format!(
                 "# Automation Evidence: VerifyTarget (`{repo}`)\n\n\
@@ -1091,7 +1053,9 @@ async fn run_automation_handler(
         .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(icm_err_to_api)?;
 
-    let mut run = store.load_run(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let mut run = store
+        .load_run(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
@@ -1119,7 +1083,9 @@ async fn run_automation_handler(
         ))));
     }
 
-    let run_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let run_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let (exit_code, cmd_display, evidence) = execute_automation_capability(&ws, &run_dir, cap)?;
     let succeeded = exit_code == 0;
 
@@ -1139,7 +1105,9 @@ async fn run_automation_handler(
         )
         .map_err(icm_err_to_api)?;
 
-    let work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     let tasks = store
         .list_managed_tasks(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;

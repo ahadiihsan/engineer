@@ -1,6 +1,6 @@
 //! Atomic YAML/Markdown filesystem helpers and cross-process `.run.lock` management.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,10 +72,7 @@ pub(crate) fn atomic_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 fn create_temp_file(parent: &Path, target: &Path, bytes: &[u8]) -> Result<PathBuf> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("icm");
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("icm");
     let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -117,9 +114,10 @@ pub fn load_yaml<T: DeserializeOwned>(path: &Path) -> Result<T> {
 pub(crate) fn read_to_string_not_found(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(content),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            Err(IcmError::NotFound(format!("file not found: {}", path.display())))
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(IcmError::NotFound(format!(
+            "file not found: {}",
+            path.display()
+        ))),
         Err(source) => Err(IcmError::io(path, source)),
     }
 }
@@ -128,9 +126,10 @@ pub(crate) fn read_to_string_not_found(path: &Path) -> Result<String> {
 pub(crate) fn read_bytes_not_found(path: &Path) -> Result<Vec<u8>> {
     match fs::read(path) {
         Ok(bytes) => Ok(bytes),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            Err(IcmError::NotFound(format!("file not found: {}", path.display())))
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(IcmError::NotFound(format!(
+            "file not found: {}",
+            path.display()
+        ))),
         Err(source) => Err(IcmError::io(path, source)),
     }
 }
@@ -182,11 +181,15 @@ pub fn parse_markdown_frontmatter<T: DeserializeOwned>(content: &str) -> Result<
     Ok((meta, body.to_string()))
 }
 
-/// Cross-process exclusive run lock backed by atomic `create_new` on `<run_dir>/.run.lock`.
+/// Cross-process exclusive run lock: an OS advisory lock on `<run_dir>/.run.lock`.
 ///
-/// The lockfile records the owning PID and acquisition timestamp and is removed on [`Drop`].
+/// The OS releases the lock when its holder exits, however it exits, so a crash cannot leave
+/// a run locked. The file itself is never deleted: removing it would let a waiter lock the
+/// deleted file while someone else locks a new one. Its content (PID and timestamp) only
+/// names the holder in error messages; a file nobody has locked means nothing.
 #[derive(Debug)]
 pub struct RunFileLock {
+    file: File,
     path: PathBuf,
 }
 
@@ -196,57 +199,49 @@ impl RunFileLock {
     /// Returns [`IcmError::LockBusy`] if the lock remains held when the timeout expires.
     pub fn acquire(run_dir: &Path, timeout_ms: u64) -> Result<Self> {
         fs::create_dir_all(run_dir).map_err(|source| IcmError::io(run_dir, source))?;
-        let lock_path = run_dir.join(LOCK_FILE_NAME);
+        let path = run_dir.join(LOCK_FILE_NAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| IcmError::io(&path, source))?;
+
         let timeout = Duration::from_millis(timeout_ms);
         let start = Instant::now();
         let mut backoff_ms = INITIAL_LOCK_BACKOFF_MS;
-
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let payload = format!(
-                        "pid={}\nacquired_at={}\n",
-                        std::process::id(),
-                        Utc::now().to_rfc3339()
-                    );
-                    let write_res = (|| -> std::io::Result<()> {
-                        file.write_all(payload.as_bytes())?;
-                        file.sync_all()?;
-                        Ok(())
-                    })();
-                    drop(file);
-                    if let Err(source) = write_res {
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(IcmError::io(&lock_path, source));
-                    }
-                    return Ok(Self { path: lock_path });
+            match file.try_lock() {
+                Ok(()) => {
+                    let lock = Self { file, path };
+                    lock.record_holder()?;
+                    return Ok(lock);
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                Err(TryLockError::WouldBlock) => {
                     let elapsed = start.elapsed();
                     if elapsed >= timeout {
-                        let holder = fs::read_to_string(&lock_path)
-                            .ok()
-                            .map(|s| s.trim().replace('\n', ", "))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "unknown holder".into());
-                        return Err(IcmError::LockBusy(format!(
-                            "lock '{}' still held after {}ms ({holder})",
-                            lock_path.display(),
-                            timeout_ms
-                        )));
+                        return Err(lock_busy(&path, timeout_ms));
                     }
                     let remaining = timeout.saturating_sub(elapsed);
-                    let sleep_for = Duration::from_millis(backoff_ms).min(remaining);
-                    std::thread::sleep(sleep_for);
+                    std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_LOCK_BACKOFF_MS);
                 }
-                Err(source) => return Err(IcmError::io(&lock_path, source)),
+                Err(TryLockError::Error(source)) => return Err(IcmError::io(&path, source)),
             }
         }
+    }
+
+    fn record_holder(&self) -> Result<()> {
+        let record = format!(
+            "pid={}\nacquired_at={}\n",
+            std::process::id(),
+            Utc::now().to_rfc3339()
+        );
+        self.file
+            .set_len(0)
+            .and_then(|()| (&self.file).write_all(record.as_bytes()))
+            .map_err(|source| IcmError::io(&self.path, source))
     }
 
     /// Returns the path of the held `.run.lock` file.
@@ -257,6 +252,20 @@ impl RunFileLock {
 
 impl Drop for RunFileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Closing the file releases the lock too. Unlocking first also covers a child process
+        // that is being spawned right now and still shares this file handle.
+        let _ = self.file.unlock();
     }
+}
+
+fn lock_busy(path: &Path, timeout_ms: u64) -> IcmError {
+    let holder = fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().replace('\n', ", "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown holder".into());
+    IcmError::LockBusy(format!(
+        "lock '{}' still held after {timeout_ms}ms ({holder})",
+        path.display()
+    ))
 }

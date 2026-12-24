@@ -17,7 +17,7 @@ import type {
   ActorProfile, InternalTask, InternalTaskStatus, NodeContextResponse, NodeDef,
   NodeExecution, ReferenceFileResponse, RunDetailDto, RunLookupQuery,
 } from "../types";
-import { ActionError, ActorFields, useActor, useRunAction } from "./runActions";
+import { ActionError, ActorFields, approverRole, useActor, useRunAction } from "./runActions";
 import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
 import { NodeStatus } from "./RunGraphCanvas";
 
@@ -288,6 +288,11 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
   const canApprove = execution.status === "awaiting_approval";
   const isAutomation = node.profile === "automation" && !!node.automation;
   const stamp = { actor_id: actor.actorId.trim(), actor_role: actor.role.trim() };
+  const decider = {
+    actor_id: stamp.actor_id,
+    actor_role: approverRole(actor.role, actors.find(({ id }) => id === stamp.actor_id), node.governance.approver_roles),
+  };
+  const deciderKnown = Boolean(decider.actor_id) && (Boolean(decider.actor_role) || !node.governance.approver_roles.length);
   const allowed = revisionTargets(run, node);
 
   function complete(presetOutcome?: string) {
@@ -364,6 +369,9 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
         </details>
         {formError && <ErrorNotice message={formError} />}
       </>}
+      {canApprove && <p className="text-body-2-regular text-text-secondary">
+        Approve this step from its stage page, where the submitted documents are shown.
+      </p>}
       {canApprove && <Textarea label="Approval comment" size="small" rows={2} value={comment} onChange={setComment} />}
       <div className="flex flex-wrap gap-2">
         {(execution.status === "ready" || execution.status === "blocked") && <Button size="small" disabled={action.busy} onClick={() => {
@@ -375,13 +383,11 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
             Fast-Track (Bypass)
           </Button>
         )}
-        {canApprove && (["approved", "rejected"] as const).map((decision) =>
-          <Button key={decision} variant={decision === "approved" ? "primary" : "secondary"} size="small"
-            disabled={action.busy || !digest || !stamp.actor_id || !stamp.actor_role} onClick={() => {
-              if (digest) void action.perform(() => icmApi.approveNode(workspaceId, runId, nodeId, {
-                ...stamp, expected_attempt: query.attempt, expected_candidate_digest: digest, decision: { decision }, comment,
-              }, query));
-            }}>{decision === "approved" ? "Approve" : "Reject"}</Button>)}
+        {canApprove && <Button variant="secondary" size="small" disabled={action.busy || !digest || !deciderKnown} onClick={() => {
+          if (digest) void action.perform(() => icmApi.approveNode(workspaceId, runId, nodeId, {
+            ...decider, expected_attempt: query.attempt, expected_candidate_digest: digest, decision: { decision: "rejected" }, comment,
+          }, query));
+        }}>Reject</Button>}
         {(execution.status === "failed" || execution.status === "blocked") && <Button variant="secondary" size="small" disabled={action.busy}
           onClick={() => void action.perform(() => icmApi.retryNode(workspaceId, runId, nodeId, { expected_attempt: query.attempt }, query))}>Retry</Button>}
         {!!allowed.length && <Button variant="secondary" size="small" disabled={action.busy} onClick={() => setRevising(true)}>Request Revision</Button>}
@@ -396,12 +402,12 @@ function Governance({ run, node, execution, context, actor, actors, services }: 
         </ModalBody>
         <ModalFooter>
           <Button variant="secondary" disabled={action.busy} onClick={() => setRevising(false)}>Cancel</Button>
-          <Button disabled={action.busy || !targetId || !reason.trim() || !stamp.actor_id || (canApprove && (!digest || !stamp.actor_role))}
+          <Button disabled={action.busy || !targetId || !reason.trim() || !stamp.actor_id || (canApprove && (!digest || !deciderKnown))}
             onClick={async () => {
               if (!targetId) return;
               const ok = await action.perform(() => canApprove && digest
                 ? icmApi.approveNode(workspaceId, runId, nodeId, {
-                    ...stamp, expected_attempt: query.attempt, expected_candidate_digest: digest,
+                    ...decider, expected_attempt: query.attempt, expected_candidate_digest: digest,
                     decision: { decision: "revision_requested", target_node_id: targetId, reason: reason.trim() },
                     comment,
                   }, query)
@@ -434,7 +440,7 @@ export function NodeDetailDrawer({
   const [context, setContext] = useState<NodeContextResponse | null>(null);
   const [contextError, setContextError] = useState<unknown>(null);
   const actor = useActor(workspaceId, node.assignee,
-    node.participant.kind === "human" ? node.participant.role ?? "" : node.participant.kind === "human_agent" ? node.participant.human_role ?? "" : "");
+    node.governance.approver_roles.length ? "" : node.participant.kind === "human" ? node.participant.role ?? "" : node.participant.kind === "human_agent" ? node.participant.human_role ?? "" : "");
   const action = useRunAction(refresh);
 
   useEffect(() => {

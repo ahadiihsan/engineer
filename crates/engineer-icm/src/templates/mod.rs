@@ -106,13 +106,7 @@ pub(crate) fn conditional_edge(
     }
 }
 
-pub(crate) fn default_edge(
-    id: &str,
-    from: &str,
-    to: &str,
-    label: &str,
-    priority: i32,
-) -> EdgeDef {
+pub(crate) fn default_edge(id: &str, from: &str, to: &str, label: &str, priority: i32) -> EdgeDef {
     EdgeDef {
         id: id.to_owned(),
         from: from.to_owned(),

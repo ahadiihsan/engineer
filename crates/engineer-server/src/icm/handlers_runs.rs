@@ -23,9 +23,9 @@ use engineer_icm::context::{
     sha256_digest, ResolveContextInput,
 };
 use engineer_icm::engine::runtime::{
-    approve_node, complete_node_with_trunks, compute_candidate_digest, recompute_run_status,
-    reopen_completed_node, request_revision, resolve_reconciliation, retry_node, start_node,
-    start_run, submit_human_input, update_internal_task, CompleteNodeInput,
+    approve_node_with_trunks, complete_node_with_trunks, compute_candidate_digest,
+    recompute_run_status, reopen_completed_node, request_revision, resolve_reconciliation,
+    retry_node, start_node, start_run, submit_human_input, update_internal_task, CompleteNodeInput,
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
@@ -43,6 +43,7 @@ use crate::icm::dto::{
     NodeContextResponse, ReferenceFileResponse, ResolveReconciliationRequest, RevisionRequest,
     RunDetailDto, RunLookupQuery, UpdateInternalTaskRequest,
 };
+use crate::icm::git::release_moved_worktree;
 use crate::icm::handlers_definitions::enforcement_summary;
 use crate::icm::{icm_err_to_api, repo_roots_for};
 use crate::{load_ws, AppState};
@@ -392,7 +393,10 @@ fn build_node_context_response(
     attempt_opt: Option<u32>,
 ) -> Result<NodeContextResponse, ApiError> {
     let node = wf.node(node_id).ok_or_else(|| {
-        ApiError::not_found(format!("Node '{node_id}' not found in workflow '{}'", wf.id))
+        ApiError::not_found(format!(
+            "Node '{node_id}' not found in workflow '{}'",
+            wf.id
+        ))
     })?;
     let exec = match attempt_opt {
         Some(att) => run
@@ -400,7 +404,9 @@ fn build_node_context_response(
             .iter()
             .find(|e| e.node_id == node_id && e.attempt == att)
             .ok_or_else(|| {
-                ApiError::not_found(format!("Execution not found for node '{node_id}' attempt {att}"))
+                ApiError::not_found(format!(
+                    "Execution not found for node '{node_id}' attempt {att}"
+                ))
             })?,
         None => run.latest_execution(node_id).ok_or_else(|| {
             ApiError::not_found(format!("Execution not found for node '{node_id}'"))
@@ -475,16 +481,26 @@ fn build_node_context_response(
         })
         .collect();
 
-    let candidate_digest = match &exec.result {
-        Some(res) => Some(res.candidate_digest.clone()),
-        None if exec.status == NodeExecStatus::AwaitingApproval => {
-            let digests =
-                compute_artifact_digests(store, &run.work_item_id, &run.id, node_id, exec.attempt)
-                    .map_err(icm_err_to_api)?;
-            Some(compute_candidate_digest("", &BTreeMap::new(), &digests))
-        }
-        None => None,
+    let awaiting_approval = exec.status == NodeExecStatus::AwaitingApproval;
+    let current_digest = if awaiting_approval {
+        let digests =
+            compute_artifact_digests(store, &run.work_item_id, &run.id, node_id, exec.attempt)
+                .map_err(icm_err_to_api)?;
+        Some(match &exec.result {
+            Some(submitted) => {
+                compute_candidate_digest(&submitted.outcome, &submitted.data, &digests)
+            }
+            None => compute_candidate_digest("", &BTreeMap::new(), &digests),
+        })
+    } else {
+        None
     };
+    let candidate_digest = exec
+        .result
+        .as_ref()
+        .map(|submitted| submitted.candidate_digest.clone())
+        .or_else(|| current_digest.clone());
+    let submission_changed = awaiting_approval && current_digest != candidate_digest;
 
     let session_boundary = match snapshot.session_isolation {
         EnforcementLevel::Enforced => "enforced_fresh_session",
@@ -506,6 +522,7 @@ fn build_node_context_response(
         input_statuses,
         context_drift,
         candidate_digest,
+        submission_changed,
         decisions,
         internal_tasks: exec.internal_tasks.clone(),
         managed_tasks,
@@ -554,7 +571,12 @@ fn extract_expected_attempt(
     )))
 }
 
-fn quarantine_worktree(run_dir: &Path, wt_path: &Path, epoch: u32, task_id: &str) -> Option<PathBuf> {
+fn quarantine_worktree(
+    run_dir: &Path,
+    wt_path: &Path,
+    epoch: u32,
+    task_id: &str,
+) -> Option<PathBuf> {
     if !wt_path.exists() {
         return None;
     }
@@ -641,13 +663,18 @@ async fn cleanup_superseded_execution(
         }
     }
 
-    let run_dir = store.run_dir(work_item_id, run_id).map_err(icm_err_to_api)?;
+    let run_dir = store
+        .run_dir(work_item_id, run_id)
+        .map_err(icm_err_to_api)?;
     let mut exec_changed = false;
     for tid in affected_task_ids {
         if let Some(rec) = exec_state.tasks.get_mut(&tid) {
             if let Some(wt_str) = rec.worktree_path.clone() {
                 let wt_path = PathBuf::from(&wt_str);
                 if let Some(dest) = quarantine_worktree(&run_dir, &wt_path, new_epoch, &tid) {
+                    if let Err(err) = release_moved_worktree(&dest) {
+                        eprintln!("icm: could not free the branch of task '{tid}': {err}");
+                    }
                     rec.worktree_path = Some(dest.to_string_lossy().into_owned());
                     rec.updated_at = Some(now);
                     exec_changed = true;
@@ -692,6 +719,42 @@ async fn list_work_items(
     Ok(Json(store.list_work_items().map_err(icm_err_to_api)?))
 }
 
+/// Rejects an ID that is malformed or already in use. An item that exists but cannot be read
+/// is an error too, never a free ID.
+pub(crate) fn ensure_work_item_id_is_free(store: &IcmStore, id: &str) -> Result<(), ApiError> {
+    match store.load_work_item(id) {
+        Err(IcmError::NotFound(_)) => Ok(()),
+        Err(err) => Err(icm_err_to_api(err)),
+        Ok(_) => Err(ApiError::conflict(format!(
+            "ICM work item '{id}' already exists"
+        ))),
+    }
+}
+
+/// Saves a freshly started run and makes it `item`'s active run, returning the updated item.
+///
+/// The item is written last, so it never points at a run that is not on disk.
+pub(crate) fn save_new_run(
+    store: &IcmStore,
+    item: IcmWorkItem,
+    run: &WorkflowRun,
+) -> Result<IcmWorkItem, ApiError> {
+    let _file_lock = store
+        .acquire_run_lock(&item.id, &run.id, RUN_LOCK_TIMEOUT_MS)
+        .map_err(icm_err_to_api)?;
+    store.save_run(run).map_err(icm_err_to_api)?;
+    store
+        .save_execution_state(&item.id, &run.id, &RunExecutionState::default())
+        .map_err(icm_err_to_api)?;
+    let item = IcmWorkItem {
+        active_run_id: Some(run.id.clone()),
+        updated_at: run.created_at,
+        ..item
+    };
+    store.save_work_item(&item).map_err(icm_err_to_api)?;
+    Ok(item)
+}
+
 async fn create_work_item(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
@@ -705,12 +768,7 @@ async fn create_work_item(
     }
     let id = match body.id {
         Some(raw) => {
-            validate_slug(&raw).map_err(icm_err_to_api)?;
-            if store.load_work_item(&raw).is_ok() {
-                return Err(ApiError::conflict(format!(
-                    "ICM work item '{raw}' already exists"
-                )));
-            }
+            ensure_work_item_id_is_free(&store, &raw)?;
             raw
         }
         None => generate_slug("wi"),
@@ -727,7 +785,7 @@ async fn create_work_item(
         created_at: now,
         updated_at: now,
     };
-    store.save_work_item(&item).map_err(icm_err_to_api)?;
+    store.create_work_item(&item).map_err(icm_err_to_api)?;
     Ok((StatusCode::CREATED, Json(item)))
 }
 
@@ -738,7 +796,9 @@ async fn create_run(
 ) -> Result<(StatusCode, Json<RunDetailDto>), ApiError> {
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
-    let mut work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
 
     let run_id = match body.id {
         Some(raw) => {
@@ -766,20 +826,9 @@ async fn create_run(
     )?;
     let pinned_policies = store.resolve_pinned_policies(&wf).map_err(icm_err_to_api)?;
 
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let now = Utc::now();
-    let run = start_run(run_id, &work_item, &wf, pinned_policies, now).map_err(icm_err_to_api)?;
-
-    store.save_run(&run).map_err(icm_err_to_api)?;
-    store
-        .save_execution_state(&work_item_id, &run.id, &RunExecutionState::default())
-        .map_err(icm_err_to_api)?;
-    work_item.active_run_id = Some(run.id.clone());
-    work_item.updated_at = now;
-    store.save_work_item(&work_item).map_err(icm_err_to_api)?;
+    let run =
+        start_run(run_id, &work_item, &wf, pinned_policies, Utc::now()).map_err(icm_err_to_api)?;
+    let work_item = save_new_run(&store, work_item, &run)?;
 
     let detail = build_run_detail(&store, &run, &work_item, &wf)?;
     Ok((StatusCode::CREATED, Json(detail)))
@@ -796,7 +845,11 @@ async fn get_run(
     let run = store
         .load_run(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
-    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+    Ok(Json(build_run_detail_from_store(
+        &store,
+        &work_item_id,
+        &run,
+    )?))
 }
 
 async fn get_node_context(
@@ -836,12 +889,13 @@ async fn get_reference_file(
         .map_err(icm_err_to_api)?;
     let attempt = match query.attempt {
         Some(att) => att,
-        None => run
-            .latest_execution(&node_id)
-            .ok_or_else(|| {
-                ApiError::not_found(format!("Execution not found for node '{node_id}'"))
-            })?
-            .attempt,
+        None => {
+            run.latest_execution(&node_id)
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("Execution not found for node '{node_id}'"))
+                })?
+                .attempt
+        }
     };
 
     let snapshot = store
@@ -849,15 +903,17 @@ async fn get_reference_file(
         .map_err(icm_err_to_api)?;
 
     let work_item_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
-    let run_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let run_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let repo_roots = repo_roots_for(&ws);
     let mut authorized_roots = vec![ws.artifacts_dir.clone(), work_item_dir, run_dir];
     authorized_roots.extend(repo_roots.into_values());
 
     let (canonical, drifted) =
         resolve_reference_file(&snapshot, &req_path, &authorized_roots).map_err(icm_err_to_api)?;
-    let bytes = fs::read(&canonical)
-        .map_err(|source| icm_err_to_api(IcmError::io(&canonical, source)))?;
+    let bytes =
+        fs::read(&canonical).map_err(|source| icm_err_to_api(IcmError::io(&canonical, source)))?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
 
     Ok(Json(ReferenceFileResponse {
@@ -897,14 +953,20 @@ async fn start_node_handler(
     let node = wf
         .node(&node_id)
         .ok_or_else(|| {
-            ApiError::not_found(format!("Node '{node_id}' not found in workflow '{}'", wf.id))
+            ApiError::not_found(format!(
+                "Node '{node_id}' not found in workflow '{}'",
+                wf.id
+            ))
         })?
         .clone();
 
     // Enforce expected_attempt and startable status before writing any snapshot or captured inputs.
     let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
     let current_status = run.executions[idx].status;
-    if !matches!(current_status, NodeExecStatus::Ready | NodeExecStatus::Blocked) {
+    if !matches!(
+        current_status,
+        NodeExecStatus::Ready | NodeExecStatus::Blocked
+    ) {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "cannot start node '{node_id}' from status {current_status:?}"
         ))));
@@ -912,7 +974,9 @@ async fn start_node_handler(
 
     let policies = load_pinned_policies_for_node(&store, &run, &node).map_err(icm_err_to_api)?;
     let work_item_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
-    let run_dir = store.run_dir(&work_item_id, &run_id).map_err(icm_err_to_api)?;
+    let run_dir = store
+        .run_dir(&work_item_id, &run_id)
+        .map_err(icm_err_to_api)?;
     let repo_roots = repo_roots_for(&ws);
     let now = Utc::now();
 
@@ -991,12 +1055,13 @@ async fn get_artifact(
         .map_err(icm_err_to_api)?;
     let attempt = match query.attempt {
         Some(att) => att,
-        None => run
-            .latest_execution(&node_id)
-            .ok_or_else(|| {
-                ApiError::not_found(format!("Execution not found for node '{node_id}'"))
-            })?
-            .attempt,
+        None => {
+            run.latest_execution(&node_id)
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("Execution not found for node '{node_id}'"))
+                })?
+                .attempt
+        }
     };
 
     let bytes = store
@@ -1045,7 +1110,10 @@ async fn put_artifact(
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
     let node = wf.node(&node_id).ok_or_else(|| {
-        ApiError::not_found(format!("Node '{node_id}' not found in workflow '{}'", wf.id))
+        ApiError::not_found(format!(
+            "Node '{node_id}' not found in workflow '{}'",
+            wf.id
+        ))
     })?;
     let is_human_edit = query.actor_kind.as_deref() == Some("human");
     if is_human_edit && matches!(node.participant, ParticipantSpec::Agent { .. }) {
@@ -1055,14 +1123,21 @@ async fn put_artifact(
     }
     let idx = verify_latest_attempt(&run, &node_id, expected_attempt)?;
     let status = run.executions[idx].status;
-    if status.is_terminal() || (is_human_edit && status == NodeExecStatus::AwaitingApproval) {
+    if status.is_terminal() || status == NodeExecStatus::AwaitingApproval {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "cannot write artifact '{rel_path}' on shielded node '{node_id}' ({status:?}); change node status first"
         ))));
     }
 
     store
-        .write_artifact(&work_item_id, &run_id, &node_id, expected_attempt, &rel_path, &body)
+        .write_artifact(
+            &work_item_id,
+            &run_id,
+            &node_id,
+            expected_attempt,
+            &rel_path,
+            &body,
+        )
         .map_err(icm_err_to_api)?;
 
     Ok(Json(ArtifactWriteResponse {
@@ -1130,7 +1205,13 @@ async fn human_input_handler(
         body.content.trim()
     );
     store
-        .append_decision(&work_item_id, &run_id, &node_id, body.expected_attempt, &entry)
+        .append_decision(
+            &work_item_id,
+            &run_id,
+            &node_id,
+            body.expected_attempt,
+            &entry,
+        )
         .map_err(icm_err_to_api)?;
     store.save_run(&run).map_err(icm_err_to_api)?;
 
@@ -1167,7 +1248,9 @@ async fn complete_node_handler(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    let work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     let tasks = store
         .list_managed_tasks(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
@@ -1176,9 +1259,14 @@ async fn complete_node_handler(
         .map_err(icm_err_to_api)?;
 
     let _ = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let artifact_digests =
-        compute_artifact_digests(&store, &work_item_id, &run_id, &node_id, body.expected_attempt)
-            .map_err(icm_err_to_api)?;
+    let artifact_digests = compute_artifact_digests(
+        &store,
+        &work_item_id,
+        &run_id,
+        &node_id,
+        body.expected_attempt,
+    )
+    .map_err(icm_err_to_api)?;
 
     let now = Utc::now();
     let _newly_ready = complete_node_with_trunks(
@@ -1208,12 +1296,45 @@ async fn complete_node_handler(
         .and_then(|e| e.result.as_ref())
     {
         store
-            .save_node_result(&work_item_id, &run_id, &node_id, body.expected_attempt, result)
+            .save_node_result(
+                &work_item_id,
+                &run_id,
+                &node_id,
+                body.expected_attempt,
+                result,
+            )
             .map_err(icm_err_to_api)?;
     }
     store.save_run(&run).map_err(icm_err_to_api)?;
 
     Ok(Json(build_run_detail(&store, &run, &work_item, &wf)?))
+}
+
+/// Returns the trimmed actor and role, or an error if the decision names nobody or uses a role
+/// the node does not accept. Identity itself stays advisory: nothing proves who is asking.
+fn validate_approver(
+    wf: &WorkflowDef,
+    node_id: &str,
+    body: &ApproveNodeRequest,
+) -> Result<(String, String), ApiError> {
+    let actor_id = body.actor_id.trim();
+    if actor_id.is_empty() {
+        return Err(ApiError::bad_request("`actor_id` must name the approver"));
+    }
+    let actor_role = body.actor_role.trim();
+    let roles = wf
+        .nodes
+        .iter()
+        .find(|node| node.id == node_id)
+        .map(|node| node.governance.approver_roles.as_slice())
+        .unwrap_or_default();
+    if !roles.is_empty() && !roles.iter().any(|role| role == actor_role) {
+        return Err(ApiError::forbidden(format!(
+            "role '{actor_role}' cannot decide on node '{node_id}'; expected one of: {}",
+            roles.join(", ")
+        )));
+    }
+    Ok((actor_id.to_owned(), actor_role.to_owned()))
 }
 
 async fn approve_node_handler(
@@ -1239,7 +1360,9 @@ async fn approve_node_handler(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    let work_item = store.load_work_item(&work_item_id).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     let mut tasks = store
         .list_managed_tasks(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
@@ -1248,17 +1371,23 @@ async fn approve_node_handler(
         .map_err(icm_err_to_api)?;
 
     let idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    let current_artifact_digests =
-        compute_artifact_digests(&store, &work_item_id, &run_id, &node_id, body.expected_attempt)
-            .map_err(icm_err_to_api)?;
+    let (actor_id, actor_role) = validate_approver(&wf, &node_id, &body)?;
+    let current_artifact_digests = compute_artifact_digests(
+        &store,
+        &work_item_id,
+        &run_id,
+        &node_id,
+        body.expected_attempt,
+    )
+    .map_err(icm_err_to_api)?;
 
     let now = Utc::now();
     let record = ApprovalRecord {
         attempt: body.expected_attempt,
         candidate_digest: body.expected_candidate_digest.clone(),
         authority_enforcement: AuthorityEnforcement::AdvisoryLocal,
-        actor_id: body.actor_id.clone(),
-        actor_role: body.actor_role,
+        actor_id: actor_id.clone(),
+        actor_role,
         decision: body.decision.clone(),
         comment: body.comment,
         decided_at: now,
@@ -1269,11 +1398,12 @@ async fn approve_node_handler(
             let known_artifacts =
                 collect_completed_artifact_keys(&run, Some((&node_id, &current_artifact_digests)));
             let artifact_exists = |key: &str| known_artifacts.contains(key);
-            let _newly_ready = approve_node(
+            let _newly_ready = approve_node_with_trunks(
                 &mut run,
                 &wf,
                 &work_item,
                 &tasks,
+                Some(&exec_state.trunks),
                 &node_id,
                 body.expected_attempt,
                 &body.expected_candidate_digest,
@@ -1296,25 +1426,13 @@ async fn approve_node_handler(
                     exec.status
                 ))));
             }
-            let (stored_outcome, stored_data) = match &exec.result {
-                Some(res) => {
-                    if res.candidate_digest != body.expected_candidate_digest {
-                        return Err(icm_err_to_api(IcmError::ContractViolation(format!(
-                            "stored candidate_digest '{}' does not match expected '{}'",
-                            res.candidate_digest, body.expected_candidate_digest
-                        ))));
-                    }
-                    (res.outcome.clone(), res.data.clone())
+            if let Some(submitted) = &exec.result {
+                if submitted.candidate_digest != body.expected_candidate_digest {
+                    return Err(icm_err_to_api(IcmError::ContractViolation(format!(
+                        "stored candidate_digest '{}' does not match expected '{}'",
+                        submitted.candidate_digest, body.expected_candidate_digest
+                    ))));
                 }
-                None => (String::new(), BTreeMap::new()),
-            };
-            let recomputed =
-                compute_candidate_digest(&stored_outcome, &stored_data, &current_artifact_digests);
-            if recomputed != body.expected_candidate_digest {
-                return Err(icm_err_to_api(IcmError::ContractViolation(format!(
-                    "candidate digest mismatch: expected '{}', recomputed '{recomputed}' from current artifacts",
-                    body.expected_candidate_digest
-                ))));
             }
 
             let original_tasks = tasks.clone();
@@ -1331,7 +1449,7 @@ async fn approve_node_handler(
                 body.expected_attempt,
                 &target_node_id,
                 reason,
-                body.actor_id,
+                actor_id,
                 now,
             )
             .map_err(icm_err_to_api)?;
@@ -1391,7 +1509,11 @@ async fn retry_node_handler(
         .map_err(icm_err_to_api)?;
     store.save_run(&run).map_err(icm_err_to_api)?;
 
-    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+    Ok(Json(build_run_detail_from_store(
+        &store,
+        &work_item_id,
+        &run,
+    )?))
 }
 
 async fn reopen_node_handler(
@@ -1422,7 +1544,11 @@ async fn reopen_node_handler(
             .map_err(icm_err_to_api)?;
     store.save_run(&run).map_err(icm_err_to_api)?;
 
-    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+    Ok(Json(build_run_detail_from_store(
+        &store,
+        &work_item_id,
+        &run,
+    )?))
 }
 
 async fn revision_handler(
@@ -1496,7 +1622,11 @@ async fn revision_handler(
 
     store.save_run(&run).map_err(icm_err_to_api)?;
 
-    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+    Ok(Json(build_run_detail_from_store(
+        &store,
+        &work_item_id,
+        &run,
+    )?))
 }
 
 async fn update_internal_task_handler(
@@ -1592,7 +1722,11 @@ async fn resolve_reconciliation_handler(
     recompute_run_status(&mut run, &wf);
     store.save_run(&run).map_err(icm_err_to_api)?;
 
-    Ok(Json(build_run_detail_from_store(&store, &work_item_id, &run)?))
+    Ok(Json(build_run_detail_from_store(
+        &store,
+        &work_item_id,
+        &run,
+    )?))
 }
 
 #[cfg(test)]
@@ -1605,8 +1739,8 @@ mod tests {
     use engineer_icm::model::{
         ArtifactContract, ContextSource, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec,
         ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus, NodeContextSpec, NodeKind,
-        ParticipantSpec, PolicyRef, ResourceResolutionMode, TargetAccessMode,
-        TargetAccessRule, TaskExecRecord, TaskPolicy, TrunkState,
+        ParticipantSpec, PolicyRef, ResourceResolutionMode, TargetAccessMode, TargetAccessRule,
+        TaskExecRecord, TaskPolicy, TrunkState,
     };
     use serde_json::{json, Value};
     use tempfile::TempDir;
@@ -1699,7 +1833,11 @@ mod tests {
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
-        (status, String::from_utf8(bytes.to_vec()).expect("utf8"), headers)
+        (
+            status,
+            String::from_utf8(bytes.to_vec()).expect("utf8"),
+            headers,
+        )
     }
 
     fn latest_status<'a>(run: &'a Value, node_id: &str) -> Option<&'a str> {
@@ -1782,7 +1920,13 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::CREATED, "wi={wi}");
 
-        let (st, items) = send_json(&env.router, "GET", "/api/icm/workspaces/demo/work-items", None).await;
+        let (st, items) = send_json(
+            &env.router,
+            "GET",
+            "/api/icm/workspaces/demo/work-items",
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(items.as_array().expect("array").len(), 1);
 
@@ -1842,7 +1986,9 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(text.contains("step 2"));
         assert_eq!(
-            headers.get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
             Some("nosniff")
         );
 
@@ -1927,7 +2073,9 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
 
         // Simulate HumanAgent pausing for a human decision (as MCP icm_request_human_input does)
-        let mut r = store.load_run("prd-onboarding", "run-prd-1").expect("load run");
+        let mut r = store
+            .load_run("prd-onboarding", "run-prd-1")
+            .expect("load run");
         request_human_input(&mut r, "eng_feasibility", 1, Utc::now()).expect("request human");
         store.save_run(&r).expect("save run");
 
@@ -2112,10 +2260,17 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "body={body}");
         assert_eq!(body["drifted"], false);
-        assert!(body["content"].as_str().expect("content").contains("Product Guide v1"));
+        assert!(body["content"]
+            .as_str()
+            .expect("content")
+            .contains("Product Guide v1"));
 
         // Modifying live reference flags drift
-        fs::write(env.ws.artifacts_dir.join("guide.md"), "# Product Guide v2\n").expect("update");
+        fs::write(
+            env.ws.artifacts_dir.join("guide.md"),
+            "# Product Guide v2\n",
+        )
+        .expect("update");
         let (st, drifted_body) = send_json(
             &env.router,
             "GET",
@@ -2215,7 +2370,9 @@ mod tests {
             .store_for(&env.state.global_config_path, &env.ws);
 
         let mut draft = minimal_node("draft", NodeKind::Task);
-        draft.participant = ParticipantSpec::Human { role: Some("pm".into()) };
+        draft.participant = ParticipantSpec::Human {
+            role: Some("pm".into()),
+        };
         draft.outputs = vec![ArtifactContract {
             path: "spec.md".to_owned(),
             required: true,
@@ -2288,7 +2445,10 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "run={submitted_run}");
-        assert_eq!(latest_status(&submitted_run, "draft"), Some("awaiting_approval"));
+        assert_eq!(
+            latest_status(&submitted_run, "draft"),
+            Some("awaiting_approval")
+        );
         let original_digest = submitted_run["executions"]
             .as_array()
             .expect("execs")
@@ -2299,15 +2459,44 @@ mod tests {
             .expect("digest")
             .to_owned();
 
-        // Tamper with artifact after submission
-        let (st, _) = put_raw(
-            &env.router,
-            "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/artifacts/spec.md",
-            "# Spec v2 TAMPERED\n",
-            Some(1),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        // An approval needs a named approver holding one of the node's approver roles
+        for (actor_id, actor_role, expected) in [
+            ("  ", "pm", StatusCode::BAD_REQUEST),
+            ("dev-1", "developer", StatusCode::FORBIDDEN),
+        ] {
+            for decision in [
+                json!({ "decision": "approved" }),
+                json!({ "decision": "rejected" }),
+            ] {
+                let (st, err) = send_json(
+                    &env.router,
+                    "POST",
+                    "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/approve",
+                    Some(json!({
+                        "expected_attempt": 1,
+                        "expected_candidate_digest": original_digest,
+                        "actor_id": actor_id,
+                        "actor_role": actor_role,
+                        "decision": decision
+                    })),
+                )
+                .await;
+                assert_eq!(st, expected, "err={err}");
+            }
+        }
+
+        // A submission is fixed while it awaits approval...
+        let doc = "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/artifacts/spec.md";
+        let (st, _) = put_raw(&env.router, doc, "# Spec v2\n", Some(1)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        // ...but nothing stops a program from changing the file on disk.
+        store
+            .write_artifact("wi-dig", "run-dig", "draft", 1, "spec.md", b"# Spec v2\n")
+            .expect("change on disk");
+        let context = "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/context";
+        let (st, ctx) = send_json(&env.router, "GET", context, None).await;
+        assert_eq!(st, StatusCode::OK, "context: {ctx}");
+        assert_eq!(ctx["submission_changed"], true);
 
         // Approval with original digest MUST fail with 409 Conflict
         let (st, err) = send_json(
@@ -2330,11 +2519,38 @@ mod tests {
             .unwrap_or("")
             .to_lowercase()
             .contains("digest"));
+
+        // Submitting the changed document again makes it approvable.
+        let (st, run) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/complete",
+            Some(json!({ "expected_attempt": 1, "outcome": "submitted" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "submit again: {run}");
+        let (_, ctx) = send_json(&env.router, "GET", context, None).await;
+        assert_eq!(ctx["submission_changed"], false);
+        let (st, run) = send_json(
+            &env.router,
+            "POST",
+            "/api/icm/workspaces/demo/runs/run-dig/nodes/draft/approve",
+            Some(json!({
+                "expected_attempt": 1,
+                "expected_candidate_digest": ctx["candidate_digest"],
+                "actor_id": "pm-1",
+                "actor_role": "pm",
+                "decision": { "decision": "approved" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "approve: {run}");
+        assert_eq!(run["status"], "completed");
     }
 
     #[tokio::test]
-    async fn revision_supersedes_cancels_runner_quarantines_worktree_and_reconciliation_unblocks_completed()
-    {
+    async fn revision_supersedes_cancels_runner_quarantines_worktree_and_reconciliation_unblocks_completed(
+    ) {
         let env = setup_env();
         let store = env
             .state
@@ -2457,6 +2673,7 @@ mod tests {
                 merged_tasks: vec!["task-1".to_owned()],
                 integrated: false,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         exec_state.tasks.insert(
@@ -2506,19 +2723,28 @@ mod tests {
         assert_eq!(rev_run["epoch"], 2);
         assert_eq!(latest_status(&rev_run, "spec"), Some("ready"));
         assert_eq!(latest_status(&rev_run, "dev"), Some("superseded"));
-        assert!(*dev_cancel_rx.borrow(), "runner cancel handle must be signalled");
+        assert!(
+            *dev_cancel_rx.borrow(),
+            "runner cancel handle must be signalled"
+        );
         assert!(!wt_dir.exists(), "superseded worktree must be quarantined");
 
         let updated_task = store
             .load_managed_task("wi-rev", "run-rev", "task-1")
             .expect("load task");
-        assert_eq!(updated_task.meta.status, ManagedTaskStatus::ReconciliationRequired);
+        assert_eq!(
+            updated_task.meta.status,
+            ManagedTaskStatus::ReconciliationRequired
+        );
 
         let updated_exec = store
             .load_execution_state("wi-rev", "run-rev")
             .expect("load exec");
         assert!(!updated_exec.active);
-        assert_eq!(updated_exec.tasks["task-1"].status, TaskExecStatus::Interrupted);
+        assert_eq!(
+            updated_exec.tasks["task-1"].status,
+            TaskExecStatus::Interrupted
+        );
         let quarantined_path = PathBuf::from(
             updated_exec.tasks["task-1"]
                 .worktree_path
@@ -2526,7 +2752,9 @@ mod tests {
                 .expect("quarantined path"),
         );
         assert!(quarantined_path.exists());
-        assert!(quarantined_path.to_string_lossy().contains(QUARANTINE_DIR_NAME));
+        assert!(quarantined_path
+            .to_string_lossy()
+            .contains(QUARANTINE_DIR_NAME));
 
         let rec_items = rev_run["reconciliation_items"].as_array().expect("items");
         assert_eq!(rec_items.len(), 1);

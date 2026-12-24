@@ -37,11 +37,10 @@ use crate::engine::evaluator::{evaluate_condition, EvalContext};
 use crate::error::{IcmError, Result};
 use crate::model::{
     ApprovalDecision, ApprovalRecord, CancelReason, ConditionExpr, EdgeDef, EdgeKind, EdgeState,
-    GovernanceState, IcmWorkItem, InternalTask, InternalTaskStatus, JoinPolicy, ManagedTask,
-    ManagedTaskCompletionRule, ManagedTaskStatus, NodeDef, NodeExecStatus, NodeExecution,
-    NodeKind, NodeResult, PinnedPolicyRef, ReconciliationItem, ResolvedInput,
-    InputResolutionStatus, RevisionRecord, RunExecutionState, RunStatus, TrunkState, WorkflowDef,
-    WorkflowRun,
+    GovernanceState, IcmWorkItem, InputResolutionStatus, InternalTask, InternalTaskStatus,
+    JoinPolicy, ManagedTask, ManagedTaskCompletionRule, ManagedTaskStatus, NodeDef, NodeExecStatus,
+    NodeExecution, NodeKind, NodeResult, PinnedPolicyRef, ReconciliationItem, ResolvedInput,
+    RevisionRecord, RunExecutionState, RunStatus, TrunkState, WorkflowDef, WorkflowRun,
 };
 use crate::validate::{forward_ancestors, forward_descendants};
 
@@ -233,7 +232,10 @@ pub fn start_node(
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let current_status = execution_at(run, idx)?.status;
 
-    if !matches!(current_status, NodeExecStatus::Ready | NodeExecStatus::Blocked) {
+    if !matches!(
+        current_status,
+        NodeExecStatus::Ready | NodeExecStatus::Blocked
+    ) {
         return Err(IcmError::InvalidTransition(format!(
             "cannot start node '{node_id}' from status {current_status:?}"
         )));
@@ -399,7 +401,10 @@ pub fn update_internal_task(
 /// Validates outputs, required internal tasks, and node-scoped managed tasks,
 /// computes the deterministic `candidate_digest`, and either enters
 /// `AwaitingApproval` (when `governance.approval_required`) or completes the
-/// node and propagates forward edges.
+/// node and propagates forward edges. A node that already awaits approval can be
+/// submitted again once its artifacts, outcome or data changed.
+///
+/// Fails without changing `run` when finishing would leave it with no next step.
 ///
 /// Returns the IDs of newly `Ready` downstream nodes.
 #[allow(clippy::too_many_arguments)]
@@ -446,7 +451,9 @@ pub fn complete_node_with_trunks(
     let node = find_node(wf, node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let exec = execution_at(run, idx)?;
-    if exec.status != NodeExecStatus::Running {
+    // Without a result nothing was submitted: the node only asks for an approval.
+    let is_resubmission = exec.status == NodeExecStatus::AwaitingApproval && exec.result.is_some();
+    if exec.status != NodeExecStatus::Running && !is_resubmission {
         return Err(IcmError::InvalidTransition(format!(
             "cannot complete node '{node_id}' from status {:?}",
             exec.status
@@ -455,8 +462,17 @@ pub fn complete_node_with_trunks(
 
     validate_outputs_and_tasks(run, node, exec, tasks, artifact_digests)?;
 
-    let candidate_digest =
-        compute_candidate_digest(&input.outcome, &input.data, artifact_digests);
+    let candidate_digest = compute_candidate_digest(&input.outcome, &input.data, artifact_digests);
+    if is_resubmission
+        && exec
+            .result
+            .as_ref()
+            .is_some_and(|submitted| submitted.candidate_digest == candidate_digest)
+    {
+        return Err(IcmError::InvalidTransition(format!(
+            "node '{node_id}' is already submitted and waiting for approval"
+        )));
+    }
     let result = NodeResult {
         outcome: input.outcome,
         data: input.data,
@@ -482,36 +498,145 @@ pub fn complete_node_with_trunks(
     let known_artifacts = collect_completed_artifacts(run, Some((node_id, artifact_digests)));
     let artifact_exists = |key: &str| known_artifacts.contains(key);
 
-    let exec = execution_at_mut(run, idx)?;
-    exec.status = NodeExecStatus::Completed;
-    exec.governance_state = GovernanceState::NotRequired;
-    exec.result = Some(result.clone());
-    exec.completed_at = Some(now);
-
-    let newly_ready = propagate_from(
+    let finished = NodeExecution {
+        governance_state: GovernanceState::NotRequired,
+        result: Some(result),
+        ..execution_at(run, idx)?.clone()
+    };
+    finish_node(
         run,
         wf,
         work_item,
         tasks,
         trunks,
-        node_id,
-        Some(result),
-        GovernanceState::NotRequired,
+        idx,
+        finished,
         &artifact_exists,
         now,
+    )
+}
+
+/// Marks `finished` as completed, activates what follows it, and commits the
+/// result to `run` only when the run still has a way forward.
+#[allow(clippy::too_many_arguments)]
+fn finish_node(
+    run: &mut WorkflowRun,
+    wf: &WorkflowDef,
+    work_item: &IcmWorkItem,
+    tasks: &[ManagedTask],
+    trunks: Option<&BTreeMap<String, TrunkState>>,
+    idx: usize,
+    finished: NodeExecution,
+    artifact_exists: &dyn Fn(&str) -> bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    let node_id = finished.node_id.clone();
+    let result = finished.result.clone();
+    let governance_state = finished.governance_state;
+
+    let mut next = run.clone();
+    *execution_at_mut(&mut next, idx)? = NodeExecution {
+        status: NodeExecStatus::Completed,
+        completed_at: Some(now),
+        ..finished
+    };
+    let newly_ready = propagate_from(
+        &mut next,
+        wf,
+        work_item,
+        tasks,
+        trunks,
+        &node_id,
+        result,
+        governance_state,
+        artifact_exists,
+        now,
     );
-    run.updated_at = now;
-    recompute_run_status(run, wf);
+    next.updated_at = now;
+    recompute_run_status(&mut next, wf);
+    ensure_way_forward(&next, wf, &node_id, trunks)?;
+
+    *run = next;
     Ok(newly_ready)
+}
+
+/// Refuses a transition that leaves an unfinished run with nothing to work on,
+/// which happens when no condition on the way out of `node_id` is met.
+fn ensure_way_forward(
+    run: &WorkflowRun,
+    wf: &WorkflowDef,
+    node_id: &str,
+    trunks: Option<&BTreeMap<String, TrunkState>>,
+) -> Result<()> {
+    let is_open = |status: NodeExecStatus| {
+        matches!(
+            status,
+            NodeExecStatus::Ready
+                | NodeExecStatus::Blocked
+                | NodeExecStatus::Running
+                | NodeExecStatus::WaitingHuman
+                | NodeExecStatus::AwaitingApproval
+        )
+    };
+    let has_open_step = wf.nodes.iter().any(|node| {
+        run.latest_execution(&node.id)
+            .is_some_and(|exec| is_open(exec.status))
+    });
+    if run.status != RunStatus::Active || has_open_step {
+        return Ok(());
+    }
+
+    let edges = wf.outgoing_forward_edges(node_id);
+    let unmet: Vec<String> = edges
+        .iter()
+        .map(|edge| match edge.label.as_deref() {
+            Some(label) if !label.trim().is_empty() => format!("'{}' ({label})", edge.to),
+            _ => format!("'{}'", edge.to),
+        })
+        .collect();
+    type TrunkRequirement = (&'static str, fn(&TrunkState) -> bool, &'static str);
+    let requirements: [TrunkRequirement; 2] = [
+        (
+            "trunks.all_integrated",
+            TrunkState::is_delivered,
+            "still to be integrated or handed off as a pull request",
+        ),
+        (
+            "trunks.all_verified",
+            TrunkState::is_verified,
+            "still without a passing verification run by ecplane",
+        ),
+    ];
+    let hint: String = requirements
+        .into_iter()
+        .filter(|(field, ..)| {
+            edges
+                .iter()
+                .any(|edge| edge.condition.as_ref().is_some_and(|c| c.reads(field)))
+        })
+        .filter_map(|(_, is_met, text)| {
+            let repos: Vec<&str> = trunks
+                .into_iter()
+                .flat_map(BTreeMap::values)
+                .filter(|trunk| !is_met(trunk))
+                .map(|trunk| trunk.repo.as_str())
+                .collect();
+            (!repos.is_empty()).then(|| format!("; {text}: {}", repos.join(", ")))
+        })
+        .collect();
+    Err(IcmError::ContractViolation(format!(
+        "cannot finish '{node_id}' yet: the conditions for its next step are not met, so the run would stop here. Next: {}{hint}",
+        unmet.join(", ")
+    )))
 }
 
 /// Records a governance decision bound to `(expected_attempt, expected_candidate_digest)`.
 ///
-/// Verifies `expected_candidate_digest` against both the stored candidate result
-/// and the digest recomputed from `current_artifact_digests`, re-validates
-/// outputs/internal tasks/managed tasks identically to [`complete_node`] (for
-/// `Approved` and `Rejected`), and never mutates `NodeResult.outcome` or
-/// `NodeResult.data`.
+/// Every decision must name the submission it is about. Approving also requires
+/// the artifacts to be exactly the submitted ones and re-validates outputs,
+/// internal tasks and managed tasks like [`complete_node`]. Rejecting or sending
+/// back never does, so a submission whose documents changed can still be turned
+/// down. `NodeResult.outcome` and `NodeResult.data` are never mutated.
 ///
 /// Note: when `record.decision` is `RevisionRequested`, this function updates
 /// the graph state inside `run` (epoch bump, superseding, edge reset, new
@@ -524,6 +649,39 @@ pub fn approve_node(
     wf: &WorkflowDef,
     work_item: &IcmWorkItem,
     tasks: &[ManagedTask],
+    node_id: &str,
+    expected_attempt: u32,
+    expected_candidate_digest: &str,
+    current_artifact_digests: &BTreeMap<String, String>,
+    record: ApprovalRecord,
+    artifact_exists: &dyn Fn(&str) -> bool,
+    now: DateTime<Utc>,
+) -> Result<Vec<String>> {
+    approve_node_with_trunks(
+        run,
+        wf,
+        work_item,
+        tasks,
+        None,
+        node_id,
+        expected_attempt,
+        expected_candidate_digest,
+        current_artifact_digests,
+        record,
+        artifact_exists,
+        now,
+    )
+}
+
+/// Variant of [`approve_node`] that also supplies live per-repository trunk
+/// states so outgoing `trunks.all_integrated` conditions evaluate accurately.
+#[allow(clippy::too_many_arguments)]
+pub fn approve_node_with_trunks(
+    run: &mut WorkflowRun,
+    wf: &WorkflowDef,
+    work_item: &IcmWorkItem,
+    tasks: &[ManagedTask],
+    trunks: Option<&BTreeMap<String, TrunkState>>,
     node_id: &str,
     expected_attempt: u32,
     expected_candidate_digest: &str,
@@ -555,76 +713,42 @@ pub fn approve_node(
         )));
     }
 
-    let (stored_outcome, stored_data) = match &exec.result {
-        Some(res) => {
-            if res.candidate_digest != expected_candidate_digest {
-                return Err(IcmError::ContractViolation(format!(
-                    "stored candidate_digest '{}' does not match expected '{expected_candidate_digest}'",
-                    res.candidate_digest
-                )));
-            }
-            (res.outcome.clone(), res.data.clone())
+    if let Some(submitted) = &exec.result {
+        if submitted.candidate_digest != expected_candidate_digest {
+            return Err(IcmError::ContractViolation(format!(
+                "stored candidate_digest '{}' does not match expected '{expected_candidate_digest}'",
+                submitted.candidate_digest
+            )));
         }
-        None => (String::new(), BTreeMap::new()),
-    };
-
-    let recomputed = compute_candidate_digest(&stored_outcome, &stored_data, current_artifact_digests);
-    if recomputed != expected_candidate_digest {
-        return Err(IcmError::ContractViolation(format!(
-            "candidate digest mismatch: expected '{expected_candidate_digest}', recomputed '{recomputed}' from current artifacts"
-        )));
     }
 
     match &record.decision {
-        ApprovalDecision::Approved => {
-            validate_outputs_and_tasks(run, node, exec, tasks, current_artifact_digests)?;
-            let preserved_result = exec.result.clone();
-            let exec = execution_at_mut(run, idx)?;
-            exec.approvals.push(record);
-            exec.governance_state = GovernanceState::Approved;
-            exec.status = NodeExecStatus::Completed;
-            exec.completed_at = Some(now);
-
-            let newly_ready = propagate_from(
+        decision @ (ApprovalDecision::Approved | ApprovalDecision::Rejected) => {
+            let governance_state = if matches!(decision, ApprovalDecision::Approved) {
+                ensure_submission_unchanged(
+                    exec,
+                    expected_candidate_digest,
+                    current_artifact_digests,
+                )?;
+                validate_outputs_and_tasks(run, node, exec, tasks, current_artifact_digests)?;
+                GovernanceState::Approved
+            } else {
+                GovernanceState::Rejected
+            };
+            let mut finished = exec.clone();
+            finished.approvals.push(record);
+            finished.governance_state = governance_state;
+            finish_node(
                 run,
                 wf,
                 work_item,
                 tasks,
-                None,
-                node_id,
-                preserved_result,
-                GovernanceState::Approved,
+                trunks,
+                idx,
+                finished,
                 artifact_exists,
                 now,
-            );
-            run.updated_at = now;
-            recompute_run_status(run, wf);
-            Ok(newly_ready)
-        }
-        ApprovalDecision::Rejected => {
-            validate_outputs_and_tasks(run, node, exec, tasks, current_artifact_digests)?;
-            let preserved_result = exec.result.clone();
-            let exec = execution_at_mut(run, idx)?;
-            exec.approvals.push(record);
-            exec.governance_state = GovernanceState::Rejected;
-            exec.status = NodeExecStatus::Completed;
-            exec.completed_at = Some(now);
-
-            let newly_ready = propagate_from(
-                run,
-                wf,
-                work_item,
-                tasks,
-                None,
-                node_id,
-                preserved_result,
-                GovernanceState::Rejected,
-                artifact_exists,
-                now,
-            );
-            run.updated_at = now;
-            recompute_run_status(run, wf);
-            Ok(newly_ready)
+            )
         }
         ApprovalDecision::RevisionRequested {
             target_node_id,
@@ -656,8 +780,32 @@ pub fn approve_node(
     }
 }
 
+/// Checks that the artifacts on disk are still the ones that were submitted.
+fn ensure_submission_unchanged(
+    exec: &NodeExecution,
+    expected_candidate_digest: &str,
+    current_artifact_digests: &BTreeMap<String, String>,
+) -> Result<()> {
+    let recomputed = match &exec.result {
+        Some(submitted) => compute_candidate_digest(
+            &submitted.outcome,
+            &submitted.data,
+            current_artifact_digests,
+        ),
+        None => compute_candidate_digest("", &BTreeMap::new(), current_artifact_digests),
+    };
+    if recomputed == expected_candidate_digest {
+        return Ok(());
+    }
+    Err(IcmError::ContractViolation(format!(
+        "candidate digest mismatch: node '{}' changed after it was submitted; submit it again before approving",
+        exec.node_id
+    )))
+}
+
 /// Retries a `Failed` or `Blocked` node in the **same `epoch`** by appending
 /// a fresh `Ready` attempt (`prev + 1`) without superseding downstream nodes.
+/// Downstream joins that failed because of this node wait for it again.
 pub fn retry_node(
     run: &mut WorkflowRun,
     wf: &WorkflowDef,
@@ -677,9 +825,29 @@ pub fn retry_node(
     let new_attempt = expected_attempt + 1;
     let exec = make_execution(node, new_attempt, run.epoch, NodeExecStatus::Ready, None);
     run.executions.push(exec);
+    reopen_failed_downstream_joins(run, wf, node_id);
     run.updated_at = now;
     recompute_run_status(run, wf);
     Ok(new_attempt)
+}
+
+fn reopen_failed_downstream_joins(run: &mut WorkflowRun, wf: &WorkflowDef, node_id: &str) {
+    for id in forward_descendants(wf, node_id) {
+        if !wf
+            .node(&id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Join { .. }))
+        {
+            continue;
+        }
+        let Some(join) = run.latest_execution_mut(&id) else {
+            continue;
+        };
+        if join.status == NodeExecStatus::Failed {
+            join.status = NodeExecStatus::Pending;
+            join.blocked_reason = None;
+            join.completed_at = None;
+        }
+    }
 }
 
 /// Reopens a `Completed` node in the **same `epoch`** when no downstream work
@@ -715,7 +883,10 @@ pub fn reopen_completed_node(
             continue;
         };
         let is_router = wf.node(desc_id).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Decision | NodeKind::Split | NodeKind::Join { .. })
+            matches!(
+                n.kind,
+                NodeKind::Decision | NodeKind::Split | NodeKind::Join { .. }
+            )
         });
         let blocks = match latest.status {
             NodeExecStatus::Completed => !is_router,
@@ -887,8 +1058,8 @@ pub fn request_revision(
     // Record merged trunk commits belonging to affected (or untracked) tasks.
     for (repo, trunk) in &exec_state.trunks {
         for merged_task_id in &trunk.merged_tasks {
-            let is_affected_or_unknown =
-                affected_task_ids.contains(merged_task_id) || !known_task_ids.contains(merged_task_id);
+            let is_affected_or_unknown = affected_task_ids.contains(merged_task_id)
+                || !known_task_ids.contains(merged_task_id);
             if is_affected_or_unknown {
                 run.reconciliation_items.push(ReconciliationItem {
                     id: format!("reconcile-e{new_epoch}-{repo}-{merged_task_id}"),
@@ -1031,8 +1202,12 @@ pub fn recompute_run_status(run: &mut WorkflowRun, wf: &WorkflowDef) {
 // ============================================================================
 
 fn find_node<'a>(wf: &'a WorkflowDef, node_id: &str) -> Result<&'a NodeDef> {
-    wf.node(node_id)
-        .ok_or_else(|| IcmError::NotFound(format!("node '{node_id}' not found in workflow '{}'", wf.id)))
+    wf.node(node_id).ok_or_else(|| {
+        IcmError::NotFound(format!(
+            "node '{node_id}' not found in workflow '{}'",
+            wf.id
+        ))
+    })
 }
 
 fn check_expected_attempt(
@@ -1250,9 +1425,10 @@ fn validate_revision_authorized(
         )));
     }
 
-    let declared_edge = wf.edges.iter().any(|e| {
-        e.kind == EdgeKind::Revision && e.from == from_node_id && e.to == target_node_id
-    });
+    let declared_edge = wf
+        .edges
+        .iter()
+        .any(|e| e.kind == EdgeKind::Revision && e.from == from_node_id && e.to == target_node_id);
     if declared_edge {
         return Ok(());
     }
@@ -1304,7 +1480,9 @@ fn apply_revision_graph(
         }
     }
 
-    let prev_attempt = run.latest_execution(target_node_id).map_or(0, |e| e.attempt);
+    let prev_attempt = run
+        .latest_execution(target_node_id)
+        .map_or(0, |e| e.attempt);
     let new_attempt = prev_attempt + 1;
     run.executions.push(make_execution(
         target_node,
@@ -1602,8 +1780,7 @@ fn propagate_from(
         };
 
         for edge in not_taken {
-            run.edge_states
-                .insert(edge.id.clone(), EdgeState::NotTaken);
+            run.edge_states.insert(edge.id.clone(), EdgeState::NotTaken);
             handle_not_taken_target(run, wf, &edge.to, &mut queue, now);
         }
 
@@ -1644,16 +1821,14 @@ fn handle_activated_target(
     match &target.kind {
         NodeKind::Join { policy } => {
             let policy = policy.clone();
-            let Some(idx) =
-                ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
+            let Some(idx) = ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
             else {
                 return;
             };
             evaluate_join(run, wf, target_id, idx, &policy, queue, now);
         }
         NodeKind::Split | NodeKind::Decision => {
-            let Some(idx) =
-                ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
+            let Some(idx) = ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
             else {
                 return;
             };
@@ -1675,8 +1850,7 @@ fn handle_activated_target(
             }
         }
         NodeKind::End => {
-            let Some(idx) =
-                ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
+            let Some(idx) = ensure_current_epoch_execution(run, target, NodeExecStatus::Pending)
             else {
                 return;
             };
@@ -1689,8 +1863,7 @@ fn handle_activated_target(
             }
         }
         NodeKind::Task | NodeKind::Approval | NodeKind::Start => {
-            let Some(idx) =
-                ensure_current_epoch_execution(run, target, NodeExecStatus::Ready)
+            let Some(idx) = ensure_current_epoch_execution(run, target, NodeExecStatus::Ready)
             else {
                 return;
             };
@@ -1770,8 +1943,7 @@ fn skip_outgoing_edges(
     let outgoing = wf.outgoing_forward_edges(node_id);
     for edge in outgoing {
         if run.edge_states.get(&edge.id).copied() != Some(EdgeState::NotTaken) {
-            run.edge_states
-                .insert(edge.id.clone(), EdgeState::NotTaken);
+            run.edge_states.insert(edge.id.clone(), EdgeState::NotTaken);
             handle_not_taken_target(run, wf, &edge.to, queue, now);
         }
     }
@@ -1789,11 +1961,7 @@ enum BranchState {
     StillPossible,
 }
 
-fn classify_incoming_branch(
-    run: &WorkflowRun,
-    wf: &WorkflowDef,
-    edge: &EdgeDef,
-) -> BranchState {
+fn classify_incoming_branch(run: &WorkflowRun, wf: &WorkflowDef, edge: &EdgeDef) -> BranchState {
     let edge_state = run
         .edge_states
         .get(&edge.id)
@@ -1819,7 +1987,9 @@ fn classify_incoming_branch(
                         BranchState::Succeeded
                     }
                 }
-                NodeExecStatus::Failed | NodeExecStatus::Cancelled => BranchState::FailedOrCancelled,
+                NodeExecStatus::Failed | NodeExecStatus::Cancelled => {
+                    BranchState::FailedOrCancelled
+                }
                 NodeExecStatus::Skipped => BranchState::NotSelected,
                 NodeExecStatus::Superseded
                 | NodeExecStatus::Pending
@@ -2169,7 +2339,9 @@ fn compute_reachable_pending(run: &WorkflowRun, wf: &WorkflowDef) -> BTreeSet<St
                             queue.push_back(edge.to.clone());
                         }
                     }
-                    NodeExecStatus::Failed | NodeExecStatus::Cancelled | NodeExecStatus::Skipped => {}
+                    NodeExecStatus::Failed
+                    | NodeExecStatus::Cancelled
+                    | NodeExecStatus::Skipped => {}
                     _ => {
                         if visited.insert(edge.to.clone()) {
                             queue.push_back(edge.to.clone());
@@ -2191,11 +2363,11 @@ fn compute_reachable_pending(run: &WorkflowRun, wf: &WorkflowDef) -> BTreeSet<St
 mod tests {
     use super::*;
     use crate::model::{
-        AuthorityEnforcement, ConditionOp, ExecutionProfile, GovernanceSpec,
-        InternalTaskTemplate, ManagedTaskMeta, ManagedTaskPolicy, ManagedTaskPriority,
-        NodeContextSpec, ParticipantSpec, PolicyScope, TaskExecRecord, TaskExecStatus,
-        TaskPolicy,
+        AuthorityEnforcement, ConditionOp, ExecutionProfile, GovernanceSpec, InternalTaskTemplate,
+        ManagedTaskMeta, ManagedTaskPolicy, ManagedTaskPriority, NodeContextSpec, ParticipantSpec,
+        PolicyScope, TaskExecRecord, TaskExecStatus, TaskPolicy,
     };
+    use crate::model::{TrunkVerification, VerificationOutcome};
     use serde_json::json;
 
     fn ts(s: &str) -> DateTime<Utc> {
@@ -2388,19 +2560,35 @@ mod tests {
 
         assert!(matches!(
             start_node(&mut run, &wf, "a", 99, &[], t0()),
-            Err(IcmError::StaleAttempt { expected: 99, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 99,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             request_human_input(&mut run, "a", 2, t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             submit_human_input(&mut run, "a", 2, t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             update_internal_task(&mut run, "a", 2, "t1", InternalTaskStatus::Done, t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             complete_node(
@@ -2414,7 +2602,11 @@ mod tests {
                 &digests,
                 t0(),
             ),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             approve_node(
@@ -2430,19 +2622,35 @@ mod tests {
                 &|_| false,
                 t0(),
             ),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             retry_node(&mut run, &wf, "a", 2, t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             fail_node(&mut run, &wf, "a", 2, "boom".into(), t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             cancel_node(&mut run, &wf, "a", 2, t0()),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
         assert!(matches!(
             request_revision(
@@ -2457,7 +2665,11 @@ mod tests {
                 "alice".into(),
                 t0(),
             ),
-            Err(IcmError::StaleAttempt { expected: 2, current: 1, .. })
+            Err(IcmError::StaleAttempt {
+                expected: 2,
+                current: 1,
+                ..
+            })
         ));
     }
 
@@ -2487,7 +2699,11 @@ mod tests {
             },
         ];
         let wf = workflow(
-            vec![node("start", NodeKind::Start), consumer, node("end", NodeKind::End)],
+            vec![
+                node("start", NodeKind::Start),
+                consumer,
+                node("end", NodeKind::End),
+            ],
             vec![fwd("e1", "start", "consumer"), fwd("e2", "consumer", "end")],
         );
 
@@ -2552,7 +2768,12 @@ mod tests {
             1,
             &[
                 resolved_input("start", "strict.md", true, InputResolutionStatus::Resolved),
-                resolved_input("start", "opt.md", false, InputResolutionStatus::MissingOptional),
+                resolved_input(
+                    "start",
+                    "opt.md",
+                    false,
+                    InputResolutionStatus::MissingOptional,
+                ),
                 resolved_input(
                     "start",
                     "branch.md",
@@ -2617,7 +2838,11 @@ mod tests {
         });
 
         let wf = workflow(
-            vec![node("start", NodeKind::Start), draft, node("end", NodeKind::End)],
+            vec![
+                node("start", NodeKind::Start),
+                draft,
+                node("end", NodeKind::End),
+            ],
             vec![fwd("e1", "start", "draft"), fwd("e2", "draft", "end")],
         );
         let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
@@ -2783,7 +3008,13 @@ mod tests {
             NodeExecStatus::Completed
         );
         assert_eq!(
-            run_a.latest_execution("gate").unwrap().result.as_ref().unwrap().outcome,
+            run_a
+                .latest_execution("gate")
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap()
+                .outcome,
             "drafted"
         );
         assert_eq!(
@@ -2800,7 +3031,11 @@ mod tests {
         let mut gate_b = node("gate", NodeKind::Task);
         gate_b.governance.approval_required = true;
         let wf_b = workflow(
-            vec![node("start", NodeKind::Start), gate_b, node("end", NodeKind::End)],
+            vec![
+                node("start", NodeKind::Start),
+                gate_b,
+                node("end", NodeKind::End),
+            ],
             vec![fwd("e0", "start", "gate"), fwd("e1", "gate", "end")],
         );
         let mut run_b = start_run("r2".into(), &wi, &wf_b, BTreeMap::new(), t0()).unwrap();
@@ -2876,15 +3111,26 @@ mod tests {
             },
         ];
         let wf = workflow(
-            vec![node("start", NodeKind::Start), work, node("end", NodeKind::End)],
+            vec![
+                node("start", NodeKind::Start),
+                work,
+                node("end", NodeKind::End),
+            ],
             vec![fwd("e0", "start", "work"), fwd("e1", "work", "end")],
         );
         let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
         start_node(&mut run, &wf, "work", 1, &[], t0()).unwrap();
 
         // Skipping non-waivable required task fails complete_node.
-        update_internal_task(&mut run, "work", 1, "check", InternalTaskStatus::Skipped, t0())
-            .unwrap();
+        update_internal_task(
+            &mut run,
+            "work",
+            1,
+            "check",
+            InternalTaskStatus::Skipped,
+            t0(),
+        )
+        .unwrap();
         update_internal_task(&mut run, "work", 1, "lint", InternalTaskStatus::Done, t0()).unwrap();
         assert!(matches!(
             complete_node(
@@ -2902,10 +3148,16 @@ mod tests {
         ));
 
         // Done on check, Skipped on waivable lint WITHOUT waiver_reason/waived_by fails.
-        update_internal_task(&mut run, "work", 1, "check", InternalTaskStatus::Done, t0())
-            .unwrap();
-        update_internal_task(&mut run, "work", 1, "lint", InternalTaskStatus::Skipped, t0())
-            .unwrap();
+        update_internal_task(&mut run, "work", 1, "check", InternalTaskStatus::Done, t0()).unwrap();
+        update_internal_task(
+            &mut run,
+            "work",
+            1,
+            "lint",
+            InternalTaskStatus::Skipped,
+            t0(),
+        )
+        .unwrap();
         assert!(matches!(
             complete_node(
                 &mut run,
@@ -3050,8 +3302,15 @@ mod tests {
         start_node(&mut run, &wf, "plan", 1, &[], t0()).unwrap();
 
         // Task from different attempt/epoch does NOT count toward min_tasks_required.
-        let stale_origin_task =
-            make_managed_task("T-old", "plan", 99, 1, None, Some("backend"), ManagedTaskStatus::Open);
+        let stale_origin_task = make_managed_task(
+            "T-old",
+            "plan",
+            99,
+            1,
+            None,
+            Some("backend"),
+            ManagedTaskStatus::Open,
+        );
         assert!(matches!(
             complete_node(
                 &mut run,
@@ -3094,8 +3353,15 @@ mod tests {
         // Now test AllDone on backend node:
         start_node(&mut run, &wf, "be", 1, &[], t0()).unwrap();
         // Open task in unrelated group "frontend" must NOT block "backend".
-        let fe_open =
-            make_managed_task("T-fe", "plan", 1, 1, None, Some("frontend"), ManagedTaskStatus::Open);
+        let fe_open = make_managed_task(
+            "T-fe",
+            "plan",
+            1,
+            1,
+            None,
+            Some("frontend"),
+            ManagedTaskStatus::Open,
+        );
         // Only Cancelled task in "backend" fails allow_zero_done = false.
         let be_cancelled = make_managed_task(
             "T-be-c",
@@ -3122,8 +3388,15 @@ mod tests {
         ));
 
         // Adding a Done task in "backend" satisfies AllDone even with fe_open and be_cancelled present.
-        let be_done =
-            make_managed_task("T-be-1", "plan", 1, 1, None, Some("backend"), ManagedTaskStatus::Done);
+        let be_done = make_managed_task(
+            "T-be-1",
+            "plan",
+            1,
+            1,
+            None,
+            Some("backend"),
+            ManagedTaskStatus::Done,
+        );
         complete_node(
             &mut run,
             &wf,
@@ -3187,9 +3460,18 @@ mod tests {
 
         // Priority tie broken by id ASC -> e_a wins over e_b and e_def (even though e_def has priority 0!).
         let run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
-        assert_eq!(run.latest_execution("a").unwrap().status, NodeExecStatus::Ready);
-        assert_eq!(run.latest_execution("b").unwrap().status, NodeExecStatus::Skipped);
-        assert_eq!(run.latest_execution("def").unwrap().status, NodeExecStatus::Skipped);
+        assert_eq!(
+            run.latest_execution("a").unwrap().status,
+            NodeExecStatus::Ready
+        );
+        assert_eq!(
+            run.latest_execution("b").unwrap().status,
+            NodeExecStatus::Skipped
+        );
+        assert_eq!(
+            run.latest_execution("def").unwrap().status,
+            NodeExecStatus::Skipped
+        );
 
         // No non-default match -> default fires.
         let wi_other = sample_work_item("spike");
@@ -3219,7 +3501,8 @@ mod tests {
             ],
             vec![fwd("e0", "start", "dec"), e_only, fwd("ea", "a", "end")],
         );
-        let run_fail = start_run("r3".into(), &wi_other, &wf_no_def, BTreeMap::new(), t0()).unwrap();
+        let run_fail =
+            start_run("r3".into(), &wi_other, &wf_no_def, BTreeMap::new(), t0()).unwrap();
         let dec = run_fail.latest_execution("dec").unwrap();
         assert_eq!(dec.status, NodeExecStatus::Failed);
         assert!(dec
@@ -3265,7 +3548,10 @@ mod tests {
         start_node(&mut run, &wf, "b", 1, &[], t0()).unwrap();
 
         fail_node(&mut run, &wf, "a", 1, "branch a crashed".into(), t0()).unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Pending);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Pending
+        );
         assert_eq!(run.status, RunStatus::Active);
 
         complete_node(
@@ -3280,8 +3566,14 @@ mod tests {
             t0(),
         )
         .unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Completed);
-        assert_eq!(run.latest_execution("end").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Completed
+        );
+        assert_eq!(
+            run.latest_execution("end").unwrap().status,
+            NodeExecStatus::Completed
+        );
 
         // Retrying branch A and completing it removes the last blocking Failed latest node -> run Completed.
         let new_a = retry_node(&mut run, &wf, "a", 1, t0()).unwrap();
@@ -3338,10 +3630,16 @@ mod tests {
         start_node(&mut run, &wf, "b", 1, &[], t0()).unwrap();
 
         fail_node(&mut run, &wf, "a", 1, "a failed".into(), t0()).unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Pending);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Pending
+        );
 
         cancel_node(&mut run, &wf, "b", 1, t0()).unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Failed);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
         assert_eq!(run.status, RunStatus::Failed);
     }
 
@@ -3399,7 +3697,10 @@ mod tests {
             t0(),
         )
         .unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Pending);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Pending
+        );
 
         complete_node(
             &mut run,
@@ -3413,7 +3714,10 @@ mod tests {
             t0(),
         )
         .unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Completed
+        );
         let c_exec = run.latest_execution("c").unwrap();
         assert_eq!(c_exec.status, NodeExecStatus::Cancelled);
         assert_eq!(c_exec.cancel_reason, Some(CancelReason::JoinSatisfied));
@@ -3426,10 +3730,16 @@ mod tests {
         start_node(&mut run2, &wf, "c", 1, &[], t0()).unwrap();
 
         fail_node(&mut run2, &wf, "a", 1, "err".into(), t0()).unwrap();
-        assert_eq!(run2.latest_execution("join").unwrap().status, NodeExecStatus::Pending);
+        assert_eq!(
+            run2.latest_execution("join").unwrap().status,
+            NodeExecStatus::Pending
+        );
 
         fail_node(&mut run2, &wf, "b", 1, "err".into(), t0()).unwrap();
-        assert_eq!(run2.latest_execution("join").unwrap().status, NodeExecStatus::Failed);
+        assert_eq!(
+            run2.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -3491,15 +3801,27 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Completed);
-        assert_eq!(run.latest_execution("b2").unwrap().status, NodeExecStatus::Cancelled);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Completed
+        );
+        assert_eq!(
+            run.latest_execution("b2").unwrap().status,
+            NodeExecStatus::Cancelled
+        );
         assert_eq!(
             run.latest_execution("b2").unwrap().cancel_reason,
             Some(CancelReason::JoinSatisfied)
         );
         // Shared ancestor b1 and its side branch MUST be preserved!
-        assert_eq!(run.latest_execution("b1").unwrap().status, NodeExecStatus::Running);
-        assert_eq!(run.latest_execution("side").unwrap().status, NodeExecStatus::Pending);
+        assert_eq!(
+            run.latest_execution("b1").unwrap().status,
+            NodeExecStatus::Running
+        );
+        assert_eq!(
+            run.latest_execution("side").unwrap().status,
+            NodeExecStatus::Pending
+        );
         assert_eq!(run.status, RunStatus::Active);
     }
 
@@ -3548,7 +3870,10 @@ mod tests {
 
         // One activated (A), one NotSelected (B) -> completes once A finishes.
         let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
-        assert_eq!(run.latest_execution("b").unwrap().status, NodeExecStatus::Skipped);
+        assert_eq!(
+            run.latest_execution("b").unwrap().status,
+            NodeExecStatus::Skipped
+        );
         start_node(&mut run, &wf, "a", 1, &[], t0()).unwrap();
         complete_node(
             &mut run,
@@ -3562,14 +3887,20 @@ mod tests {
             t0(),
         )
         .unwrap();
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Completed
+        );
         assert_eq!(run.status, RunStatus::Completed);
 
         // If A fails, AllActivated immediately transitions to Failed.
         let mut run2 = start_run("r2".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
         start_node(&mut run2, &wf, "a", 1, &[], t0()).unwrap();
         fail_node(&mut run2, &wf, "a", 1, "boom".into(), t0()).unwrap();
-        assert_eq!(run2.latest_execution("join").unwrap().status, NodeExecStatus::Failed);
+        assert_eq!(
+            run2.latest_execution("join").unwrap().status,
+            NodeExecStatus::Failed
+        );
         assert_eq!(run2.status, RunStatus::Failed);
 
         // If both branches are NotSelected -> AllActivated skips cleanly!
@@ -3609,8 +3940,14 @@ mod tests {
             ],
         );
         let run3 = start_run("r3".into(), &wi, &wf_all_skip, BTreeMap::new(), t0()).unwrap();
-        assert_eq!(run3.latest_execution("join").unwrap().status, NodeExecStatus::Skipped);
-        assert_eq!(run3.latest_execution("end").unwrap().status, NodeExecStatus::Skipped);
+        assert_eq!(
+            run3.latest_execution("join").unwrap().status,
+            NodeExecStatus::Skipped
+        );
+        assert_eq!(
+            run3.latest_execution("end").unwrap().status,
+            NodeExecStatus::Skipped
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -3722,6 +4059,7 @@ mod tests {
                 merged_tasks: vec!["T-origin".into(), "T-par".into()],
                 integrated: false,
                 handoff_pr_url: None,
+                verification: None,
             },
         );
         let mut exec_tasks = BTreeMap::new();
@@ -3766,20 +4104,47 @@ mod tests {
         assert_eq!(run.epoch, 2);
         assert_eq!(new_spec_attempt, 2);
         assert_eq!(run.latest_execution("spec").unwrap().attempt, 2);
-        assert_eq!(run.latest_execution("spec").unwrap().status, NodeExecStatus::Ready);
+        assert_eq!(
+            run.latest_execution("spec").unwrap().status,
+            NodeExecStatus::Ready
+        );
         assert_eq!(run.latest_execution("spec").unwrap().epoch, 2);
 
         // Descendants superseded; unaffected ancestor/parallel preserved!
-        assert_eq!(run.latest_execution("design").unwrap().status, NodeExecStatus::Superseded);
-        assert_eq!(run.latest_execution("build").unwrap().status, NodeExecStatus::Superseded);
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Superseded);
-        assert_eq!(run.latest_execution("end").unwrap().status, NodeExecStatus::Superseded);
-        assert_eq!(run.latest_execution("split").unwrap().status, NodeExecStatus::Completed);
-        assert_eq!(run.latest_execution("parallel").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("design").unwrap().status,
+            NodeExecStatus::Superseded
+        );
+        assert_eq!(
+            run.latest_execution("build").unwrap().status,
+            NodeExecStatus::Superseded
+        );
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Superseded
+        );
+        assert_eq!(
+            run.latest_execution("end").unwrap().status,
+            NodeExecStatus::Superseded
+        );
+        assert_eq!(
+            run.latest_execution("split").unwrap().status,
+            NodeExecStatus::Completed
+        );
+        assert_eq!(
+            run.latest_execution("parallel").unwrap().status,
+            NodeExecStatus::Completed
+        );
 
         // Tasks affected via origin OR executor marked ReconciliationRequired; unaffected untouched.
-        assert_eq!(tasks[0].meta.status, ManagedTaskStatus::ReconciliationRequired);
-        assert_eq!(tasks[1].meta.status, ManagedTaskStatus::ReconciliationRequired);
+        assert_eq!(
+            tasks[0].meta.status,
+            ManagedTaskStatus::ReconciliationRequired
+        );
+        assert_eq!(
+            tasks[1].meta.status,
+            ManagedTaskStatus::ReconciliationRequired
+        );
         assert_eq!(tasks[2].meta.status, ManagedTaskStatus::Done);
 
         // Merged commit on affected task recorded in reconciliation_items (not unaffected T-par).
@@ -3803,7 +4168,10 @@ mod tests {
         .unwrap();
         assert_eq!(run.latest_execution("design").unwrap().attempt, 2);
         assert_eq!(run.latest_execution("design").unwrap().epoch, 2);
-        assert_eq!(run.latest_execution("design").unwrap().status, NodeExecStatus::Ready);
+        assert_eq!(
+            run.latest_execution("design").unwrap().status,
+            NodeExecStatus::Ready
+        );
 
         // Advance design -> build -> join -> end with fresh attempts in epoch 2.
         start_node(&mut run, &wf, "design", 2, &[], t0()).unwrap();
@@ -3834,9 +4202,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run.latest_execution("join").unwrap().attempt, 2);
-        assert_eq!(run.latest_execution("join").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("join").unwrap().status,
+            NodeExecStatus::Completed
+        );
         assert_eq!(run.latest_execution("end").unwrap().attempt, 2);
-        assert_eq!(run.latest_execution("end").unwrap().status, NodeExecStatus::Completed);
+        assert_eq!(
+            run.latest_execution("end").unwrap().status,
+            NodeExecStatus::Completed
+        );
 
         // Unresolved reconciliation item blocks RunStatus::Completed!
         assert_ne!(run.status, RunStatus::Completed);
@@ -4115,10 +4489,16 @@ mod tests {
         assert_eq!(ready, vec!["spec"]);
         assert_eq!(run.epoch, 2);
         assert_eq!(run.latest_execution("spec").unwrap().attempt, 2);
-        assert_eq!(run.latest_execution("spec").unwrap().status, NodeExecStatus::Ready);
+        assert_eq!(
+            run.latest_execution("spec").unwrap().status,
+            NodeExecStatus::Ready
+        );
         let old_review = run.latest_execution("review").unwrap();
         assert_eq!(old_review.status, NodeExecStatus::Superseded);
-        assert_eq!(old_review.governance_state, GovernanceState::RevisionRequested);
+        assert_eq!(
+            old_review.governance_state,
+            GovernanceState::RevisionRequested
+        );
         assert_eq!(old_review.approvals.len(), 1);
     }
 
@@ -4136,7 +4516,11 @@ mod tests {
             description: String::new(),
         });
         let wf = workflow(
-            vec![node("start", NodeKind::Start), draft, node("end", NodeKind::End)],
+            vec![
+                node("start", NodeKind::Start),
+                draft,
+                node("end", NodeKind::End),
+            ],
             vec![fwd("e0", "start", "draft"), fwd("e1", "draft", "end")],
         );
         let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
@@ -4231,7 +4615,10 @@ mod tests {
             ],
         );
         let mut run_all = start_run("r_all".into(), &wi, &wf_all, BTreeMap::new(), t0()).unwrap();
-        assert_eq!(run_all.latest_execution("dec").unwrap().status, NodeExecStatus::Failed);
+        assert_eq!(
+            run_all.latest_execution("dec").unwrap().status,
+            NodeExecStatus::Failed
+        );
         assert_eq!(
             run_all.edge_states.get("e_dec_a").copied(),
             Some(EdgeState::Pending)
@@ -4451,7 +4838,11 @@ mod tests {
             spec_attempts,
             vec![
                 (1, NodeExecStatus::Failed, None),
-                (2, NodeExecStatus::Superseded, Some(CancelReason::Superseded)),
+                (
+                    2,
+                    NodeExecStatus::Superseded,
+                    Some(CancelReason::Superseded)
+                ),
                 (3, NodeExecStatus::Ready, None),
             ]
         );
@@ -4542,5 +4933,418 @@ mod tests {
             Some(EdgeState::Pending)
         );
         assert_eq!(run.status, RunStatus::Failed);
+    }
+
+    // -------------------------------------------------------------------------
+    // Runs must always have a way forward
+    // -------------------------------------------------------------------------
+    fn unintegrated_trunk() -> BTreeMap<String, TrunkState> {
+        BTreeMap::from([(
+            "app".to_owned(),
+            TrunkState {
+                repo: "app".into(),
+                base_branch: "main".into(),
+                trunk_branch: "icm/r1".into(),
+                merged_tasks: vec!["t-1".into()],
+                integrated: false,
+                handoff_pr_url: None,
+                verification: None,
+            },
+        )])
+    }
+
+    fn integrated_edge(id: &str, from: &str, to: &str) -> EdgeDef {
+        EdgeDef {
+            label: Some("integrated".into()),
+            condition: Some(ConditionExpr::Compare {
+                field: "trunks.all_integrated".into(),
+                op: ConditionOp::Eq,
+                value: Some(json!(true)),
+            }),
+            ..fwd(id, from, to)
+        }
+    }
+
+    fn delivery_workflow(approval_required: bool) -> WorkflowDef {
+        let mut delivery = node("delivery", NodeKind::Task);
+        delivery.governance.approval_required = approval_required;
+        workflow(
+            vec![
+                node("start", NodeKind::Start),
+                delivery,
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e1", "start", "delivery"),
+                integrated_edge("e2", "delivery", "end"),
+            ],
+        )
+    }
+
+    #[test]
+    fn completing_a_step_that_would_strand_the_run_is_refused_until_it_can_continue() {
+        let wi = sample_work_item("feature");
+        let wf = delivery_workflow(false);
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "delivery", 1, &[], t0()).unwrap();
+        let before = run.clone();
+        let mut trunks = unintegrated_trunk();
+
+        let complete = |run: &mut WorkflowRun, trunks: &BTreeMap<String, TrunkState>| {
+            complete_node_with_trunks(
+                run,
+                &wf,
+                &wi,
+                &[],
+                Some(trunks),
+                "delivery",
+                1,
+                CompleteNodeInput::default(),
+                &BTreeMap::new(),
+                t0(),
+            )
+        };
+        let err = complete(&mut run, &trunks).unwrap_err().to_string();
+        assert!(err.contains("integrated") && err.contains("app"), "{err}");
+        assert_eq!(run, before, "a refused completion must not change the run");
+
+        trunks.get_mut("app").unwrap().integrated = true;
+        complete(&mut run, &trunks).unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn a_step_that_needs_verified_work_says_so_and_nothing_else() {
+        let wi = sample_work_item("feature");
+        let mut wf = delivery_workflow(false);
+        for edge in &mut wf.edges {
+            if edge.from == "delivery" {
+                edge.condition = Some(ConditionExpr::Compare {
+                    field: "trunks.all_verified".into(),
+                    op: ConditionOp::Eq,
+                    value: Some(json!(true)),
+                });
+            }
+        }
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "delivery", 1, &[], t0()).unwrap();
+        let mut trunks = unintegrated_trunk();
+        trunks.get_mut("app").unwrap().merged_tasks = vec!["t-1".into()];
+        let complete = |run: &mut WorkflowRun, trunks: &BTreeMap<String, TrunkState>| {
+            complete_node_with_trunks(
+                run,
+                &wf,
+                &wi,
+                &[],
+                Some(trunks),
+                "delivery",
+                1,
+                CompleteNodeInput::default(),
+                &BTreeMap::new(),
+                t0(),
+            )
+        };
+        let refusal = complete(&mut run, &trunks).unwrap_err().to_string();
+        assert!(refusal.contains("passing verification run by ecplane: app"));
+        assert!(!refusal.contains("pull request"), "{refusal}");
+
+        trunks.get_mut("app").unwrap().verification = Some(TrunkVerification {
+            outcome: VerificationOutcome::Passed,
+            commit: "abc".into(),
+            command: None,
+            exit_code: Some(0),
+            checked_at: t0(),
+        });
+        complete(&mut run, &trunks).unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn approving_checks_trunk_integration_like_completing_does() {
+        let wi = sample_work_item("feature");
+        let wf = delivery_workflow(true);
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "delivery", 1, &[], t0()).unwrap();
+        let mut trunks = unintegrated_trunk();
+        complete_node_with_trunks(
+            &mut run,
+            &wf,
+            &wi,
+            &[],
+            Some(&trunks),
+            "delivery",
+            1,
+            CompleteNodeInput::default(),
+            &BTreeMap::new(),
+            t0(),
+        )
+        .unwrap();
+        let digest = compute_candidate_digest("", &BTreeMap::new(), &BTreeMap::new());
+
+        let approve = |run: &mut WorkflowRun, trunks: &BTreeMap<String, TrunkState>| {
+            approve_node_with_trunks(
+                run,
+                &wf,
+                &wi,
+                &[],
+                Some(trunks),
+                "delivery",
+                1,
+                &digest,
+                &BTreeMap::new(),
+                approval_record(1, &digest, ApprovalDecision::Approved),
+                &|_| true,
+                t0(),
+            )
+        };
+        assert!(approve(&mut run, &trunks).is_err());
+        assert_eq!(
+            run.latest_execution("delivery").unwrap().status,
+            NodeExecStatus::AwaitingApproval
+        );
+
+        trunks.get_mut("app").unwrap().integrated = true;
+        approve(&mut run, &trunks).unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn an_optional_branch_may_still_end_without_a_next_step() {
+        let wi = sample_work_item("feature");
+        let wf = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("split", NodeKind::Split),
+                node("a", NodeKind::Task),
+                node("b", NodeKind::Task),
+                node("extra", NodeKind::Task),
+                node(
+                    "join",
+                    NodeKind::Join {
+                        policy: JoinPolicy::AllActivated,
+                    },
+                ),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "split"),
+                fwd("e1", "split", "a"),
+                fwd("e2", "split", "b"),
+                integrated_edge("e3", "a", "extra"),
+                fwd("e4", "extra", "join"),
+                fwd("e5", "b", "join"),
+                fwd("e6", "join", "end"),
+            ],
+        );
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        let trunks = unintegrated_trunk();
+        for id in ["a", "b"] {
+            start_node(&mut run, &wf, id, 1, &[], t0()).unwrap();
+            complete_node_with_trunks(
+                &mut run,
+                &wf,
+                &wi,
+                &[],
+                Some(&trunks),
+                id,
+                1,
+                CompleteNodeInput::default(),
+                &BTreeMap::new(),
+                t0(),
+            )
+            .unwrap();
+        }
+        assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn a_step_that_only_asks_for_approval_cannot_be_completed() {
+        let wi = sample_work_item("feature");
+        for approval_required in [true, false] {
+            let mut sign_off = node("sign_off", NodeKind::Approval);
+            sign_off.governance.approval_required = approval_required;
+            let wf = workflow(
+                vec![
+                    node("start", NodeKind::Start),
+                    sign_off,
+                    node("end", NodeKind::End),
+                ],
+                vec![fwd("e1", "start", "sign_off"), fwd("e2", "sign_off", "end")],
+            );
+            let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+            start_node(&mut run, &wf, "sign_off", 1, &[], t0()).unwrap();
+            let before = run.clone();
+            let result = complete_node(
+                &mut run,
+                &wf,
+                &wi,
+                &[],
+                "sign_off",
+                1,
+                CompleteNodeInput::default(),
+                &BTreeMap::new(),
+                t0(),
+            );
+            assert!(result.is_err());
+            assert_eq!(run, before);
+        }
+    }
+
+    fn submitted_draft() -> (WorkflowDef, WorkflowRun, BTreeMap<String, String>) {
+        let wi = sample_work_item("feature");
+        let mut draft = node("draft", NodeKind::Task);
+        draft.governance.approval_required = true;
+        draft.outputs = vec![crate::model::ArtifactContract {
+            path: "spec.md".into(),
+            required: true,
+            non_empty: true,
+            description: String::new(),
+        }];
+        let wf = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                draft,
+                node("end", NodeKind::End),
+            ],
+            vec![fwd("e1", "start", "draft"), fwd("e2", "draft", "end")],
+        );
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        start_node(&mut run, &wf, "draft", 1, &[], t0()).unwrap();
+        let v1 = BTreeMap::from([("spec.md".to_owned(), "sha256:v1".to_owned())]);
+        submit_draft(&mut run, &wf, &v1).unwrap();
+        (wf, run, v1)
+    }
+
+    fn submit_draft(
+        run: &mut WorkflowRun,
+        wf: &WorkflowDef,
+        digests: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let wi = sample_work_item("feature");
+        let input = CompleteNodeInput {
+            outcome: "done".into(),
+            ..CompleteNodeInput::default()
+        };
+        complete_node(run, wf, &wi, &[], "draft", 1, input, digests, t0())
+    }
+
+    fn decide_draft(
+        run: &mut WorkflowRun,
+        wf: &WorkflowDef,
+        digest: &str,
+        digests: &BTreeMap<String, String>,
+        decision: ApprovalDecision,
+    ) -> Result<Vec<String>> {
+        let wi = sample_work_item("feature");
+        let record = approval_record(1, digest, decision);
+        approve_node(
+            run,
+            wf,
+            &wi,
+            &[],
+            "draft",
+            1,
+            digest,
+            digests,
+            record,
+            &|_| true,
+            t0(),
+        )
+    }
+
+    fn draft_digest(run: &WorkflowRun) -> String {
+        let exec = run.latest_execution("draft").unwrap();
+        exec.result.as_ref().unwrap().candidate_digest.clone()
+    }
+
+    #[test]
+    fn a_document_changed_during_approval_can_be_submitted_again() {
+        let (wf, mut run, v1) = submitted_draft();
+        let first = draft_digest(&run);
+        assert!(
+            submit_draft(&mut run, &wf, &v1).is_err(),
+            "an unchanged submission is already waiting"
+        );
+
+        let v2 = BTreeMap::from([("spec.md".to_owned(), "sha256:v2".to_owned())]);
+        assert!(decide_draft(&mut run, &wf, &first, &v2, ApprovalDecision::Approved).is_err());
+        submit_draft(&mut run, &wf, &v2).unwrap();
+        let second = draft_digest(&run);
+        assert_ne!(first, second);
+        assert!(
+            decide_draft(&mut run, &wf, &first, &v2, ApprovalDecision::Approved).is_err(),
+            "the earlier version can no longer be approved"
+        );
+        decide_draft(&mut run, &wf, &second, &v2, ApprovalDecision::Approved).unwrap();
+        assert_eq!(run.status, RunStatus::Completed);
+    }
+
+    #[test]
+    fn a_submission_can_be_rejected_after_its_document_changed_or_disappeared() {
+        let changed = BTreeMap::from([("spec.md".to_owned(), "sha256:v2".to_owned())]);
+        for digests in [changed, BTreeMap::new()] {
+            let (wf, mut run, _) = submitted_draft();
+            let digest = draft_digest(&run);
+            decide_draft(&mut run, &wf, &digest, &digests, ApprovalDecision::Rejected).unwrap();
+            assert_eq!(run.status, RunStatus::Failed);
+            assert_eq!(retry_node(&mut run, &wf, "draft", 1, t0()).unwrap(), 2);
+            assert_eq!(run.status, RunStatus::Active);
+        }
+    }
+
+    #[test]
+    fn retrying_a_failed_branch_reopens_the_joins_it_had_failed() {
+        let wi = sample_work_item("feature");
+        let all = || NodeKind::Join {
+            policy: JoinPolicy::AllActivated,
+        };
+        let wf = workflow(
+            vec![
+                node("start", NodeKind::Start),
+                node("split", NodeKind::Split),
+                node("a", NodeKind::Task),
+                node("b", NodeKind::Task),
+                node("inner", all()),
+                node("outer", all()),
+                node("end", NodeKind::End),
+            ],
+            vec![
+                fwd("e0", "start", "split"),
+                fwd("e1", "split", "a"),
+                fwd("e2", "split", "b"),
+                fwd("e3", "a", "inner"),
+                fwd("e4", "b", "inner"),
+                fwd("e5", "inner", "outer"),
+                fwd("e6", "outer", "end"),
+            ],
+        );
+        let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
+        let finish = |run: &mut WorkflowRun, id: &str, attempt: u32| {
+            start_node(run, &wf, id, attempt, &[], t0()).unwrap();
+            complete_node(
+                run,
+                &wf,
+                &wi,
+                &[],
+                id,
+                attempt,
+                CompleteNodeInput::default(),
+                &BTreeMap::new(),
+                t0(),
+            )
+            .unwrap();
+        };
+        finish(&mut run, "b", 1);
+        start_node(&mut run, &wf, "a", 1, &[], t0()).unwrap();
+        fail_node(&mut run, &wf, "a", 1, "boom".into(), t0()).unwrap();
+        assert_eq!(
+            run.latest_execution("inner").unwrap().status,
+            NodeExecStatus::Failed
+        );
+
+        retry_node(&mut run, &wf, "a", 1, t0()).unwrap();
+        assert_eq!(run.status, RunStatus::Active);
+        finish(&mut run, "a", 2);
+        assert_eq!(run.status, RunStatus::Completed);
     }
 }

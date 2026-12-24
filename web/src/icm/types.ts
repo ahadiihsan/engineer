@@ -759,6 +759,8 @@ export interface NodeContextResponse {
   input_statuses: ResolvedInput[];
   context_drift: string[];
   candidate_digest?: string | null;
+  /** The documents changed after they were submitted for approval. */
+  submission_changed: boolean;
   decisions: string;
   internal_tasks: InternalTask[];
   managed_tasks: ManagedTask[];

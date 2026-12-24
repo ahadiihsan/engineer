@@ -12,7 +12,7 @@ use crate::model::{
 use crate::paths::{sanitize_relative_path, validate_slug, verify_canonical_containment};
 use crate::store::fs::{
     atomic_write, format_markdown_frontmatter, load_yaml, parse_markdown_frontmatter,
-    read_bytes_not_found, read_to_string_not_found, save_yaml, RunFileLock,
+    read_bytes_not_found, read_to_string_not_found, save_yaml, save_yaml_new, RunFileLock,
 };
 use crate::store::IcmStore;
 
@@ -32,13 +32,19 @@ impl IcmStore {
     /// Returns `<workspace_root>/work-items/<work_item_id>`.
     pub fn work_item_dir(&self, work_item_id: &str) -> Result<PathBuf> {
         validate_slug(work_item_id)?;
-        Ok(self.workspace_root().join(WORK_ITEMS_DIR).join(work_item_id))
+        Ok(self
+            .workspace_root()
+            .join(WORK_ITEMS_DIR)
+            .join(work_item_id))
     }
 
     /// Returns `<workspace_root>/work-items/<work_item_id>/runs/<run_id>`.
     pub fn run_dir(&self, work_item_id: &str, run_id: &str) -> Result<PathBuf> {
         validate_slug(run_id)?;
-        Ok(self.work_item_dir(work_item_id)?.join(RUNS_DIR).join(run_id))
+        Ok(self
+            .work_item_dir(work_item_id)?
+            .join(RUNS_DIR)
+            .join(run_id))
     }
 
     /// Returns `<run_dir>/attempts/<node_id>/attempt-<attempt>`.
@@ -96,6 +102,18 @@ impl IcmStore {
     pub fn load_work_item(&self, work_item_id: &str) -> Result<IcmWorkItem> {
         let path = self.work_item_dir(work_item_id)?.join(WORK_ITEM_FILE);
         load_yaml(&path)
+    }
+
+    /// Saves a new work item, failing if one with the same ID already exists, even when two
+    /// callers create it at the same moment.
+    pub fn create_work_item(&self, item: &IcmWorkItem) -> Result<()> {
+        let path = self.work_item_dir(&item.id)?.join(WORK_ITEM_FILE);
+        save_yaml_new(&path, item).map_err(|err| match err {
+            IcmError::InvalidTransition(_) => {
+                IcmError::InvalidTransition(format!("ICM work item '{}' already exists", item.id))
+            }
+            other => other,
+        })
     }
 
     /// Atomically saves a work item to `work_item.yaml`.
@@ -377,11 +395,7 @@ impl IcmStore {
     }
 
     /// Lists all managed tasks for a run sorted by priority rank then task ID.
-    pub fn list_managed_tasks(
-        &self,
-        work_item_id: &str,
-        run_id: &str,
-    ) -> Result<Vec<ManagedTask>> {
+    pub fn list_managed_tasks(&self, work_item_id: &str, run_id: &str) -> Result<Vec<ManagedTask>> {
         let dir = self.run_dir(work_item_id, run_id)?.join(TASKS_DIR);
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,

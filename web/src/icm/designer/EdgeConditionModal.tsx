@@ -138,6 +138,15 @@ const fieldSpecs: FieldSpec[] = [
     defaultValue: "true",
   },
   {
+    key: "trunks.all_verified",
+    label: "All trunks verified",
+    description: "Whether ecplane's own check passed on every repo trunk with merged work.",
+    valueType: "boolean",
+    defaultOp: "eq",
+    allowedOps: ["eq", "neq"],
+    defaultValue: "true",
+  },
+  {
     key: "result.data.",
     label: "Result data key",
     description: "Custom field inside the step's JSON result.",

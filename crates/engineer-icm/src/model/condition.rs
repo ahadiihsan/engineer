@@ -47,3 +47,17 @@ pub enum ConditionExpr {
         condition: Box<ConditionExpr>,
     },
 }
+
+impl ConditionExpr {
+    /// Whether any comparison in the expression reads `field`.
+    pub fn reads(&self, field: &str) -> bool {
+        match self {
+            Self::Always | Self::ArtifactExists { .. } => false,
+            Self::Compare { field: read, .. } => read == field,
+            Self::All { conditions } | Self::Any { conditions } => {
+                conditions.iter().any(|condition| condition.reads(field))
+            }
+            Self::Not { condition } => condition.reads(field),
+        }
+    }
+}

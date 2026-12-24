@@ -42,7 +42,8 @@ use engineer_icm::model::{
     ContextPolicyDef, ContextSnapshot, EdgeKind, EnforcementLevel, ExecutionProfile,
     InternalTaskStatus, ManagedTask, ManagedTaskAgentConfig, ManagedTaskMeta, ManagedTaskPriority,
     ManagedTaskSeverity, ManagedTaskStatus, NodeDef, NodeExecStatus, PinnedPolicyRef,
-    TaskExecRecord, TaskExecStatus, WorkflowDef, WorkflowRun,
+    RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkVerification, VerificationOutcome,
+    WorkflowDef, WorkflowRun,
 };
 use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore};
@@ -653,19 +654,15 @@ fn validate_task_scope(
         .latest_execution(&owner.id)
         .map(|e| e.attempt)
         .unwrap_or(1);
-    let snapshot = match store.load_context_snapshot(
-        &run.work_item_id,
-        &run.id,
-        &owner.id,
-        owner_attempt,
-    ) {
-        Ok(snap) => snap,
-        Err(IcmError::NotFound(_)) => {
-            resolve_snapshot(store, ws, run, owner, owner_attempt, Utc::now())
-                .map_err(|e| e.to_string())?
-        }
-        Err(err) => return Err(err.to_string()),
-    };
+    let snapshot =
+        match store.load_context_snapshot(&run.work_item_id, &run.id, &owner.id, owner_attempt) {
+            Ok(snap) => snap,
+            Err(IcmError::NotFound(_)) => {
+                resolve_snapshot(store, ws, run, owner, owner_attempt, Utc::now())
+                    .map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
 
     let repo = if let Some(ref explicit) = task.meta.target_repo {
         explicit.clone()
@@ -784,14 +781,7 @@ fn handle_get_node_context(
         let now = Utc::now();
         let snap = resolve_snapshot(&store, &ws, &run, &node, latest.attempt, now)
             .map_err(|e| e.to_string())?;
-        let start_res = start_node(
-            &mut run,
-            &wf,
-            node_id,
-            latest.attempt,
-            &snap.inputs,
-            now,
-        );
+        let start_res = start_node(&mut run, &wf, node_id, latest.attempt, &snap.inputs, now);
         match start_res {
             Ok(()) => {
                 store
@@ -955,9 +945,10 @@ fn handle_read_reference(
     let mut authorized_roots = vec![ws.artifacts_dir.clone(), work_item_dir, run_dir];
     authorized_roots.extend(repo_roots_for(&ws).into_values());
 
-    let (canonical, drifted) =
-        resolve_reference_file(&snapshot, req_path, &authorized_roots).map_err(|e| e.to_string())?;
-    let bytes = fs::read(&canonical).map_err(|source| IcmError::io(&canonical, source).to_string())?;
+    let (canonical, drifted) = resolve_reference_file(&snapshot, req_path, &authorized_roots)
+        .map_err(|e| e.to_string())?;
+    let bytes =
+        fs::read(&canonical).map_err(|source| IcmError::io(&canonical, source).to_string())?;
     let content = String::from_utf8_lossy(&bytes).into_owned();
 
     Ok(json!({
@@ -1224,10 +1215,9 @@ fn handle_create_managed_tasks(
         let order = match raw.get("order") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
-                u32::try_from(
-                    v.as_u64()
-                        .ok_or_else(|| format!("Invalid tasks[{pos}].order; expected non-negative integer"))?,
-                )
+                u32::try_from(v.as_u64().ok_or_else(|| {
+                    format!("Invalid tasks[{pos}].order; expected non-negative integer")
+                })?)
                 .map_err(|_| format!("Invalid tasks[{pos}].order; value out of range"))?,
             ),
         };
@@ -1260,7 +1250,8 @@ fn handle_create_managed_tasks(
             }
         }
 
-        let task_group = opt_non_empty_str(raw, "task_group").or_else(|| default_task_group.clone());
+        let task_group =
+            opt_non_empty_str(raw, "task_group").or_else(|| default_task_group.clone());
         let target_repo = opt_non_empty_str(raw, "target_repo");
         let target_paths = string_array_arg(raw, "target_paths");
         let depends_on = normalize_task_depends_on(string_array_arg(raw, "depends_on"));
@@ -1434,9 +1425,7 @@ fn handle_update_managed_task(
             Some("medium") => ManagedTaskPriority::Medium,
             Some("low") => ManagedTaskPriority::Low,
             _ => {
-                return Err(
-                    "Invalid priority; expected critical, high, medium, or low".to_owned()
-                );
+                return Err("Invalid priority; expected critical, high, medium, or low".to_owned());
             }
         };
     }
@@ -1448,7 +1437,7 @@ fn handle_update_managed_task(
             Some("trivial") => ManagedTaskSeverity::Trivial,
             _ => {
                 return Err(
-                    "Invalid severity; expected critical, major, minor, or trivial".to_owned()
+                    "Invalid severity; expected critical, major, minor, or trivial".to_owned(),
                 );
             }
         };
@@ -1457,10 +1446,9 @@ fn handle_update_managed_task(
         task.meta.order = match raw_order {
             Value::Null => None,
             v => Some(
-                u32::try_from(
-                    v.as_u64()
-                        .ok_or_else(|| "Invalid order; expected non-negative integer or null".to_owned())?,
-                )
+                u32::try_from(v.as_u64().ok_or_else(|| {
+                    "Invalid order; expected non-negative integer or null".to_owned()
+                })?)
                 .map_err(|_| "Invalid order; value out of range".to_owned())?,
             ),
         };
@@ -1479,10 +1467,9 @@ fn handle_update_managed_task(
         task.meta.executor_node_id = match raw_exec {
             Value::Null => None,
             v => {
-                let s = v
-                    .as_str()
-                    .map(str::trim)
-                    .ok_or_else(|| "Invalid executor_node_id; expected string or null".to_owned())?;
+                let s = v.as_str().map(str::trim).ok_or_else(|| {
+                    "Invalid executor_node_id; expected string or null".to_owned()
+                })?;
                 if s.is_empty() {
                     None
                 } else {
@@ -1830,6 +1817,42 @@ fn truncate_tail(text: &str, max_chars: usize) -> String {
     format!("...[truncated {} chars]\n{keep}", total - max_chars)
 }
 
+/// Saves what ecplane itself saw, so finishing the step does not rest on what the
+/// agent writes in its report. Without a trunk there is no merged work to check.
+fn record_verification(
+    store: &IcmStore,
+    (work_item_id, run_id): (&str, &str),
+    exec_state: &RunExecutionState,
+    repo: &str,
+    check: Option<TrunkVerification>,
+) -> Result<(), String> {
+    let mut updated = exec_state.clone();
+    let (Some(trunk), Some(check)) = (updated.trunks.get_mut(repo), check) else {
+        return Ok(());
+    };
+    trunk.verification = Some(check);
+    store
+        .save_execution_state(work_item_id, run_id, &updated)
+        .map_err(|e| e.to_string())
+}
+
+/// The commit a trunk is on now. The check runs on exactly this commit.
+fn trunk_commit(repo: &Path, trunk_branch: &str) -> Result<String, String> {
+    let head = Command::new("git")
+        .args(["rev-parse", "--verify"])
+        .arg(format!("refs/heads/{trunk_branch}"))
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("Failed to read run trunk '{trunk_branch}': {e}"))?;
+    if !head.status.success() {
+        return Err(format!(
+            "Failed to read run trunk '{trunk_branch}': {}",
+            String::from_utf8_lossy(&head.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+}
+
 fn handle_run_verification(
     args: &Value,
     ws_override: Option<&str>,
@@ -1870,7 +1893,12 @@ fn handle_run_verification(
         ws.targets
             .iter()
             .find(|t| t.name == *repo_name)
-            .ok_or_else(|| format!("Target repository '{repo_name}' not found in workspace '{}'", ws.id))?
+            .ok_or_else(|| {
+                format!(
+                    "Target repository '{repo_name}' not found in workspace '{}'",
+                    ws.id
+                )
+            })?
     } else if let Some(ref snap) = snapshot {
         let non_wildcard: Vec<&str> = snap
             .targets
@@ -1883,7 +1911,12 @@ fn handle_run_verification(
             ws.targets
                 .iter()
                 .find(|t| t.name == repo_name)
-                .ok_or_else(|| format!("Authorized target repository '{repo_name}' not found in workspace '{}'", ws.id))?
+                .ok_or_else(|| {
+                    format!(
+                        "Authorized target repository '{repo_name}' not found in workspace '{}'",
+                        ws.id
+                    )
+                })?
         } else if ws.targets.len() == 1 {
             &ws.targets[0]
         } else {
@@ -1903,22 +1936,48 @@ fn handle_run_verification(
         ));
     };
 
-    let cmd = target
+    let exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    let trunk_opt = exec_state.trunks.get(&target.name);
+    let commit = trunk_opt
+        .map(|trunk| trunk_commit(&target.path, &trunk.trunk_branch))
+        .transpose()?;
+    let record = |outcome, command: Option<&str>, exit_code| {
+        let check = commit.clone().map(|commit| TrunkVerification {
+            outcome,
+            commit,
+            command: command.map(ToOwned::to_owned),
+            exit_code,
+            checked_at: Utc::now(),
+        });
+        record_verification(
+            &store,
+            (work_item_id, run_id),
+            &exec_state,
+            &target.name,
+            check,
+        )
+    };
+
+    let Some(cmd) = target
         .verify_cmd
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "Target repository '{}' has no `verify_cmd` configured in workspace settings",
-                target.name
-            )
-        })?;
-
-    let exec_state = store
-        .load_execution_state(work_item_id, run_id)
-        .unwrap_or_default();
-    let trunk_opt = exec_state.trunks.get(&target.name);
+    else {
+        record(VerificationOutcome::NoCommand, None, None)?;
+        return Ok(json!({
+            "work_item_id": work_item_id,
+            "run_id": run_id,
+            "node_id": node_id,
+            "attempt": expected_attempt,
+            "repo": target.name,
+            "command": Value::Null,
+            "passed": Value::Null,
+            "message": "This repository has no `verify_cmd` in the workspace settings, so nothing was run. Check the work another way and say so in the report.",
+        }));
+    };
 
     // RAII guard for a detached temporary worktree checked out at the run trunk
     // branch so verification runs against the exact merged trunk without touching
@@ -1938,7 +1997,7 @@ fn handle_run_verification(
         }
     }
 
-    let temp_wt = if let Some(trunk) = trunk_opt {
+    let temp_wt = if let (Some(trunk), Some(commit)) = (trunk_opt, &commit) {
         let wt_path = std::env::temp_dir().join(format!(
             "engineer-verify-{}-{}-{}",
             run_id,
@@ -1949,10 +2008,15 @@ fn handle_run_verification(
         let add_res = Command::new("git")
             .args(["worktree", "add", "--detach"])
             .arg(&wt_path)
-            .arg(&trunk.trunk_branch)
+            .arg(commit)
             .current_dir(&target.path)
             .output()
-            .map_err(|e| format!("Failed to create temp verification worktree for '{}': {e}", trunk.trunk_branch))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to create temp verification worktree for '{}': {e}",
+                    trunk.trunk_branch
+                )
+            })?;
         if !add_res.status.success() {
             return Err(format!(
                 "Failed to check out run trunk '{}' for verification: {}",
@@ -1968,7 +2032,10 @@ fn handle_run_verification(
         None
     };
 
-    let run_dir = temp_wt.as_ref().map(|w| w.path.as_path()).unwrap_or(&target.path);
+    let run_dir = temp_wt
+        .as_ref()
+        .map(|w| w.path.as_path())
+        .unwrap_or(&target.path);
 
     let output = Command::new("sh")
         .arg("-c")
@@ -2024,23 +2091,47 @@ fn handle_run_verification(
          ## Command Output\n```\n{}\n```\n",
         run.epoch,
         target.name,
-        trunk_opt.map(|t| t.trunk_branch.as_str()).unwrap_or("(base checkout)"),
+        trunk_opt
+            .map(|t| t.trunk_branch.as_str())
+            .unwrap_or("(base checkout)"),
         if passed { "PASSED" } else { "FAILED" },
-        if diff_stat.is_empty() { "(no diff)" } else { &diff_stat },
-        if output_excerpt.is_empty() { "(no output)" } else { &output_excerpt },
+        if diff_stat.is_empty() {
+            "(no diff)"
+        } else {
+            &diff_stat
+        },
+        if output_excerpt.is_empty() {
+            "(no output)"
+        } else {
+            &output_excerpt
+        },
     );
 
+    record(
+        if passed {
+            VerificationOutcome::Passed
+        } else {
+            VerificationOutcome::Failed
+        },
+        Some(cmd),
+        Some(exit_code),
+    )?;
+
+    // A submission that waits for approval keeps the documents it was made with.
+    let is_submitted = status == NodeExecStatus::AwaitingApproval;
     let bytes = report_md.as_bytes();
-    store
-        .write_artifact(
-            work_item_id,
-            run_id,
-            node_id,
-            expected_attempt,
-            &report_path,
-            bytes,
-        )
-        .map_err(|e| e.to_string())?;
+    if !is_submitted {
+        store
+            .write_artifact(
+                work_item_id,
+                run_id,
+                node_id,
+                expected_attempt,
+                &report_path,
+                bytes,
+            )
+            .map_err(|e| e.to_string())?;
+    }
 
     Ok(json!({
         "work_item_id": work_item_id,
@@ -2051,7 +2142,7 @@ fn handle_run_verification(
         "command": cmd,
         "passed": passed,
         "exit_code": exit_code,
-        "report_path": report_path,
+        "report_path": (!is_submitted).then_some(report_path),
         "sha256": sha256_digest(bytes),
         "diff_stat": diff_stat,
         "output_excerpt": output_excerpt,
@@ -2095,6 +2186,19 @@ fn handle_fail_managed_task(
     let mut task = store
         .load_managed_task(work_item_id, run_id, task_id)
         .map_err(|e| e.to_string())?;
+    let mut exec_state = store
+        .load_execution_state(work_item_id, run_id)
+        .map_err(|e| e.to_string())?;
+    if exec_state
+        .tasks
+        .get(task_id)
+        .is_some_and(|rec| rec.status == TaskExecStatus::Running)
+    {
+        return Err(IcmError::InvalidTransition(format!(
+            "cannot fail managed task '{task_id}' while its agent is running"
+        ))
+        .to_string());
+    }
     let now = Utc::now();
     task.meta.status = ManagedTaskStatus::Open;
     task.meta.updated_at = now;
@@ -2112,9 +2216,6 @@ fn handle_fail_managed_task(
         .save_managed_task(work_item_id, run_id, &task)
         .map_err(|e| e.to_string())?;
 
-    let mut exec_state = store
-        .load_execution_state(work_item_id, run_id)
-        .unwrap_or_default();
     let rec = exec_state
         .tasks
         .entry(task_id.to_owned())
@@ -2220,7 +2321,7 @@ mod tests {
         ArtifactContract, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind, GovernanceSpec,
         IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, NodeContextSpec, NodeKind,
         ParticipantSpec, PolicyRef, PolicyScope, ResourceResolutionMode, TargetAccessMode,
-        TargetAccessRule, TaskPolicy,
+        TargetAccessRule, TaskPolicy, TrunkState,
     };
     use tempfile::TempDir;
 
@@ -2258,7 +2359,11 @@ mod tests {
         })
         .to_string();
         let resp = crate::handle_line(&req, global_cfg, cwd).expect("JSON-RPC response");
-        assert!(resp.error.is_none(), "unexpected RPC error: {:?}", resp.error);
+        assert!(
+            resp.error.is_none(),
+            "unexpected RPC error: {:?}",
+            resp.error
+        );
         let result = resp.result.expect("result payload");
         let is_err = result["isError"].as_bool().expect("isError bool");
         let text = result["content"][0]["text"]
@@ -2392,7 +2497,8 @@ mod tests {
                             executes_tasks: false,
                             min_tasks_required: 0,
                             max_parallel_tasks: 1,
-                            completion_rule: engineer_icm::model::ManagedTaskCompletionRule::ExplicitComplete,
+                            completion_rule:
+                                engineer_icm::model::ManagedTaskCompletionRule::ExplicitComplete,
                         }),
                     },
                     inputs: Vec::new(),
@@ -2544,10 +2650,7 @@ mod tests {
             .as_array()
             .expect("tools array")
             .clone();
-        let names: BTreeSet<&str> = tools
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
+        let names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
 
         for expected in EXPECTED_ICM_TOOLS {
             assert!(
@@ -2574,10 +2677,7 @@ mod tests {
             list_payload["runs"][0]["actionable_nodes"][0]["node_id"],
             "draft"
         );
-        assert_eq!(
-            list_payload["runs"][0]["actionable_nodes"][0]["attempt"],
-            1
-        );
+        assert_eq!(list_payload["runs"][0]["actionable_nodes"][0]["attempt"], 1);
 
         // 2. icm_get_node_context auto-starts Ready node and reports Advisory external isolation
         let (is_err, ctx_payload, text) = call_rpc(
@@ -2707,7 +2807,10 @@ mod tests {
             }),
         );
         assert!(!is_err, "{text}");
-        assert_eq!(tasks_payload["created"][0]["meta"]["origin_node_id"], "draft");
+        assert_eq!(
+            tasks_payload["created"][0]["meta"]["origin_node_id"],
+            "draft"
+        );
         assert_eq!(tasks_payload["created"][0]["meta"]["origin_attempt"], 1);
         assert_eq!(tasks_payload["created"][0]["meta"]["origin_epoch"], 1);
         assert_eq!(tasks_payload["created"][0]["meta"]["task_group"], "backend");
@@ -2747,7 +2850,10 @@ mod tests {
         );
         assert!(!is_err, "{text}");
         assert_eq!(art_payload["path"], "draft.md");
-        assert!(art_payload["sha256"].as_str().unwrap().starts_with("sha256:"));
+        assert!(art_payload["sha256"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
 
         // 9. icm_complete_node saves result.yaml, advances to review
         let (is_err, comp_payload, text) = call_rpc(
@@ -2768,10 +2874,7 @@ mod tests {
         assert!(!is_err, "{text}");
         assert_eq!(comp_payload["status"], "completed");
         assert_eq!(comp_payload["newly_ready_nodes"], json!(["review"]));
-        assert_eq!(
-            comp_payload["session_boundary"]["start_new_session"],
-            true
-        );
+        assert_eq!(comp_payload["session_boundary"]["start_new_session"], true);
         let saved_result = store
             .load_node_result("wi-1", "run-1", "draft", 1)
             .expect("saved result.yaml");
@@ -2916,6 +3019,133 @@ mod tests {
     }
 
     #[test]
+    fn verification_results_are_recorded_by_ecplane_not_by_the_agent() {
+        let (_tmp, global_cfg, repo, mut ws, store) = setup_icm_env();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        if !repo.join(".git").exists() {
+            git(&["init", "-q", "-b", "main"]);
+        }
+        git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(&["branch", "icm/trunk/run-1"]);
+        let commit = git(&["rev-parse", "icm/trunk/run-1"]);
+        let name = ws.targets[0].name.clone();
+        let mut state = store.load_execution_state("wi-1", "run-1").expect("state");
+        state.trunks.insert(
+            name.clone(),
+            TrunkState {
+                repo: name.clone(),
+                base_branch: "main".into(),
+                trunk_branch: "icm/trunk/run-1".into(),
+                merged_tasks: vec!["t-1".into()],
+                integrated: false,
+                handoff_pr_url: None,
+                verification: None,
+            },
+        );
+        store
+            .save_execution_state("wi-1", "run-1", &state)
+            .expect("save");
+        let _ = call_rpc(
+            &global_cfg,
+            &repo,
+            1,
+            "icm_get_node_context",
+            json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "draft" }),
+        );
+
+        for (id, command, outcome, passed) in [
+            (2, Some("exit 3"), VerificationOutcome::Failed, json!(false)),
+            (3, None, VerificationOutcome::NoCommand, Value::Null),
+            (4, Some("true"), VerificationOutcome::Passed, json!(true)),
+        ] {
+            ws.targets[0].verify_cmd = command.map(ToOwned::to_owned);
+            ws.save().expect("save ws");
+            let (is_err, payload, err_text) = call_rpc(
+                &global_cfg,
+                &repo,
+                id,
+                "icm_run_verification",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1
+                }),
+            );
+            assert!(!is_err, "{err_text}");
+            assert_eq!(payload["passed"], passed);
+            let state = store.load_execution_state("wi-1", "run-1").expect("state");
+            let record = state.trunks[&name].verification.clone().expect("recorded");
+            assert_eq!(record.outcome, outcome);
+            assert_eq!(record.commit, commit);
+            assert_eq!(record.command.as_deref(), command);
+        }
+
+        let verify = |id: u64, report_path: &str| {
+            call_rpc(
+                &global_cfg,
+                &repo,
+                id,
+                "icm_run_verification",
+                json!({
+                    "work_item_id": "wi-1",
+                    "run_id": "run-1",
+                    "node_id": "draft",
+                    "expected_attempt": 1,
+                    "report_path": report_path
+                }),
+            )
+        };
+        let outcome = || {
+            let state = store.load_execution_state("wi-1", "run-1").expect("state");
+            state.trunks[&name]
+                .verification
+                .clone()
+                .expect("recorded")
+                .outcome
+        };
+
+        // A failure counts even when its report cannot be written.
+        ws.targets[0].verify_cmd = Some("exit 3".to_owned());
+        ws.save().expect("save ws");
+        let (is_err, _, _) = verify(5, "../outside.md");
+        assert!(is_err);
+        assert_eq!(outcome(), VerificationOutcome::Failed);
+
+        // While a submission waits for approval, the check can still be run, but the
+        // submitted documents stay as they are.
+        let mut run = store.load_run("wi-1", "run-1").expect("run");
+        for exec in &mut run.executions {
+            if exec.node_id == "draft" {
+                exec.status = NodeExecStatus::AwaitingApproval;
+            }
+        }
+        store.save_run(&run).expect("save run");
+        ws.targets[0].verify_cmd = Some("true".to_owned());
+        ws.save().expect("save ws");
+        let (is_err, payload, err_text) = verify(6, "late-report.md");
+        assert!(!is_err, "{err_text}");
+        assert_eq!(payload["report_path"], Value::Null);
+        assert_eq!(outcome(), VerificationOutcome::Passed);
+        assert!(store
+            .read_artifact("wi-1", "run-1", "draft", 1, "late-report.md")
+            .is_err());
+    }
+
+    #[test]
     fn node_context_lists_authorized_revisions_and_new_tools_work() {
         let (_tmp, global_cfg, repo, mut ws, store) = setup_icm_env();
 
@@ -2987,7 +3217,10 @@ mod tests {
                 "report_path": "fail-report.md"
             }),
         );
-        assert!(!is_err, "failing verify_cmd should return payload: {err_text}");
+        assert!(
+            !is_err,
+            "failing verify_cmd should return payload: {err_text}"
+        );
         assert_eq!(verify_fail["passed"], false);
         assert_eq!(verify_fail["exit_code"], 2);
         assert_eq!(verify_fail["report_path"], "fail-report.md");
@@ -3010,15 +3243,41 @@ mod tests {
         assert!(!is_err, "fail managed task failed: {err_text}");
         assert_eq!(fail_payload["status"], "open");
         assert_eq!(fail_payload["exec_status"], "failed");
-        let task = store.load_managed_task("wi-1", "run-1", "t-verify").expect("load task");
+        let task = store
+            .load_managed_task("wi-1", "run-1", "t-verify")
+            .expect("load task");
         assert_eq!(task.meta.status, ManagedTaskStatus::Open);
         assert!(task.body.contains("Integration test failed"));
-        let exec_state = store.load_execution_state("wi-1", "run-1").expect("load exec state");
+        let exec_state = store
+            .load_execution_state("wi-1", "run-1")
+            .expect("load exec state");
         assert_eq!(exec_state.tasks["t-verify"].status, TaskExecStatus::Failed);
         assert_eq!(
             exec_state.tasks["t-verify"].last_error.as_deref(),
             Some("Integration test failed")
         );
+
+        // A task whose agent is working cannot be put back in the queue under it.
+        let mut running = exec_state.clone();
+        running.tasks.get_mut("t-verify").expect("record").status = TaskExecStatus::Running;
+        store
+            .save_execution_state("wi-1", "run-1", &running)
+            .expect("save running");
+        let (is_err, _, err_text) = call_rpc(
+            &global_cfg,
+            &repo,
+            60,
+            "icm_fail_managed_task",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "draft",
+                "expected_attempt": 1,
+                "task_id": "t-verify",
+                "reason": "again"
+            }),
+        );
+        assert!(is_err && err_text.contains("running"), "{err_text}");
 
         // Complete draft to enter review and verify authorized_revisions includes `draft`.
         let _ = call_rpc(
@@ -3072,8 +3331,12 @@ mod tests {
             json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "review" }),
         );
         assert!(!is_err, "get review context failed: {err_text}");
-        let revs = ctx_review["authorized_revisions"].as_array().expect("revisions array");
-        assert!(revs.iter().any(|r| r["target_node_id"] == "draft" && r["source"] == "edge"));
+        let revs = ctx_review["authorized_revisions"]
+            .as_array()
+            .expect("revisions array");
+        assert!(revs
+            .iter()
+            .any(|r| r["target_node_id"] == "draft" && r["source"] == "edge"));
     }
 
     #[test]
@@ -3151,7 +3414,10 @@ mod tests {
                 "depends_on": ["t-b"]
             }),
         );
-        assert!(is_err && err_text.contains("circular"), "expected cycle error, got: {err_text}");
+        assert!(
+            is_err && err_text.contains("circular"),
+            "expected cycle error, got: {err_text}"
+        );
 
         // Reject custom agent_config missing agent.
         let (is_err, _, err_text) = call_rpc(
@@ -3169,9 +3435,13 @@ mod tests {
         assert!(is_err, "expected empty custom agent error, got: {err_text}");
 
         // Lock settings once task moves to InProgress.
-        let mut t_a = store.load_managed_task("wi-1", "run-1", "t-a").expect("load t-a");
+        let mut t_a = store
+            .load_managed_task("wi-1", "run-1", "t-a")
+            .expect("load t-a");
         t_a.meta.status = ManagedTaskStatus::InProgress;
-        store.save_managed_task("wi-1", "run-1", &t_a).expect("save t-a");
+        store
+            .save_managed_task("wi-1", "run-1", &t_a)
+            .expect("save t-a");
 
         let (is_err, _, err_text) = call_rpc(
             &global_cfg,
@@ -3185,6 +3455,9 @@ mod tests {
                 "priority": "low"
             }),
         );
-        assert!(is_err && err_text.contains("Cannot modify"), "expected lock error, got: {err_text}");
+        assert!(
+            is_err && err_text.contains("Cannot modify"),
+            "expected lock error, got: {err_text}"
+        );
     }
 }

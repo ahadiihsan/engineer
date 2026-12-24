@@ -183,6 +183,8 @@ pub(crate) struct NodeContextResponse {
     pub(crate) context_drift: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) candidate_digest: Option<String>,
+    /// The artifacts changed after they were submitted for approval.
+    pub(crate) submission_changed: bool,
     pub(crate) decisions: String,
     pub(crate) internal_tasks: Vec<InternalTask>,
     pub(crate) managed_tasks: Vec<ManagedTask>,

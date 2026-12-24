@@ -231,9 +231,7 @@ pub fn resolve_inputs(
                 producer_epoch: None,
                 resolved_path: None,
                 sha256: None,
-                message: Some(format!(
-                    "input '{qualified}' is excluded by context policy"
-                )),
+                message: Some(format!("input '{qualified}' is excluded by context policy")),
             });
             continue;
         }
@@ -519,11 +517,7 @@ pub fn resolve_reference_file(
             "reference path must be non-empty and contain no NUL bytes".into(),
         ));
     }
-    if requested_path.contains('\\')
-        || requested_path
-            .split('/')
-            .any(|seg| seg == "..")
-    {
+    if requested_path.contains('\\') || requested_path.split('/').any(|seg| seg == "..") {
         return Err(IcmError::ScopeViolation(format!(
             "reference path '{requested_path}' contains forbidden traversal characters"
         )));
@@ -706,7 +700,10 @@ fn compose_targets(
             .collect();
 
         // ReadOnly always wins over ReadWrite.
-        let mut mode = if matching.iter().any(|r| r.mode == TargetAccessMode::ReadOnly) {
+        let mut mode = if matching
+            .iter()
+            .any(|r| r.mode == TargetAccessMode::ReadOnly)
+        {
             TargetAccessMode::ReadOnly
         } else {
             TargetAccessMode::ReadWrite
@@ -724,9 +721,8 @@ fn compose_targets(
             if rule.allowed_paths.is_empty() {
                 continue;
             }
-            let normalized = collect_sorted_unique(
-                rule.allowed_paths.iter().map(|p| normalize_pattern(p)),
-            );
+            let normalized =
+                collect_sorted_unique(rule.allowed_paths.iter().map(|p| normalize_pattern(p)));
             effective_allowed = match effective_allowed {
                 None => Some(normalized),
                 Some(current) => {
@@ -814,7 +810,12 @@ fn resolve_source(
             }
 
             let copy_rel = PathBuf::from("inline").join(&safe_name);
-            let dest = write_captured_copy(attempt_inputs_dir, input.run_dir, &copy_rel, content.as_bytes())?;
+            let dest = write_captured_copy(
+                attempt_inputs_dir,
+                input.run_dir,
+                &copy_rel,
+                content.as_bytes(),
+            )?;
             let dest_str = dest.to_string_lossy().into_owned();
             let bytes = content.as_bytes();
 
@@ -900,9 +901,7 @@ fn resolve_source(
             )
             .map(Some)
         }
-        ContextSource::NodeArtifact {
-            node_id, path, ..
-        } => {
+        ContextSource::NodeArtifact { node_id, path, .. } => {
             validate_slug(node_id)?;
             let rel = sanitize_relative_path(path)?;
             let rel_str = path_to_slash(&rel);
@@ -995,9 +994,7 @@ fn resolve_source(
             }
 
             let repo_root = input.repo_roots.get(repo).ok_or_else(|| {
-                IcmError::NotFound(format!(
-                    "repo root for '{repo}' is not configured"
-                ))
+                IcmError::NotFound(format!("repo root for '{repo}' is not configured"))
             })?;
             let canon = verify_canonical_containment(repo_root, &repo_root.join(&rel))?;
             let resolved_rel = canonical_relative_path(repo_root, &canon)?;
@@ -1121,10 +1118,7 @@ fn write_captured_copy(
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("input");
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("input");
     let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -1365,8 +1359,7 @@ fn collect_ordered_unique(iter: impl IntoIterator<Item = String>) -> Vec<String>
 mod tests {
     use super::*;
     use crate::model::{
-        ArtifactRef, DriftPolicy, NodeContextSpec, NodeExecution, NodeKind, PolicyScope,
-        RunStatus,
+        ArtifactRef, DriftPolicy, NodeContextSpec, NodeExecution, NodeKind, PolicyScope, RunStatus,
     };
     use tempfile::TempDir;
 
@@ -1845,19 +1838,31 @@ mod tests {
         let wi_secrets = dirs.work_item_dir.join("secrets");
         fs::create_dir_all(&wi_secrets).unwrap();
         fs::write(wi_secrets.join("api.key"), "super-secret").unwrap();
-        symlink(wi_secrets.join("api.key"), dirs.work_item_dir.join("public.md")).unwrap();
+        symlink(
+            wi_secrets.join("api.key"),
+            dirs.work_item_dir.join("public.md"),
+        )
+        .unwrap();
 
         // WorkspaceFile internal symlink: ws_public.md -> tmp/scratch.md (exclude)
         let ws_tmp = dirs.artifacts_dir.join("tmp");
         fs::create_dir_all(&ws_tmp).unwrap();
         fs::write(ws_tmp.join("scratch.md"), "excluded-scratch").unwrap();
-        symlink(ws_tmp.join("scratch.md"), dirs.artifacts_dir.join("ws_public.md")).unwrap();
+        symlink(
+            ws_tmp.join("scratch.md"),
+            dirs.artifacts_dir.join("ws_public.md"),
+        )
+        .unwrap();
 
         // NodeArtifact internal symlink: out.md -> secrets/key.txt (hard_exclude)
         let prod_art_dir = dirs.run_dir.join("attempts/spec/attempt-1/artifacts");
         fs::create_dir_all(prod_art_dir.join("secrets")).unwrap();
         fs::write(prod_art_dir.join("secrets/key.txt"), "artifact-secret").unwrap();
-        symlink(prod_art_dir.join("secrets/key.txt"), prod_art_dir.join("out.md")).unwrap();
+        symlink(
+            prod_art_dir.join("secrets/key.txt"),
+            prod_art_dir.join("out.md"),
+        )
+        .unwrap();
 
         // RepoFile internal symlink: src/link_secret.rs -> secrets/prod.key (hard_exclude)
         fs::create_dir_all(dirs.repo_dir.join("src")).unwrap();
@@ -2162,14 +2167,8 @@ mod tests {
             },
         ];
 
-        let resolved = resolve_inputs(
-            &node,
-            &run,
-            &dirs.run_dir,
-            &[],
-            &["secrets/".into()],
-        )
-        .unwrap();
+        let resolved =
+            resolve_inputs(&node, &run, &dirs.run_dir, &[], &["secrets/".into()]).unwrap();
 
         let statuses: Vec<InputResolutionStatus> = resolved.iter().map(|r| r.status).collect();
         assert_eq!(
@@ -2374,12 +2373,17 @@ mod tests {
             &["crates/api/src/main.rs".into(), "crates/core".into()]
         )
         .is_ok());
-        assert!(validate_task_target_subset(&targets, "open", &["anything/file.rs".into()]).is_ok());
+        assert!(
+            validate_task_target_subset(&targets, "open", &["anything/file.rs".into()]).is_ok()
+        );
 
         // Outside allowed_paths (including prefix collision crates/api-evil).
-        for bad in ["crates/web/app.ts", "crates/api-evil/src/lib.rs", "../escape.rs"] {
-            let err =
-                validate_task_target_subset(&targets, "backend", &[bad.into()]).unwrap_err();
+        for bad in [
+            "crates/web/app.ts",
+            "crates/api-evil/src/lib.rs",
+            "../escape.rs",
+        ] {
+            let err = validate_task_target_subset(&targets, "backend", &[bad.into()]).unwrap_err();
             assert!(
                 matches!(err, IcmError::ScopeViolation(_)),
                 "expected ScopeViolation for {bad:?}"
@@ -2396,14 +2400,12 @@ mod tests {
         assert!(matches!(err, IcmError::ScopeViolation(_)));
 
         // ReadOnly repo rejected.
-        let err =
-            validate_task_target_subset(&targets, "infra", &["terraform/main.tf".into()])
-                .unwrap_err();
+        let err = validate_task_target_subset(&targets, "infra", &["terraform/main.tf".into()])
+            .unwrap_err();
         assert!(matches!(err, IcmError::ScopeViolation(_)));
 
         // Unknown repo rejected.
-        let err =
-            validate_task_target_subset(&targets, "unknown", &["a.rs".into()]).unwrap_err();
+        let err = validate_task_target_subset(&targets, "unknown", &["a.rs".into()]).unwrap_err();
         assert!(matches!(err, IcmError::ScopeViolation(_)));
 
         // Empty targets grants zero access.

@@ -5,6 +5,7 @@
 //! `crate::orchestrator`; all Git operations invoke `git` directly via `std::process::Command`.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,9 +55,12 @@ pub fn task_branch_name(run_id: &str, task_id: &str) -> String {
     format!("icm/{run_id}/{task_id}")
 }
 
+/// Folder inside a repository that holds its task worktrees.
+const WORKTREES_DIR: &str = ".icm-worktrees";
+
 /// Returns the worktree path for a task within `repo` (`<repo>/.icm-worktrees/<run_id>/<task_id>`).
 pub fn task_worktree_dir(repo: &Path, run_id: &str, task_id: &str) -> PathBuf {
-    repo.join(".icm-worktrees").join(run_id).join(task_id)
+    repo.join(WORKTREES_DIR).join(run_id).join(task_id)
 }
 
 /// Ensures `trunk_branch` exists in `repo`, creating it from `base_branch` if absent.
@@ -77,6 +81,51 @@ pub fn ensure_run_trunk(repo: &Path, base_branch: &str, trunk_branch: &str) -> R
 
     run_git(repo, &["branch", trunk_branch, base_branch])?;
     Ok(())
+}
+
+/// Frees the branch of a worktree whose folder was moved to `moved_dir`.
+///
+/// Git still ties the branch to the old location, so a new worktree for it would
+/// be refused. Commits stay on the branch and uncommitted files stay in `moved_dir`.
+pub fn release_moved_worktree(moved_dir: &Path) -> Result<(), String> {
+    run_git(moved_dir, &["worktree", "repair"])?;
+    let head = run_git(moved_dir, &["rev-parse", "HEAD"])?;
+    run_git(
+        moved_dir,
+        &["update-ref", "--no-deref", "HEAD", head.trim()],
+    )?;
+    Ok(())
+}
+
+/// Keeps the task worktrees out of `git status` through the repository's local
+/// exclude file, which is never committed.
+fn ignore_worktrees_folder(repo: &Path) -> Result<(), String> {
+    let line = format!("/{WORKTREES_DIR}/");
+    let git_dir = run_git(repo, &["rev-parse", "--git-common-dir"])?;
+    let info = repo.join(git_dir.trim()).join("info");
+    let path = info.join("exclude");
+    let failed = |err: std::io::Error| format!("failed to update '{}': {err}", path.display());
+    let current = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(failed(err)),
+    };
+    if current.lines().any(|existing| existing.trim() == line) {
+        return Ok(());
+    }
+    let separator = if current.is_empty() || current.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    std::fs::create_dir_all(&info).map_err(failed)?;
+    // Only ever append: the file holds the person's own entries.
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(format!("{separator}{line}\n").as_bytes()))
+        .map_err(failed)
 }
 
 /// Creates a git worktree at `worktree_dir` on `task_branch` branched from `trunk_branch`.
@@ -118,6 +167,7 @@ pub fn create_task_worktree(
         ));
     }
 
+    ignore_worktrees_folder(repo)?;
     if let Some(parent) = worktree_dir.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             format!(
@@ -205,9 +255,12 @@ pub fn compute_task_diff(
     let head_sha = run_git(worktree_dir, &["rev-parse", "HEAD"])?
         .trim()
         .to_owned();
-    let task_sha = run_git(worktree_dir, &["rev-parse", &format!("refs/heads/{task_branch}")])?
-        .trim()
-        .to_owned();
+    let task_sha = run_git(
+        worktree_dir,
+        &["rev-parse", &format!("refs/heads/{task_branch}")],
+    )?
+    .trim()
+    .to_owned();
     let compare_working_tree = head_sha == task_sha;
 
     let mut numstat_args = vec![
@@ -332,22 +385,68 @@ pub fn integrate_trunk_to_base(
     merge_in_worktree(repo, &tmp.dir, base_branch, trunk_branch, strategy)
 }
 
-/// Removes a task worktree from `repo` and prunes stale worktree metadata.
+/// Fails unless everything in the task worktree is committed on `task_branch`.
+///
+/// Merging only takes the branch, and the worktree is removed afterwards, so anything the
+/// branch does not contain would be lost. A missing worktree holds nothing to lose.
+pub fn ensure_worktree_fully_committed(
+    worktree_dir: &Path,
+    task_branch: &str,
+) -> Result<(), String> {
+    if !worktree_dir.join(".git").exists() {
+        return Ok(());
+    }
+
+    // Explicit flag: a user's `status.showUntrackedFiles=no` must not hide new files here.
+    let status = run_git(
+        worktree_dir,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )?;
+    let pending = status
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if pending > 0 {
+        return Err(format!(
+            "worktree '{}' has {pending} uncommitted change(s); commit them to '{task_branch}', then merge again",
+            worktree_dir.display()
+        ));
+    }
+
+    let task_ref = format!("refs/heads/{task_branch}");
+    if !is_ancestor(worktree_dir, "HEAD", &task_ref)? {
+        return Err(format!(
+            "worktree '{}' has commits that are not on '{task_branch}'; move them to that branch, then merge again",
+            worktree_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a merged task's worktree without `--force`, so git itself refuses if files
+/// changed since the merge was checked.
+pub fn remove_merged_task_worktree(repo: &Path, worktree_dir: &Path) -> Result<(), String> {
+    remove_worktree(repo, worktree_dir, false)
+}
+
+/// Removes a worktree from `repo`, discarding its contents, and prunes stale metadata.
 pub fn remove_task_worktree(repo: &Path, worktree_dir: &Path) -> Result<(), String> {
+    remove_worktree(repo, worktree_dir, true)
+}
+
+fn remove_worktree(repo: &Path, worktree_dir: &Path, force: bool) -> Result<(), String> {
     if !worktree_dir.exists() {
         let _ = run_git(repo, &["worktree", "prune"]);
         return Ok(());
     }
 
     let wt_str = worktree_dir.to_string_lossy();
-    let output = run_git_raw(repo, &["worktree", "remove", "--force", wt_str.as_ref()])?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!(
-            "git worktree remove --force '{}' failed: {stderr}",
-            worktree_dir.display()
-        ));
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
     }
+    args.push(wt_str.as_ref());
+    run_git(repo, &args)?;
 
     let _ = run_git(repo, &["worktree", "prune"]);
 
@@ -540,6 +639,12 @@ fn ensure_branch_exists(repo: &Path, branch: &str) -> Result<(), String> {
     }
 }
 
+/// The commit a local branch points at.
+pub fn branch_commit(repo: &Path, branch: &str) -> Result<String, String> {
+    let full_ref = format!("refs/heads/{branch}");
+    run_git(repo, &["rev-parse", "--verify", &full_ref]).map(|out| out.trim().to_owned())
+}
+
 fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
     let output = run_git_raw(repo, &["merge-base", "--is-ancestor", ancestor, descendant])?;
     Ok(output.status.success())
@@ -552,7 +657,13 @@ fn run_git_raw(cwd: &Path, args: &[&str]) -> Result<Output, String> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| format!("failed to execute git {:?} in '{}': {err}", args, cwd.display()))
+        .map_err(|err| {
+            format!(
+                "failed to execute git {:?} in '{}': {err}",
+                args,
+                cwd.display()
+            )
+        })
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -754,6 +865,26 @@ mod tests {
         run_git(dir, args).expect("git command should succeed")
     }
 
+    #[test]
+    fn task_worktrees_do_not_show_up_as_untracked_files() {
+        let dir = init_repo();
+        let repo = dir.path();
+        ensure_run_trunk(repo, "main", "icm/trunk/r1").expect("trunk");
+        for task in ["t-1", "t-2"] {
+            create_task_worktree(
+                repo,
+                "icm/trunk/r1",
+                &task_branch_name("r1", task),
+                &task_worktree_dir(repo, "r1", task),
+            )
+            .expect("worktree");
+        }
+        let status = run_git(repo, &["status", "--porcelain"]).expect("status");
+        assert_eq!(status, "");
+        let exclude = fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
+        assert_eq!(exclude.matches("/.icm-worktrees/").count(), 1);
+    }
+
     fn init_repo() -> TempDir {
         let dir = TempDir::new().expect("tempdir");
         let p = dir.path();
@@ -815,8 +946,11 @@ mod tests {
         assert!(clean.existing_commits.is_empty());
 
         // Make a dirty edit.
-        fs::write(wt.join("src/allowed/lib.rs"), "pub fn greet() { /* edited */ }\n")
-            .expect("edit lib.rs");
+        fs::write(
+            wt.join("src/allowed/lib.rs"),
+            "pub fn greet() { /* edited */ }\n",
+        )
+        .expect("edit lib.rs");
         let dirty = inspect_task_worktree(&wt, &trunk).expect("inspect dirty");
         assert!(dirty.exists);
         assert!(dirty.dirty_worktree);
@@ -927,8 +1061,11 @@ mod tests {
         );
 
         // Task 2 only edits src/allowed/lib.rs.
-        fs::write(wt2.join("src/allowed/lib.rs"), "pub fn greet() { let _ = 2; }\n")
-            .expect("write t2");
+        fs::write(
+            wt2.join("src/allowed/lib.rs"),
+            "pub fn greet() { let _ = 2; }\n",
+        )
+        .expect("write t2");
         git(&wt2, &["add", "src/allowed/lib.rs"]);
         git(&wt2, &["commit", "-m", "task 2"]);
 
@@ -1020,8 +1157,11 @@ mod tests {
         ensure_run_trunk(repo.path(), "main", &trunk).expect("ensure trunk");
         create_task_worktree(repo.path(), &trunk, &b1, &wt1).expect("wt1");
 
-        fs::write(wt1.join("src/allowed/new_mod.rs"), "pub fn ok() -> bool { true }\n")
-            .expect("write new_mod");
+        fs::write(
+            wt1.join("src/allowed/new_mod.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .expect("write new_mod");
         git(&wt1, &["add", "src/allowed/new_mod.rs"]);
         git(&wt1, &["commit", "-m", "add new_mod"]);
 
@@ -1056,8 +1196,7 @@ mod tests {
         git(&wt2, &["commit", "-m", "readme change"]);
 
         assert_eq!(
-            merge_task_branch(repo2.path(), &trunk2, &b2, MergeStrategy::Squash)
-                .expect("merge t2"),
+            merge_task_branch(repo2.path(), &trunk2, &b2, MergeStrategy::Squash).expect("merge t2"),
             IcmMergeOutcome::Merged
         );
         assert_eq!(
@@ -1106,5 +1245,30 @@ mod tests {
         assert!(err.contains("uncommitted changes"));
 
         remove_task_worktree(repo.path(), &wt1).expect("cleanup wt1");
+    }
+
+    #[test]
+    fn a_moved_worktree_gives_its_branch_back_and_keeps_its_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "ICM Test"]);
+        git(&repo, &["config", "user.email", "icm@example.com"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+        let trunk = run_trunk_branch("run-1");
+        let branch = task_branch_name("run-1", "t-1");
+        let wt = task_worktree_dir(&repo, "run-1", "t-1");
+        ensure_run_trunk(&repo, "main", &trunk).expect("trunk");
+        create_task_worktree(&repo, &trunk, &branch, &wt).expect("worktree");
+        fs::write(wt.join("wip.rs"), "// unfinished\n").expect("write wip");
+
+        let aside = tmp.path().join("aside");
+        fs::rename(&wt, &aside).expect("move");
+        release_moved_worktree(&aside).expect("release");
+
+        create_task_worktree(&repo, &trunk, &branch, &wt).expect("rework in a fresh worktree");
+        assert!(!wt.join("wip.rs").exists());
+        assert!(aside.join("wip.rs").exists());
     }
 }

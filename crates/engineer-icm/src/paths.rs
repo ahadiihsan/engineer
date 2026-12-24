@@ -102,19 +102,17 @@ pub fn verify_canonical_containment(root: &Path, target: &Path) -> Result<PathBu
 
     let canon_ancestor = loop {
         match std::fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                match std::fs::canonicalize(&cursor) {
-                    Ok(canon) => break canon,
-                    Err(err) if meta.file_type().is_symlink() => {
-                        return Err(IcmError::ScopeViolation(format!(
-                            "symlink '{}' cannot be verified within root '{}': {err}",
-                            cursor.display(),
-                            canon_root.display()
-                        )));
-                    }
-                    Err(err) => return Err(IcmError::io(&cursor, err)),
+            Ok(meta) => match std::fs::canonicalize(&cursor) {
+                Ok(canon) => break canon,
+                Err(err) if meta.file_type().is_symlink() => {
+                    return Err(IcmError::ScopeViolation(format!(
+                        "symlink '{}' cannot be verified within root '{}': {err}",
+                        cursor.display(),
+                        canon_root.display()
+                    )));
                 }
-            }
+                Err(err) => return Err(IcmError::io(&cursor, err)),
+            },
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 match cursor.components().next_back() {
                     Some(Component::Normal(name)) => {

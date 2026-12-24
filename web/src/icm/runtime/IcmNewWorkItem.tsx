@@ -386,7 +386,7 @@ export function IcmIntakeChatModal({
   onCreated: () => void;
   onClose: () => void;
 }) {
-  const [sessionId] = useState(() => `icm-intake-${workspaceId}-${Date.now()}`);
+  const [sessionId] = useState(() => `icm-intake-${Date.now()}`);
   return (
     <Modal isOpen={isOpen} onOpenChange={(open) => { if (!open) onClose(); }} size="full" className="h-full gap-0 p-0">
       <ModalHeader

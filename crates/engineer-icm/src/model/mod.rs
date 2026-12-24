@@ -31,7 +31,7 @@ pub use task::{
     validate_task_dependencies, InternalTask, InternalTaskStatus, ManagedTask,
     ManagedTaskAgentConfig, ManagedTaskAgentMode, ManagedTaskMeta, ManagedTaskPriority,
     ManagedTaskSeverity, ManagedTaskStatus, RunExecutionState, ScopeExceptionRecord, TaskDiffStats,
-    TaskExecRecord, TaskExecStatus, TrunkState,
+    TaskExecRecord, TaskExecStatus, TrunkState, TrunkVerification, VerificationOutcome,
 };
 pub use workflow::{EdgeDef, EdgeKind, PinnedPolicyRef, WorkflowDef};
 
@@ -474,10 +474,8 @@ mod tests {
         assert_eq!(incoming, vec!["e_a2", "e_a1"]);
 
         // Ensure NodeDef deserialized without fresh_session defaults to true.
-        let minimal_node: NodeDef = serde_yaml::from_str(
-            "id: n1\nname: N1\nkind:\n  type: task\n",
-        )
-        .expect("deserialize minimal node");
+        let minimal_node: NodeDef = serde_yaml::from_str("id: n1\nname: N1\nkind:\n  type: task\n")
+            .expect("deserialize minimal node");
         assert!(minimal_node.context.fresh_session);
         assert!(minimal_node.requires_repo);
     }
@@ -539,6 +537,7 @@ mod tests {
                 merged_tasks: vec!["T-001".into()],
                 integrated: false,
                 handoff_pr_url: Some("https://example.invalid/pr/42".into()),
+                verification: None,
             },
         );
         let mut tasks = BTreeMap::new();
@@ -834,8 +833,12 @@ updated_at: 2026-12-19T00:00:00Z
         assert_eq!(unsatisfied_task_dependencies(&dag[2], &dag), vec!["b"]);
 
         // Self-dependency, unknown dependency, and 3-node cycle.
-        assert!(validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["a"])]).is_err());
-        assert!(validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["nope"])]).is_err());
+        assert!(
+            validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["a"])]).is_err()
+        );
+        assert!(
+            validate_task_dependencies(&[mk("a", ManagedTaskStatus::Open, vec!["nope"])]).is_err()
+        );
         let cycle = vec![
             mk("a", ManagedTaskStatus::Open, vec!["c"]),
             mk("b", ManagedTaskStatus::Open, vec!["a"]),
@@ -864,7 +867,19 @@ updated_at: 2026-12-19T00:00:00Z
             updated_at: None,
         };
         assert!(is_task_settings_locked(&open, Some(&running_rec)));
-        assert!(is_task_settings_locked(&mk("p", ManagedTaskStatus::InProgress, vec![]), None));
-        assert!(is_task_settings_locked(&mk("d", ManagedTaskStatus::Done, vec![]), None));
+        let in_progress = mk("p", ManagedTaskStatus::InProgress, vec![]);
+        assert!(is_task_settings_locked(&in_progress, None));
+        assert!(is_task_settings_locked(&in_progress, Some(&running_rec)));
+        for status in [TaskExecStatus::Failed, TaskExecStatus::Interrupted] {
+            let stopped = TaskExecRecord {
+                status,
+                ..running_rec.clone()
+            };
+            assert!(!is_task_settings_locked(&in_progress, Some(&stopped)));
+        }
+        assert!(is_task_settings_locked(
+            &mk("d", ManagedTaskStatus::Done, vec![]),
+            None
+        ));
     }
 }

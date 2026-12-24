@@ -4,13 +4,17 @@
 //! work-item state machine: it MUST NOT import `crate::orchestrator` or
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
+mod chat_sessions;
 pub(crate) mod dto;
 pub mod git;
+pub(crate) mod handlers_batch;
 pub(crate) mod handlers_definitions;
 pub(crate) mod handlers_runs;
 pub(crate) mod handlers_runtime_ext;
 pub(crate) mod handlers_tasks;
 pub mod runner;
+mod task_recovery;
+mod task_turns;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -54,7 +58,10 @@ impl IcmService {
     /// Registers a cancellation channel for an active standalone runner keyed by `run_key`.
     ///
     /// If a previous sender existed for `run_key`, it is signalled before being replaced.
-    pub async fn register_runner_cancel(&self, run_key: impl Into<String>) -> watch::Receiver<bool> {
+    pub async fn register_runner_cancel(
+        &self,
+        run_key: impl Into<String>,
+    ) -> watch::Receiver<bool> {
         let key = run_key.into();
         let (tx, rx) = watch::channel(false);
         let mut cancels = self.runner_cancels.lock().await;
@@ -134,6 +141,8 @@ impl IcmService {
                     for record in exec_state.tasks.values_mut() {
                         if record.status == TaskExecStatus::Running {
                             record.status = TaskExecStatus::Interrupted;
+                            record.last_error =
+                                Some("ecplane stopped while the agent was working.".to_owned());
                             record.updated_at = Some(now);
                             changed = true;
                         }
@@ -191,6 +200,7 @@ pub(crate) fn repo_roots_for(ws: &WorkspaceConfig) -> BTreeMap<String, PathBuf> 
 /// Builds the combined Axum router for all `/api/icm/*` endpoints.
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(handlers_batch::routes())
         .merge(handlers_definitions::routes())
         .merge(handlers_runs::routes())
         .merge(handlers_runtime_ext::routes())
