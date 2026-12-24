@@ -514,13 +514,15 @@ where
                 }
 
                 let conditional_count = outgoing.iter().filter(|e| is_conditional_edge(e)).count();
-                if default_edges.is_empty() && conditional_count > 1 {
+                let can_match_nothing =
+                    conditional_count > 1 || conditional_count == outgoing.len();
+                if default_edges.is_empty() && can_match_nothing {
                     issues.push(ValidationIssue::warning(
                         "DECISION_MISSING_FALLBACK",
                         Some(id.to_string()),
                         None,
                         format!(
-                            "Decision node '{id}' has {conditional_count} conditional outgoing edges and no is_default fallback edge"
+                            "Decision node '{id}' has {conditional_count} conditional outgoing edge(s) and no is_default fallback edge"
                         ),
                     ));
                 }
@@ -1277,6 +1279,33 @@ mod tests {
             IssueSeverity::Warning
         ));
         assert!(!has_errors(&issues));
+    }
+
+    #[test]
+    fn rule_8_a_single_conditional_way_needs_a_fallback_as_well() {
+        let decision = |default_edge: bool| {
+            let mut only_way = cond_edge("e2", "d", "a", "work_item.work_type", "bug");
+            only_way.is_default = default_edge;
+            wf(
+                "dec-single",
+                vec![
+                    node("start", NodeKind::Start),
+                    node("d", NodeKind::Decision),
+                    node("a", NodeKind::Task),
+                    node("end", NodeKind::End),
+                ],
+                vec![fwd("e1", "start", "d"), only_way, fwd("e3", "a", "end")],
+            )
+        };
+        let has_warning = |workflow: &WorkflowDef| {
+            has_code(
+                &validate_workflow(workflow, all_policies),
+                "DECISION_MISSING_FALLBACK",
+                IssueSeverity::Warning,
+            )
+        };
+        assert!(has_warning(&decision(false)));
+        assert!(!has_warning(&decision(true)));
     }
 
     #[test]

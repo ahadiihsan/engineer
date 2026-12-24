@@ -33,10 +33,7 @@ use engineer_icm::context::{
     detect_context_drift, resolve_context_snapshot, resolve_inputs, resolve_reference_file,
     sha256_digest, validate_task_target_subset, ResolveContextInput,
 };
-use engineer_icm::engine::runtime::{
-    complete_node_with_trunks, request_human_input, request_revision, start_node,
-    update_internal_task, CompleteNodeInput,
-};
+use engineer_icm::engine::{CompleteNodeInput, NodeAction, RunCommand, Waiver};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     is_task_settings_locked, normalize_task_depends_on, validate_task_dependencies,
@@ -520,22 +517,6 @@ fn load_pinned_policies_for_node(
     Ok(policies)
 }
 
-fn compute_artifact_digests(
-    store: &IcmStore,
-    work_item_id: &str,
-    run_id: &str,
-    node_id: &str,
-    attempt: u32,
-) -> Result<BTreeMap<String, String>, IcmError> {
-    let paths = store.list_artifacts(work_item_id, run_id, node_id, attempt)?;
-    let mut digests = BTreeMap::new();
-    for rel_path in paths {
-        let bytes = store.read_artifact(work_item_id, run_id, node_id, attempt, &rel_path)?;
-        digests.insert(rel_path, sha256_digest(&bytes));
-    }
-    Ok(digests)
-}
-
 fn resolve_snapshot(
     store: &IcmStore,
     ws: &WorkspaceConfig,
@@ -758,50 +739,45 @@ fn handle_get_node_context(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    let mut open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
-
-    let mut run = store
-        .load_run(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(|e| e.to_string())?;
-    let node = wf
+    let node = open
+        .workflow
         .node(node_id)
-        .ok_or_else(|| format!("Node '{node_id}' not found in workflow '{}'", wf.id))?
+        .ok_or_else(|| {
+            format!(
+                "Node '{node_id}' not found in workflow '{}'",
+                open.workflow.id
+            )
+        })?
         .clone();
 
-    let latest = run
+    let latest = open
+        .run
         .latest_execution(node_id)
         .ok_or_else(|| format!("Execution not found for node '{node_id}'"))?
         .clone();
 
     let (snapshot, input_statuses) = if latest.status == NodeExecStatus::Ready {
         let now = Utc::now();
-        let snap = resolve_snapshot(&store, &ws, &run, &node, latest.attempt, now)
+        let snap = resolve_snapshot(&store, &ws, &open.run, &node, latest.attempt, now)
             .map_err(|e| e.to_string())?;
-        let start_res = start_node(&mut run, &wf, node_id, latest.attempt, &snap.inputs, now);
-        match start_res {
-            Ok(()) => {
-                store
-                    .save_context_snapshot(work_item_id, run_id, node_id, latest.attempt, &snap)
-                    .map_err(|e| e.to_string())?;
-                store.save_run(&run).map_err(|e| e.to_string())?;
-                let inputs = snap.inputs.clone();
-                (snap, inputs)
-            }
-            Err(err @ IcmError::InputBlocked(_)) => {
-                // Persist snapshot diagnostics, Blocked status, and blocked_reason before returning isError=true.
-                store
-                    .save_context_snapshot(work_item_id, run_id, node_id, latest.attempt, &snap)
-                    .map_err(|e| e.to_string())?;
-                store.save_run(&run).map_err(|e| e.to_string())?;
-                return Err(err.to_string());
-            }
-            Err(err) => return Err(err.to_string()),
+        let action = NodeAction::Start {
+            inputs: snap.inputs.clone(),
+        };
+        let applied = open
+            .apply(RunCommand::node(node_id, latest.attempt, action), now)
+            .map_err(|e| e.to_string())?;
+        store
+            .save_context_snapshot(work_item_id, run_id, node_id, latest.attempt, &snap)
+            .map_err(|e| e.to_string())?;
+        open.commit(&applied).map_err(|e| e.to_string())?;
+        if let Some(reason) = applied.blocked_reason() {
+            return Err(IcmError::InputBlocked(reason.to_owned()).to_string());
         }
+        let inputs = snap.inputs.clone();
+        (snap, inputs)
     } else {
         match store.load_context_snapshot(work_item_id, run_id, node_id, latest.attempt) {
             Ok(snap) => {
@@ -812,11 +788,12 @@ fn handle_get_node_context(
                 let run_dir = store
                     .run_dir(work_item_id, run_id)
                     .map_err(|e| e.to_string())?;
-                let snap = resolve_snapshot(&store, &ws, &run, &node, latest.attempt, Utc::now())
-                    .map_err(|e| e.to_string())?;
+                let snap =
+                    resolve_snapshot(&store, &ws, &open.run, &node, latest.attempt, Utc::now())
+                        .map_err(|e| e.to_string())?;
                 let live_inputs = resolve_inputs(
                     &node,
-                    &run,
+                    &open.run,
                     &run_dir,
                     &snap.excluded_paths,
                     &snap.hard_excluded_paths,
@@ -828,7 +805,8 @@ fn handle_get_node_context(
         }
     };
 
-    let exec = run
+    let exec = open
+        .run
         .latest_execution(node_id)
         .ok_or_else(|| format!("Execution not found for node '{node_id}'"))?;
     let context_drift = detect_context_drift(&snapshot);
@@ -838,16 +816,14 @@ fn handle_get_node_context(
     let artifacts = store
         .list_artifacts(work_item_id, run_id, node_id, exec.attempt)
         .map_err(|e| e.to_string())?;
-    let all_tasks = store
-        .list_managed_tasks(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
     let task_group = node
         .task_policy
         .managed_tasks
         .as_ref()
         .and_then(|p| p.task_group.as_deref());
-    let managed_tasks: Vec<ManagedTask> = all_tasks
-        .into_iter()
+    let managed_tasks: Vec<&ManagedTask> = open
+        .tasks
+        .iter()
         .filter(|t| {
             t.meta.origin_node_id == node_id
                 || t.meta.executor_node_id.as_deref() == Some(node_id)
@@ -857,7 +833,8 @@ fn handle_get_node_context(
 
     let mut authorized_revisions: Vec<Value> = Vec::new();
     let mut seen_rev_targets = BTreeSet::new();
-    let mut declared_rev_edges: Vec<_> = wf
+    let mut declared_rev_edges: Vec<_> = open
+        .workflow
         .edges
         .iter()
         .filter(|e| e.kind == EdgeKind::Revision && e.from == node.id)
@@ -873,7 +850,7 @@ fn handle_get_node_context(
         }
     }
     if node.governance.allow_unlisted_ancestor_revision {
-        for ancestor_id in forward_ancestors(&wf, &node.id) {
+        for ancestor_id in forward_ancestors(&open.workflow, &node.id) {
             if seen_rev_targets.insert(ancestor_id.clone()) {
                 authorized_revisions.push(json!({
                     "target_node_id": ancestor_id,
@@ -1063,33 +1040,23 @@ fn handle_update_internal_task(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    let mut open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
+    let action = NodeAction::UpdateInternalTask {
+        task_id: task_id.to_owned(),
+        status,
+        waiver: Waiver {
+            reason: waiver_reason,
+            waived_by,
+        },
+    };
+    let command = RunCommand::node(node_id, expected_attempt, action);
+    let applied = open.apply(command, Utc::now()).map_err(|e| e.to_string())?;
+    open.commit(&applied).map_err(|e| e.to_string())?;
 
-    let mut run = store
-        .load_run(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let now = Utc::now();
-    update_internal_task(&mut run, node_id, expected_attempt, task_id, status, now)
-        .map_err(|e| e.to_string())?;
-
-    if status == InternalTaskStatus::Skipped {
-        if let Some(exec) = run
-            .executions
-            .iter_mut()
-            .find(|e| e.node_id == node_id && e.attempt == expected_attempt)
-        {
-            if let Some(task) = exec.internal_tasks.iter_mut().find(|t| t.id == task_id) {
-                task.waiver_reason = waiver_reason;
-                task.waived_by = waived_by;
-            }
-        }
-    }
-
-    store.save_run(&run).map_err(|e| e.to_string())?;
-
-    let internal_tasks = run
+    let internal_tasks = open
+        .run
         .latest_execution(node_id)
         .map(|e| e.internal_tasks.clone())
         .unwrap_or_default();
@@ -1565,15 +1532,12 @@ fn handle_request_human_input(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(|e| e.to_string())?;
-
-    let mut run = store
-        .load_run(work_item_id, run_id)
+    let mut open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
     let now = Utc::now();
-    request_human_input(&mut run, node_id, expected_attempt, now).map_err(|e| e.to_string())?;
+    let command = RunCommand::node(node_id, expected_attempt, NodeAction::RequestHumanInput);
+    let applied = open.apply(command, now).map_err(|e| e.to_string())?;
 
     let entry = format!(
         "## Human Input Requested ({})\n\n{}",
@@ -1583,7 +1547,7 @@ fn handle_request_human_input(
     store
         .append_decision(work_item_id, run_id, node_id, expected_attempt, &entry)
         .map_err(|e| e.to_string())?;
-    store.save_run(&run).map_err(|e| e.to_string())?;
+    open.commit(&applied).map_err(|e| e.to_string())?;
 
     Ok(json!({
         "work_item_id": work_item_id,
@@ -1591,7 +1555,7 @@ fn handle_request_human_input(
         "node_id": node_id,
         "attempt": expected_attempt,
         "status": NodeExecStatus::WaitingHuman,
-        "run_status": run.status,
+        "run_status": open.run.status,
         "question": question,
         "session_boundary": {
             "start_new_session": true,
@@ -1628,70 +1592,32 @@ fn handle_complete_node(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    let mut open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
+    let submission = CompleteNodeInput {
+        outcome,
+        data,
+        actor_id: Some("mcp".to_owned()),
+        actor_role: None,
+        summary,
+    };
+    let applied = open
+        .complete(node_id, expected_attempt, submission, Utc::now())
+        .map_err(|e| e.to_string())?;
+    open.commit(&applied).map_err(|e| e.to_string())?;
 
-    let mut run = store
-        .load_run(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(|e| e.to_string())?;
-    let work_item = store
-        .load_work_item(work_item_id)
-        .map_err(|e| e.to_string())?;
-    let tasks = store
-        .list_managed_tasks(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let exec_state = store
-        .load_execution_state(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-
-    let _ = verify_latest_attempt(&run, node_id, expected_attempt).map_err(|e| e.to_string())?;
-    let artifact_digests =
-        compute_artifact_digests(&store, work_item_id, run_id, node_id, expected_attempt)
-            .map_err(|e| e.to_string())?;
-
-    let now = Utc::now();
-    let newly_ready = complete_node_with_trunks(
-        &mut run,
-        &wf,
-        &work_item,
-        &tasks,
-        Some(&exec_state.trunks),
-        node_id,
-        expected_attempt,
-        CompleteNodeInput {
-            outcome,
-            data,
-            actor_id: Some("mcp".to_owned()),
-            actor_role: None,
-            summary,
-        },
-        &artifact_digests,
-        now,
-    )
-    .map_err(|e| e.to_string())?;
-
+    let run = &open.run;
+    let newly_ready = applied.ready_nodes();
     let exec = run
         .executions
         .iter()
         .find(|e| e.node_id == node_id && e.attempt == expected_attempt)
         .ok_or_else(|| format!("Execution missing after completing node '{node_id}'"))?;
-    let candidate_digest = if let Some(ref result) = exec.result {
-        store
-            .save_node_result(work_item_id, run_id, node_id, expected_attempt, result)
-            .map_err(|e| e.to_string())?;
-        Some(result.candidate_digest.clone())
-    } else {
-        None
-    };
+    let candidate_digest = exec.result.as_ref().map(|r| r.candidate_digest.clone());
     let status = exec.status;
     let governance_state = exec.governance_state;
     let epoch = exec.epoch;
-
-    store.save_run(&run).map_err(|e| e.to_string())?;
 
     let instruction = if status == NodeExecStatus::AwaitingApproval {
         "Candidate result saved and node entered AwaitingApproval. Start a fresh session or pause until a human records the approval decision.".to_owned()
@@ -1742,50 +1668,28 @@ fn handle_request_revision(
 
     let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
     let store = store_for(global_config_path, &ws);
-    let _file_lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
+    let mut open = store
+        .open_run(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
         .map_err(|e| e.to_string())?;
+    let action = NodeAction::Revise {
+        target_node_id: target_node_id.to_owned(),
+        reason: reason.to_owned(),
+        actor_id: "mcp".to_owned(),
+    };
+    let command = RunCommand::node(from_node_id, expected_attempt, action);
+    let applied = open.apply(command, Utc::now()).map_err(|e| e.to_string())?;
+    // The server owns the agents and worktrees of the voided steps and does not hear about this,
+    // so they stay as they are.
+    open.commit(&applied).map_err(|e| e.to_string())?;
 
-    let mut run = store
-        .load_run(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(|e| e.to_string())?;
-    let mut tasks = store
-        .list_managed_tasks(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let original_tasks = tasks.clone();
-    let exec_state = store
-        .load_execution_state(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-
-    let now = Utc::now();
-    let new_attempt = request_revision(
-        &mut run,
-        &wf,
-        &mut tasks,
-        &exec_state,
-        from_node_id,
-        expected_attempt,
-        target_node_id,
-        reason.to_owned(),
-        "mcp".to_owned(),
-        now,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let mut reconciled_task_ids = Vec::new();
-    for (task, orig) in tasks.iter().zip(original_tasks.iter()) {
-        if task != orig {
-            store
-                .save_managed_task(work_item_id, run_id, task)
-                .map_err(|e| e.to_string())?;
-            reconciled_task_ids.push(task.meta.id.clone());
-        }
-    }
-
-    store.save_run(&run).map_err(|e| e.to_string())?;
+    let run = &open.run;
+    let new_attempt = applied
+        .new_attempt()
+        .ok_or_else(|| format!("No new attempt for node '{target_node_id}'"))?;
+    let reconciled_task_ids: Vec<&str> = applied
+        .changed_tasks()
+        .map(|task| task.meta.id.as_str())
+        .collect();
 
     Ok(json!({
         "work_item_id": work_item_id,
@@ -2259,7 +2163,7 @@ fn handle_propose_work_items(args: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use engineer_core::config::init_workspace;
-    use engineer_icm::engine::runtime::start_run;
+    use engineer_icm::engine::start_run;
     use engineer_icm::model::{
         ArtifactContract, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind, GovernanceSpec,
         IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, NodeContextSpec, NodeKind,
@@ -2728,10 +2632,11 @@ mod tests {
         assert!(decisions.contains("Should v1 support export?"));
 
         // Resume node back to Running (simulating human reply) so completion succeeds.
-        let mut run = store.load_run("wi-1", "run-1").expect("load run");
-        engineer_icm::engine::runtime::submit_human_input(&mut run, "draft", 1, Utc::now())
-            .expect("resume running");
-        store.save_run(&run).expect("save run");
+        let mut open = store.open_run("wi-1", "run-1", 1_000).expect("open run");
+        let command = RunCommand::node("draft", 1, NodeAction::SubmitHumanInput);
+        let applied = open.apply(command, Utc::now()).expect("apply");
+        open.commit(&applied).expect("save run");
+        drop(open);
 
         // 6. icm_create_managed_tasks stamps origin metadata + default task_group
         let (is_err, tasks_payload, text) = call_rpc(

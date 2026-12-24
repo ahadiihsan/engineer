@@ -20,7 +20,7 @@ use chrono::Utc;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::rag::ContextResourcesRegistry;
 use engineer_icm::context::{resolve_context_snapshot, ResolveContextInput};
-use engineer_icm::engine::runtime::{complete_node_with_trunks, CompleteNodeInput};
+use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     AutomationCapability, ContextSnapshot, EnforcementLevel, ExecutionProfile, IcmWorkItem,
@@ -38,8 +38,8 @@ use crate::icm::chat_sessions::{
 };
 use crate::icm::dto::{RunDetailDto, RunLookupQuery};
 use crate::icm::handlers_runs::{
-    build_run_detail, compute_artifact_digests, load_pinned_policies_for_node,
-    resolve_work_item_id, run_lock_key, verify_latest_attempt, RUN_LOCK_TIMEOUT_MS,
+    build_run_detail, load_pinned_policies_for_node, open_run, resolve_work_item_id,
+    verify_latest_attempt,
 };
 use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, repo_roots_for};
@@ -1041,22 +1041,9 @@ async fn run_automation_handler(
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, q.work_item_id.as_deref())?;
 
-    let lock = state
-        .icm
-        .run_lock(&run_lock_key(&ws.id, &work_item_id, &run_id))
-        .await;
-    let _in_proc = lock.lock().await;
-    let _file_lock = store
-        .acquire_run_lock(&work_item_id, &run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(icm_err_to_api)?;
-
-    let mut run = store
-        .load_run(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let wf = store
-        .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
-        .map_err(icm_err_to_api)?;
-    let node = wf
+    let (_inproc, mut open) = open_run(&state, &ws.id, &store, &work_item_id, &run_id).await?;
+    let node = open
+        .workflow
         .node(&node_id)
         .ok_or_else(|| ApiError::not_found(format!("Node `{node_id}` not found")))?;
 
@@ -1072,11 +1059,11 @@ async fn run_automation_handler(
         ))
     })?;
 
-    let exec_idx = verify_latest_attempt(&run, &node_id, body.expected_attempt)?;
-    if run.executions[exec_idx].status != NodeExecStatus::Running {
+    let exec_idx = verify_latest_attempt(&open.run, &node_id, body.expected_attempt)?;
+    if open.run.executions[exec_idx].status != NodeExecStatus::Running {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "Node `{node_id}` must be `running` before executing automation (found `{:?}`)",
-            run.executions[exec_idx].status
+            open.run.executions[exec_idx].status
         ))));
     }
 
@@ -1102,24 +1089,6 @@ async fn run_automation_handler(
         )
         .map_err(icm_err_to_api)?;
 
-    let work_item = store
-        .load_work_item(&work_item_id)
-        .map_err(icm_err_to_api)?;
-    let tasks = store
-        .list_managed_tasks(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let exec_state = store
-        .load_execution_state(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let digests = compute_artifact_digests(
-        &store,
-        &work_item_id,
-        &run_id,
-        &node_id,
-        body.expected_attempt,
-    )
-    .map_err(icm_err_to_api)?;
-
     let mut data: BTreeMap<String, Value> = BTreeMap::new();
     data.insert("exit_code".to_owned(), json!(exit_code));
     data.insert("succeeded".to_owned(), json!(succeeded));
@@ -1133,31 +1102,12 @@ async fn run_automation_handler(
         summary: format!("Automation `{cmd_display}` exited with code {exit_code}."),
     };
 
-    complete_node_with_trunks(
-        &mut run,
-        &wf,
-        &work_item,
-        &tasks,
-        Some(&exec_state.trunks),
-        &node_id,
-        body.expected_attempt,
-        input,
-        &digests,
-        Utc::now(),
-    )
-    .map_err(icm_err_to_api)?;
+    let applied = open
+        .complete(&node_id, body.expected_attempt, input, Utc::now())
+        .map_err(icm_err_to_api)?;
+    open.commit(&applied).map_err(icm_err_to_api)?;
 
-    if let Some(res) = run
-        .latest_execution(&node_id)
-        .and_then(|exec| exec.result.as_ref())
-    {
-        store
-            .save_node_result(&work_item_id, &run_id, &node_id, body.expected_attempt, res)
-            .map_err(icm_err_to_api)?;
-    }
-    store.save_run(&run).map_err(icm_err_to_api)?;
-
-    let detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    let detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
     let output_preview = evidence.chars().take(1200).collect();
 
     Ok(Json(RunAutomationResponse {

@@ -67,6 +67,12 @@ impl NodeExecStatus {
             Self::Completed | Self::Failed | Self::Skipped | Self::Superseded | Self::Cancelled
         )
     }
+
+    /// Returns `true` while somebody can work on this execution. A `Pending` one still waits for
+    /// the steps before it.
+    pub fn is_open(self) -> bool {
+        !self.is_terminal() && self != Self::Pending
+    }
 }
 
 /// Structured reason explaining why a node execution was cancelled.

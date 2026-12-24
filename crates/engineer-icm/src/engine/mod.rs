@@ -1,12 +1,26 @@
-//! Pure runtime evaluation and state-transition engine for ICM workflows.
+//! The rules of a workflow run, without any reading or writing of files.
+//!
+//! [`apply`] is the only way to change a run. It takes a run and a command and returns the changed
+//! run together with what the caller has to do about it. Whatever it accepts leaves an unfinished
+//! run with at least one of its [`next_actions`].
 
+mod apply;
+mod attempt;
+pub mod command;
+mod digest;
 pub mod evaluator;
-pub mod runtime;
+mod finish;
+mod join;
+mod next_actions;
+mod propagate;
+mod redo;
+mod status;
+mod work;
 
+pub use apply::apply;
+pub use command::{Applied, NodeAction, RunCommand, RunEffect, RunFacts, Waiver};
+pub use digest::compute_candidate_digest;
 pub use evaluator::{evaluate_condition, EvalContext};
-pub use runtime::{
-    approve_node, approve_node_with_trunks, cancel_node, complete_node, compute_candidate_digest,
-    fail_node, recompute_run_status, reopen_completed_node, request_human_input, request_revision,
-    resolve_reconciliation, retry_node, start_node, start_run, submit_human_input,
-    update_internal_task, CompleteNodeInput,
-};
+pub use finish::CompleteNodeInput;
+pub use next_actions::{next_actions, NextAction, NextActionKind};
+pub use work::start_run;
