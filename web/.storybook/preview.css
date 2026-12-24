@@ -1,0 +1,12 @@
+@import "tailwindcss" source(none);
+@import "./no-default-palette.css";
+@import "../ds/theme.css";
+@source "../ds";
+@source "./preview.tsx";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}

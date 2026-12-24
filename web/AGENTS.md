@@ -1,3 +1,13 @@
+# ecplane design system
+
+We are replacing BoardUI with our own design system in `ds/`. This section wins over the BoardUI rules below, which only describe the screens that have not moved yet.
+
+- Build new UI from `ds/`. Do not add BoardUI components or use BoardUI tokens in new code.
+- Missing a part? Add it to `ds/` with a story in `ds/stories/` and a test, then use it.
+- Colours, text styles, corners and shadows come from `ds/theme.css`. Colour only means a state. Black (`ink`) is for the main action and for what is selected; use one `primary` button per view.
+- Join classes with `cx` from `ds/cx.ts`. Behaviour and keyboard support come from `react-aria-components`.
+- Run `npm run storybook` and open http://127.0.0.1:6006 to see everything. Check both themes and the Accessibility panel.
+
 <!-- boardui:rules:start -->
 # BoardUI design rules
 

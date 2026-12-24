@@ -1,0 +1,127 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { RiAddLine } from "@remixicon/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { Button, IconButton } from "./Button";
+import { cx } from "./cx";
+import { FilterGroup } from "./FilterGroup";
+import { NavItem } from "./NavItem";
+import { SearchField, TextField } from "./TextField";
+import { Status } from "./Status";
+
+afterEach(cleanup);
+
+describe("cx", () => {
+  test("keeps a text size next to a text colour", () => {
+    expect(cx("text-label", "text-ink")).toBe("text-label text-ink");
+  });
+
+  test("lets the last corner size win", () => {
+    expect(cx("rounded-control", "rounded-card")).toBe("rounded-card");
+  });
+});
+
+describe("Button", () => {
+  test("runs its action", () => {
+    const onPress = vi.fn();
+    render(<Button onPress={onPress}>Save</Button>);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onPress).toHaveBeenCalledOnce();
+  });
+
+  test("does not run twice while it is working, and keeps its name", () => {
+    const onPress = vi.fn();
+    render(<Button isPending onPress={onPress}>Save</Button>);
+    const button = screen.getByRole("button", { name: /Save/ });
+    fireEvent.click(button);
+    expect(onPress).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["Button", <Button key="b" isPending>Save</Button>],
+    ["IconButton", <IconButton key="i" isPending icon={RiAddLine} label="Save" />],
+  ])("a working %s says so to screen readers", (_name, button) => {
+    render(button);
+    expect(screen.getByRole("progressbar", { name: "Working" })).toBeTruthy();
+  });
+
+  test("does nothing when disabled", () => {
+    const onPress = vi.fn();
+    render(<Button isDisabled onPress={onPress}>Save</Button>);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(onPress).not.toHaveBeenCalled();
+  });
+});
+
+test("IconButton is announced by its label", () => {
+  render(<IconButton icon={RiAddLine} label="New work item" />);
+  expect(screen.getByRole("button", { name: "New work item" })).toBeTruthy();
+});
+
+describe("FilterGroup", () => {
+  const options = [{ id: "all", label: "All" }, { id: "issues", label: "Issues", count: 3 }];
+
+  test("reports the filter that was picked", () => {
+    const onChange = vi.fn();
+    render(<FilterGroup label="Filter work items" options={options} value="all" onChange={onChange} />);
+    fireEvent.click(screen.getByRole("radio", { name: /Issues/ }));
+    expect(onChange).toHaveBeenCalledWith("issues");
+  });
+
+  test("pressing the picked filter again changes nothing", () => {
+    const onChange = vi.fn();
+    render(<FilterGroup label="Filter work items" options={options} value="all" onChange={onChange} />);
+    fireEvent.click(screen.getByRole("radio", { name: "All" }));
+    expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+describe("NavItem", () => {
+  test("marks the page you are on", () => {
+    render(<NavItem icon="board" label="Board" isCurrent />);
+    expect(screen.getByRole("button", { name: "Board" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  test("keeps its name when the sidebar is collapsed", () => {
+    render(<NavItem icon="board" label="Board" isCollapsed />);
+    expect(screen.getByRole("button", { name: "Board" })).toBeTruthy();
+  });
+});
+
+describe("fields", () => {
+  test("an error replaces the hint and is tied to the input", () => {
+    render(<TextField label="Name" hint="Shown on the board" error="Name is required" />);
+    const input = screen.getByRole("textbox", { name: "Name" });
+    const described = document.getElementById(input.getAttribute("aria-describedby")?.split(" ")[0] ?? "");
+    expect(described?.textContent).toBe("Name is required");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.queryByText("Shown on the board")).toBeNull();
+  });
+
+  test("a required field left empty is marked when the form is sent", () => {
+    const onSubmit = vi.fn((event) => event.preventDefault());
+    render(<form onSubmit={onSubmit}><TextField label="Name" isRequired /></form>);
+    const input = screen.getByRole<HTMLInputElement>("textbox", { name: "Name" });
+    act(() => void input.form?.requestSubmit());
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+  });
+
+  test("an error from the server does not stop the form being sent again", () => {
+    const onSubmit = vi.fn((event) => event.preventDefault());
+    render(<form onSubmit={onSubmit}><TextField label="Name" defaultValue="shop" error="That name is taken" /></form>);
+    act(() => void screen.getByRole<HTMLInputElement>("textbox").form?.requestSubmit());
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+
+  test("Escape clears a search", () => {
+    const onChange = vi.fn();
+    render(<SearchField label="Search cards" value="login" onChange={onChange} />);
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" });
+    expect(onChange).toHaveBeenCalledWith("");
+  });
+});
+
+test("Status says its state in words, not only in colour", () => {
+  render(<Status tone="attention">Needs you</Status>);
+  expect(screen.getByText("Needs you")).toBeTruthy();
+});

@@ -1,0 +1,101 @@
+/* ecplane design system: every colour, text style, corner and shadow.
+ *
+ * Seeded from the app's own sidebar and topbar. Black (ink) leads: it is used
+ * for main actions and for what is selected. Colour only ever means a state.
+ * theme.test.ts checks that both themes stay readable. */
+
+@theme static {
+  /* Text and main actions */
+  --color-ink: #1c1d20;
+  --color-ink-pressed: #34363b;
+  --color-ink-soft: #4a515d;
+  --color-ink-muted: #59616c;
+  --color-on-ink: #ffffff;
+
+  /* Surfaces: the page, what sits on it, and a row under the pointer */
+  --color-ground: #f5f6f8;
+  --color-surface: #ffffff;
+  --color-hover: #ebedf0;
+
+  /* Lines */
+  --color-line: #e2e4e9;
+  --color-line-strong: #d4d7dd;
+  --color-line-hover: #a4a8b0;
+
+  /* States: a dot, words, and the tint behind them */
+  --color-signal: #ea5b1c;
+  --color-signal-text: #a93612;
+  --color-signal-soft: #fff4ed;
+  --color-ok: #5f7a4f;
+  --color-ok-text: #4d6240;
+  --color-ok-soft: #e9eee6;
+  --color-warn: #a8701a;
+  --color-warn-text: #694313;
+  --color-warn-soft: #fff0d1;
+  --color-fail: #c22a44;
+  --color-fail-text: #a21b32;
+  --color-fail-soft: #fbe9ec;
+  --color-fail-solid: #a21b32;
+  --color-on-fail: #ffffff;
+
+  /* Text styles */
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.625rem;
+  --text-title--font-weight: 600;
+  --text-heading: 1rem;
+  --text-heading--line-height: 1.375rem;
+  --text-heading--font-weight: 600;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-body--font-weight: 400;
+  --text-label: 0.875rem;
+  --text-label--line-height: 1.25rem;
+  --text-label--font-weight: 500;
+  --text-compact: 0.8125rem;
+  --text-compact--line-height: 1.125rem;
+  --text-compact--font-weight: 500;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-caption--font-weight: 500;
+
+  /* Corners, from the smallest part to the whole page panel */
+  --radius-control: 0.5rem;
+  --radius-card: 0.75rem;
+  --radius-panel: 1rem;
+  --radius-shell: 1.5rem;
+
+  /* Shadows: a panel at rest, and something floating above the page */
+  --shadow-rest: 0 1px 2px rgb(28 29 32 / 0.05);
+  --shadow-float: 0 8px 24px rgb(28 29 32 / 0.12), 0 2px 6px rgb(28 29 32 / 0.06);
+}
+
+.dark {
+  --color-ink: #f4f5f7;
+  --color-ink-pressed: #d4d7dd;
+  --color-ink-soft: #b5bbc4;
+  --color-ink-muted: #9ca0a8;
+  --color-on-ink: #1c1e22;
+
+  --color-ground: #121316;
+  --color-surface: #1c1e22;
+  --color-hover: #2e3238;
+
+  --color-line: #26292e;
+  --color-line-strong: #2e3238;
+  --color-line-hover: #4b4f58;
+
+  --color-signal: #f26a2e;
+  --color-signal-text: #ffa986;
+  --color-signal-soft: #3b231c;
+  --color-ok: #8aa67c;
+  --color-ok-text: #aac59c;
+  --color-ok-soft: #303632;
+  --color-warn: #e0a84e;
+  --color-warn-text: #f6cc8e;
+  --color-warn-soft: #443222;
+  --color-fail: #ff7d8c;
+  --color-fail-text: #ff9ca8;
+  --color-fail-soft: #43262b;
+  --color-fail-solid: #ff9ca8;
+  --color-on-fail: #1c1e22;
+}
