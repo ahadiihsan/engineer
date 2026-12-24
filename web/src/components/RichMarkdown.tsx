@@ -4,6 +4,7 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import mermaid from "mermaid";
 import type { ChatCitation } from "../types";
+import { linkRemoteImages } from "../utils/remoteImages";
 import { CitationPopover, citationAriaLabel } from "./CitationPopover";
 
 marked.setOptions({
@@ -278,7 +279,7 @@ export function RichMarkdown({
   const safeHtml = useMemo(() => {
     if (!trimmed) return "";
     const rawHtml = marked.parse(trimmed) as string;
-    return DOMPurify.sanitize(rawHtml, {
+    return DOMPurify.sanitize(linkRemoteImages(rawHtml), {
       USE_PROFILES: { html: true },
     });
   }, [trimmed]);

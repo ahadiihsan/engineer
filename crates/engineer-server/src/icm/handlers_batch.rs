@@ -229,7 +229,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .expect("request");
-        let resp = crate::http::router::build(Arc::clone(&env.state))
+        let resp = crate::http::router::routes(Arc::clone(&env.state))
             .oneshot(req)
             .await
             .expect("response");

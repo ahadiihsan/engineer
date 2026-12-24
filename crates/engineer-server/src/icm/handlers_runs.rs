@@ -1767,7 +1767,7 @@ mod tests {
             .expect("init ws");
         fs::write(ws.artifacts_dir.join("guide.md"), "# Product Guide v1\n").expect("write guide");
         let state = crate::app_state(global_cfg);
-        let router = crate::http::router::build(Arc::clone(&state));
+        let router = crate::http::router::routes(Arc::clone(&state));
         TestEnv {
             tmp,
             ws,

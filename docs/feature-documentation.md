@@ -238,7 +238,7 @@ sequenceDiagram
 | **Orchestrator Usage** | Used exclusively by background task execution (`ApprovalLevel::Auto`) | Never used by orchestrator |
 | **Media Attachments** | Supported (`POST /attachments`, <= 20 MiB, magic-byte check) and mounted in context manifests | Not supported |
 | **Model & Effort Picker** | Unified `ModelSelector` (groups model effort variants + `Faster` ↔ `Smarter` thinking-level control) | Uses runner default or session launch flags |
-| **Live Supervision** | Reattachable via `ChatHub` (CSWSH origin-guarded); replays JSONL + streams live events; inline approval cards (`ask`, `auto_edits`, `auto`) & DOMPurify-sanitized Markdown | Reattachable via `SessionHub` (CSWSH origin-guarded); replays ring buffer + streams PTY output |
+| **Live Supervision** | Reattachable via `ChatHub` (signed-in, same-origin only); replays JSONL + streams live events; inline approval cards (`ask`, `auto_edits`, `auto`) & DOMPurify-sanitized Markdown | Reattachable via `SessionHub` (signed-in, same-origin only); replays ring buffer + streams PTY output |
 
 ---
 

@@ -1,16 +1,26 @@
 //! Top-level Axum router composition.
 //!
-//! Merges each feature's sub-router, applies the local-origin CSRF guard, and
-//! serves the embedded Web UI SPA as fallback.
+//! Merges each feature's sub-router, serves the embedded Web UI SPA as fallback, and
+//! protects all of it.
 
 use std::sync::Arc;
 
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
+use crate::http::access::Access;
 use crate::{context_resources, embeddings, features, github, http, settings, AppState};
 
-pub(crate) fn build(state: Arc<AppState>) -> Router {
+/// Everything the server answers, behind [`http::middleware::protect`].
+pub(crate) fn build(state: Arc<AppState>, access: Arc<Access>) -> Router {
+    routes(state).layer(axum::middleware::from_fn_with_state(
+        access,
+        http::middleware::protect,
+    ))
+}
+
+/// The handlers without protection. Only [`build`] and tests may use this.
+pub(crate) fn routes(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(features::workspaces::routes())
         .merge(features::dashboard::routes())
@@ -22,7 +32,6 @@ pub(crate) fn build(state: Arc<AppState>) -> Router {
         .merge(context_resources_routes())
         .merge(github_routes())
         .merge(crate::icm::routes())
-        .layer(axum::middleware::from_fn(http::middleware::origin_guard))
         .fallback(http::assets::serve_static)
         .with_state(state)
 }

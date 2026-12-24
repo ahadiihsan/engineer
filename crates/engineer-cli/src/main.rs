@@ -136,6 +136,9 @@ enum Commands {
         /// Port to bind the local web server
         #[arg(long, default_value_t = 4321)]
         port: u16,
+        /// Print the link that signs a browser in, without starting the server
+        #[arg(long)]
+        print_link: bool,
     },
 
     /// Start the stdio MCP server for IDE and CLI coding agents
@@ -448,8 +451,12 @@ fn run(cli: Cli) -> Result<(), EngineerError> {
                 }
             }
         }
-        Commands::Ui { port } => {
+        Commands::Ui { port, print_link } => {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if print_link {
+                println!("{}", engineer_server::sign_in_link(&global_cfg, addr)?);
+                return Ok(());
+            }
             let rt = tokio::runtime::Runtime::new().map_err(|e| EngineerError::CommandFailed {
                 cmd: "tokio runtime".to_string(),
                 reason: e.to_string(),

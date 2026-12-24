@@ -48,7 +48,16 @@ pub fn load_or_create_key(
         key.copy_from_slice(&decoded);
         return Ok(key);
     }
+    load_or_create_key_file(global_config_path, filename, op_prefix)
+}
 
+/// Loads or atomically creates a `0o600` key file named `filename` beside
+/// `global_config_path`.
+pub fn load_or_create_key_file(
+    global_config_path: &Path,
+    filename: &str,
+    op_prefix: &str,
+) -> Result<[u8; 32]> {
     let path = key_file_path(global_config_path, filename);
     if path.exists() {
         let raw = std::fs::read_to_string(&path).map_err(|source| EngineerError::Io {
@@ -106,7 +115,7 @@ pub fn load_or_create_key(
             Ok(key)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            load_or_create_key(global_config_path, filename, env_var, op_prefix)
+            load_or_create_key_file(global_config_path, filename, op_prefix)
         }
         Err(source) => Err(EngineerError::Io { path, source }),
     }

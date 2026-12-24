@@ -10,6 +10,13 @@ use super::error::ApiError;
 #[folder = "../../web/dist"]
 struct WebAssets;
 
+/// Whether a path is one of the page's own files. They are the same for everyone, unlike
+/// the page itself, which is only shown to a signed-in browser.
+pub(crate) fn is_public(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    path != "index.html" && WebAssets::get(path).is_some()
+}
+
 pub(crate) async fn serve_static(uri: Uri) -> Response {
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
         return ApiError::not_found("Unknown Engineer API endpoint").into_response();
