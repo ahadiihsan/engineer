@@ -38,9 +38,9 @@ export const Navigation: Story = {
         <NavItem icon="settings" label="Settings" />
       </nav>
       <nav aria-label="Collapsed" className="flex flex-col gap-1">
-        <NavItem icon="dashboard" label="Dashboard" isCollapsed shortcut="⌥1" />
-        <NavItem icon="board" label="Board" isCollapsed isCurrent shortcut="⌥3" />
-        <NavItem icon="settings" label="Settings" isCollapsed shortcut="⌥4" />
+        <NavItem icon="dashboard" label="Dashboard" isRail shortcut={{ label: "Option + 1", keys: "Alt+1" }} />
+        <NavItem icon="board" label="Board" isRail isCurrent shortcut={{ label: "Option + 3", keys: "Alt+3" }} />
+        <NavItem icon="settings" label="Settings" isRail shortcut={{ label: "Option + 4", keys: "Alt+4" }} />
       </nav>
     </div>
   ),

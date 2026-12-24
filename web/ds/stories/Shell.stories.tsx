@@ -1,24 +1,26 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { RiAddLine, RiArrowDownSLine, RiFolder3Line, RiLayoutLeftLine } from "@remixicon/react";
+import { RiAddLine, RiArrowDownSLine, RiFolder3Line } from "@remixicon/react";
 import { useState } from "react";
-import { Button, IconButton } from "../Button";
-import { cx } from "../cx";
+import { Button } from "../Button";
 import { FilterGroup } from "../FilterGroup";
-import type { IconName } from "../Icon";
-import { NavItem } from "../NavItem";
+import { AppFrame } from "../navigation/AppFrame";
+import { Sidebar } from "../navigation/Sidebar";
+import { Topbar } from "../navigation/Topbar";
+import type { NavigationItem } from "../navigation/types";
 import { Status, type State } from "../Status";
 import { SearchField } from "../TextField";
+import { ThemeSwitch, type Theme } from "../ThemeSwitch";
 
 const meta: Meta = { title: "In context/Shell and board", tags: ["!autodocs"], parameters: { isPage: true } };
 export default meta;
 type Story = StoryObj;
 
-const PAGES: { icon: IconName; label: string }[] = [
-  { icon: "dashboard", label: "Dashboard" },
-  { icon: "workspaces", label: "Workspaces" },
-  { icon: "board", label: "Board" },
-  { icon: "settings", label: "Settings" },
-  { icon: "icm", label: "ICM" },
+const PAGES: NavigationItem<string>[] = [
+  { id: "dashboard", icon: "dashboard", label: "Dashboard" },
+  { id: "workspaces", icon: "workspaces", label: "Workspaces" },
+  { id: "board", icon: "board", label: "Board" },
+  { id: "settings", icon: "settings", label: "Settings" },
+  { id: "icm", icon: "icm", label: "ICM" },
 ];
 
 interface Card { id: string; title: string; status?: { state: State; text: string } }
@@ -56,41 +58,6 @@ function BoardCard({ id, title, status }: Card) {
   );
 }
 
-function Sidebar({ page, onPage }: { page: string; onPage: (page: string) => void }) {
-  const [isCollapsed, setCollapsed] = useState(false);
-  return (
-    <aside className={cx("my-3 flex shrink-0 flex-col gap-3 px-2", isCollapsed ? "w-13" : "w-54")}>
-      <div className="flex h-12 items-center justify-between ps-2">
-        {!isCollapsed && (
-          <>
-            <img src="/ecplane-logo-light.webp" alt="ecplane" width={4096} height={1403} className="h-9 w-auto dark:hidden" />
-            <img src="/ecplane-logo-dark.webp" alt="ecplane" width={4096} height={1403} className="hidden h-9 w-auto dark:block" />
-          </>
-        )}
-        <IconButton
-          size="small"
-          icon={RiLayoutLeftLine}
-          label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          onPress={() => setCollapsed((current) => !current)}
-          className={cx(isCollapsed && "-ms-1.5")}
-        />
-      </div>
-      <nav aria-label="Main navigation" className="flex flex-col gap-1">
-        {PAGES.map(({ icon, label }) => (
-          <NavItem
-            key={label}
-            icon={icon}
-            label={label}
-            isCollapsed={isCollapsed}
-            isCurrent={page === label}
-            onPress={() => onPage(label)}
-          />
-        ))}
-      </nav>
-    </aside>
-  );
-}
-
 function Toolbar() {
   const [filter, setFilter] = useState("all");
   return (
@@ -120,30 +87,44 @@ function Toolbar() {
   );
 }
 
-function ShellDemo() {
-  const [page, setPage] = useState("Board");
+function ShellDemo({ isTopbar = false, startsAsRail = false }: { isTopbar?: boolean; startsAsRail?: boolean }) {
+  const [page, setPage] = useState("board");
+  const [isRail, setRail] = useState(startsAsRail);
+  const [theme, setTheme] = useState<Theme>("light");
+  const variant = isTopbar || isRail ? "icon" : "wide";
+  const shared = {
+    items: PAGES,
+    current: page,
+    onSelect: setPage,
+    // In Storybook the toolbar decides the theme, so this one only moves.
+    tools: <ThemeSwitch variant={variant} theme={theme} onChange={setTheme} />,
+  };
   return (
-    <div className="flex h-dvh min-h-150 bg-ground">
-      <Sidebar page={page} onPage={setPage} />
-      <main className="my-3 me-4 flex min-w-0 flex-1 flex-col overflow-hidden rounded-shell border border-line bg-surface shadow-rest">
-        <h1 className="sr-only">{page}</h1>
-        <Toolbar />
-        <div className="flex min-h-0 flex-1 gap-4 overflow-auto p-4">
-          {COLUMNS.map(({ title, cards }) => (
-            <section key={title} aria-label={title} className="flex min-w-56 flex-1 flex-col rounded-panel border border-line bg-ground">
-              <header className="flex items-center gap-2 border-b border-line px-3.5 py-2.5">
-                <h2 className="text-heading">{title}</h2>
-                <span className="ms-auto font-mono text-caption text-ink-soft">{cards.length}</span>
-              </header>
-              <div className="flex flex-col gap-2.5 p-2.5">
-                {cards.map((card) => <BoardCard key={card.id} {...card} />)}
-              </div>
-            </section>
-          ))}
-        </div>
-      </main>
-    </div>
+    <AppFrame
+      hasSidebar={!isTopbar}
+      navigation={
+        isTopbar ? <Topbar {...shared} /> : <Sidebar {...shared} isRail={isRail} onToggle={() => setRail(!isRail)} />
+      }
+    >
+      <h1 className="sr-only">Board</h1>
+      <Toolbar />
+      <div className="flex min-h-0 flex-1 gap-4 overflow-auto p-4">
+        {COLUMNS.map(({ title, cards }) => (
+          <section key={title} aria-label={title} className="flex min-w-56 flex-1 flex-col rounded-panel border border-line bg-ground">
+            <header className="flex items-center gap-2 border-b border-line px-3.5 py-2.5">
+              <h2 className="text-heading">{title}</h2>
+              <span className="ms-auto font-mono text-caption text-ink-soft">{cards.length}</span>
+            </header>
+            <div className="flex flex-col gap-2.5 p-2.5">
+              {cards.map((card) => <BoardCard key={card.id} {...card} />)}
+            </div>
+          </section>
+        ))}
+      </div>
+    </AppFrame>
   );
 }
 
-export const Board: Story = { render: () => <ShellDemo /> };
+export const WithSidebar: Story = { render: () => <ShellDemo /> };
+export const WithRail: Story = { render: () => <ShellDemo startsAsRail /> };
+export const WithTopbar: Story = { render: () => <ShellDemo isTopbar /> };

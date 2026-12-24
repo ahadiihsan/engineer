@@ -22,7 +22,7 @@
 @custom-variant rtl (&:dir(rtl));
 @custom-variant ltr (&:dir(ltr));
 
-/* The next theme is revealed by ThemeToggle from the exact interaction point.
+/* The next theme grows out of the pressed control (src/utils/theme.ts).
  * Native view-transition crossfades are disabled so only the soft circular
  * clip-path animation runs; unsupported browsers simply ignore these rules. */
 ::view-transition-old(root),

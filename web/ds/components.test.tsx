@@ -4,8 +4,11 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { Button, IconButton } from "./Button";
 import { cx } from "./cx";
 import { FilterGroup } from "./FilterGroup";
+import { Meter } from "./Meter";
 import { NavItem } from "./NavItem";
 import { SearchField, TextField } from "./TextField";
+import { Popover } from "./Popover";
+import { ThemeSwitch } from "./ThemeSwitch";
 import { STATES, Status, StatusMark } from "./Status";
 
 afterEach(cleanup);
@@ -82,7 +85,7 @@ describe("NavItem", () => {
   });
 
   test("keeps its name when the sidebar is collapsed", () => {
-    render(<NavItem icon="board" label="Board" isCollapsed />);
+    render(<NavItem icon="board" label="Board" isRail />);
     expect(screen.getByRole("button", { name: "Board" })).toBeTruthy();
   });
 });
@@ -137,4 +140,40 @@ describe("Status", () => {
     expect(shapes.every(Boolean)).toBe(true);
     expect(new Set(shapes).size).toBe(STATES.length);
   });
+});
+
+describe("ThemeSwitch", () => {
+  test("the small one offers the other theme", () => {
+    const onChange = vi.fn();
+    render(<ThemeSwitch variant="icon" theme="dark" onChange={onChange} />);
+    const button = screen.getByRole("button", { name: "Use light mode" });
+    fireEvent.click(button);
+    expect(onChange).toHaveBeenCalledWith("light", button);
+  });
+
+  test("the wide one shows both and marks the one in use", () => {
+    const onChange = vi.fn();
+    render(<ThemeSwitch variant="wide" theme="light" onChange={onChange} />);
+    expect(screen.getByRole("radio", { name: "Light" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("radio", { name: "Light" }));
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("radio", { name: "Dark" }));
+    expect(onChange.mock.calls[0][0]).toBe("dark");
+  });
+});
+
+test("a popover's content can be scrolled with the keyboard", () => {
+  // The test browser has no CSS.escape.
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  render(<Popover title="Limits" trigger={<Button>Open</Button>}>A long list</Popover>);
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  expect(screen.getByText("A long list").tabIndex).toBe(0);
+  vi.unstubAllGlobals();
+});
+
+test("Meter says what it measures and how much is left", () => {
+  render(<Meter owner="Claude" label="Weekly" value={12} valueText="12% left" isLow />);
+  const meter = screen.getByRole("meter", { name: "Claude Weekly" });
+  expect(meter.getAttribute("aria-valuenow")).toBe("12");
+  expect(meter.getAttribute("aria-valuetext")).toBe("12% left");
 });

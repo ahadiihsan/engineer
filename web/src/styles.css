@@ -15,34 +15,11 @@
   --color-accent-900: #712713;
   --color-accent-950: #3d1107;
 
-  /* Light Mode Surfaces, Text & Borders */
-  --color-background-full:              #F5F6F8;
-  --color-background-primary-default:   #FFFFFF;
-  --color-background-inner-default:     #FFFFFF;
-  --color-background-secondary-default: #F5F6F8;
-  --color-background-secondary-hover:   #EBEDF0;
-  --color-background-tertiary-default:  #EBEDF0;
-  --color-background-tertiary-hover:    #E1E4E8;
-  --color-text-primary:                 #1C1D20;
-  --color-text-secondary:               #4A515D;
-  --color-text-tertiary:                #59616C;
-  --color-text-placeholder:             #59616C;
-  --color-foreground-icon-primary:      #1C1D20;
-  --color-foreground-icon-secondary:    #59616C;
-  --color-foreground-icon-tertiary:     #68707B;
-  --color-separator-border:             #E2E4E9;
-  --color-separator-border-strong:      #D4D7DD;
-  --color-border-button-default:        #D4D7DD;
-  --color-border-button-hover:          #A4A8B0;
-  --color-border-table:                 #E2E4E9;
-  --color-border-button-group:          #D4D7DD;
   --color-border-focus-ring:            var(--color-text-tertiary);
   --color-button-ghost-background:      #fff4ed;
   --color-button-ghost-hover:           #ffe6d5;
   --color-button-ghost-active:          #fec8a9;
   --color-button-ghost-foreground:      #8b2c13;
-  --color-button-ghost-disabled:        #F5F6F8;
-  --color-button-ghost-disabled-foreground: #9CA3AF;
 
   --color-text-error-primary: #a21b32;
   --gradient-button-primary-default: linear-gradient(180deg, #b33d14, #a33413);
@@ -70,27 +47,6 @@
   --color-accent-600: #FFA986;
   --color-accent-700: #d14810;
 
-  /* Dark Mode Surfaces, Text & Borders */
-  --color-background-full:              #121316;
-  --color-background-primary-default:   #1C1E22;
-  --color-background-inner-default:     #1C1E22;
-  --color-background-secondary-default: #26292E;
-  --color-background-secondary-hover:   #2E3238;
-  --color-background-tertiary-default:  #26292E;
-  --color-background-tertiary-hover:    #2E3238;
-  --color-text-primary:                 #F4F5F7;
-  --color-text-secondary:               #B5BBC4;
-  --color-text-tertiary:                #9CA0A8;
-  --color-text-placeholder:             #AAB0BA;
-  --color-foreground-icon-primary:      #F4F5F7;
-  --color-foreground-icon-secondary:    #9CA0A8;
-  --color-foreground-icon-tertiary:     #AAB0BA;
-  --color-separator-border:             #26292E;
-  --color-separator-border-strong:      #2E3238;
-  --color-border-button-default:        #2E3238;
-  --color-border-button-hover:          #4B4F58;
-  --color-border-table:                 #26292E;
-  --color-border-button-group:          #2E3238;
   --color-border-focus-ring:            var(--color-text-tertiary);
   --color-button-ghost-background:      color-mix(in srgb, #F26A2E 16%, #1C1E22);
   --color-button-ghost-hover:           color-mix(in srgb, #F26A2E 24%, #1C1E22);
@@ -104,6 +60,40 @@
   --color-notification-success-foreground: #AAC59C;
   --color-status-yellow-background: #443222;
   --color-status-yellow-text: #F6CC8E;
+}
+
+/* Screens that still use BoardUI get their greys from our design system (ds/theme.css).
+ * This block goes away with the last of them. */
+:root,
+.dark {
+  --color-background-full: var(--color-ground);
+  --color-background-primary-default: var(--color-surface);
+  --color-background-inner-default: var(--color-surface);
+  --color-background-secondary-default: var(--color-ground);
+  --color-background-secondary-hover: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-background-tertiary-default: color-mix(in srgb, var(--color-ink) 6%, var(--color-surface));
+  --color-background-tertiary-hover: color-mix(in srgb, var(--color-ink) 10%, var(--color-surface));
+  --color-text-primary: var(--color-ink);
+  --color-text-secondary: var(--color-ink-soft);
+  --color-text-tertiary: var(--color-ink-soft);
+  --color-text-placeholder: var(--color-ink-soft);
+  --color-foreground-icon-primary: var(--color-ink);
+  --color-foreground-icon-secondary: var(--color-ink-soft);
+  --color-foreground-icon-tertiary: var(--color-ink-soft);
+  --color-separator-border: var(--color-line);
+  --color-separator-border-strong: var(--color-line-strong);
+  --color-border-button-default: var(--color-line-strong);
+  --color-border-button-hover: var(--color-ink-soft);
+  --color-border-table: var(--color-line);
+  --color-border-button-group: var(--color-line-strong);
+  --color-button-ghost-disabled: var(--color-background-secondary-default);
+  --color-button-ghost-disabled-foreground: color-mix(in srgb, var(--color-ink-soft) 65%, transparent);
+}
+
+/* In the dark, raised parts are lighter than the panel they sit on, not darker. */
+.dark {
+  --color-background-secondary-default: color-mix(in srgb, var(--color-ink) 7%, var(--color-surface));
+  --color-background-secondary-hover: color-mix(in srgb, var(--color-ink) 11%, var(--color-surface));
 }
 
 @layer base {

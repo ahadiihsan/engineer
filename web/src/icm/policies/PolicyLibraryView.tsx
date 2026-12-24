@@ -1584,7 +1584,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
         </aside>
 
         {/* Right Policy Draft Editor */}
-        <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background-full">
           {!selectedKey ? (
             <div className="flex flex-1 items-center justify-center p-6">
               <div className="flex max-w-md flex-col items-center gap-2 rounded-3xl border border-dashed border-separator-border bg-background-primary-default p-8 text-center">
@@ -2068,7 +2068,7 @@ export function PolicyLibraryView({ workspaceId }: { workspaceId: string }) {
               </div>
             </>
           )}
-        </main>
+        </div>
       </TabPanel>
 
       {/* Tab 2: Participants & Roles (actors.yaml) */}
