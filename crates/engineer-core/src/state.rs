@@ -664,6 +664,12 @@ pub fn advance_work_item(ws: &WorkspaceConfig, item: &mut WorkItem) -> Result<St
         })?
     };
 
+    let unchecked = if next_stage == Stage::Delivery {
+        crate::verification::ensure_verified(ws, item)?
+    } else {
+        Vec::new()
+    };
+
     let was_bypassed = current == Stage::Triage && item.readme.meta.gate == Gate::Bypassed;
     item.readme.meta.stage = next_stage;
     item.readme.meta.gate = Gate::Pending;
@@ -673,15 +679,15 @@ pub fn advance_work_item(ws: &WorkspaceConfig, item: &mut WorkItem) -> Result<St
     } else {
         format!("[{current} -> {next_stage}]")
     };
-    append_revision_log(
-        &mut item.readme.body,
-        &log_tag,
-        if was_bypassed {
-            "Fast-tracked past dev playbook via triage gate."
-        } else {
-            "Advanced stage."
-        },
-    );
+    let note = if was_bypassed {
+        "Fast-tracked past dev playbook via triage gate.".to_string()
+    } else if unchecked.is_empty() {
+        "Advanced stage.".to_string()
+    } else {
+        let names = unchecked.join("`, `");
+        format!("Advanced stage. Not verified, no command is set: `{names}`.")
+    };
+    append_revision_log(&mut item.readme.body, &log_tag, &note);
 
     if next_stage == Stage::Delivery {
         item.readme.meta.gate = Gate::Passed;

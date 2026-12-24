@@ -163,7 +163,7 @@ impl Orchestrator {
     }
 
     pub fn trunk_branch(item_id: &str) -> String {
-        format!("work/{item_id}")
+        engineer_core::execution::work_branch(item_id)
     }
 
     pub fn task_branch(item_id: &str, ticket_id: &str) -> String {

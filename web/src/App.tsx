@@ -67,7 +67,7 @@ import { WorkspaceRightPanel, type RightPanelTab } from "./components/WorkspaceR
 import { AddWorkspaceModal, WorkspaceEmptyState } from "./components/WorkspaceEmptyState";
 import { connectChat, type ChatConnectionState } from "./utils/chatConnection";
 import { formatBytes, uploadWorkItemAttachment } from "./utils/attachments";
-import { loadWorkspaceBoard } from "./utils/boardItems";
+import { hasOpenTickets, loadWorkspaceBoard } from "./utils/boardItems";
 import { GcloudAuthModal } from "./components/GcloudSettings";
 import { AgentLimitsMenu } from "./components/AgentLimitsMenu";
 import { StageArtifactReveal } from "./components/StageGeneration";
@@ -77,7 +77,7 @@ import { TaskList } from "./components/TaskList";
 import { TaskDiffReview } from "./components/TaskDiffReview";
 import { RichMarkdown, extractMarkdownHeadings, type LocalFileCitation } from "./components/RichMarkdown";
 import { PullRequestLinks } from "./components/PullRequestLinks";
-import { streamVerification, VerificationConsole, type VerificationState } from "./components/VerificationConsole";
+import { streamVerification, VerificationConsole, verificationResult, type VerificationState } from "./components/VerificationConsole";
 import {
   AgentLimit,
   AgentLimitsResponse,
@@ -2040,13 +2040,7 @@ export function App() {
             return { ...run, output: (run.output + event.text).slice(-120_000) };
           }
           if (event.type === "error") return { ...run, status: "error", message: event.message };
-          if (event.skipped) return { ...run, status: "skipped", message: "Skipped · no verification command configured" };
-          const exit = event.exitCode === null ? "" : ` · exit ${event.exitCode}`;
-          return {
-            ...run,
-            status: event.passed ? "passed" : "failed",
-            message: `${event.passed ? "Passed" : "Failed"}${exit}`,
-          };
+          return { ...run, ...verificationResult(event) };
         });
         if (event.type === "finished") void refreshArtifact(workspace, itemId, "verification-report.md");
       });
@@ -3376,15 +3370,15 @@ export function App() {
                   )
                 );
                 const colTickets = filteredTicketCards.filter((tc) => col.stages.includes(tc.board_stage));
-                const unslicedItems =
+                const itemCards =
                   col.kind === "exec"
-                    ? colItems.filter((i) => i.tickets.length === 0)
+                    ? colItems.filter((i) => !hasOpenTickets(i, ticketCards))
                     : [];
                 const colCount =
                   col.kind === "tickets"
                     ? colTickets.length
                     : col.kind === "exec"
-                      ? colTickets.length + unslicedItems.length
+                      ? colTickets.length + itemCards.length
                       : colItems.length;
 
                 const dot = col.kind === "delivery"
@@ -3644,7 +3638,7 @@ export function App() {
                               );
                             });
                           })()}
-                          {unslicedItems.map((item) => (
+                          {itemCards.map((item) => (
                             <div
                               role="button"
                               tabIndex={0}
@@ -4745,7 +4739,7 @@ export function App() {
                           <div className="text-caption-1-regular text-text-secondary">
                             {selectedItem.archived
                               ? "Verification report captured before delivery."
-                              : "Runs the workspace verification command and captures git diff into the report."}
+                              : "Runs each repository's verification command on this item's branch and captures git diff into the report."}
                           </div>
                         </div>
                         {!selectedItem.archived && (

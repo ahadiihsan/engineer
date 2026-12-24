@@ -25,4 +25,6 @@ pub mod sessions;
 pub mod sql_mcp;
 pub mod state;
 pub mod store;
+pub mod verification;
 pub mod verify;
+pub mod work_location;

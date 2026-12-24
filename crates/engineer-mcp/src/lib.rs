@@ -246,7 +246,7 @@ fn tool_definitions(global_config_path: &Path) -> Value {
         },
         {
             "name": "run_verification",
-            "description": "Run Layer 1 verify_cmd in the active target repo, collect git diff --stat, and write verification-report.md.",
+            "description": "Run Layer 1 verify_cmd for every repository this item has work in and write verification-report.md. Merged work is checked in a clean checkout of the item branch. Delivery needs a `passed` outcome for the latest work; `no_command` means nothing was run, so say that instead of reporting a pass.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -1443,6 +1443,39 @@ mod tests {
             .readme
             .body
             .contains("`brief.md` — Awaiting approval"));
+    }
+
+    #[test]
+    fn an_agent_cannot_deliver_work_that_was_not_verified() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            tmp.path(),
+            "main",
+            Some("true".to_string()),
+            &config,
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "FEAT-1", "Checked", WorkType::Feature).unwrap();
+        item.readme.meta.stage = Stage::Verification;
+        item.save_readme().unwrap();
+        let args = json!({ "id": "FEAT-1" });
+        let advance = || handle_advance(&args, Some("demo"), &config, tmp.path());
+
+        let err = advance().unwrap_err();
+        assert!(err.contains("`app` has not been verified"), "{err}");
+        let submit = json!({
+            "id": "FEAT-1", "file": "verification-report.md",
+            "content": "PASSED", "advance": true,
+        });
+        assert!(handle_submit_artifact(&submit, Some("demo"), &config, tmp.path()).is_err());
+
+        let result = handle_run_verification(&args, Some("demo"), &config, tmp.path()).unwrap();
+        assert_eq!(result["report"]["outcome"], "passed");
+        assert_eq!(advance().unwrap()["stage"], "delivery");
     }
 
     #[test]

@@ -91,7 +91,7 @@ engineer init "$WS_NAME" \
   --base-branch main
 ```
 
-Add `--verify "<command>"` (e.g. `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification.
+Add `--verify "<command>"` (e.g. `--verify "cargo test"` or `--verify "npm test"`) to enable Layer 1 automated verification. It runs in a clean checkout of the work item's branch, so the command must also install what it needs (e.g. `npm ci && npm test`). An item is delivered only after its latest work passed; without a command nothing is checked, and ecplane says so.
 
 ### 4. Agent Execution Loop (MCP Tools)
 
