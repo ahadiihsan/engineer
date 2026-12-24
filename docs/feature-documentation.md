@@ -75,7 +75,8 @@ flowchart TB
 │   ├── README.md                        # WorkItemMeta YAML frontmatter (incl. tags[]) + Description / Explanation / Artifact Index / Revision Log
 │   ├── inquiry.md                       # Initial problem description (or GitHub-synced issue body)
 │   ├── brief.md | spec.md | design.md   # Stage artifacts
-│   ├── verification-report.md           # Layer 1 verify_cmd stdout/stderr + git diff --stat
+│   ├── verification-report.md           # Layer 1 verify_cmd stdout/stderr + git diff --stat, per repository
+│   ├── verification_state.yaml          # Latest check of each repository, written only by ecplane; delivery reads it
 │   ├── rewind-request.md                # Temporary lock file while gate == rewind_required
 │   ├── evidence/*.md                    # Triage evidence (auto-listed in brief.md ## Additional Notes)
 │   ├── tickets/*.md                     # TicketMeta YAML frontmatter + acceptance criteria
@@ -139,7 +140,7 @@ stateDiagram-v2
     Design --> Tickets: "advance (requires design.md)"
     Tickets --> Dev: "advance (requires >=1 tickets/*.md)"
     Dev --> Verification: "advance"
-    Verification --> Delivery: "advance (auto-archives to archive/)"
+    Verification --> Delivery: "advance, once the latest work passed verification (auto-archives to archive/)"
 
     Delivery --> [*]
 ```
@@ -154,7 +155,7 @@ The UI renders a **6-column board with two paired collapsible accordions**:
 | **Planning** *(collapsible)* | Draft | Parent work items | `triage`, `brief`, `spec`, `design`, plus `tickets` with 0 tickets |
 | **Ready to Dev** *(fixed)* | — | Sliced tickets grouped by parent | Tickets with `status: ready` |
 | **In Progress** *(collapsible)* | Delivery | Sliced tickets grouped by parent + unsliced `dev` items | Tickets with `status: in_progress` |
-| **Verification** *(fixed)* | — | Sliced tickets grouped by parent + unsliced `verification` items | Tickets with `status: verification` |
+| **Verification** *(fixed)* | — | Sliced tickets grouped by parent + `verification` items with no open ticket | Tickets with `status: verification` |
 | **Delivery** *(collapsible)* | In Progress | Parent work items (`archive/`) | `stage: delivery` |
 
 ### 3.3 Human Approval & Rewind Flow
@@ -280,5 +281,5 @@ Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **
 | **Workspaces & Onboarding** | CLI `engineer init` only | **VS Code–style Welcome empty state + `AddWorkspaceModal`** (git repo, non-git folder, or standalone), **Workspace Chat** with session archive & auto-resume, full-panel workspace settings, and workspace delisting on removal. |
 | **Task Execution** | Sequential single-ticket "pager" editing target repo directly | **Parallel background `Orchestrator`** with work trunk (`work/<id>`), isolated worktrees (`tasks/<id>/<ticket>`), in-app `TaskDiffReview`, local merge strategies, and conflict supervision. |
 | **Agent Interaction** | Collapsible bottom `xterm.js` PTY terminal only | **Structured Chat Mode** (default, with media attachments & inline approvals) + toggleable **Terminal (PTY)** in a split pane inside the Work Item modal. |
-| **Delivery Stage** | Active Stage 8 agent session that writes ADRs & runs `delivery_sync` | **Auto-archived** to `archive/<ID>` upon advancing from `Verification` or marking last ticket `Done`. |
+| **Delivery Stage** | Active Stage 8 agent session that writes ADRs & runs `delivery_sync` | **Auto-archived** to `archive/<ID>` upon advancing from `Verification` or marking last ticket `Done`, if the latest work passed verification. |
 | **Integrations** | Not in PRD | **SQL MCP bridge**, **GCloud CLI**, **GitHub Projects**, and **Agent model probing**. |

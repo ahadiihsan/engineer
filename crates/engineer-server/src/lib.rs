@@ -478,6 +478,72 @@ mod api_tests {
     }
 
     #[tokio::test]
+    async fn finished_tickets_are_not_delivered_until_the_check_passes() {
+        let tmp = TempDir::new().unwrap();
+        let global_cfg = tmp.path().join("config.yaml");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ws = init_workspace(
+            "demo",
+            &tmp.path().join("artifacts"),
+            "app",
+            &repo,
+            "main",
+            Some("test -f ready".to_string()),
+            &global_cfg,
+        )
+        .unwrap();
+        let mut item = create_work_item(&ws, "FEAT-2", "Checked", WorkType::Feature).unwrap();
+        item.readme.meta.stage = Stage::Dev;
+        item.save_readme().unwrap();
+        std::fs::create_dir_all(item.dir.join("tickets")).unwrap();
+        std::fs::write(
+            item.dir.join("tickets/T1.md"),
+            "---\nid: T1\nparent: FEAT-2\nstatus: verification\ntarget_repo: app\n---\n\n# T1\n",
+        )
+        .unwrap();
+        let state = app_state(global_cfg);
+        let finish = || async {
+            let reply = post_ticket_status(
+                State(Arc::clone(&state)),
+                AxumPath(("FEAT-2".to_string(), "T1.md".to_string())),
+                Query(WorkspaceQuery {
+                    workspace: "demo".to_string(),
+                }),
+                Json(TicketStatusBody {
+                    status: TicketStatus::Done,
+                }),
+            )
+            .await
+            .unwrap();
+            let stage = load_work_item_for_review(&ws, "FEAT-2")
+                .unwrap()
+                .readme
+                .meta
+                .stage;
+            (stage, reply.0["message"].as_str().unwrap().to_owned())
+        };
+        let verify = || {
+            let item = engineer_core::state::load_work_item(&ws, "FEAT-2").unwrap();
+            engineer_core::verify::run_layer1_verify(&ws, &item).unwrap();
+        };
+
+        let (stage, message) = finish().await;
+        assert_eq!(stage, Stage::Verification);
+        assert!(message.contains("Not delivered"), "{message}");
+        assert!(message.contains("`app` has not been verified"), "{message}");
+
+        verify();
+        let (stage, message) = finish().await;
+        assert_eq!(stage, Stage::Verification);
+        assert!(message.contains("failed for `app`"), "{message}");
+
+        std::fs::write(repo.join("ready"), "").unwrap();
+        verify();
+        assert_eq!(finish().await.0, Stage::Delivery);
+    }
+
+    #[tokio::test]
     async fn deletes_only_archived_workspace_sessions_and_preserves_session_ids() {
         use engineer_core::sessions::{session_chat_path, session_handoff_path, session_log_path};
 

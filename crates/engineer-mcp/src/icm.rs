@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
+use engineer_core::work_location::{branch_commit, CommitCheckout};
 use engineer_icm::context::{
     detect_context_drift, resolve_context_snapshot, resolve_inputs, resolve_reference_file,
     sha256_digest, validate_task_target_subset, ResolveContextInput,
@@ -1838,19 +1839,9 @@ fn record_verification(
 
 /// The commit a trunk is on now. The check runs on exactly this commit.
 fn trunk_commit(repo: &Path, trunk_branch: &str) -> Result<String, String> {
-    let head = Command::new("git")
-        .args(["rev-parse", "--verify"])
-        .arg(format!("refs/heads/{trunk_branch}"))
-        .current_dir(repo)
-        .output()
-        .map_err(|e| format!("Failed to read run trunk '{trunk_branch}': {e}"))?;
-    if !head.status.success() {
-        return Err(format!(
-            "Failed to read run trunk '{trunk_branch}': {}",
-            String::from_utf8_lossy(&head.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+    branch_commit(repo, trunk_branch)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Run trunk '{trunk_branch}' does not exist"))
 }
 
 fn handle_run_verification(
@@ -1979,63 +1970,15 @@ fn handle_run_verification(
         }));
     };
 
-    // RAII guard for a detached temporary worktree checked out at the run trunk
-    // branch so verification runs against the exact merged trunk without touching
-    // the user's main repo checkout.
-    struct TempTrunkWorktree {
-        repo: std::path::PathBuf,
-        path: std::path::PathBuf,
-    }
-    impl Drop for TempTrunkWorktree {
-        fn drop(&mut self) {
-            let _ = Command::new("git")
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.path)
-                .current_dir(&self.repo)
-                .output();
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
-
-    let temp_wt = if let (Some(trunk), Some(commit)) = (trunk_opt, &commit) {
-        let wt_path = std::env::temp_dir().join(format!(
-            "engineer-verify-{}-{}-{}",
-            run_id,
-            target.name,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&wt_path);
-        let add_res = Command::new("git")
-            .args(["worktree", "add", "--detach"])
-            .arg(&wt_path)
-            .arg(commit)
-            .current_dir(&target.path)
-            .output()
-            .map_err(|e| {
-                format!(
-                    "Failed to create temp verification worktree for '{}': {e}",
-                    trunk.trunk_branch
-                )
-            })?;
-        if !add_res.status.success() {
-            return Err(format!(
-                "Failed to check out run trunk '{}' for verification: {}",
-                trunk.trunk_branch,
-                String::from_utf8_lossy(&add_res.stderr).trim()
-            ));
-        }
-        Some(TempTrunkWorktree {
-            repo: target.path.clone(),
-            path: wt_path,
-        })
-    } else {
-        None
-    };
-
-    let run_dir = temp_wt
+    // The merged work is checked on its own, without touching the user's checkout.
+    let checkout = commit
+        .as_deref()
+        .map(|commit| CommitCheckout::create(&target.path, commit))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let run_dir = checkout
         .as_ref()
-        .map(|w| w.path.as_path())
-        .unwrap_or(&target.path);
+        .map_or(target.path.as_path(), CommitCheckout::path);
 
     let output = Command::new("sh")
         .arg("-c")
@@ -2078,7 +2021,7 @@ fn handle_run_verification(
             .unwrap_or_default();
         ("HEAD".to_owned(), stat)
     };
-    drop(temp_wt);
+    drop(checkout);
 
     let report_md = format!(
         "# Verification Report\n\n\

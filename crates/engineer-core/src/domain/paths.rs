@@ -39,7 +39,12 @@ pub fn is_protected_control_plane_path(rel: &Path) -> bool {
     let lower = first.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "readme.md" | "execution_state.yaml" | "rewind-request.md" | "sessions" | "attachments"
+        "readme.md"
+            | "execution_state.yaml"
+            | "verification_state.yaml"
+            | "rewind-request.md"
+            | "sessions"
+            | "attachments"
     )
 }
 
@@ -83,6 +88,7 @@ mod tests {
             "README.md",
             "readme.md",
             "execution_state.yaml",
+            "verification_state.yaml",
             "rewind-request.md",
             "sessions/session.chat.jsonl",
             "attachments/image.png",

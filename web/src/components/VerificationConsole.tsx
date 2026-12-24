@@ -14,8 +14,28 @@ export type VerificationState = {
 
 type VerificationEvent =
   | { type: "output"; text: string }
-  | { type: "finished"; passed: boolean; skipped: boolean; exitCode: number | null }
+  | {
+      type: "finished";
+      outcome: "passed" | "failed" | "no_command";
+      exitCode: number | null;
+      unchecked: string[];
+    }
   | { type: "error"; message: string };
+
+/** The status line for a finished check. It never calls a repository checked that was not. */
+export function verificationResult(
+  event: Extract<VerificationEvent, { type: "finished" }>,
+): Pick<VerificationState, "status" | "message"> {
+  if (event.outcome === "no_command") {
+    return { status: "skipped", message: "Not run · no verification command configured" };
+  }
+  if (event.outcome === "failed") {
+    const exit = event.exitCode === null ? "" : ` · exit ${event.exitCode}`;
+    return { status: "failed", message: `Failed${exit}` };
+  }
+  const unchecked = event.unchecked.length > 0 ? ` · not checked: ${event.unchecked.join(", ")}` : "";
+  return { status: "passed", message: `Passed${unchecked}` };
+}
 
 export async function streamVerification(
   workspace: string,

@@ -70,3 +70,19 @@ export async function loadWorkspaceBoard(workspace: string, signal: AbortSignal)
     ],
   };
 }
+
+/**
+ * Whether the board shows an item through its tickets. An item without tickets, or whose
+ * tickets are all done while it still waits for delivery, needs a card of its own.
+ */
+export function hasOpenTickets(
+  item: Pick<WorkItemSummary, "id" | "workspace">,
+  tickets: Pick<TicketCard, "parent_id" | "workspace" | "status">[],
+): boolean {
+  return tickets.some(
+    (ticket) =>
+      ticket.parent_id === item.id &&
+      (ticket.workspace ?? "") === (item.workspace ?? "") &&
+      ticket.status !== "done",
+  );
+}
