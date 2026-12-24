@@ -19,12 +19,11 @@ use axum::{Json, Router};
 use chrono::Utc;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_core::rag::ContextResourcesRegistry;
-use engineer_icm::context::{resolve_context_snapshot, ResolveContextInput};
 use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    AutomationCapability, ContextSnapshot, EnforcementLevel, ExecutionProfile, IcmWorkItem,
-    NodeDef, NodeExecStatus, PolicyScope, WorkflowRun,
+    AutomationCapability, ContextSnapshot, ExecutionProfile, IcmWorkItem, NodeDef, NodeExecStatus,
+    PolicyScope, WorkflowRun,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,12 +36,9 @@ use crate::icm::chat_sessions::{
     AgentChoice,
 };
 use crate::icm::dto::{RunDetailDto, RunLookupQuery};
-use crate::icm::handlers_runs::{
-    build_run_detail, load_pinned_policies_for_node, open_run, resolve_work_item_id,
-    verify_latest_attempt,
-};
+use crate::icm::handlers_runs::{build_run_detail, open_run, resolve_work_item_id};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
-use crate::icm::{icm_err_to_api, repo_roots_for};
+use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 use engineer_core::sessions::SessionRecord;
 
@@ -485,7 +481,8 @@ async fn ws_node_chat(
     let should_resume = existing_session.is_some();
 
     if !should_resume {
-        verify_latest_attempt(&run, &node_id, q.attempt)?;
+        run.latest_attempt(&node_id, q.attempt)
+            .map_err(icm_err_to_api)?;
     }
 
     let exec_status = run
@@ -504,32 +501,9 @@ async fn ws_node_chat(
         }));
     }
 
-    let snapshot = match store.load_context_snapshot(&work_item_id, &run_id, &node_id, q.attempt) {
-        Ok(snap) => snap,
-        Err(_) => {
-            let policies =
-                load_pinned_policies_for_node(&store, &run, node).map_err(icm_err_to_api)?;
-            let run_dir = store
-                .run_dir(&work_item_id, &run_id)
-                .map_err(icm_err_to_api)?;
-            let wi_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
-            let repo_roots = repo_roots_for(&ws);
-            resolve_context_snapshot(ResolveContextInput {
-                artifacts_dir: &ws.artifacts_dir,
-                work_item_dir: &wi_dir,
-                run_dir: &run_dir,
-                run: &run,
-                node,
-                attempt: q.attempt,
-                epoch: run.epoch,
-                policies: &policies,
-                repo_roots: &repo_roots,
-                session_isolation: EnforcementLevel::Enforced,
-                now: Utc::now(),
-            })
-            .map_err(icm_err_to_api)?
-        }
-    };
+    let snapshot = store
+        .node_context(&workplace_of(&ws), &run, node, q.attempt, Utc::now())
+        .map_err(icm_err_to_api)?;
 
     let agent = choose_agent(
         AgentChoice::new(q.runner, q.model, q.thinking_level),
@@ -1059,11 +1033,14 @@ async fn run_automation_handler(
         ))
     })?;
 
-    let exec_idx = verify_latest_attempt(&open.run, &node_id, body.expected_attempt)?;
-    if open.run.executions[exec_idx].status != NodeExecStatus::Running {
+    let latest = open
+        .run
+        .latest_attempt(&node_id, body.expected_attempt)
+        .map_err(icm_err_to_api)?;
+    if latest.status != NodeExecStatus::Running {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "Node `{node_id}` must be `running` before executing automation (found `{:?}`)",
-            open.run.executions[exec_idx].status
+            latest.status
         ))));
     }
 

@@ -29,7 +29,7 @@ use crate::icm::dto::{
     EnforcementBoundarySummary, InstallTemplateBody, InstallTemplateResponse, PolicyPreviewRequest,
     PolicyPreviewResponse, SavePolicyBody, SaveWorkflowBody, ValidationResponse,
 };
-use crate::icm::{icm_err_to_api, parse_scope, repo_roots_for};
+use crate::icm::{icm_err_to_api, parse_scope, workplace_of};
 use crate::AppState;
 
 static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -657,7 +657,10 @@ async fn preview_policy(
         }
     };
 
-    let repo_roots = ws_opt.as_ref().map(repo_roots_for).unwrap_or_default();
+    let repo_roots = ws_opt
+        .as_ref()
+        .map(|ws| workplace_of(ws).repo_roots)
+        .unwrap_or_default();
     let preview_artifacts_dir = ws_opt
         .as_ref()
         .map(|ws| ws.artifacts_dir.clone())

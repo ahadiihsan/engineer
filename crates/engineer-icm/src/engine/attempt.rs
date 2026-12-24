@@ -3,17 +3,8 @@
 use crate::error::{IcmError, Result};
 use crate::model::{
     GovernanceState, InternalTask, InternalTaskStatus, NodeDef, NodeExecStatus, NodeExecution,
-    WorkflowDef, WorkflowRun,
+    WorkflowRun,
 };
-
-pub(super) fn find_node<'a>(wf: &'a WorkflowDef, node_id: &str) -> Result<&'a NodeDef> {
-    wf.node(node_id).ok_or_else(|| {
-        IcmError::NotFound(format!(
-            "node '{node_id}' not found in workflow '{}'",
-            wf.id
-        ))
-    })
-}
 
 pub(super) fn check_expected_attempt(
     run: &WorkflowRun,

@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::{IcmError, Result};
 use crate::model::actor::AuthorityEnforcement;
 use crate::model::policy::PolicyScope;
 use crate::model::task::InternalTask;
@@ -66,6 +67,11 @@ impl NodeExecStatus {
             self,
             Self::Completed | Self::Failed | Self::Skipped | Self::Superseded | Self::Cancelled
         )
+    }
+
+    /// Whether an attempt in this status can be started.
+    pub fn can_start(self) -> bool {
+        matches!(self, Self::Ready | Self::Blocked)
     }
 
     /// Returns `true` while somebody can work on this execution. A `Pending` one still waits for
@@ -242,6 +248,21 @@ impl WorkflowRun {
             .iter()
             .filter(|e| e.node_id == node_id)
             .max_by_key(|e| e.attempt)
+    }
+
+    /// The latest execution of a node, if it is the attempt that the caller has in mind.
+    pub fn latest_attempt(&self, node_id: &str, expected: u32) -> Result<&NodeExecution> {
+        let latest = self
+            .latest_execution(node_id)
+            .ok_or_else(|| IcmError::NotFound(format!("node '{node_id}' not found in the run")))?;
+        if latest.attempt == expected {
+            return Ok(latest);
+        }
+        Err(IcmError::StaleAttempt {
+            node_id: node_id.to_owned(),
+            expected,
+            current: latest.attempt,
+        })
     }
 
     /// Returns a mutable reference to the execution with the highest `attempt` for `node_id`.

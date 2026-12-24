@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::error::{IcmError, Result};
 use crate::model::condition::ConditionExpr;
 use crate::model::node::NodeDef;
 use crate::model::policy::PolicyScope;
@@ -72,6 +73,16 @@ impl WorkflowDef {
     /// Looks up a node by its ID.
     pub fn node(&self, node_id: &str) -> Option<&NodeDef> {
         self.nodes.iter().find(|n| n.id == node_id)
+    }
+
+    /// Looks up a node that has to be there.
+    pub fn required_node(&self, node_id: &str) -> Result<&NodeDef> {
+        self.node(node_id).ok_or_else(|| {
+            IcmError::NotFound(format!(
+                "node '{node_id}' not found in workflow '{}'",
+                self.id
+            ))
+        })
     }
 
     /// Returns all outgoing [`EdgeKind::Forward`] edges from `node_id`,

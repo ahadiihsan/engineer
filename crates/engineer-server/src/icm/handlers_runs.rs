@@ -19,8 +19,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use engineer_core::config::WorkspaceConfig;
 use engineer_icm::context::{
-    detect_context_drift, resolve_context_snapshot, resolve_inputs, resolve_reference_file,
-    sha256_digest, ResolveContextInput,
+    detect_context_drift, resolve_inputs, resolve_reference_file, sha256_digest,
 };
 use engineer_icm::engine::{
     compute_candidate_digest, start_run, Applied, CompleteNodeInput, NodeAction, RunCommand,
@@ -28,9 +27,9 @@ use engineer_icm::engine::{
 };
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ApprovalRecord, AuthorityEnforcement, ContextPolicyDef, ContextSnapshot, EnforcementLevel,
-    IcmWorkItem, ManagedTask, NodeDef, NodeExecStatus, ParticipantSpec, PinnedPolicyRef,
-    PolicyScope, RunExecutionState, TaskExecStatus, WorkflowDef, WorkflowRun,
+    ApprovalRecord, AuthorityEnforcement, ContextSnapshot, EnforcementLevel, IcmWorkItem,
+    ManagedTask, NodeDef, NodeExecStatus, ParticipantSpec, PolicyScope, RunExecutionState,
+    TaskExecStatus, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::{forward_descendants, validate_slug, IcmStore, OpenRun};
 use tokio::sync::OwnedMutexGuard;
@@ -44,7 +43,7 @@ use crate::icm::dto::{
 };
 use crate::icm::git::release_moved_worktree;
 use crate::icm::handlers_definitions::enforcement_summary;
-use crate::icm::{icm_err_to_api, repo_roots_for};
+use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
 pub(crate) const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
@@ -200,71 +199,6 @@ fn resolve_workflow_for_create(
         .map_err(icm_err_to_api)
 }
 
-pub(crate) fn load_pinned_policies_for_node(
-    store: &IcmStore,
-    run: &WorkflowRun,
-    node: &NodeDef,
-) -> Result<Vec<ContextPolicyDef>, IcmError> {
-    let mut policies = Vec::with_capacity(node.context.policy_refs.len());
-    for pref in &node.context.policy_refs {
-        let pinned = if let Some(explicit_ver) = pref.version {
-            let key = PinnedPolicyRef {
-                scope: pref.scope,
-                id: pref.id.clone(),
-                version: explicit_ver,
-            }
-            .key();
-            run.pinned_policies.get(&key).cloned().ok_or_else(|| {
-                IcmError::NotFound(format!(
-                    "pinned policy '{key}' missing from run '{}'",
-                    run.id
-                ))
-            })?
-        } else {
-            run.pinned_policies
-                .values()
-                .filter(|p| p.scope == pref.scope && p.id == pref.id)
-                .max_by_key(|p| p.version)
-                .cloned()
-                .ok_or_else(|| {
-                    IcmError::NotFound(format!(
-                        "no pinned policy found for '{}:{}' in run '{}'",
-                        pref.scope, pref.id, run.id
-                    ))
-                })?
-        };
-        policies.push(store.load_policy_version(pinned.scope, &pinned.id, pinned.version)?);
-    }
-    Ok(policies)
-}
-
-pub(crate) fn verify_latest_attempt(
-    run: &WorkflowRun,
-    node_id: &str,
-    expected_attempt: u32,
-) -> Result<usize, ApiError> {
-    let (idx, current) = run
-        .executions
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.node_id == node_id)
-        .max_by_key(|(_, e)| e.attempt)
-        .map(|(i, e)| (i, e.attempt))
-        .ok_or_else(|| {
-            icm_err_to_api(IcmError::NotFound(format!(
-                "execution not found for node '{node_id}'"
-            )))
-        })?;
-    if current != expected_attempt {
-        return Err(icm_err_to_api(IcmError::StaleAttempt {
-            node_id: node_id.to_owned(),
-            expected: expected_attempt,
-            current,
-        }));
-    }
-    Ok(idx)
-}
-
 /// Locks a run against every other change, here and in the MCP tools, and loads it.
 pub(crate) async fn open_run<'s>(
     state: &AppState,
@@ -352,28 +286,9 @@ pub(crate) fn resolve_preview_snapshot_for_context(
     node: &NodeDef,
     attempt: u32,
 ) -> Result<ContextSnapshot, ApiError> {
-    let policies = load_pinned_policies_for_node(store, run, node).map_err(icm_err_to_api)?;
-    let work_item_dir = store
-        .work_item_dir(&run.work_item_id)
-        .map_err(icm_err_to_api)?;
-    let run_dir = store
-        .run_dir(&run.work_item_id, &run.id)
-        .map_err(icm_err_to_api)?;
-    let repo_roots = repo_roots_for(ws);
-    resolve_context_snapshot(ResolveContextInput {
-        node,
-        attempt,
-        epoch: run.epoch,
-        run,
-        policies: &policies,
-        artifacts_dir: &ws.artifacts_dir,
-        work_item_dir: &work_item_dir,
-        run_dir: &run_dir,
-        repo_roots: &repo_roots,
-        session_isolation: EnforcementLevel::Enforced,
-        now: Utc::now(),
-    })
-    .map_err(icm_err_to_api)
+    store
+        .resolve_context(&workplace_of(ws), run, node, attempt, Utc::now())
+        .map_err(icm_err_to_api)
 }
 
 fn build_node_context_response(
@@ -896,9 +811,8 @@ async fn get_reference_file(
     let run_dir = store
         .run_dir(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
-    let repo_roots = repo_roots_for(&ws);
     let mut authorized_roots = vec![ws.artifacts_dir.clone(), work_item_dir, run_dir];
-    authorized_roots.extend(repo_roots.into_values());
+    authorized_roots.extend(workplace_of(&ws).repo_roots.into_values());
 
     let (canonical, drifted) =
         resolve_reference_file(&snapshot, &req_path, &authorized_roots).map_err(icm_err_to_api)?;
@@ -928,71 +842,13 @@ async fn start_node_handler(
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
 
     let (_inproc, mut open) = open_run(&state, &workspace, &store, &work_item_id, &run_id).await?;
-    let node = open
-        .workflow
-        .node(&node_id)
-        .ok_or_else(|| {
-            ApiError::not_found(format!(
-                "Node '{node_id}' not found in workflow '{}'",
-                open.workflow.id
-            ))
-        })?
-        .clone();
-
-    // Reading the inputs is only worth it for an attempt that can start.
-    let idx = verify_latest_attempt(&open.run, &node_id, body.expected_attempt)?;
-    let current_status = open.run.executions[idx].status;
-    if !matches!(
-        current_status,
-        NodeExecStatus::Ready | NodeExecStatus::Blocked
-    ) {
-        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-            "cannot start node '{node_id}' from status {current_status:?}"
-        ))));
-    }
-
-    let policies =
-        load_pinned_policies_for_node(&store, &open.run, &node).map_err(icm_err_to_api)?;
-    let work_item_dir = store.work_item_dir(&work_item_id).map_err(icm_err_to_api)?;
-    let run_dir = store
-        .run_dir(&work_item_id, &run_id)
-        .map_err(icm_err_to_api)?;
-    let repo_roots = repo_roots_for(&ws);
-    let now = Utc::now();
-
-    let snapshot = resolve_context_snapshot(ResolveContextInput {
-        node: &node,
-        attempt: body.expected_attempt,
-        epoch: open.run.epoch,
-        run: &open.run,
-        policies: &policies,
-        artifacts_dir: &ws.artifacts_dir,
-        work_item_dir: &work_item_dir,
-        run_dir: &run_dir,
-        repo_roots: &repo_roots,
-        session_isolation: EnforcementLevel::Enforced,
-        now,
-    })
+    open.start_node(
+        &workplace_of(&ws),
+        &node_id,
+        body.expected_attempt,
+        Utc::now(),
+    )
     .map_err(icm_err_to_api)?;
-
-    let action = NodeAction::Start {
-        inputs: snapshot.inputs.clone(),
-    };
-    let command = RunCommand::node(&node_id, body.expected_attempt, action);
-    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
-    store
-        .save_context_snapshot(
-            &work_item_id,
-            &run_id,
-            &node_id,
-            body.expected_attempt,
-            &snapshot,
-        )
-        .map_err(icm_err_to_api)?;
-    open.commit(&applied).map_err(icm_err_to_api)?;
-    if let Some(reason) = applied.blocked_reason() {
-        return Err(icm_err_to_api(IcmError::InputBlocked(reason.to_owned())));
-    }
 
     Ok(Json(build_node_context_response(
         &store,
@@ -1083,8 +939,10 @@ async fn put_artifact(
             "cannot edit artifact '{rel_path}' directly on Agent-owned node '{node_id}'; artifacts are written by the agent"
         ))));
     }
-    let idx = verify_latest_attempt(&run, &node_id, expected_attempt)?;
-    let status = run.executions[idx].status;
+    let latest = run
+        .latest_attempt(&node_id, expected_attempt)
+        .map_err(icm_err_to_api)?;
+    let status = latest.status;
     if status.is_terminal() || status == NodeExecStatus::AwaitingApproval {
         return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
             "cannot write artifact '{rel_path}' on shielded node '{node_id}' ({status:?}); change node status first"
@@ -1416,6 +1274,7 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::init_workspace;
+    use engineer_icm::model::ContextPolicyDef;
     use engineer_icm::model::{
         ArtifactContract, ContextSource, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec,
         ManagedTaskMeta, ManagedTaskPriority, ManagedTaskStatus, NodeContextSpec, NodeKind,

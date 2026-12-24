@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::engine::attempt::{check_expected_attempt, execution_at, execution_at_mut, find_node};
+use crate::engine::attempt::{check_expected_attempt, execution_at, execution_at_mut};
 use crate::engine::command::RunFacts;
 use crate::engine::digest::{compute_candidate_digest, is_empty_digest};
 use crate::engine::propagate::propagate_from;
@@ -45,7 +45,7 @@ pub(super) fn complete_node(
     artifact_digests: &BTreeMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let node = find_node(facts.workflow, node_id)?;
+    let node = facts.workflow.required_node(node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     let exec = execution_at(run, idx)?;
     // Without a result nothing was submitted: the node only asks for an approval.
@@ -232,7 +232,7 @@ pub(super) fn decide_node(
     artifact_digests: &BTreeMap<String, String>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
-    let node = find_node(facts.workflow, node_id)?;
+    let node = facts.workflow.required_node(node_id)?;
     let idx = check_decision(run, node_id, expected_attempt, &record)?;
     let exec = execution_at(run, idx)?;
     let governance_state = match &record.decision {

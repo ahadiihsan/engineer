@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 use chrono::{DateTime, Utc};
 
 use crate::engine::attempt::{
-    check_expected_attempt, execution_at, execution_at_mut, find_node, make_execution,
+    check_expected_attempt, execution_at, execution_at_mut, make_execution,
 };
 use crate::engine::command::RunFacts;
 use crate::engine::finish::collect_completed_artifacts;
@@ -32,7 +32,7 @@ pub(super) fn retry_node(
     expected_attempt: u32,
     now: DateTime<Utc>,
 ) -> Result<(u32, Vec<String>)> {
-    let node = find_node(facts.workflow, node_id)?;
+    let node = facts.workflow.required_node(node_id)?;
     let idx = check_expected_attempt(run, node_id, expected_attempt)?;
     if matches!(node.kind, NodeKind::Join { .. }) {
         return Err(IcmError::InvalidTransition(format!(
@@ -139,7 +139,7 @@ pub(super) fn reopen_completed_node(
     expected_attempt: u32,
     now: DateTime<Utc>,
 ) -> Result<u32> {
-    let node = find_node(wf, node_id)?;
+    let node = wf.required_node(node_id)?;
     if !node.kind.is_worked_on() {
         return Err(IcmError::InvalidTransition(format!(
             "cannot reopen structural node '{node_id}'"
@@ -379,7 +379,7 @@ pub(super) fn request_revision(
     actor_id: String,
     now: DateTime<Utc>,
 ) -> Result<u32> {
-    let from_node = find_node(wf, from_node_id)?;
+    let from_node = wf.required_node(from_node_id)?;
     let _ = check_expected_attempt(run, from_node_id, expected_attempt)?;
     validate_revision_authorized(wf, from_node, from_node_id, target_node_id)?;
 
@@ -458,7 +458,7 @@ fn validate_revision_authorized(
     from_node_id: &str,
     target_node_id: &str,
 ) -> Result<()> {
-    let target_node = find_node(wf, target_node_id)?;
+    let target_node = wf.required_node(target_node_id)?;
     if !target_node.kind.is_worked_on() {
         return Err(IcmError::InvalidTransition(format!(
             "cannot send '{from_node_id}' back to '{target_node_id}': nobody works on that node; choose a task or approval"
@@ -500,7 +500,7 @@ fn apply_revision_graph(
     actor_id: String,
     now: DateTime<Utc>,
 ) -> Result<u32> {
-    let target_node = find_node(wf, target_node_id)?;
+    let target_node = wf.required_node(target_node_id)?;
     let mut affected = forward_descendants(wf, target_node_id);
     affected.insert(target_node_id.to_owned());
 
