@@ -718,6 +718,7 @@ pub async fn delete_workspace(
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWorkspaceBody {
+    source: Option<WorkspaceSource>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -732,9 +733,228 @@ pub struct CreateWorkspaceBody {
     pub artifacts_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WorkspaceSource {
+    Github { repo: String },
+}
+
+fn github_remote(input: &str) -> Result<String, ApiError> {
+    let input = input.trim().trim_end_matches('/');
+    let ssh = input
+        .strip_prefix("git@github.com:")
+        .or_else(|| input.strip_prefix("ssh://git@github.com/"));
+    let slug = ssh
+        .or_else(|| input.strip_prefix("https://github.com/"))
+        .or_else(|| input.strip_prefix("http://github.com/"))
+        .unwrap_or(input);
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    if slug.split('/').count() != 2
+        || slug.split('/').any(|s| {
+            matches!(s, "" | "." | "..")
+                || !s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+    {
+        return Err(ApiError::bad_request(
+            "Enter owner/repo or a GitHub HTTP, HTTPS or SSH URL without credentials.",
+        ));
+    }
+    Ok(if ssh.is_some() {
+        format!("git@github.com:{slug}.git")
+    } else {
+        format!("https://github.com/{slug}.git")
+    })
+}
+
+// Use the same authentication for the access check and clone. Git tries its
+// configured helpers first. The additional GitHub helper applies only here.
+fn github_git() -> tokio::process::Command {
+    let mut git = tokio::process::Command::new("git");
+    git.kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+        )
+        .args([
+            "-c",
+            "credential.https://github.com.helper=!gh auth git-credential",
+        ]);
+    git
+}
+
+#[derive(Deserialize)]
+pub struct CheckRepository {
+    repo: String,
+}
+
+pub async fn check_repository(
+    Json(input): Json<CheckRepository>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let url = github_remote(&input.repo)?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        github_git()
+            .args(["ls-remote", "--symref", "--", &url, "HEAD"])
+            .output(),
+    )
+    .await
+    .map_err(|_| ApiError::bad_gateway("GitHub check timed out. Check your connection and retry."))?
+    .map_err(|e| ApiError::internal(format!("Could not run Git. {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::bad_request(if url.starts_with("git@") {
+            "Cannot access this repository. Check the URL, SSH key and GitHub host key, or use HTTPS with gh auth login."
+        } else {
+            "Cannot access this repository. Check the URL and network. For private repositories, sign in with gh auth login or configure Git credentials."
+        }));
+    }
+    let refs = String::from_utf8_lossy(&output.stdout);
+    let branch = refs.lines().find_map(|line| {
+        line.strip_prefix("ref: refs/heads/")?
+            .strip_suffix("\tHEAD")
+    });
+    let name = url
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .strip_suffix(".git")
+        .unwrap();
+    Ok(Json(serde_json::json!({"name":name,"branch":branch})))
+}
+
+fn clone_destination(
+    config: &std::path::Path,
+    name: &str,
+    requested: Option<PathBuf>,
+) -> Result<PathBuf, ApiError> {
+    let path = match requested {
+        None => config
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("repos")
+            .join(name),
+        Some(path) if path.starts_with("~") => dirs::home_dir()
+            .ok_or_else(|| ApiError::bad_request("Cannot resolve home directory"))?
+            .join(path.strip_prefix("~").unwrap()),
+        Some(path) if path.is_absolute() => path,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Enter an absolute project path or a path starting with ~/.",
+            ))
+        }
+    };
+    if path.file_name().is_none()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(ApiError::bad_request(
+            "Choose a project folder without parent directory references.",
+        ));
+    }
+    Ok(path)
+}
+
+pub async fn workspace_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::http::lock_unpoisoned(&state.workspace_jobs)
+        .get(&id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("Workspace job expired"))
+}
+
 pub async fn create_workspace(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateWorkspaceBody>,
+    Json(mut body): Json<CreateWorkspaceBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::http::lock_unpoisoned;
+    use serde_json::json;
+    let Some(WorkspaceSource::Github { repo }) = body.source.take() else {
+        return register_workspace(&state, body);
+    };
+    let name = body.id.as_deref().unwrap_or_default().trim();
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\\']) {
+        return Err(ApiError::bad_request("Supply a valid workspace name."));
+    }
+    if GlobalConfig::load(&state.global_config_path)?
+        .workspaces
+        .contains_key(name)
+    {
+        return Err(ApiError::conflict("Workspace name already registered"));
+    }
+    let url = github_remote(&repo)?;
+    let dir = clone_destination(&state.global_config_path, name, body.target_path.take())?;
+    std::fs::create_dir_all(dir.parent().unwrap())
+        .map_err(|e| ApiError::conflict(format!("Cannot create project parent directory. {e}")))?;
+    let created = match std::fs::create_dir(&dir) {
+        Ok(()) => true,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && !dir.is_symlink()
+                && std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none()) =>
+        {
+            false
+        }
+        Err(e) => {
+            return Err(ApiError::conflict(format!(
+                "Choose an empty or new project directory. {} ({e})",
+                dir.display()
+            )))
+        }
+    };
+    let id = chrono::Utc::now().timestamp_micros();
+    {
+        let mut jobs = lock_unpoisoned(&state.workspace_jobs);
+        jobs.retain(|k, _| *k > id - 86_400_000_000);
+        jobs.insert(id, json!({"progress":"Cloning from GitHub…"}));
+    }
+    tokio::spawn(async move {
+        let clone = github_git()
+            .current_dir(&dir)
+            .args(["clone", "--", &url, "."])
+            .output()
+            .await;
+        let result = if clone.is_ok_and(|out| out.status.success()) {
+            lock_unpoisoned(&state.workspace_jobs)
+                .insert(id, json!({"progress":"Registering workspace…"}));
+            let app = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                if body.base_branch.is_none() {
+                    body.base_branch = crate::http::workspace::detect_git_branch(&dir);
+                }
+                body.target_path = Some(dir);
+                register_workspace(&app, body)
+            })
+            .await
+            .unwrap_or_else(|e| Err(ApiError::internal(e.to_string())))
+        } else {
+            if created {
+                let _ = std::fs::remove_dir(&dir);
+            }
+            Err(ApiError::conflict(
+                "Clone failed. Check repository access, your network and the destination folder.",
+            ))
+        };
+        lock_unpoisoned(&state.workspace_jobs).insert(
+            id,
+            match result {
+                Ok(Json(v)) => v,
+                Err(e) => json!({"error":e.to_string()}),
+            },
+        );
+    });
+    Ok(Json(json!({"job_id":id})))
+}
+
+fn register_workspace(
+    state: &AppState,
+    body: CreateWorkspaceBody,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _guard = crate::http::lock_unpoisoned(&state.mutations);
     let canonical_target = match body.target_path.filter(|p| !p.as_os_str().is_empty()) {
@@ -826,6 +1046,7 @@ pub async fn create_workspace(
     state.github_changed.notify_one();
     Ok(Json(serde_json::json!({
         "id": ws.id,
+        "is_repo":ws.targets.first().is_some_and(|t|crate::git_worktree::is_repo(&t.path)),
         "artifacts_dir": ws.artifacts_dir,
     })))
 }
@@ -1368,6 +1589,7 @@ mod tests {
             orchestrator,
             model_cache: tokio::sync::Mutex::default(),
             verification_runs: Arc::new(Mutex::new(HashSet::new())),
+            workspace_jobs: Default::default(),
             mutations: Mutex::new(()),
             github_error: Mutex::new(None),
             github_changed: tokio::sync::Notify::new(),
@@ -1377,6 +1599,52 @@ mod tests {
             rag_sync_in_flight: Mutex::new(HashSet::new()),
             embedding_runtime: Arc::new(crate::embeddings::EmbeddingRuntime::default()),
         })
+    }
+
+    #[test]
+    fn github_sources_are_restricted_to_repositories() {
+        assert_eq!(
+            github_remote("owner/repo").unwrap(),
+            "https://github.com/owner/repo.git"
+        );
+        assert_eq!(
+            github_remote("git@github.com:owner/repo.git").unwrap(),
+            "git@github.com:owner/repo.git"
+        );
+        for bad in [
+            "../repo",
+            "https://other.test/o/r",
+            "https://token@github.com/o/r",
+            "file:///tmp/r",
+            "o/r?x=y",
+        ] {
+            assert!(github_remote(bad).is_err())
+        }
+    }
+
+    #[test]
+    fn clone_paths_and_source_modes() {
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.yaml");
+        assert_eq!(
+            clone_destination(&config, "demo", None).unwrap(),
+            tmp.path().join("repos/demo")
+        );
+        let custom = tmp.path().join("projects/custom");
+        assert_eq!(
+            clone_destination(&config, "demo", Some(custom.clone())).unwrap(),
+            custom
+        );
+        assert!(clone_destination(&config, "demo", Some("../outside".into())).is_err());
+        assert!(serde_json::from_str::<WorkspaceSource>(r#"{"kind":"new"}"#).is_err());
+        assert_eq!(
+            github_remote("http://github.com/org/demo.git").unwrap(),
+            "https://github.com/org/demo.git"
+        );
+        assert_eq!(
+            github_remote("ssh://git@github.com/org/demo.git").unwrap(),
+            "git@github.com:org/demo.git"
+        );
     }
 
     #[tokio::test]

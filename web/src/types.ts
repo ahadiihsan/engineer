@@ -43,6 +43,7 @@ export interface DevExecutionConfig {
 }
 
 export interface WorkspaceSummary {
+  is_repo?: boolean;
   id: string;
   artifacts_dir: string;
   active: boolean;
@@ -397,6 +398,8 @@ export interface ReadmeView {
 export type SessionMode = "terminal" | "chat";
 
 export interface SessionRecord {
+  worktree_path?: string;
+  branch?: string;
   id: string;
   stage: Stage | null;
   ticket?: string;

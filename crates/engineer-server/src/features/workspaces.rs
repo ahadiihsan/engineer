@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -38,6 +38,12 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/workspaces/{workspace}/files/{filename}",
             get(get_workspace_file).delete(delete_workspace_file_handler),
+        )
+        .route("/api/workspaces/{workspace}/git/init", post(init_git))
+        .route("/api/workspaces/{workspace}/worktrees", post(chat_tree))
+        .route(
+            "/api/workspaces/jobs/{id}",
+            get(crate::settings::workspace_job),
         )
         .route("/api/workspaces/{workspace}/git", get(get_workspace_git))
         .route(
@@ -78,6 +84,7 @@ pub(crate) struct WorkspaceSummaryDto {
     pub(crate) id: String,
     pub(crate) artifacts_dir: PathBuf,
     pub(crate) active: bool,
+    pub(crate) is_repo: bool,
     pub(crate) targets: Vec<TargetStatusDto>,
     pub(crate) github_projects: Vec<GitHubProjectDto>,
     pub(crate) dev_execution: engineer_core::config::DevExecutionConfig,
@@ -135,6 +142,10 @@ pub(crate) async fn get_workspaces(
                 id: ws.id,
                 artifacts_dir: ws.artifacts_dir,
                 active: global.active_workspace.as_deref() == Some(id.as_str()),
+                is_repo: ws
+                    .targets
+                    .first()
+                    .is_some_and(|t| git_worktree::is_repo(&t.path)),
                 targets,
                 github_projects: ws
                     .github_projects
@@ -189,6 +200,69 @@ pub(crate) struct SwitchWorkspaceGitBody {
     worktree_path: Option<String>,
     #[serde(default)]
     create: bool,
+    confirmed_path: Option<String>,
+    #[serde(default)]
+    session_only: bool,
+}
+
+async fn init_git(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiError> {
+    {
+        let _guard = lock_unpoisoned(&state.mutations);
+        let ws = load_ws(&state, &workspace)?;
+        let t = ws
+            .targets
+            .first()
+            .ok_or_else(|| ApiError::bad_request("Choose a folder first"))?;
+        git_worktree::initialize(&t.path, &t.base_branch).map_err(ApiError::conflict)?;
+    }
+    get_workspace_git(State(state), AxumPath(workspace)).await
+}
+
+#[derive(Deserialize)]
+struct TreeRequest {
+    branch: Option<String>,
+    base: Option<String>,
+    path: Option<String>,
+}
+async fn chat_tree(
+    State(state): State<Arc<AppState>>,
+    AxumPath(workspace): AxumPath<String>,
+    Json(body): Json<TreeRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    ws.targets
+        .first()
+        .ok_or_else(|| ApiError::bad_request("Choose a folder first"))?;
+    let tree = tokio::task::spawn_blocking(move || {
+        let t = &ws.targets[0];
+        let path = match body.path {
+            Some(path) => path,
+            None => {
+                let branch = body
+                    .branch
+                    .unwrap_or_else(|| format!("chat-{}", chrono::Utc::now().timestamp_micros()));
+                git_worktree::chat_tree(
+                    &t.path,
+                    &ws.artifacts_dir.join(".worktrees/chats"),
+                    &branch,
+                    body.base.as_deref().unwrap_or(&t.base_branch),
+                )?
+                .to_string_lossy()
+                .into_owned()
+            }
+        };
+        git_worktree::switch_workspace_git(&t.path, None, Some(&path), false, None)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::conflict)?;
+    Ok(Json(
+        serde_json::json!({"path":tree.path,"branch":tree.branch}),
+    ))
 }
 
 pub(crate) async fn get_workspace_git(
@@ -219,7 +293,7 @@ pub(crate) async fn post_switch_workspace_git(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
     Json(body): Json<SwitchWorkspaceGitBody>,
-) -> Result<Json<git_worktree::WorkspaceGitStatus>, ApiError> {
+) -> Result<Response, ApiError> {
     let _guard = lock_unpoisoned(&state.mutations);
     let mut ws = load_ws(&state, &workspace)?;
     let Some(target) = ws.targets.first_mut() else {
@@ -228,26 +302,46 @@ pub(crate) async fn post_switch_workspace_git(
         ));
     };
 
-    let outcome = git_worktree::switch_workspace_git(
+    let outcome = match git_worktree::switch_workspace_git(
         &target.path,
         body.branch.as_deref(),
         body.worktree_path.as_deref(),
         body.create,
-    )
-    .map_err(ApiError::conflict)?;
+        body.confirmed_path.as_deref(),
+    ) {
+        Ok(outcome) => outcome,
+        Err(git_worktree::SwitchError::Git(message)) => return Err(ApiError::conflict(message)),
+        Err(git_worktree::SwitchError::Review {
+            checkout,
+            current,
+            files,
+        }) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error":"Review uncommitted changes before switching branches.",
+                    "checkout":checkout,"current":current,"files":files
+                })),
+            )
+                .into_response());
+        }
+    };
 
     target.base_branch = outcome.branch.clone();
     target.path = outcome.path.clone();
     let target_name = target.name.clone();
     let target_path = target.path.clone();
     let base_branch = target.base_branch.clone();
-    ws.save()?;
+    if !body.session_only {
+        ws.save()?;
+    }
 
     Ok(Json(git_worktree::inspect_workspace_git(
         &target_path,
         &target_name,
         &base_branch,
-    )))
+    ))
+    .into_response())
 }
 
 pub(crate) async fn get_workspace_attachment(

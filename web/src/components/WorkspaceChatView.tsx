@@ -1,4 +1,5 @@
 import { reduceActivity } from "@/src/utils/chatActivity";
+import { Switch } from "@/components/base/switch/switch";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   RiAddLine,
@@ -26,9 +27,9 @@ import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
 import { connectChat, type ChatConnectionState } from "../utils/chatConnection";
+import { useAgentModels } from "./AgentSettings";
 import { AgentChatView } from "./AgentChatView";
-import { AgentIcon, agentLabel } from "./AgentIcon";
-import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
+
 import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
 import { ContextResourcesPicker } from "./ContextResourcesPicker";
@@ -38,6 +39,7 @@ import type { LocalFileCitation } from "./RichMarkdown";
 import { WorkspaceRightPanel, type RightPanelTab } from "./WorkspaceRightPanel";
 import { WorkspaceSettingsPanel } from "./WorkspaceSettings";
 import type {
+  AgentSetting,
   ChatApprovalLevel,
   ChatCitation,
   ChatMessage,
@@ -91,6 +93,7 @@ export function WorkspaceChatView({
   workspaces,
   activeWorkspace,
   defaultRunner,
+  agentSettings,
   existingTags = [],
   pendingLaunch,
   onConsumeLaunch,
@@ -105,6 +108,7 @@ export function WorkspaceChatView({
   workspaces: WorkspaceSummary[];
   activeWorkspace: string;
   defaultRunner: string;
+  agentSettings?: AgentSetting[] | null;
   existingTags?: string[];
   pendingLaunch?: WorkspaceChatLaunch | null;
   onConsumeLaunch?: () => void;
@@ -128,8 +132,15 @@ export function WorkspaceChatView({
   const [activePurpose, setActivePurpose] = useState<"general" | "intake">("general");
   const [activeRunner, setActiveRunner] = useState<string>(defaultRunner || "claude");
 
-  const [newChatPicker, setNewChatPicker] = useState<{ open: boolean; purpose: "general" | "intake" }>({ open: false, purpose: "general" });
-  const [agentPickTarget, setAgentPickTarget] = useState<{ purpose: "general" | "intake"; wsId: string } | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const activeSession = useMemo(
+    () => (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId) ?? null,
+    [sessionsByWs, selectedWs, activeSessionId],
+  );
+  const [tree, setTree] = useState<{ branch?: string; path?: string } | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const project = workspaces.find((w) => w.id === selectedWs);
+  const target = project?.targets[0];
   const [pickerQuery, setPickerQuery] = useState("");
   const [menuOpenWs, setMenuOpenWs] = useState<string | null>(null);
   const [showArchivedByWs, setShowArchivedByWs] = useState<Record<string, boolean>>({});
@@ -147,7 +158,7 @@ export function WorkspaceChatView({
   const openDiffReviewTab = useCallback(
     (focusFileKey?: string) => {
       if (!selectedWs) return;
-      const tabId = `diff:${selectedWs}`;
+      const tabId = `diff:${selectedWs}:${activeSessionId}`;
       setRightTabsByWs((prev) => {
         const existing = prev[selectedWs] ?? [];
         const idx = existing.findIndex((t) => t.id === tabId);
@@ -163,6 +174,7 @@ export function WorkspaceChatView({
             {
               id: tabId,
               kind: "diff",
+              sessionId: activeSessionId ?? undefined,
               title: "Changes",
               workspace: selectedWs,
               focusFileKey,
@@ -173,7 +185,7 @@ export function WorkspaceChatView({
       setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: tabId }));
       setRightPanelOpen(true);
     },
-    [selectedWs],
+    [selectedWs, activeSessionId],
   );
   const [approvalLevel, setApprovalLevel] = useState<ChatApprovalLevel>("ask");
   const [currentModel, setCurrentModel] = useState<string | null>(null);
@@ -184,6 +196,9 @@ export function WorkspaceChatView({
   const [liveText, setLiveText] = useState("");
   const [liveCitations, setLiveCitations] = useState<ChatCitation[]>([]);
   const [connectionState, setConnectionState] = useState<ChatConnectionState>("idle");
+  const starter = !activeSessionId && messages.length === 0;
+  const { models, loadingModels } = useAgentModels(activeRunner, starter && isVisible);
+  const defaults = starter ? agentSettings?.find((agent) => agent.id === activeRunner) : undefined;
   const connected = connectionState === "connected";
   const [wsError, setWsError] = useState("");
 
@@ -208,11 +223,17 @@ export function WorkspaceChatView({
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
 
+  const checkoutPath = activeSession?.worktree_path ?? target?.path;
   const currentRightTabs = useMemo(
-    () => (selectedWs ? (rightTabsByWs[selectedWs] ?? []) : []),
-    [rightTabsByWs, selectedWs],
+    () => (rightTabsByWs[selectedWs] ?? []).filter((tab) => {
+      if (tab.kind === "terminal") return !checkoutPath || (tab.cwd ?? target?.path) === checkoutPath;
+      if (tab.kind === "diff") return tab.sessionId === (activeSessionId ?? undefined);
+      return true;
+    }),
+    [rightTabsByWs, selectedWs, checkoutPath, target?.path, activeSessionId],
   );
-  const currentActiveRightTabId = selectedWs ? (activeRightTabByWs[selectedWs] ?? null) : null;
+  const currentActiveRightTabId = currentRightTabs.find((tab) => tab.id === activeRightTabByWs[selectedWs])?.id
+    ?? currentRightTabs[0]?.id ?? null;
 
   // Hydrate existing running terminals when switching workspaces.
   useEffect(() => {
@@ -362,6 +383,7 @@ export function WorkspaceChatView({
         id,
         kind: "terminal",
         title: tabTitle,
+        cwd: checkoutPath,
         workspace: targetWs,
       };
       setRightTabsByWs((prev) => ({
@@ -374,7 +396,7 @@ export function WorkspaceChatView({
       }));
       setRightPanelOpen(true);
     },
-    [rightTabsByWs, selectedWs],
+    [rightTabsByWs, selectedWs, checkoutPath],
   );
 
   const closeRightTab = useCallback(
@@ -403,11 +425,11 @@ export function WorkspaceChatView({
         ).catch(() => {});
       }
 
-      if (remaining.length === 0) {
+      if (currentRightTabs.length === 1) {
         setRightPanelOpen(false);
       }
     },
-    [rightTabsByWs, selectedWs],
+    [rightTabsByWs, selectedWs, currentRightTabs.length],
   );
 
   const toggleRightPanel = useCallback(() => {
@@ -511,9 +533,12 @@ export function WorkspaceChatView({
   const chatSelection = useRef(0);
   const closeSocket = useCallback(() => {
     chatSelection.current += 1;
+    setTree(null);
+    setPreparing(false);
     chatConnectionRef.current?.close();
     chatConnectionRef.current = null;
     setConnectionState("idle");
+    setRightPanelOpen(false);
     setActiveTurn(false);
     setQueuedPrompts([]);
   }, []);
@@ -538,7 +563,8 @@ export function WorkspaceChatView({
       model?: string | null;
       thinkingLevel?: string | null;
       title?: string;
-      initialPayload?: { text: string; attachments: string[] };
+      worktreePath?: string;
+      initialPayload?: { text: string; attachments: string[]; approval?: ChatApprovalLevel; mode?: ChatPromptMode };
     }) => {
       closeSocket();
       setWorkspaceListOpen(false);
@@ -557,6 +583,7 @@ export function WorkspaceChatView({
         runner: opts.runner,
         purpose: opts.purpose,
       });
+      if (opts.worktreePath) params.set("worktree_path", opts.worktreePath);
       if (opts.resumeSession) params.set("resume_session", opts.resumeSession);
       if (opts.model) params.set("model", opts.model);
       if (opts.thinkingLevel) params.set("thinking_level", opts.thinkingLevel);
@@ -586,11 +613,20 @@ export function WorkspaceChatView({
               void fetchSessions(opts.wsId);
 
               if (pendingPayload && ws.readyState === WebSocket.OPEN) {
+                if (pendingPayload.approval) {
+                  ws.send(JSON.stringify({ type: "set_approval_level", level: pendingPayload.approval }));
+                }
                 ws.send(JSON.stringify({
                   type: "send_message",
                   text: pendingPayload.text,
+                  mode: pendingPayload.mode,
                   attachments: pendingPayload.attachments,
                 }));
+                if (pendingPayload.approval) {
+                  try {
+                    localStorage.removeItem(`engineer.chatDraft:${JSON.stringify([opts.wsId, WORKSPACE_ITEM_KEY, null])}`);
+                  } catch { /* Storage disabled */ }
+                }
                 pendingPayload = undefined;
               }
               break;
@@ -783,6 +819,28 @@ export function WorkspaceChatView({
     [closeSocket, connectWorkspaceSocket],
   );
 
+  const startFreshChat = useCallback((purpose: "general" | "intake", wsId: string) => {
+    closeSocket();
+    setSelectedWs(wsId);
+    setPanelMode({ kind: "chat" });
+    setWorkspaceListOpen(false);
+    setPickerOpen(false);
+    setPickerQuery("");
+    setMessages([]);
+    setWsError("");
+    setPendingApprovals([]);
+    setActiveSessionId(null);
+    setActiveRunner(defaultRunner || "claude");
+    setActivePurpose(purpose);
+    setCurrentModel(null);
+    setAvailableModels([]);
+    setThinkingLevel(null);
+    setApprovalLevel("ask");
+    setLiveText("");
+    setLiveThinking("");
+    setLiveCitations([]);
+  }, [closeSocket, defaultRunner]);
+
   useEffect(() => {
     if (!pendingLaunch) return;
     if (consumedNonceRef.current === pendingLaunch.nonce) return;
@@ -794,7 +852,12 @@ export function WorkspaceChatView({
       (text ? text.slice(0, 48) : pendingLaunch.purpose === "intake" ? "PRD intake" : "New chat");
 
     const attachments = pendingLaunch.attachmentFilenames ?? [];
-    const initialPayload = text || attachments.length > 0 ? { text, attachments } : undefined;
+    if (!text && !attachments.length) {
+      startFreshChat(pendingLaunch.purpose, pendingLaunch.workspace);
+      onConsumeLaunch?.();
+      return;
+    }
+    const initialPayload = { text, attachments };
 
     setMessages([]);
     setPendingApprovals([]);
@@ -810,7 +873,37 @@ export function WorkspaceChatView({
       initialPayload,
     });
     onConsumeLaunch?.();
-  }, [pendingLaunch, connectWorkspaceSocket, onConsumeLaunch]);
+  }, [pendingLaunch, connectWorkspaceSocket, onConsumeLaunch, startFreshChat]);
+
+  const sendFirst = async (text: string, attachments: string[], mode?: ChatPromptMode) => {
+    const selection = chatSelection.current;
+    setPreparing(true);
+    setWsError("");
+    try {
+      let worktreePath: string | undefined;
+      if (tree) {
+        const res = await fetch(`/api/workspaces/${encodeURIComponent(selectedWs)}/worktrees`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...tree, base: target?.current_branch ?? target?.base_branch }),
+        });
+        const result = await res.json();
+        if (!res.ok) throw new Error(result.error || "Could not open worktree");
+        worktreePath = result.path;
+      }
+      if (selection !== chatSelection.current) return;
+      connectWorkspaceSocket({
+        wsId: selectedWs, runner: activeRunner, purpose: activePurpose,
+        model: currentModel, thinkingLevel, worktreePath,
+        title: text.slice(0, 48) || undefined,
+        initialPayload: { text, attachments, mode, approval: approvalLevel },
+      });
+    } catch (err) {
+      if (selection !== chatSelection.current) return;
+      setPreparing(false);
+      setWsError(err instanceof Error ? err.message : "Could not start chat");
+    }
+  };
 
   const sendMessage = useCallback(
     (text: string, attachmentFilenames: string[], mode?: ChatPromptMode) => {
@@ -844,40 +937,6 @@ export function WorkspaceChatView({
     },
     [selectedWs, activeSessionId, sessionsByWs, fetchSessions],
   );
-
-  const startFreshChat = (purpose: "general" | "intake", wsId: string) => {
-    if (!wsId) return;
-    setNewChatPicker({ open: false, purpose: "general" });
-    setPickerQuery("");
-    setAgentPickTarget({ purpose, wsId });
-  };
-
-  const launchFreshChatWithRunner = (purpose: "general" | "intake", wsId: string, runner: string) => {
-    if (!wsId) return;
-    setAgentPickTarget(null);
-    setMessages([]);
-    setPendingApprovals([]);
-    setQueuedPrompts([]);
-    setActiveSessionId(null);
-    connectWorkspaceSocket({
-      wsId,
-      runner,
-      purpose,
-      model: null,
-      thinkingLevel: null,
-      title: purpose === "intake" ? "PRD intake" : undefined,
-    });
-  };
-
-  const handleOpenNewChat = (purpose: "general" | "intake") => {
-    if (workspaces.length === 0) return;
-    if (workspaces.length === 1) {
-      startFreshChat(purpose, workspaces[0].id);
-      return;
-    }
-    setPickerQuery("");
-    setNewChatPicker({ open: true, purpose });
-  };
 
   const toggleSessionArchived = async (wsId: string, sess: SessionRecord, nextArchived: boolean) => {
     setActionError("");
@@ -985,10 +1044,7 @@ export function WorkspaceChatView({
     }
   };
 
-  const activeSession = useMemo(
-    () => (sessionsByWs[selectedWs] ?? []).find((s) => s.id === activeSessionId) ?? null,
-    [sessionsByWs, selectedWs, activeSessionId],
-  );
+
 
   const settingsTarget = panelMode.kind === "settings"
     ? workspaces.find((w) => w.id === panelMode.wsId) ?? null
@@ -1030,56 +1086,11 @@ export function WorkspaceChatView({
         )}
       >
         <div className="flex flex-col gap-1.5 border-b border-separator-border p-3">
-          <PopoverTrigger
-            isOpen={newChatPicker.open}
-            onOpenChange={(open) => {
-              setNewChatPicker((prev) => ({ ...prev, open }));
-              if (!open) setPickerQuery("");
-            }}
-          >
-            <Button
-              variant="secondary"
-              size="small"
-              leadingIcon={RiAddLine}
-              className="w-full justify-start"
-              disabled={workspaces.length === 0}
-              onClick={() => handleOpenNewChat("general")}
-            >
-              New chat
-            </Button>
-            <Popover placement="bottom start" className="w-60 p-1.5">
-              <div className="flex flex-col gap-1.5">
-                <span className="px-1.5 pt-0.5 text-caption-1-semibold text-text-secondary">
-                  {newChatPicker.purpose === "intake" ? "PRD intake workspace" : "New chat workspace"}
-                </span>
-                <SearchField
-                  size="small"
-                  shape="rounded"
-                  aria-label="Filter workspaces"
-                  placeholder="Filter workspaces…"
-                  value={pickerQuery}
-                  onChange={setPickerQuery}
-                />
-                <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
-                  {filteredPickerWorkspaces.map((ws) => (
-                    <li key={ws.id}>
-                      <button
-                        type="button"
-                        onClick={() => startFreshChat(newChatPicker.purpose, ws.id)}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                      >
-                        <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
-                        <span className="truncate">{ws.id}</span>
-                      </button>
-                    </li>
-                  ))}
-                  {filteredPickerWorkspaces.length === 0 && (
-                    <li className="px-2 py-2 text-caption-1-regular text-text-tertiary">No matching workspaces</li>
-                  )}
-                </ul>
-              </div>
-            </Popover>
-          </PopoverTrigger>
+          <Button variant="secondary" size="small" leadingIcon={RiAddLine}
+            className="w-full justify-start" disabled={!workspaces.length}
+            onClick={() => startFreshChat("general", selectedWs || workspaces[0].id)}>
+            New chat
+          </Button>
 
           <Button
             variant="ghost"
@@ -1087,7 +1098,7 @@ export function WorkspaceChatView({
             leadingIcon={RiSparklingLine}
             className="w-full justify-start text-text-secondary hover:text-text-primary"
             disabled={workspaces.length === 0}
-            onClick={() => handleOpenNewChat("intake")}
+            onClick={() => startFreshChat("intake", selectedWs || workspaces[0].id)}
           >
             New PRD intake
           </Button>
@@ -1425,7 +1436,7 @@ export function WorkspaceChatView({
                     aria-label={rightPanelOpen ? "Hide terminal panel" : "Open terminal panel"}
                     aria-pressed={rightPanelOpen}
                     title={rightPanelOpen ? "Hide terminal panel" : "Open terminal"}
-                    disabled={!selectedWs}
+                    disabled={!selectedWs || !!(activeSessionId && !activeSession) || (starter && !!tree)}
                     onClick={toggleRightPanel}
                     className={cx(
                       "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-40",
@@ -1475,74 +1486,97 @@ export function WorkspaceChatView({
               </div>
             )}
 
-            {!activeSessionId && messages.length === 0 && !connected ? (
-              <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 px-6">
-                <div className="flex max-w-md flex-col gap-1 text-center">
-                  <h2 className="text-title-3-semibold text-text-primary">
-                    {selectedWs ? `Workspace chat · ${selectedWs}` : "Select a workspace"}
-                  </h2>
-                  <p className="text-body-2-regular text-text-secondary">
-                    Choose how you want to start.
-                  </p>
-                </div>
-                <div className="grid w-full max-w-lg grid-cols-1 gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    disabled={!selectedWs}
-                    onClick={() => startFreshChat("intake", selectedWs)}
-                    className="flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-border-button-default bg-background-secondary-default p-4 text-start outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
-                  >
-                    <span className="inline-flex size-8 items-center justify-center rounded-xl bg-accent-50 text-accent-600">
-                      <RiSparklingLine aria-hidden className="size-4" />
-                    </span>
-                    <span className="text-body-medium text-text-primary">Break down a PRD</span>
-                    <span className="text-caption-1-regular text-text-secondary">
-                      Split a large request into atomic work items with tags and confirmation.
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!selectedWs}
-                    onClick={() => startFreshChat("general", selectedWs)}
-                    className="flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-border-button-default bg-background-secondary-default p-4 text-start outline-none transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-50"
-                  >
-                    <span className="inline-flex size-8 items-center justify-center rounded-xl bg-background-primary-default text-foreground-icon-secondary">
-                      <RiChat3Line aria-hidden className="size-4" />
-                    </span>
-                    <span className="text-body-medium text-text-primary">General chat</span>
-                    <span className="text-caption-1-regular text-text-secondary">
-                      Ask questions, inspect repos, or explore the workspace.
-                    </span>
-                  </button>
-                </div>
-              </div>
-            ) : (
               <AgentChatView
+                starter={starter ? (
+                  <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-col items-center gap-5 px-5 pb-3">
+                    <img src={theme === "light" ? "/ecplane-logo-light.webp" : "/ecplane-logo-dark.webp"} alt="ecplane" className="w-36" />
+                    {activePurpose === "intake" && <span>Break down a PRD</span>}
+                    <div className="flex flex-wrap items-center justify-center gap-3 text-body-2-medium">
+                      <PopoverTrigger
+                        isOpen={pickerOpen}
+                        onOpenChange={(open) => {
+                          setPickerOpen(open);
+                          if (!open) setPickerQuery("");
+                        }}
+                      >
+                        <Button
+                          variant="secondary"
+                          size="small"
+                          leadingIcon={RiFolder3Line}
+                        >
+                          {selectedWs || "Select workspace"}
+                        </Button>
+                        <Popover placement="bottom start" className="w-60 p-1.5">
+                          <div className="flex flex-col gap-1.5">
+                            <span className="px-1.5 pt-0.5 text-caption-1-semibold text-text-secondary">
+                              {activePurpose === "intake" ? "PRD intake workspace" : "New chat workspace"}
+                            </span>
+                            <SearchField
+                              size="small"
+                              shape="rounded"
+                              aria-label="Filter workspaces"
+                              placeholder="Filter workspaces…"
+                              value={pickerQuery}
+                              onChange={setPickerQuery}
+                            />
+                            <ul className="flex max-h-56 flex-col gap-0.5 overflow-y-auto">
+                              {filteredPickerWorkspaces.map((ws) => (
+                                <li key={ws.id}>
+                                  <button
+                                    type="button"
+                                    onClick={() => startFreshChat(activePurpose, ws.id)}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-body-2-medium text-text-primary outline-none transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                                  >
+                                    <RiFolder3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                                    <span className="truncate">{ws.id}</span>
+                                  </button>
+                                </li>
+                              ))}
+                              {filteredPickerWorkspaces.length === 0 && (
+                                <li className="px-2 py-2 text-caption-1-regular text-text-tertiary">No matching workspaces</li>
+                              )}
+                            </ul>
+                            {onAddWorkspace && <Button size="small" variant="ghost" onClick={onAddWorkspace}>Add workspace…</Button>}
+                          </div>
+                        </Popover>
+                      </PopoverTrigger>
+                      {target && project?.is_repo !== false && (
+                        <Switch size="sm" isSelected={!!tree} isDisabled={preparing || connectionState !== "idle"}
+                          onChange={(enabled) => setTree(enabled ? {} : null)}>
+                          {tree?.path ? "Linked worktree" : "New worktree"}
+                        </Switch>
+                      )}
+                      {tree && <span className="text-caption-1-regular">{tree.branch || `From ${target?.current_branch ?? target?.base_branch}`}</span>}
+                    </div>
+                  </div>
+                ) : undefined}
                 key={JSON.stringify([selectedWs, activeSessionId])}
                 sessionId={activeSessionId}
                 workspace={selectedWs}
                 sessionUsageUrl={activeSessionId
                   ? `/api/workspaces/${encodeURIComponent(selectedWs)}/sessions/${encodeURIComponent(activeSessionId)}/usage`
                   : undefined}
-                branch={(() => {
-                  const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
-                  return target?.current_branch ?? target?.base_branch ?? undefined;
-                })()}
-                branchControl={
-                  selectedWs ? (
-                    <WorkspaceBranchPicker
-                      workspace={selectedWs}
-                      variant="compact"
-                      currentBranch={(() => {
-                        const target = workspaces.find((w) => w.id === selectedWs)?.targets?.[0];
-                        return target?.current_branch ?? target?.base_branch ?? undefined;
-                      })()}
-                      onSwitched={() => void onWorkspacesChanged()}
-                    />
-                  ) : undefined
-                }
+                branch={activeSession?.branch ?? target?.current_branch ?? target?.base_branch}
+                branchControl={target ? (
+                  <WorkspaceBranchPicker
+                    key={selectedWs}
+                    workspace={selectedWs}
+                    isolated={starter && !!tree}
+                    bound={!!activeSession?.worktree_path}
+                    activeChat={!starter}
+                    nonGit={project?.is_repo === false}
+                    currentBranch={activeSession?.branch ?? tree?.branch ?? target.current_branch ?? target.base_branch}
+                    onChooseTree={(branch, path) => {
+                      if (!starter) {
+                        startFreshChat("general", selectedWs);
+                      }
+                      setTree(path && path === target.path ? null : { branch, path });
+                    }}
+                    onSwitched={() => void onWorkspacesChanged()}
+                  />
+                ) : undefined}
                 resourcesControl={
-                  selectedWs ? (
+                  selectedWs && isVisible ? (
                     <ContextResourcesPicker
                       workspace={selectedWs}
                       onManageResources={() =>
@@ -1564,16 +1598,21 @@ export function WorkspaceChatView({
                 messages={messages}
                 pendingApprovals={pendingApprovals}
                 approvalLevel={approvalLevel}
-                currentModel={currentModel}
-                availableModels={availableModels}
+                currentModel={currentModel ?? defaults?.default_model ?? null}
+                availableModels={starter ? models : availableModels}
+                loadingModels={starter && loadingModels}
+                onResetModel={starter ? () => {
+                  setCurrentModel(null);
+                  setThinkingLevel(null);
+                } : undefined}
                 currentRunner={activeRunner}
-                thinkingLevel={thinkingLevel}
+                thinkingLevel={thinkingLevel ?? defaults?.default_thinking_level ?? null}
                 activeTurn={activeTurn}
                 liveThinking={liveThinking}
                 liveText={liveText}
                 liveCitations={liveCitations}
                 readOnly={Boolean(activeSession?.archived)}
-                connected={connected}
+                connected={starter ? !!selectedWs && !preparing && connectionState === "idle" : connected}
                 disconnectedPlaceholder={
                   connectionState === "reconnecting" ? "Reconnecting to agent…"
                     : connectionState === "closed" || connectionState === "disconnected" ? "Agent disconnected"
@@ -1587,8 +1626,12 @@ export function WorkspaceChatView({
                   }
                 }}
                 attachmentUploadUrl={`/api/workspaces/${encodeURIComponent(selectedWs)}/attachments`}
-                onSendMessage={sendMessage}
+                onSendMessage={starter ? (text, attachments, mode) => {
+                  void sendFirst(text, attachments, mode);
+                  return false;
+                } : sendMessage}
                 onChangeRunner={(runner) => {
+                  if (starter) { setActiveRunner(runner); setCurrentModel(null); setThinkingLevel(null); return; }
                   socketRef.current?.send(
                     JSON.stringify({ type: "switch_runner", runner }),
                   );
@@ -1662,7 +1705,6 @@ export function WorkspaceChatView({
                   );
                 }}
               />
-            )}
             </div>
 
             {rightPanelOpen && (
@@ -1713,53 +1755,6 @@ export function WorkspaceChatView({
           </div>
         )}
       </section>
-
-      <Modal
-        isOpen={Boolean(agentPickTarget)}
-        size="sm"
-        onOpenChange={(open) => {
-          if (!open) setAgentPickTarget(null);
-        }}
-      >
-        <ModalHeader
-          title={
-            agentPickTarget?.purpose === "intake"
-              ? "Choose an agent for PRD intake"
-              : "Choose an agent for new chat"
-          }
-        />
-        <ModalBody className="flex flex-col gap-3">
-          <p className="text-caption-1-regular text-text-secondary">
-            {agentPickTarget?.wsId
-              ? `Starting in ${agentPickTarget.wsId}. You can switch agents anytime mid-session.`
-              : "You can switch agents anytime mid-session."}
-          </p>
-          <div className="grid grid-cols-2 gap-2">
-            {DEFAULT_CHAT_RUNNERS.map((runner) => {
-              const isDefault = runner === (defaultRunner || "claude");
-              return (
-                <Button
-                  key={runner}
-                  variant="secondary"
-                  size="medium"
-                  className={cx(
-                    "min-h-11 justify-start",
-                    isDefault && "border-accent-500/60",
-                  )}
-                  onClick={() => {
-                    if (agentPickTarget) {
-                      launchFreshChatWithRunner(agentPickTarget.purpose, agentPickTarget.wsId, runner);
-                    }
-                  }}
-                >
-                  <AgentIcon runner={runner} size={16} />
-                  <span>{agentLabel(runner)}</span>
-                </Button>
-              );
-            })}
-          </div>
-        </ModalBody>
-      </Modal>
 
       <Modal
         isOpen={Boolean(deleteTargetSession)}

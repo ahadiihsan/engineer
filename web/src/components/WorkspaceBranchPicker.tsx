@@ -1,3 +1,5 @@
+import { CheckoutReview, type CheckoutWarning } from "./CheckoutReview";
+import { useWorkspaceConfirmation } from "./useWorkspaceConfirmation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   RiAddLine,
@@ -16,6 +18,11 @@ import type { WorkspaceGitStatus } from "../types";
 export interface WorkspaceBranchPickerProps {
   workspace: string;
   currentBranch?: string;
+  onChooseTree?: (branch: string, path?: string) => void;
+  isolated?: boolean;
+  bound?: boolean;
+  activeChat?: boolean;
+  nonGit?: boolean;
   variant?: "compact" | "default";
   onSwitched?: (status: WorkspaceGitStatus) => void | Promise<void>;
 }
@@ -23,9 +30,15 @@ export interface WorkspaceBranchPickerProps {
 export function WorkspaceBranchPicker({
   workspace,
   currentBranch,
+  onChooseTree,
+  isolated,
+  bound,
+  activeChat,
+  nonGit,
   variant = "compact",
   onSwitched,
 }: WorkspaceBranchPickerProps) {
+  const { ask, dialog } = useWorkspaceConfirmation();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<WorkspaceGitStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -37,7 +50,6 @@ export function WorkspaceBranchPicker({
   const loadStatus = useCallback(async () => {
     if (!workspace) return;
     setLoading(true);
-    setError("");
     try {
       const res = await fetch(`/api/workspaces/${encodeURIComponent(workspace)}/git`);
       if (!res.ok) {
@@ -63,27 +75,66 @@ export function WorkspaceBranchPicker({
     branch?: string;
     worktree_path?: string;
     create?: boolean;
+    init?: boolean;
   }) => {
     if (!workspace || switching) return;
     setSwitching(true);
     setError("");
     try {
-      const res = await fetch(`/api/workspaces/${encodeURIComponent(workspace)}/git/switch`, {
+      const branch = payload.branch ?? status?.worktrees.find((wt) => wt.path === payload.worktree_path)?.branch;
+      const path = payload.worktree_path ?? status?.branches.find((b) => b.name === branch)?.worktree_path;
+      if (payload.worktree_path && !branch) throw new Error("Choose a worktree with a branch.");
+      if (activeChat && (path || bound) && !payload.init) {
+        setOpen(false);
+        const destination = path || status?.worktrees.find((wt) => wt.is_main)?.path;
+        const accepted = await ask({
+          title: <span className="wrap-anywhere">Start a new chat on <bdi>{branch}</bdi>?</span>,
+          description: path
+            ? "The new chat will use this worktree. Your current chat will keep its directory."
+            : "The primary checkout will switch branches. Your current chat will stay in its worktree.",
+          icon: RiGitBranchLine,
+          confirmLabel: path ? "Start new chat" : "Switch and start chat",
+          children: <bdi className="block wrap-anywhere text-caption-1-regular text-text-secondary">{destination}</bdi>,
+        });
+        if (!accepted) return;
+      }
+      if (onChooseTree && !payload.init && (isolated || path)) {
+        if (!branch) throw new Error("Choose a worktree with a branch.");
+        onChooseTree(branch, path ?? undefined);
+        setOpen(false);
+        setNewBranchName("");
+        return;
+      }
+      const post = (confirmed_path?: string) => fetch(`/api/workspaces/${encodeURIComponent(workspace)}/git/${payload.init ? "init" : "switch"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, confirmed_path, session_only: bound }),
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => null);
-        throw new Error(body?.error || "Could not switch branch.");
+      let res = await post();
+      if (res.status === 409) {
+        const warning: CheckoutWarning & { error: string } = await res.json();
+        if (!warning.checkout || !warning.files?.length || !branch) throw new Error(warning.error);
+        setOpen(false);
+        const accepted = await ask({
+          size: "lg",
+          icon: false,
+          title: <span className="text-title-3-semibold">Review uncommitted changes</span>,
+          confirmLabel: "Switch branch",
+          children: <CheckoutReview warning={warning} branch={branch} />,
+        });
+        if (!accepted) return;
+        res = await post(warning.checkout);
       }
+      if (!res.ok) throw new Error((await res.json()).error || "Could not switch branch.");
       const next: WorkspaceGitStatus = await res.json();
+      if (bound && next.current_branch) onChooseTree?.(next.current_branch, next.path);
       setStatus(next);
       setNewBranchName("");
       setQuery("");
       setOpen(false);
       await onSwitched?.(next);
     } catch (err) {
+      setOpen(true);
       setError(err instanceof Error ? err.message : "Could not switch branch.");
     } finally {
       setSwitching(false);
@@ -102,14 +153,12 @@ export function WorkspaceBranchPicker({
     [status],
   );
 
-  const label = status?.current_branch ?? currentBranch ?? "Select branch";
-
-  if (variant === "default" && status && !status.is_repo) {
-    return null;
-  }
+  const selected = bound || isolated ? currentBranch : status?.current_branch ?? currentBranch;
+  const label = (status ? !status.is_repo : nonGit) ? "Initialize Git" : selected ?? "Select branch";
 
   return (
-    <PopoverTrigger isOpen={open} onOpenChange={setOpen}>
+    <>
+    <PopoverTrigger isOpen={open} onOpenChange={(next) => { if (!switching) { setError(""); setOpen(next); } }}>
       {variant === "compact" ? (
         <button
           type="button"
@@ -127,17 +176,17 @@ export function WorkspaceBranchPicker({
           size="small"
           leadingIcon={RiGitBranchLine}
           trailingIcon={RiArrowDownSLine}
-          disabled={!workspace || (status !== null && !status.is_repo)}
+          disabled={!workspace}
         >
           <span className="max-w-[200px] truncate">{label}</span>
         </Button>
       )}
 
-      <Popover placement={variant === "compact" ? "top start" : "bottom end"} className="w-80 p-2">
+      {!dialog && <Popover placement={variant === "compact" ? "top start" : "bottom end"} className="w-80 p-2">
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2 px-1">
             <span className="text-caption-1-semibold text-text-primary">Branch &amp; worktree</span>
-            {status?.dirty && (
+            {!bound && !isolated && status?.dirty && (
               <Chip variant="caption" color="yellow">Uncommitted changes</Chip>
             )}
           </div>
@@ -163,7 +212,10 @@ export function WorkspaceBranchPicker({
             </p>
           ) : status && !status.is_repo ? (
             <p className="px-2 py-3 text-center text-caption-1-regular text-text-secondary">
-              Primary folder is not a git repository.
+              {status.path ? <>
+                Dev and worktrees require Git.
+                <Button size="small" variant="secondary" disabled={switching} onClick={() => void handleSwitch({ init: true })}>Initialize Git with an empty commit</Button>
+              </> : "Attach a folder in workspace settings to use Git."}
             </p>
           ) : (
             <div className="flex max-h-60 flex-col gap-0.5 overflow-y-auto">
@@ -171,21 +223,21 @@ export function WorkspaceBranchPicker({
                 <button
                   key={b.name}
                   type="button"
-                  disabled={switching || b.is_current}
+                  disabled={switching || b.name === selected}
                   onClick={() => void handleSwitch({ branch: b.name })}
                   className={cx(
                     "flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-start text-caption-1-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-default",
-                    b.is_current
+                    b.name === selected
                       ? "bg-background-secondary-default text-text-primary"
                       : "text-text-secondary hover:bg-background-secondary-hover hover:text-text-primary",
                   )}
                 >
                   <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
                   <span className="min-w-0 flex-1 truncate">{b.name}</span>
-                  {b.worktree_path && !b.is_current && (
+                  {b.worktree_path && b.name !== selected && (
                     <Chip variant="caption" color="neutral">Worktree</Chip>
                   )}
-                  {b.is_current && (
+                  {b.name === selected && (
                     <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-accent-600" />
                   )}
                 </button>
@@ -197,7 +249,7 @@ export function WorkspaceBranchPicker({
                     Linked worktrees
                   </div>
                   {linkedWorktrees.map((wt) => {
-                    const isActive = status?.path === wt.path;
+                    const isActive = selected === wt.branch;
                     return (
                       <button
                         key={wt.path}
@@ -261,7 +313,9 @@ export function WorkspaceBranchPicker({
             </form>
           )}
         </div>
-      </Popover>
+      </Popover>}
     </PopoverTrigger>
+    {dialog}
+    </>
   );
 }

@@ -3243,6 +3243,7 @@ export function App() {
               workspaces={workspaces}
               activeWorkspace={activeWs}
               defaultRunner={defaultWorkspaceRunner}
+              agentSettings={agentSettings}
               existingTags={existingTags}
               pendingLaunch={pendingChatLaunch}
               onConsumeLaunch={() => setPendingChatLaunch(null)}

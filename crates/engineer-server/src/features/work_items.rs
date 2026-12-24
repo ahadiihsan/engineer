@@ -820,6 +820,17 @@ async fn post_approve(
     Ok(Json(serde_json::json!({ "message": "Approved" })))
 }
 
+fn check_dev_transition(ws: &WorkspaceConfig, item: &WorkItem) -> Result<(), ApiError> {
+    if item.readme.meta.stage == Stage::Tickets {
+        let primary = ws
+            .targets
+            .first()
+            .ok_or_else(|| ApiError::conflict("Attach a Git repository before starting Dev."))?;
+        crate::git_worktree::require_repo(&primary.path).map_err(ApiError::conflict)?;
+    }
+    Ok(())
+}
+
 async fn post_advance(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
@@ -828,6 +839,7 @@ async fn post_advance(
     let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
+    check_dev_transition(&ws, &item)?;
     let next = advance_work_item(&ws, &mut item)?;
     Ok(Json(
         serde_json::json!({ "message": format!("Advanced to {next}") }),
@@ -842,6 +854,7 @@ async fn post_approve_advance(
     let _guard = lock_unpoisoned(&state.mutations);
     let ws = load_ws(&state, &q.workspace)?;
     let mut item = load_work_item(&ws, &id)?;
+    check_dev_transition(&ws, &item)?;
     if item.readme.meta.gate == Gate::AwaitingApproval {
         approve_work_item(&mut item)?;
     }
