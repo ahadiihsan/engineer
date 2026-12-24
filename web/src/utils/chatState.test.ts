@@ -40,7 +40,7 @@ it("tracks tools, approvals, the queue, models and errors", () => {
     { type: "models_updated", current_model: "m1", available_models: [{ id: "m1", label: "M1" }] },
     { type: "error", message: "Agent stopped" },
   ]);
-  expect(state.messages.map(({ id }) => id)).toEqual(["u1", "tool-c1", "toolres-c1", "err-3"]);
+  expect(state.messages.map(({ id }) => id)).toEqual(["u1", "tool-c1", "toolres-c1", "err-0"]);
   expect(state.pendingApprovals.map(({ request_id }) => request_id)).toEqual(["r2"]);
   expect(state.queuedPrompts).toHaveLength(1);
   expect(state.currentModel).toBe("m1");

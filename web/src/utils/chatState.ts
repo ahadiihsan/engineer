@@ -125,7 +125,7 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
       return {
         ...state,
         messages: withMessage(state, {
-          id: `err-${state.messages.length}`,
+          id: `err-${state.messages.filter(({ id }) => id.startsWith("err-")).length}`,
           role: "system",
           blocks: [{ type: "text", text: text(event.message) || "Chat session error." }],
           created_at: "",
@@ -134,6 +134,13 @@ export function reduceChat(state: ChatState, event: ChatEvent): ChatState {
     default:
       return state;
   }
+}
+
+/** The new title of a session, if this event carries one. */
+export function titleUpdate(event: ChatEvent): { sessionId: string; title: string } | null {
+  const title = text(event.title).trim();
+  const sessionId = text(event.session_id);
+  return event.type === "title_updated" && title && sessionId ? { sessionId, title } : null;
 }
 
 /** Nothing can be running, waiting or queued while the connection is down. */

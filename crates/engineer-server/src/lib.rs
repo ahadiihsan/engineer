@@ -273,6 +273,15 @@ mod api_tests {
         assert_eq!(execution.work_trunks["app"], "work/FEAT-1");
         assert_eq!(saved.session_id, session.id);
         assert_eq!(saved.runner, "agy");
+        // The agent starts a new conversation, so it needs its instructions again.
+        append_chat_message(&item.dir, &session.id);
+        let resumed = resume(&mut item);
+        assert!(resumed.resume);
+        let cfg = resumed.into_chat_config(&ws, Arc::default(), Some("tasks/FEAT-1/T1"));
+        let instruction = cfg.system_instruction.unwrap();
+        for part in ["Work Item `FEAT-1`", "tasks/FEAT-1/T1", "being resumed"] {
+            assert!(instruction.contains(part), "{part}: {instruction}");
+        }
         assert_eq!(
             saved.effective_model.as_deref(),
             Some("gemini-4-hydrogen-low")
@@ -281,6 +290,17 @@ mod api_tests {
 
         update_session_thinking_level(&item.dir, &session.id, None).unwrap();
         assert_eq!(resume(&mut item).effective_thinking_level, None);
+    }
+
+    fn append_chat_message(item_dir: &std::path::Path, session_id: &str) {
+        let line = serde_json::json!({
+            "id": "u1", "role": "user", "created_at": "",
+            "blocks": [{ "type": "text", "text": "Hello" }],
+        });
+        let path = item_dir
+            .join("sessions")
+            .join(format!("{session_id}.chat.jsonl"));
+        std::fs::write(path, format!("{line}\n")).unwrap();
     }
 
     #[test]

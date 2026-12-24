@@ -2,7 +2,8 @@ import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useThemeMode } from "@/components/application/theme/theme-toggle";
 import { Button } from "@/components/base/buttons/button";
-import { AgentChatView, type AgentChatSuggestion } from "../../components/AgentChatView";
+import { AgentChat } from "../../components/AgentChat";
+import type { AgentChatSuggestion } from "../../components/AgentChatView";
 import { disconnectChat, EMPTY_CHAT, reduceChat, type ChatEvent } from "../../utils/chatState";
 
 interface IcmLiveChatPanelProps {
@@ -79,7 +80,7 @@ export function IcmLiveChatPanel({
     };
   }, [wsUrl, reconnectSeq]);
 
-  const send = useCallback((payload: unknown): boolean => {
+  const send = useCallback((payload: Record<string, unknown>): boolean => {
     const ws = wsRef.current;
     if (ws?.readyState !== WebSocket.OPEN) return false;
     ws.send(JSON.stringify(payload));
@@ -119,52 +120,20 @@ export function IcmLiveChatPanel({
         </div>
       )}
       <div className="flex min-h-0 flex-1 flex-col">
-        <AgentChatView
+        <AgentChat
+          chat={chat}
+          update={setChat}
+          send={send}
           workspace={workspace}
           itemId={itemId}
           sessionId={sessionId}
           theme={theme}
           branch={chat.branch}
-          messages={chat.messages}
-          pendingApprovals={chat.pendingApprovals}
-          approvalLevel={chat.approvalLevel}
-          currentModel={chat.currentModel}
-          availableModels={chat.availableModels}
-          currentRunner={chat.runner}
           availableRunners={["claude", "codex", "gemini", "opencode"]}
-          thinkingLevel={chat.thinkingLevel}
-          activeTurn={chat.activeTurn}
-          liveThinking={chat.liveThinking}
-          liveText={chat.liveText}
-          liveCitations={chat.liveCitations}
           connected={connected}
           readOnly={readOnly}
-          queuedPrompts={chat.queuedPrompts}
           suggestions={suggestions}
           renderToolCall={renderToolCall}
-          onSendMessage={(text, attachments, mode) =>
-            send({ type: "send_message", text, attachments, mode })
-          }
-          onAnswerApproval={(request_id, decision, answers) =>
-            send({ type: "answer_approval", request_id, decision, answers })
-          }
-          onChangeApprovalLevel={(level) => {
-            setChat((prev) => ({ ...prev, approvalLevel: level }));
-            send({ type: "set_approval_level", level });
-          }}
-          onChangeModel={(model) => {
-            setChat((prev) => ({ ...prev, currentModel: model }));
-            send({ type: "set_model", model });
-          }}
-          onChangeRunner={(runner) => {
-            send({ type: "switch_runner", runner });
-          }}
-          onChangeThinkingLevel={(level) => {
-            setChat((prev) => ({ ...prev, thinkingLevel: level }));
-            send({ type: "set_thinking_level", level });
-          }}
-          onRemoveQueuedPrompt={(id) => send({ type: "remove_queued_prompt", id })}
-          onInterrupt={() => send({ type: "interrupt" })}
         />
       </div>
     </div>

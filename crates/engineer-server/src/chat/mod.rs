@@ -57,6 +57,43 @@ struct ChatRuntimeState {
     turn_diff_baseline: Option<Vec<crate::git_worktree::TurnFileSnapshot>>,
 }
 
+/// A message that would be lost if the agent stopped now.
+#[derive(Debug, Clone)]
+struct WaitingPrompt {
+    id: String,
+    text: String,
+    attachments: Vec<String>,
+}
+
+impl WaitingPrompt {
+    fn new(id: String, text: &str, attachments: &[ChatAttachmentRef]) -> Self {
+        Self {
+            id,
+            text: text.to_string(),
+            attachments: attachments.iter().map(|a| a.filename.clone()).collect(),
+        }
+    }
+
+    fn is_shown_by(&self, message: &ChatMessage) -> bool {
+        let text = message.blocks.iter().find_map(|block| match block {
+            ChatBlock::Text { text, .. } => Some(text.trim()),
+            _ => None,
+        });
+        text.unwrap_or_default() == self.text.trim()
+    }
+
+    fn unsent_notice(&self) -> String {
+        let mut notice = "This message was not sent. Please send it again.".to_string();
+        if !self.text.trim().is_empty() {
+            notice.push_str(&format!("\n\n{}", self.text));
+        }
+        if !self.attachments.is_empty() {
+            notice.push_str(&format!("\n\nAttached: {}", self.attachments.join(", ")));
+        }
+        notice
+    }
+}
+
 pub struct RunningChat {
     pub session_id: String,
     pub item_dir: PathBuf,
@@ -65,6 +102,9 @@ pub struct RunningChat {
     key: String,
     driver: StdMutex<Option<ActiveDriver>>,
     driver_lifecycle: Mutex<()>,
+    sending: Mutex<()>,
+    /// Sent to the agent, but not taken by it yet.
+    waiting: StdMutex<Vec<WaitingPrompt>>,
     pending_system_instruction: StdMutex<Option<String>>,
     session_instruction: Option<String>,
     generation: AtomicU64,
@@ -139,6 +179,44 @@ impl RunningChat {
             .ok()
             .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
         tx.map(|t| t.send(cmd).is_ok()).unwrap_or(false)
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Vec<WaitingPrompt>> {
+        crate::http::lock_unpoisoned(&self.waiting)
+    }
+
+    /// Hands a prompt to the agent and remembers it until the agent takes it.
+    fn send_tracked(&self, prompt: DriverCommand, waiting: WaitingPrompt) -> bool {
+        let id = waiting.id.clone();
+        self.waiting().push(waiting);
+        let sent = self.send_driver_cmd(prompt);
+        if !sent {
+            self.waiting().retain(|prompt| prompt.id != id);
+        }
+        sent
+    }
+
+    /// Shows the messages the agent never took, so they are not lost.
+    async fn report_unsent(self: &Arc<Self>) {
+        let unsent = std::mem::take(&mut *self.waiting());
+        let emitter = ChatEmitter {
+            running: Arc::clone(self),
+        };
+        for prompt in unsent {
+            emitter.push_error(prompt.unsent_notice()).await;
+        }
+    }
+
+    /// Prompts the user takes back need no report.
+    async fn forget_queued(&self, only: Option<&str>) {
+        let queued: Vec<String> = match only {
+            Some(id) => vec![id.to_string()],
+            None => {
+                let state = self.state.lock().await;
+                state.queued_prompts.iter().map(|p| p.id.clone()).collect()
+            }
+        };
+        self.waiting().retain(|prompt| !queued.contains(&prompt.id));
     }
 
     fn next_prompt_id(&self) -> String {
@@ -230,6 +308,7 @@ impl RunningChat {
                     emitter.set_turn_active(false, "closed").await;
                 }
             }
+            running_clone.report_unsent().await;
             hub_clone.finish(&key, &running_clone, &item_dir, &session_id);
         });
 
@@ -344,6 +423,7 @@ impl RunningChat {
             new_gen
         };
 
+        self.report_unsent().await;
         self.spawn_model_probe(new_runner, new_gen);
         Ok(())
     }
@@ -357,18 +437,37 @@ impl RunningChat {
             .await
     }
 
+    /// Sends the user's message. A message that cannot be sent is shown in the chat, so it is
+    /// not lost.
+    async fn send_or_report(
+        self: &Arc<Self>,
+        text: String,
+        attachments: Vec<ChatAttachmentRef>,
+        mode: Option<PromptMode>,
+    ) {
+        let notice = WaitingPrompt::new(String::new(), &text, &attachments).unsent_notice();
+        if self
+            .send_user_prompt_with_mode(text, attachments, mode)
+            .await
+        {
+            return;
+        }
+        let emitter = ChatEmitter {
+            running: Arc::clone(self),
+        };
+        emitter.push_error(notice).await;
+    }
+
     async fn send_user_prompt_with_mode(
         self: &Arc<Self>,
         text: String,
         attachments: Vec<ChatAttachmentRef>,
         mode: Option<PromptMode>,
     ) -> bool {
-        let existing_tx = self
-            .driver
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|d| d.cmd_tx.clone()));
-        if let Some(tx) = existing_tx {
+        // One at a time: the first prompt may have to start the agent for the next ones.
+        let _sending = self.sending.lock().await;
+        let has_agent = self.driver.lock().is_ok_and(|driver| driver.is_some());
+        if has_agent {
             let instruction = self.take_system_instruction();
             let wire_text = expand_wire_text(
                 &text,
@@ -379,15 +478,17 @@ impl RunningChat {
             .await;
             let wire_text = self.prepare_turn_prompt(wire_text, &text, instruction.as_deref());
             let id = self.next_prompt_id();
-            let sent = tx
-                .send(DriverCommand::SendPrompt {
+            let waiting = WaitingPrompt::new(id.clone(), &text, &attachments);
+            let sent = self.send_tracked(
+                DriverCommand::SendPrompt {
                     id,
                     text,
                     wire_text,
                     attachments,
                     mode,
-                })
-                .is_ok();
+                },
+                waiting,
+            );
             if !sent {
                 self.restore_system_instruction(instruction);
             }
@@ -477,17 +578,19 @@ impl RunningChat {
         cfg.system_instruction = None;
         cfg.model = model;
         cfg.thinking_level = thinking_level;
-        let cmd_tx = self.spawn_driver(cfg, new_gen);
+        self.spawn_driver(cfg, new_gen);
         let id = self.next_prompt_id();
-        let sent = cmd_tx
-            .send(DriverCommand::SendPrompt {
+        let waiting = WaitingPrompt::new(id.clone(), &text, &attachments);
+        let sent = self.send_tracked(
+            DriverCommand::SendPrompt {
                 id,
                 text,
                 wire_text,
                 attachments,
                 mode,
-            })
-            .is_ok();
+            },
+            waiting,
+        );
         if !sent {
             self.restore_system_instruction(instruction);
             if pending_handoff {
@@ -801,6 +904,12 @@ impl ChatEmitter {
     }
 
     pub async fn push_user_message(&self, msg: ChatMessage) {
+        {
+            let mut waiting = self.running.waiting();
+            if let Some(taken) = waiting.iter().position(|p| p.is_shown_by(&msg)) {
+                waiting.remove(taken);
+            }
+        }
         let targets = self.running.base_cfg.mention_targets.clone();
         let baseline = if targets.is_empty() {
             None
@@ -1347,6 +1456,8 @@ fn launch_chat_with_turns(
         key: key.clone(),
         driver: StdMutex::new(None),
         driver_lifecycle: Mutex::new(()),
+        sending: Mutex::new(()),
+        waiting: StdMutex::new(Vec::new()),
         pending_system_instruction: StdMutex::new(pending_system_instruction),
         session_instruction: system_instruction,
         generation: AtomicU64::new(1),
@@ -1526,9 +1637,7 @@ pub async fn attach_chat_socket(
                             });
                         }
                     }
-                    running_recv
-                        .send_user_prompt_with_mode(text, resolved, mode)
-                        .await;
+                    running_recv.send_or_report(text, resolved, mode).await;
                 }
                 ChatClientMsg::AnswerApproval {
                     request_id,
@@ -1562,9 +1671,11 @@ pub async fn attach_chat_socket(
                     running_recv.set_thinking_level(level).await;
                 }
                 ChatClientMsg::RemoveQueuedPrompt { id } => {
+                    running_recv.forget_queued(Some(&id)).await;
                     running_recv.send_driver_cmd(DriverCommand::RemoveQueuedPrompt { id });
                 }
                 ChatClientMsg::Interrupt => {
+                    running_recv.forget_queued(None).await;
                     running_recv.send_driver_cmd(DriverCommand::Interrupt);
                 }
             }
@@ -1672,6 +1783,8 @@ mod tests {
             key: key.clone(),
             driver: StdMutex::new(None),
             driver_lifecycle: Mutex::new(()),
+            sending: Mutex::new(()),
+            waiting: StdMutex::new(Vec::new()),
             pending_system_instruction: StdMutex::new(None),
             session_instruction: None,
             generation: AtomicU64::new(1),
@@ -2382,6 +2495,121 @@ read -r end
             }
             _ => panic!("expected SendPrompt"),
         }
+    }
+
+    fn shown_texts(messages: &[ChatMessage]) -> String {
+        let texts = messages.iter().flat_map(|message| &message.blocks);
+        texts
+            .filter_map(|block| match block {
+                ChatBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+
+    fn attachment(filename: &str) -> ChatAttachmentRef {
+        ChatAttachmentRef {
+            id: filename.to_string(),
+            filename: filename.to_string(),
+            mime_type: "text/plain".to_string(),
+            is_image: false,
+            url: String::new(),
+            path: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_not_lost_when_the_agent_cannot_start() {
+        let tmp = TempDir::new().unwrap();
+        let running = test_running_chat(tmp.path(), "sess-1", "not-installed");
+        running
+            .send_or_report("Fix the login".into(), vec![attachment("a.txt")], None)
+            .await;
+        for _ in 0..100 {
+            if !running.alive.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let shown = shown_texts(&running.state.lock().await.messages);
+        assert!(shown.contains("does not support Chat Mode"), "{shown}");
+        assert!(shown.contains("not sent"), "{shown}");
+        assert!(
+            shown.contains("Fix the login") && shown.contains("a.txt"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_took_or_the_user_removed_is_not_reported() {
+        let tmp = TempDir::new().unwrap();
+        let running = test_running_chat(tmp.path(), "sess-1", "claude");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 1,
+            cmd_tx,
+        });
+        for text in ["taken", "removed", "left"] {
+            assert!(running.send_prompt(text).await);
+        }
+        let emitter = ChatEmitter {
+            running: Arc::clone(&running),
+        };
+        emitter
+            .push_user_message(ChatMessage {
+                id: "user-1".into(),
+                role: "user".into(),
+                blocks: vec![ChatBlock::Text {
+                    text: "taken".into(),
+                    citations: Vec::new(),
+                }],
+                created_at: String::new(),
+            })
+            .await;
+        running.forget_queued(Some("prompt-2")).await;
+        running.report_unsent().await;
+        running.report_unsent().await;
+
+        let shown = shown_texts(&running.state.lock().await.messages);
+        assert_eq!(shown.matches("not sent").count(), 1, "{shown}");
+        assert!(shown.ends_with("left"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_second_prompt_waits_while_the_first_starts_the_agent() {
+        let tmp = TempDir::new().unwrap();
+        let running = test_running_chat(tmp.path(), "sess-1", "claude");
+        let lifecycle = running.driver_lifecycle.lock().await;
+        let send = |text: &str| {
+            let (running, text) = (Arc::clone(&running), text.to_string());
+            tokio::spawn(async move { running.send_or_report(text, Vec::new(), None).await })
+        };
+        let first = send("first");
+        tokio::task::yield_now().await;
+        let second = send("second");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // The agent is replaced meanwhile, so the first prompt has nobody to go to.
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        *running.driver.lock().unwrap() = Some(ActiveDriver {
+            generation: 2,
+            cmd_tx,
+        });
+        running.generation.store(2, Ordering::SeqCst);
+        drop(lifecycle);
+        first.await.unwrap();
+        second.await.unwrap();
+
+        let Ok(DriverCommand::SendPrompt { text, .. }) = cmd_rx.try_recv() else {
+            panic!("the second prompt was lost");
+        };
+        assert_eq!(text, "second");
+        let shown = shown_texts(&running.state.lock().await.messages);
+        assert!(
+            shown.contains("not sent") && shown.contains("first"),
+            "{shown}"
+        );
     }
 
     #[tokio::test]
