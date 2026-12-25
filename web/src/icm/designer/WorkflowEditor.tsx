@@ -145,7 +145,7 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
           isOpen
           isDanger
           title={`Remove "${columnToRemove}"?`}
-          description={`${countsByColumn.get(columnToRemove) ?? 0} ${(countsByColumn.get(columnToRemove) ?? 0) === 1 ? "node" : "nodes"} will move to ${UNGROUPED_COLUMN} (marked not visible on the board).`}
+          description={`${countsByColumn.get(columnToRemove) ?? 0} ${(countsByColumn.get(columnToRemove) ?? 0) === 1 ? "node" : "nodes"} will move to ${UNGROUPED_COLUMN}. On the board their work then shows in the column before.`}
           confirmLabel={`Move to ${UNGROUPED_COLUMN}`}
           cancelLabel="Cancel"
           onConfirm={() => columnActions.performRemoveColumn(columnToRemove)}

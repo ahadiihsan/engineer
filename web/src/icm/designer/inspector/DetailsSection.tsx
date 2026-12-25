@@ -1,6 +1,5 @@
 import { TextField } from "@/ds/TextField";
 import type { NodeDef } from "../../types";
-import { UNGROUPED_COLUMN } from "../boardColumns";
 import { BehaviorFields } from "./BehaviorFields";
 import { BoardColumnField } from "./BoardColumnField";
 import { detailsDescriptions, isRoutingKind } from "./inspectorModel";
@@ -58,7 +57,7 @@ export function DetailsSection({ node, boardGroups, onAddBoardGroup, onChange }:
           {boardColumnSelect}
           {isStart && (
             <p className="text-micro font-normal text-ink-soft">
-              Optional. Keep as {UNGROUPED_COLUMN} to hide Start from the Runs board, or place it in a column for layout.
+              Optional. New work always begins in the first column of the board.
             </p>
           )}
         </div>

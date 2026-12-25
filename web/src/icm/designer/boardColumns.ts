@@ -219,6 +219,11 @@ export function computeVerticalColumnLayout(
   return positions;
 }
 
+/** A workflow written by hand or by an agent has no saved places: all of its cards are at the start. */
+export function isUnplaced(nodes: NodeDef[]): boolean {
+  return nodes.length > 1 && nodes.every((node) => node.position_x === 0 && node.position_y === 0);
+}
+
 export function looksHorizontal(nodes: NodeDef[]): boolean {
   if (nodes.length < 2) return false;
   let minX = Infinity;

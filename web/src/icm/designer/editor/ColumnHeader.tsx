@@ -3,7 +3,6 @@ import {
   RiArrowLeftSLine,
   RiDeleteBinLine,
   RiEditLine,
-  RiEyeOffLine,
 } from "@remixicon/react";
 import { Tag } from "@/ds/Tag";
 import { cx } from "@/ds/cx";
@@ -32,14 +31,13 @@ export function ColumnTitle({ column, count, scaledWidth, busy, readOnly, isEdit
     <div className="flex min-w-0 flex-1 items-center gap-1.5">
       {ungrouped ? (
         <div
-          title="Default ungrouped column. Nodes here are marked not visible on the board and this column cannot be deleted."
+          title="Steps without a column of their own. On the board their work shows in the column it came from."
           className="inline-flex min-w-0 items-center gap-1.5 px-1"
         >
-          <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
           <span className="truncate text-compact font-semibold text-ink-soft">{column}</span>
           {scaledWidth >= 220 && (
             <Tag tone="outline" className="rounded-full px-2 py-0.5">
-              Not visible
+              No own column
             </Tag>
           )}
         </div>

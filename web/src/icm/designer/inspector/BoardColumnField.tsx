@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { RiAddLine, RiEyeOffLine } from "@remixicon/react";
+import { RiAddLine } from "@remixicon/react";
 import { Select } from "@/ds/Select";
 import { TipLabel } from "../../fields";
 import { isUngroupedColumn, UNGROUPED_COLUMN } from "../boardColumns";
@@ -61,7 +61,7 @@ export function BoardColumnField({
         <span className="text-label text-ink">
           <TipLabel
             text="Board column"
-            tip="Groups this step into a column on the editor canvas and the Runs board. Choose No group to keep it ungrouped (marked not visible)."
+            tip="The column that shows this step, here and on the board. Without one, its work shows in the column it came from."
           />
         </span>
         <Select
@@ -72,8 +72,7 @@ export function BoardColumnField({
           options={[
             {
               id: UNGROUPED_VALUE,
-              label: `${UNGROUPED_COLUMN} (not visible)`,
-              icon: <RiEyeOffLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />,
+              label: UNGROUPED_COLUMN,
             },
             ...namedGroups.map((group) => ({ id: group, label: group })),
             ...(onAddBoardGroup
