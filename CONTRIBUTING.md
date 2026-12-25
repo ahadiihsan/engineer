@@ -33,6 +33,10 @@ cd web && npm run dev
 
 Open the link that `engineer ui` printed first, then `http://127.0.0.1:5173`. The dev server uses the same sign-in.
 
+## Finding Your Way Around
+
+- [docs/icm](docs/icm/README.md) explains the ICM workflow engine: its words, its rules, its files and its interfaces. If you change how it behaves, change the page as well.
+
 ## Checks Before Opening a Pull Request
 
 1. **Web build & audit:**

@@ -1,23 +1,9 @@
 //! Attempt-aware generic MCP tools (`icm_*`) for custom ICM workflows.
 //!
-//! Exposes 12 workflow-agnostic tools over stdio JSON-RPC 2.0:
-//! 1. `icm_list_runs`
-//! 2. `icm_get_node_context`
-//! 3. `icm_read_reference`
-//! 4. `icm_submit_artifact`
-//! 5. `icm_update_internal_task`
-//! 6. `icm_create_managed_tasks`
-//! 7. `icm_update_managed_task`
-//! 8. `icm_request_human_input`
-//! 9. `icm_complete_node`
-//! 10. `icm_request_revision`
-//! 11. `icm_run_verification`
-//! 12. `icm_fail_managed_task`
-//! 13. `icm_propose_work_items`
-//! 12. `icm_propose_work_items`
+//! `docs/icm/storage.md` lists the tools.
 //!
-//! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
-//! and enforces `expected_attempt`. External MCP client session and filesystem
+//! Every tool that changes a run holds its cross-process `.run.lock` (`RunFileLock`), and those
+//! that act on a step enforce `expected_attempt`. External MCP client session and filesystem
 //! isolation is honestly labeled `Advisory`.
 
 use std::collections::{BTreeMap, BTreeSet};
