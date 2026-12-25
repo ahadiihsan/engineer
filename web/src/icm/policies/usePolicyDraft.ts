@@ -26,6 +26,7 @@ export function usePolicyDraft(apiWorkspace: string) {
   const [policyFeedback, setPolicyFeedback] = useState<Feedback | null>(null);
 
   const loadDraftSeqRef = useRef(0);
+  const openedRef = useRef<PolicyKey | null>(null);
 
   const effectiveDraft = useMemo(() => {
     if (!draft) return null;
@@ -37,16 +38,24 @@ export function usePolicyDraft(apiWorkspace: string) {
     return policyComparableJson(effectiveDraft) !== policyComparableJson(draftBaseline);
   }, [effectiveDraft, draftBaseline]);
 
-  /** Shows a policy as the server has it, with nothing left to save. */
-  const showDraft = (policy: ContextPolicyDef) => {
+  /** Shows a policy as the server has it, with nothing left to save, and ignores one that is still on its way. */
+  const openDraft = (policy: ContextPolicyDef) => {
+    loadDraftSeqRef.current += 1;
+    openedRef.current = policy;
+    setLoadingDraft(false);
+    setDraftError(null);
     setDraft(policy);
     setBuffers(buildBuffers(policy));
     setDraftBaseline(policy);
   };
 
+  /** Whether this policy is the open one right now, also when asked after an answer that took a while. */
+  const isOpen = ({ scope, id }: PolicyKey) => openedRef.current?.scope === scope && openedRef.current.id === id;
+
   /** Shows no draft and ignores one that is still on its way. */
   const clearDraft = () => {
     loadDraftSeqRef.current += 1;
+    openedRef.current = null;
     setDraft(null);
     setBuffers({ mount: [], reference: [], targets: [] });
     setDraftBaseline(null);
@@ -58,6 +67,7 @@ export function usePolicyDraft(apiWorkspace: string) {
     async (target: PolicyKey) => {
       const seq = loadDraftSeqRef.current + 1;
       loadDraftSeqRef.current = seq;
+      openedRef.current = target;
       setLoadingDraft(true);
       setDraftError(null);
       setPolicyFeedback(null);
@@ -137,10 +147,10 @@ export function usePolicyDraft(apiWorkspace: string) {
     isPolicyDirty,
     loadingDraft,
     draftError,
-    setDraftError,
     policyFeedback,
     setPolicyFeedback,
-    showDraft,
+    openDraft,
+    isOpen,
     clearDraft,
     loadPolicyDraftFor,
     handleRevertDraft,

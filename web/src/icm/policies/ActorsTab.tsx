@@ -5,6 +5,7 @@ import { Select } from "@/ds/Select";
 import { Spinner } from "@/ds/Spinner";
 import { Tag } from "@/ds/Tag";
 import { ActorCard } from "./ActorCard";
+import { actorOptions } from "./actorDirectory";
 import { FeedbackBanner } from "./FeedbackBanner";
 import type { ActorDirectoryEditor } from "./useActorDirectory";
 
@@ -146,9 +147,7 @@ export function ActorsTab({ directory }: { directory: ActorDirectoryEditor }) {
                 isDisabled={loadingActors || plainActors.every((a) => !a.id.trim())}
                 options={[
                   { id: NO_DEFAULT_ACTOR, label: "None" },
-                  ...plainActors
-                    .filter((a) => a.id.trim().length > 0)
-                    .map((a) => ({ id: a.id, label: a.name.trim() ? `${a.name} (${a.id})` : a.id })),
+                  ...actorOptions(plainActors),
                 ]}
                 onChange={(id) => handleSelectDefaultActor(id === NO_DEFAULT_ACTOR ? null : id)}
                 className="min-w-52"

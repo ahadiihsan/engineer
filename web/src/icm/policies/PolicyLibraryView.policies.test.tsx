@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PolicyLibraryView } from "./PolicyLibraryView";
 import { addEntry, button, click, failure, field, openTab, pick, policy, startServer, type } from "./testServer";
@@ -211,6 +211,71 @@ it("ignores the draft of a policy that is no longer selected", async () => {
   deliver(Response.json(beta));
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(editorTitle()).toBe("alpha name");
+});
+
+it.each([
+  ["saved", "Save Draft", /^Saved draft for workspace:alpha/],
+  ["published", "Publish New Version", /^workspace:alpha: Saved draft and published immutable version v1/],
+])("stays on the policy opened while another is still being %s", async (_, action, message) => {
+  let answer = () => {};
+  server.intercept = (method) => (method === "PUT"
+    ? new Promise((resolve) => { answer = () => resolve(Response.json({ ...alpha, name: "Renamed" })); })
+    : undefined);
+  await open();
+  type(/^Name/, "Renamed");
+  click(action);
+  fireEvent.click(row(/^beta name/));
+  await waitFor(() => expect(editorTitle()).toBe("beta name"));
+  answer();
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(editorTitle()).toBe("beta name");
+  expect(row(/^beta name/).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("shows what was saved when the policy was left and opened again meanwhile", async () => {
+  let answer = () => {};
+  server.intercept = (method) => (method === "PUT"
+    ? new Promise((resolve) => { answer = () => resolve(Response.json({ ...alpha, name: "Renamed" })); })
+    : undefined);
+  await open();
+  type(/^Name/, "Renamed");
+  click("Save Draft");
+  fireEvent.click(row(/^beta name/));
+  await waitFor(() => expect(editorTitle()).toBe("beta name"));
+  fireEvent.click(row(/^alpha name/));
+  await waitFor(() => expect(editorTitle()).toBe("alpha name"));
+  answer();
+  await waitFor(() => expect(editorTitle()).toBe("Renamed"));
+  expect(isDirty()).toBe(false);
+});
+
+it("shows a new policy although another draft is still on its way", async () => {
+  let answer = () => {};
+  await open();
+  server.intercept = (method, url) => (method === "GET" && url.includes("/beta/draft")
+    ? new Promise((resolve) => { answer = () => resolve(Response.json(beta)); })
+    : undefined);
+  fireEvent.click(row(/^beta name/));
+  click("New Policy");
+  type("Policy ID", "gamma");
+  type(/^Name/, "gamma name");
+  click("Create Draft");
+  await screen.findByText("Created draft policy workspace:gamma.");
+  expect(editorTitle()).toBe("gamma name");
+  await act(async () => answer());
+  expect(editorTitle()).toBe("gamma name");
+});
+
+it("says which policy failed when another was opened meanwhile", async () => {
+  let answer = () => {};
+  server.intercept = (method) => (method === "PUT" ? new Promise((resolve) => { answer = () => resolve(failure("disk full")); }) : undefined);
+  await open();
+  type(/^Name/, "Renamed");
+  click("Save Draft");
+  fireEvent.click(row(/^beta name/));
+  await waitFor(() => expect(editorTitle()).toBe("beta name"));
+  answer();
+  expect(await screen.findByText(/^workspace:alpha: .*disk full/)).toBeTruthy();
 });
 
 it("creates a policy, selects it and clears the filters that would hide it", async () => {

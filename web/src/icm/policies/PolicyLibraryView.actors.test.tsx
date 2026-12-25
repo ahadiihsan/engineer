@@ -88,6 +88,14 @@ it("names the first actor that cannot be saved", async () => {
   expect(server.sent("PUT", "")).toHaveLength(0);
 });
 
+it("goes on when an ID is typed that somebody already has", async () => {
+  await openActors();
+  fireEvent.change(screen.getAllByRole("textbox", { name: /^Actor ID/ })[1], { target: { value: "sam" } });
+  expect(values(/^Actor ID/)).toEqual(["sam", "sam"]);
+  click(/Default actor$/);
+  expect(screen.getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["None", "Sam (sam)"]);
+});
+
 it("puts the actors back with Revert and keeps the edits when saving fails", async () => {
   server.actors = [sam];
   await openActors();

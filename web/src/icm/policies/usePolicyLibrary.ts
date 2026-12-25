@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { listPolicies, publishPolicy, savePolicyDraft } from "../api";
 import type { ContextPolicyDef, PolicyScope, PolicySummary } from "../types";
 import { useScrollFade } from "@/ds/ScrollFade";
+import type { Feedback } from "./FeedbackBanner";
 import { normalizePolicy, type PolicyKey } from "./policyDrafts";
 import { errorMessage } from "./shared";
 import { useNewPolicyForm } from "./useNewPolicyForm";
@@ -30,7 +31,7 @@ export function usePolicyLibrary(workspaceId: string) {
   const editorFade = useScrollFade();
 
   const editor = usePolicyDraft(apiWorkspace);
-  const { effectiveDraft, isPolicyDirty, showDraft, setDraftError, setPolicyFeedback, loadPolicyDraftFor } = editor;
+  const { effectiveDraft, isPolicyDirty, openDraft, isOpen, setPolicyFeedback, loadPolicyDraftFor } = editor;
 
   const selectedSummary = useMemo(() => {
     if (!selectedKey) return null;
@@ -54,33 +55,29 @@ export function usePolicyLibrary(workspaceId: string) {
     });
   }, [policies, scopeFilter, searchQuery]);
 
-  const refreshPolicies = useCallback(
-    async (preferredSelection?: PolicyKey | null) => {
-      setLoadingPolicies(true);
-      setPoliciesError(null);
-      try {
-        const list = await listPolicies(apiWorkspace);
-        setPolicies(list);
-        const target =
-          preferredSelection !== undefined ? preferredSelection : selectedKey;
-        if (
-          target &&
-          list.some((p) => p.scope === target.scope && p.id === target.id)
-        ) {
-          setSelectedKey(target);
-        } else if (list.length > 0 && preferredSelection === undefined && !selectedKey) {
-          const first: PolicyKey = { scope: list[0].scope, id: list[0].id };
-          setSelectedKey(first);
-          void loadPolicyDraftFor(first);
-        }
-      } catch (err) {
-        setPoliciesError(errorMessage(err, "Failed to load context policies."));
-      } finally {
-        setLoadingPolicies(false);
-      }
-    },
-    [apiWorkspace, selectedKey, loadPolicyDraftFor],
-  );
+  /** Reads the list again. Which policy is open does not change, as another one can be picked meanwhile. */
+  const reloadList = useCallback(async (): Promise<PolicySummary[]> => {
+    setLoadingPolicies(true);
+    setPoliciesError(null);
+    try {
+      const list = await listPolicies(apiWorkspace);
+      setPolicies(list);
+      return list;
+    } catch (err) {
+      setPoliciesError(errorMessage(err, "Failed to load context policies."));
+      return [];
+    } finally {
+      setLoadingPolicies(false);
+    }
+  }, [apiWorkspace]);
+
+  /** Reads the list again, and opens the first policy when none is open yet. */
+  const refreshPolicies = async () => {
+    const [first] = await reloadList();
+    if (!first || selectedKey) return;
+    setSelectedKey({ scope: first.scope, id: first.id });
+    void loadPolicyDraftFor(first);
+  };
 
   const showCreatedPolicy = async (created: ContextPolicyDef) => {
     const nextKey: PolicyKey = { scope: created.scope, id: created.id };
@@ -89,13 +86,12 @@ export function usePolicyLibrary(workspaceId: string) {
     }
     setSearchQuery("");
     setSelectedKey(nextKey);
-    showDraft(created);
-    setDraftError(null);
+    openDraft(created);
     setPolicyFeedback({
       tone: "success",
       message: `Created draft policy ${created.scope}:${created.id}.`,
     });
-    await refreshPolicies(nextKey);
+    await reloadList();
   };
 
   const form = useNewPolicyForm({ apiWorkspace, hasWorkspace, onCreated: showCreatedPolicy });
@@ -147,12 +143,27 @@ export function usePolicyLibrary(workspaceId: string) {
     void loadPolicyDraftFor(nextKey);
   };
 
+  /** Another policy can be open by the time an answer comes: it is left alone, and the message says which policy it is about. */
+  const answerFor = (policy: PolicyKey) => {
+    const name = `${policy.scope}:${policy.id}`;
+    return {
+      show: (saved: ContextPolicyDef) => {
+        if (isOpen(policy)) openDraft(saved);
+      },
+      say: (tone: Feedback["tone"], message: string) => setPolicyFeedback({
+        tone,
+        message: isOpen(policy) || message.includes(name) ? message : `${name}: ${message}`,
+      }),
+    };
+  };
+
   const handleSaveDraft = async () => {
     if (!effectiveDraft) return;
     if (!effectiveDraft.name.trim()) {
       setPolicyFeedback({ tone: "error", message: "Policy name is required." });
       return;
     }
+    const answer = answerFor(effectiveDraft);
     setSavingDraft(true);
     setPolicyFeedback(null);
     try {
@@ -164,17 +175,11 @@ export function usePolicyLibrary(workspaceId: string) {
           effectiveDraft,
         ),
       );
-      showDraft(saved);
-      setPolicyFeedback({
-        tone: "success",
-        message: `Saved draft for ${saved.scope}:${saved.id}.`,
-      });
-      await refreshPolicies({ scope: saved.scope, id: saved.id });
+      answer.show(saved);
+      answer.say("success", `Saved draft for ${saved.scope}:${saved.id}.`);
+      await reloadList();
     } catch (err) {
-      setPolicyFeedback({
-        tone: "error",
-        message: errorMessage(err, "Failed to save policy draft."),
-      });
+      answer.say("error", errorMessage(err, "Failed to save policy draft."));
     } finally {
       setSavingDraft(false);
     }
@@ -186,6 +191,7 @@ export function usePolicyLibrary(workspaceId: string) {
       setPolicyFeedback({ tone: "error", message: "Policy name is required." });
       return;
     }
+    const answer = answerFor(effectiveDraft);
     setPublishing(true);
     setPolicyFeedback(null);
     try {
@@ -201,7 +207,7 @@ export function usePolicyLibrary(workspaceId: string) {
           ),
         );
         current = saved;
-        showDraft(saved);
+        answer.show(saved);
         savedBeforePublish = true;
       }
       const published = await publishPolicy(
@@ -209,18 +215,12 @@ export function usePolicyLibrary(workspaceId: string) {
         current.scope,
         current.id,
       );
-      setPolicyFeedback({
-        tone: "success",
-        message: savedBeforePublish
-          ? `Saved draft and published immutable version v${published.version}.`
-          : `Published immutable version v${published.version}.`,
-      });
-      await refreshPolicies({ scope: current.scope, id: current.id });
+      answer.say("success", savedBeforePublish
+        ? `Saved draft and published immutable version v${published.version}.`
+        : `Published immutable version v${published.version}.`);
+      await reloadList();
     } catch (err) {
-      setPolicyFeedback({
-        tone: "error",
-        message: errorMessage(err, "Failed to publish policy version."),
-      });
+      answer.say("error", errorMessage(err, "Failed to publish policy version."));
     } finally {
       setPublishing(false);
     }

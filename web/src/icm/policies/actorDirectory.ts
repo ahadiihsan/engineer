@@ -38,6 +38,15 @@ export function actorListComparableJson(actors: ActorProfile[]): string {
   );
 }
 
+/** Actors to choose from. While an ID is typed it can be the same as another one for a moment. */
+export function actorOptions(actors: ActorProfile[]): { id: string; label: string }[] {
+  const labels = new Map<string, string>();
+  for (const { id, name } of actors) {
+    if (id.trim() && !labels.has(id)) labels.set(id, name.trim() ? `${name} (${id})` : id);
+  }
+  return [...labels].map(([id, label]) => ({ id, label }));
+}
+
 /** What is wrong with the first actor that cannot be saved, or null. */
 export function validateActorProfiles(actors: ActorProfile[]): string | null {
   const seen = new Set<string>();

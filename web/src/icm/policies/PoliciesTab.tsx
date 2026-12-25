@@ -5,18 +5,18 @@ import { PolicyEditor } from "./PolicyEditor";
 import { PolicySidebar } from "./PolicySidebar";
 import type { PolicyLibrary } from "./usePolicyLibrary";
 
-/** The list of policies beside the draft of the one that is selected. */
+/** The list of policies beside the draft of the selected one. On a small screen the draft is below it, and the page scrolls to it. */
 export function PoliciesTab({ library }: { library: PolicyLibrary }) {
   const { selectedKey, editor } = library;
   const { draft, draftError, loadingDraft, loadPolicyDraftFor } = editor;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-ground md:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-ground md:flex-row md:overflow-hidden">
       {/* Left Sidebar */}
       <PolicySidebar library={library} />
 
       {/* Right Policy Draft Editor */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-ground">
+      <div className="flex h-[80dvh] shrink-0 flex-col overflow-hidden bg-ground md:h-auto md:min-h-0 md:flex-1 md:shrink">
         {!selectedKey ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <div className="flex max-w-md flex-col items-center gap-2 rounded-panel border border-dashed border-line bg-surface p-8 text-center">

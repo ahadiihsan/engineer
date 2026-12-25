@@ -29,7 +29,7 @@ export function PolicySidebar({ library }: { library: PolicyLibrary }) {
   const { isCreating, setIsCreating, setCreateError } = form;
 
   return (
-    <aside className="flex max-h-80 w-full shrink-0 flex-col border-b border-line bg-surface md:max-h-none md:w-80 md:border-e md:border-b-0">
+    <aside className="flex w-full shrink-0 flex-col border-b border-line bg-surface md:w-80 md:border-e md:border-b-0">
       <div className="flex shrink-0 flex-col gap-3 border-b border-line p-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-heading text-ink">Policies</h2>
@@ -69,10 +69,10 @@ export function PolicySidebar({ library }: { library: PolicyLibrary }) {
         />
       </div>
 
-      <div className="relative min-h-0 flex-1">
+      <div className="relative md:min-h-0 md:flex-1">
         <div
           onScroll={listFade.onScroll}
-          className="h-full overflow-y-auto p-3"
+          className="max-h-64 overflow-y-auto p-3 md:h-full md:max-h-none"
         >
           {loadingPolicies ? (
             <div className="flex items-center justify-center gap-2 py-8 text-compact font-normal text-ink-soft">
