@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 
 use crate::engine::command::{Applied, NodeAction, RunCommand, RunEffect, RunFacts, Waiver};
 use crate::engine::finish::{complete_node, decide_node, record_sent_back};
+use crate::engine::merged_work::{ask_about_cancelled, decide_task};
 use crate::engine::next_actions::next_actions;
 use crate::engine::redo::{
     reopen_completed_node, request_revision, retry_node, revive_cancelled_steps,
@@ -44,6 +45,16 @@ pub fn apply(
             note,
         } => {
             resolve_reconciliation(&mut next, &item_id, &actor_id, note, now)?;
+            Vec::new()
+        }
+        RunCommand::DecideTask {
+            task_id,
+            decision,
+            actor_id,
+        } => decide_task(&mut next, facts, &task_id, decision, &actor_id, now)?,
+        RunCommand::AskAboutCancelled { task_id } => {
+            ask_about_cancelled(&mut next, facts.execution, &task_id);
+            next.updated_at = now;
             Vec::new()
         }
     };

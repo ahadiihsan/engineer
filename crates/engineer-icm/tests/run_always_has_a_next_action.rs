@@ -428,6 +428,10 @@ fn summary(command: &RunCommand) -> String {
             other => format!("{node_id}: {other:?}"),
         },
         RunCommand::ResolveReconciliation { item_id, .. } => format!("resolve {item_id}"),
+        RunCommand::DecideTask {
+            task_id, decision, ..
+        } => format!("{task_id}: {decision:?}"),
+        RunCommand::AskAboutCancelled { task_id } => format!("{task_id}: cancelled"),
     }
 }
 

@@ -3,11 +3,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer};
 
+use crate::engine::RunCommand;
 use crate::error::{IcmError, Result};
 use crate::model::{
     is_task_settings_locked, normalize_task_depends_on, validate_task_dependencies, ManagedTask,
     ManagedTaskAgentConfig, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskSeverity,
-    ManagedTaskStatus, TaskExecRecord, TaskExecStatus,
+    ManagedTaskStatus, RunStatus, TaskExecRecord, TaskExecStatus,
 };
 use crate::paths::validate_slug;
 use crate::store::{OpenRun, Workplace};
@@ -173,6 +174,14 @@ impl OpenRun<'_> {
         {
             self.check_scope(workplace, &changed, now)?;
         }
+        let is_cancelled_now = changed.meta.status == ManagedTaskStatus::Cancelled
+            && task.meta.status != ManagedTaskStatus::Cancelled;
+        if is_cancelled_now && self.has_code_on_trunk(task_id) && !self.is_run_completed() {
+            let task_id = task_id.to_owned();
+            // Stored before the task, so that a failure in between cannot lose the question.
+            let applied = self.apply(RunCommand::AskAboutCancelled { task_id }, now)?;
+            self.commit(&applied)?;
+        }
         self.save_task(&changed)?;
         Ok(changed)
     }
@@ -222,6 +231,16 @@ impl OpenRun<'_> {
     pub fn is_merged(&self, task_id: &str) -> bool {
         let record = self.execution.tasks.get(task_id);
         record.is_some_and(|record| record.status == TaskExecStatus::Merged)
+    }
+
+    /// Whether anything a task ever merged is on a trunk, even if it is being done again.
+    fn has_code_on_trunk(&self, task_id: &str) -> bool {
+        let mut merged = self.execution.trunks.values().flat_map(|t| &t.merged_tasks);
+        merged.any(|id| id == task_id)
+    }
+
+    fn is_run_completed(&self) -> bool {
+        self.run.status == RunStatus::Completed
     }
 
     pub fn required_task(&self, task_id: &str) -> Result<&ManagedTask> {
