@@ -1,5 +1,5 @@
 import { RiCloseLine } from "@remixicon/react";
-import type { FormEvent, ReactNode } from "react";
+import { useEffect, useRef, type FormEvent, type ReactNode } from "react";
 import { Dialog as AriaDialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { Button, IconButton } from "./Button";
 import { cx } from "./cx";
@@ -102,6 +102,39 @@ interface DialogFrameProps {
 }
 
 /**
+ * When the focused button goes away or is turned off, the focus is lost, or React Aria moves it to the first
+ * field of the window, where the next key press would land. The window itself takes the focus instead.
+ */
+function useFocusKeptOnWindow() {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    const onFocusOut = ({ target }: FocusEvent) => {
+      // Only after the page is updated is it known whether the element is of use or just lost the focus.
+      queueMicrotask(() => {
+        const { activeElement, body } = dialog.ownerDocument;
+        const isOfNoUse = target instanceof Element && (!target.isConnected || target.matches(":disabled"));
+        const isFocusLost = !activeElement || activeElement === body || activeElement === target;
+        if (isOfNoUse && isFocusLost && dialog.isConnected) dialog.focus();
+      });
+    };
+    dialog.addEventListener("focusout", onFocusOut);
+    return () => dialog.removeEventListener("focusout", onFocusOut);
+  }, []);
+  return ref;
+}
+
+function WindowContent({ label, isAlert, children }: Pick<DialogFrameProps, "label" | "isAlert" | "children">) {
+  const ref = useFocusKeptOnWindow();
+  return (
+    <AriaDialog ref={ref} aria-label={label} role={isAlert ? "alertdialog" : "dialog"} className="flex min-h-0 flex-1 flex-col outline-none">
+      {children}
+    </AriaDialog>
+  );
+}
+
+/**
  * The window itself, for a dialog with its own layout: put a DialogHeader, a DialogBody and a DialogFooter inside,
  * or panes side by side. For one short task, Dialog does all of this from a few props.
  */
@@ -139,9 +172,7 @@ export function DialogFrame({
           className,
         )}
       >
-        <AriaDialog aria-label={label} role={isAlert ? "alertdialog" : "dialog"} className="flex min-h-0 flex-1 flex-col outline-none">
-          {children}
-        </AriaDialog>
+        <WindowContent label={label} isAlert={isAlert}>{children}</WindowContent>
       </Modal>
     </ModalOverlay>
   );

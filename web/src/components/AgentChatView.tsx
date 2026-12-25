@@ -28,6 +28,7 @@ import {
 } from "@remixicon/react";
 import { Button as AriaButton, ListBox, ListBoxItem, Popover as AriaPopover, Select as AriaSelect, SelectValue } from "react-aria-components";
 import { ComposerLoader } from "../chat/ComposerLoader";
+import { PermissionCard } from "../chat/PermissionCard";
 import { Thinking } from "../chat/Thinking";
 import { AgentSelector } from "./AgentSelector";
 import { ChangedFilesCard } from "./ChangedFilesCard";
@@ -517,9 +518,11 @@ function UserTextBubble({ text }: { text: string }) {
 
 function ApprovalCard({
   approval,
+  runner,
   onAnswer,
 }: {
   approval: PendingApproval;
+  runner?: string;
   onAnswer: (requestId: string, decision: string, answers?: Record<string, string>) => void;
 }) {
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, string[]>>({});
@@ -620,36 +623,7 @@ function ApprovalCard({
     );
   }
 
-  return (
-    <div className="rounded-panel border border-line bg-ink/6 p-3.5 flex flex-col gap-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-2 text-caption font-semibold text-ink">
-          <RiShieldCheckLine aria-hidden className="size-4 shrink-0" />
-          <span>Permission requested: {approval.tool_name}</span>
-        </span>
-      </div>
-      <div className="rounded-control bg-surface/80 px-3 py-2 font-mono text-micro text-ink whitespace-pre-wrap wrap-anywhere">
-        {approval.summary}
-      </div>
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button
-          variant="secondary"
-          size="small"
-          onPress={() => onAnswer(approval.request_id, "deny")}
-        >
-          Deny
-        </Button>
-        <Button
-          variant="primary"
-          size="small"
-          icon={RiCheckLine}
-          onPress={() => onAnswer(approval.request_id, "allow_once")}
-        >
-          Allow once
-        </Button>
-      </div>
-    </div>
-  );
+  return <PermissionCard approval={approval} runner={runner} onAnswer={onAnswer} />;
 }
 
 export function AgentChatView({
@@ -967,7 +941,8 @@ export function AgentChatView({
                     {suggestions.map((suggestion) => (
                       <Button
                         key={suggestion.label}
-                        variant="secondary"
+                        // One suggestion is the next thing to do; several are a choice.
+                        variant={suggestions.length === 1 ? "primary" : "secondary"}
                         size="small"
                         icon={RiSparklingLine}
                         isDisabled={!connected || uploadingAny}
@@ -1215,7 +1190,12 @@ export function AgentChatView({
               <div key={approval.request_id} className="mt-4">
                 <ApprovalCard
                   approval={approval}
-                  onAnswer={onAnswerApproval}
+                  runner={currentRunner}
+                  onAnswer={(...answer) => {
+                    onAnswerApproval(...answer);
+                    // The card goes away with its buttons, so the caret goes where the next word is written.
+                    mentionEditorRef.current?.focus();
+                  }}
                 />
               </div>
             ))}
