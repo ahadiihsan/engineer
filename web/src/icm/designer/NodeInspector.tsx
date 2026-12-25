@@ -1851,12 +1851,12 @@ function TasksSection({
                 label={
                   <TipLabel
                     text="Task group (optional)"
-                    tip="Scopes tasks to a named group (e.g., backend or frontend) so parallel execution steps only pick up their own tasks. Leave blank to include all tasks."
+                    tip="Scopes tasks to a named group (e.g., backend or frontend) so parallel execution steps only pick up their own tasks. Leave blank to only pick up tasks that name this step."
                   />
                 }
                 size="small"
                 fieldClassName={fieldClass}
-                placeholder="All tasks (or e.g., backend)"
+                placeholder="e.g., backend"
                 value={managed.task_group ?? ""}
                 onChange={(task_group) => updateManaged({ task_group: task_group.trim() || null })}
               />
@@ -2161,20 +2161,6 @@ export function NodeInspector({
               ? "Starts a brand-new isolated session for every attempt."
               : "Allows reusing prior session context instead of starting clean."
           }
-        />
-        <Choice<NodeDef["context"]["drift_policy"]>
-          label={
-            <TipLabel
-              text="Drift policy"
-              tip="Applies to sources using 'Live with hash check'. Determines what happens if a mounted or referenced file changes after this step begins."
-            />
-          }
-          value={context.drift_policy}
-          options={[
-            ["warn_and_continue", "Warn and continue", "Logs a warning and keeps running if a live source file changes mid-step."],
-            ["block_until_refreshed", "Block until refreshed", "Stops the step until the context snapshot is refreshed."],
-          ]}
-          onChange={(drift_policy) => setContext({ drift_policy })}
         />
         <PolicyReferences policies={policies} refs={context.policy_refs} onChange={(policy_refs) => setContext({ policy_refs })} />
         <Sources

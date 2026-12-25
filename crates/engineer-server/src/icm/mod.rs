@@ -19,6 +19,7 @@ mod supervisor;
 mod supervisor_tests;
 mod task_recovery;
 mod task_turns;
+mod trunk_check;
 
 pub(crate) use task_recovery::recover_interrupted_tasks;
 

@@ -618,6 +618,9 @@ export interface TrunkState {
   handoff_pr_url?: string | null;
 }
 
+/** What the last check of a trunk says about the code that is on it now. */
+export type TrunkCheck = "not_checked" | "no_command" | "passed" | "failed" | "outdated";
+
 export interface RunExecutionState {
   active: boolean;
   trunks: Record<string, TrunkState>;
@@ -739,6 +742,8 @@ export interface RunDetailDto extends WorkflowRun {
   workflow: WorkflowDef;
   context_drift: Record<string, string[]>;
   execution_state: RunExecutionState;
+  /** How the check of each trunk stands, by repository. */
+  trunk_checks: Record<string, TrunkCheck>;
 }
 
 export type SessionBoundary =

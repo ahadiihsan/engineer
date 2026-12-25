@@ -93,11 +93,13 @@ Branches the run never took do not count. If it took none of them, or fewer than
 
 Revising needs a revision edge, or `allow_unlisted_ancestor_revision` on the step that sends the work back.
 
-A revision can affect tasks that already exist. Every task that was created or run by a step to be done again becomes `reconciliation_required`, unless it was cancelled. Its agent is stopped and its worktree is set aside. Then somebody decides:
+A revision can affect tasks that already exist. Every task that was created by, belongs to or ran in a step to be done again becomes `reconciliation_required`, unless it was cancelled. Its agent is stopped and its worktree is set aside. Then somebody decides:
 
-- **Retain**: still wanted, with the work it has. The task belongs to the new epoch, but it is open again, even if it was merged before. It is done once somebody merges it again.
+- **Retain**: still wanted, with the work it has. The task belongs to the new epoch. It stays done if it was merged before, and is open again otherwise.
 - **Rework**: do it again. The task is open again.
 - **Cancel**: no longer wanted.
+
+Sending work back is the only way to open a merged task again. An agent that finds a mistake in merged work has to request a revision too. A cancelled task whose work was merged stays cancelled; changing that work takes a new task.
 
 If such a task was already merged, its commits are still on the trunk. The run then gets a reconciliation item that a person has to resolve before the run can complete.
 

@@ -54,7 +54,7 @@ The rules live in one place. The server and the MCP tools both change runs throu
 
 These can be saved, but no code acts on them:
 
-- `drift_policy: block_until_refreshed`: changed files are reported, never blocked.
+- `drift_policy: block_until_refreshed`: changed files are reported, never blocked. The designer no longer offers it, but stored workflows may still have it.
 - `fresh_session: false`: it is copied into the stored context. Every attempt gets its own chat either way.
 - `icm_mode` in the global config: ecplane does not hide or disable either engine.
 - `generates_tasks` and `executes_tasks`: only the web pages read them. What makes a step run tasks is the profile `execution`.

@@ -23,7 +23,7 @@ use engineer_icm::model::{
     ManagedTaskStatus, NodeDef, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
     TaskExecRecord, TaskExecStatus, TrunkState,
 };
-use engineer_icm::task_scope::{owning_node, task_repo};
+use engineer_icm::task_scope::{is_owned_by, owning_node, task_repo};
 use engineer_icm::{OpenRun, TaskChanges};
 
 use crate::http::ApiError;
@@ -35,18 +35,19 @@ use crate::icm::dto::{
     RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
 };
 use crate::icm::git::{
-    branch_commit, compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base,
-    merge_task_branch, remove_merged_task_worktree, run_trunk_branch, task_branch_name,
-    task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
+    compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base, merge_task_branch,
+    remove_merged_task_worktree, run_trunk_branch, task_branch_name, task_worktree_dir,
+    IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
     build_run_detail, open_run, resolve_work_item_id, RUN_LOCK_TIMEOUT_MS,
 };
 use crate::icm::runner::{
-    launch_task_execution, resolve_ws_target, start_execution, stop_execution, task_in_node_scope,
+    launch_task_execution, resolve_ws_target, start_execution, stop_execution,
 };
 use crate::icm::settle::{has_running_task, settle};
 use crate::icm::supervisor::RunKey;
+use crate::icm::trunk_check::TrunkCheck;
 use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
@@ -280,7 +281,10 @@ async fn reconcile_task_handler(
     let now = Utc::now();
     match body.action {
         ReconcileTaskAction::Retain => {
-            task.meta.status = if task.meta.executor_node_id.is_some() {
+            // Merged work that is kept is still on the trunk, so there is nothing left to merge.
+            task.meta.status = if open.is_merged(&task_id) {
+                ManagedTaskStatus::Done
+            } else if task.meta.executor_node_id.is_some() {
                 ManagedTaskStatus::Assigned
             } else {
                 ManagedTaskStatus::Open
@@ -604,7 +608,7 @@ fn complete_when_all_merged(
     let statuses: Vec<ManagedTaskStatus> = open
         .tasks
         .iter()
-        .filter(|t| task_in_node_scope(t, &owner.id, policy.task_group.as_deref()))
+        .filter(|t| is_owned_by(&open.workflow, t, &owner.id))
         .map(|t| t.meta.status)
         .filter(|status| *status != ManagedTaskStatus::Cancelled)
         .collect();
@@ -847,7 +851,7 @@ async fn merge_task_handler(
     // Finishing the step can satisfy a join, which calls off the branches it no longer needs.
     settle(&state, &key, &mut open, now).await;
 
-    let run_detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
+    let run_detail = build_run_detail(&ws, &store, &open.run, &open.work_item, &open.workflow)?;
     Ok(Json(MergeTaskResponse {
         task,
         exec_record: updated_rec,
@@ -892,14 +896,8 @@ async fn integrate_trunk_handler(
             handoff_pr_url: None,
             verification: None,
         });
-    if let Some(check) = &trunk.verification {
-        let head = branch_commit(&repo_path, &trunk.trunk_branch).map_err(ApiError::conflict)?;
-        if check.commit != head {
-            return Err(ApiError::conflict(format!(
-                "'{}' changed after it was verified; run the verification again before integrating",
-                trunk.trunk_branch
-            )));
-        }
+    if ws.dev_execution.require_passing_check {
+        TrunkCheck::of(trunk, &repo_path).ensure_passed(&trunk.trunk_branch)?;
     }
 
     match body.mode {
@@ -953,7 +951,7 @@ async fn integrate_trunk_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::icm::git::ensure_run_trunk;
+    use crate::icm::git::{branch_commit, ensure_run_trunk};
     use crate::icm::supervisor::{register_agent, Agent};
     use crate::icm::task_turns::{follow_task_session, record_turn, TaskSession};
     use axum::body::{to_bytes, Body};
@@ -2221,46 +2219,102 @@ mod tests {
         panic!("task '{task_id}' never stopped running");
     }
 
-    #[tokio::test]
-    async fn a_trunk_that_changed_after_its_check_is_not_integrated() {
-        let env = setup_task_env();
-        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
-        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+    /// Merges `t-1` into the trunk of a new run, and returns the run's id and store.
+    async fn run_with_merged_task(env: &TaskTestEnv) -> (String, String, engineer_icm::IcmStore) {
+        let (wi_id, run_id) = seed_exec_workflow_and_run(env, false).await;
+        create_build_task(env, &run_id, "t-1", json!(["src/a.rs"])).await;
         let files = [("src/a.rs", "pub fn a() {}\n")];
-        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        seed_task_branch_with_files(env, &wi_id, &run_id, "t-1", &files, 1);
         let merge = json!({
             "expected_attempt": 1,
             "expected_task_exec_attempt": 1,
             "actor_id": "alice",
             "actor_role": "lead"
         });
-        let uri = run_url(&env, &run_id, "tasks/t-1/merge");
+        let uri = run_url(env, &run_id, "tasks/t-1/merge");
         let (st, merged) = send_json(&env.router, "POST", &uri, Some(merge)).await;
         assert_eq!(st, StatusCode::OK, "merge: {merged}");
-
         let ws = load_ws(&env.state, &env.ws_id).expect("ws");
         let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        (wi_id, run_id, store)
+    }
+
+    #[tokio::test]
+    async fn only_a_workspace_that_asks_for_it_needs_a_passing_check_to_integrate() {
+        use engineer_icm::model::VerificationOutcome::{Failed, NoCommand, Passed};
+
+        let env = setup_task_env();
+        let (wi_id, run_id, store) = run_with_merged_task(&env).await;
         let head = |branch: &str| branch_commit(&env.repo, branch).expect("branch commit");
-        for (commit, expected) in [
-            (head("main"), StatusCode::CONFLICT),
-            (head(&run_trunk_branch(&run_id)), StatusCode::OK),
-        ] {
-            let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
-            state.trunks.get_mut("app").expect("trunk").verification =
-                Some(engineer_icm::model::TrunkVerification {
-                    outcome: engineer_icm::model::VerificationOutcome::Passed,
-                    commit,
-                    command: None,
-                    exit_code: Some(0),
-                    checked_at: Utc::now(),
-                });
+        let (old, current) = (head("main"), head(&run_trunk_branch(&run_id)));
+        let cases = [
+            (None, "not_checked"),
+            (Some((NoCommand, &current)), "no_command"),
+            (Some((Failed, &current)), "failed"),
+            (Some((Passed, &old)), "outdated"),
+            (Some((Failed, &old)), "outdated"),
+            (Some((Passed, &current)), "passed"),
+        ];
+        let integrate_uri = run_url(&env, &run_id, "trunks/app/integrate");
+        let bodies = [
+            json!({ "mode": "pr_export", "actor_id": "alice", "handoff_pr_url": "https://example.com/1" }),
+            json!({ "mode": "merge", "actor_id": "alice" }),
+        ];
+        for is_required in [true, false] {
+            let mut ws = load_ws(&env.state, &env.ws_id).expect("ws");
+            ws.dev_execution.require_passing_check = is_required;
+            ws.save().expect("save workspace");
+            for (check, name) in &cases {
+                let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
+                state.trunks.get_mut("app").expect("trunk").verification =
+                    check.map(|(outcome, commit)| engineer_icm::model::TrunkVerification {
+                        outcome,
+                        commit: commit.clone(),
+                        command: None,
+                        exit_code: None,
+                        checked_at: Utc::now(),
+                    });
+                store
+                    .save_execution_state(&wi_id, &run_id, &state)
+                    .expect("save");
+
+                let uri = format!("/api/icm/workspaces/{}/runs/{run_id}", env.ws_id);
+                let (_, detail) = send_json(&env.router, "GET", &uri, None).await;
+                assert_eq!(detail["trunk_checks"]["app"], *name);
+
+                let is_allowed = !is_required || *name == "passed";
+                for body in &bodies {
+                    let (st, reply) =
+                        send_json(&env.router, "POST", &integrate_uri, Some(body.clone())).await;
+                    let expected = if is_allowed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CONFLICT
+                    };
+                    assert_eq!(st, expected, "{name}, required {is_required}: {reply}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merged_task_that_is_kept_does_not_have_to_be_merged_again() {
+        let env = setup_task_env();
+        let (wi_id, run_id, store) = run_with_merged_task(&env).await;
+        for (decision, status) in [("retain", "done"), ("rework", "open")] {
+            let mut task = store
+                .load_managed_task(&wi_id, &run_id, "t-1")
+                .expect("load");
+            task.meta.status = ManagedTaskStatus::ReconciliationRequired;
             store
-                .save_execution_state(&wi_id, &run_id, &state)
+                .save_managed_task(&wi_id, &run_id, &task)
                 .expect("save");
-            let body = json!({ "mode": "merge", "actor_id": "alice" });
-            let uri = run_url(&env, &run_id, "trunks/app/integrate");
+            let uri = run_url(&env, &run_id, "tasks/t-1/reconcile");
+            let body = json!({ "action": decision, "actor_id": "alice" });
             let (st, reply) = send_json(&env.router, "POST", &uri, Some(body)).await;
-            assert_eq!(st, expected, "{reply}");
+            assert_eq!(st, StatusCode::OK, "{decision}: {reply}");
+            assert_eq!(reply["meta"]["status"], status, "{decision}");
+            assert_eq!(reply["meta"]["retained_in_epoch"], 1, "{decision}");
         }
     }
 

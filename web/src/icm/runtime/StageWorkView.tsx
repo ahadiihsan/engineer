@@ -40,6 +40,7 @@ import type {
 import { DeliveryModal } from "./ManagedTaskPanel";
 import { NodeDetailDrawer } from "./NodeDetailDrawer";
 import { NodeStatus } from "./RunGraphCanvas";
+import { TrunkCheckChip } from "./TrunkCheckChip";
 import {
   ActionError, ActorFields, approverRole, latestExecutions, rememberActor, useActor, useRunAction,
 } from "./runActions";
@@ -833,9 +834,12 @@ export function StageWorkView({
                           {trunk.trunk_branch} → {trunk.base_branch}
                         </span>
                       </div>
-                      <Chip variant="caption" color={trunk.integrated ? "lime" : "neutral"}>
-                        {trunk.integrated ? "Integrated" : "Pending integration"}
-                      </Chip>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Chip variant="caption" color={trunk.integrated ? "lime" : "neutral"}>
+                          {trunk.integrated ? "Integrated" : "Pending integration"}
+                        </Chip>
+                        {!trunk.integrated && <TrunkCheckChip check={run.trunk_checks[trunk.repo]} />}
+                      </div>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-caption-1-regular text-text-secondary">
                       <span>

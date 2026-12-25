@@ -30,14 +30,13 @@ type NodeServices = {
 };
 type Actor = ReturnType<typeof useActor>;
 
-function DriftWarning({ drift, blocked, onRefresh, busy }: {
-  drift: string[]; blocked: boolean; onRefresh: () => void; busy: boolean;
+function DriftWarning({ drift, onRefresh, busy }: {
+  drift: string[]; onRefresh: () => void; busy: boolean;
 }) {
   if (!drift.length) return null;
   return <section role="status" className="flex flex-col gap-2 rounded-xl bg-status-yellow-background p-3 text-body-2-regular text-status-yellow-text">
     <h3 className="text-body-medium">Context drift</h3>
     <ul className="list-disc ps-5">{drift.map((entry) => <li key={entry} className="break-all">{entry}</li>)}</ul>
-    {blocked && <p>This attempt blocks reads of drifted files. Restore the pinned file content, then check again.</p>}
     <Button variant="secondary" size="xs" className="self-start" disabled={busy} onClick={onRefresh}>Check Context Again</Button>
   </section>;
 }
@@ -63,8 +62,7 @@ function InputsAndContext({ context, services, onRefresh, canRead }: {
   }
   return (
     <div className="flex flex-col gap-4">
-      <DriftWarning drift={context.context_drift} blocked={context.context_snapshot.drift_policy === "block_until_refreshed"}
-        busy={action.busy} onRefresh={onRefresh} />
+      <DriftWarning drift={context.context_drift} busy={action.busy} onRefresh={onRefresh} />
       <section className="flex flex-col gap-2">
         <h3 className="text-headline-semibold">Input Artifacts</h3>
         {context.input_statuses.length ? (
@@ -559,8 +557,7 @@ export function NodeDetailDrawer({
           {current ? <InputsAndContext key={execution.attempt} context={current} services={services}
             canRead={!!execution.started_at || execution.status === "blocked"}
             onRefresh={() => void action.reload()} /> : <>
-            <DriftWarning drift={drift} blocked={node.context.drift_policy === "block_until_refreshed"}
-              onRefresh={() => void action.reload()} busy={action.busy} />
+            <DriftWarning drift={drift} onRefresh={() => void action.reload()} busy={action.busy} />
             {!contextError && <Spinner size="sm" aria-label="Loading node context" />}
             {!!contextError && <Button variant="secondary" size="small" onClick={() => void action.reload()}>Refresh Context</Button>}
           </>}

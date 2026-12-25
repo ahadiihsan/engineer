@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::icm::git::IcmDiffSummary;
+use crate::icm::trunk_check::TrunkCheck;
 
 /// Request body for `POST /api/icm/workflows`.
 #[derive(Debug, Clone, Deserialize)]
@@ -161,6 +162,8 @@ pub(crate) struct RunDetailDto {
     pub(crate) workflow: WorkflowDef,
     pub(crate) context_drift: BTreeMap<String, Vec<String>>,
     pub(crate) execution_state: RunExecutionState,
+    /// How the check of each trunk stands, by repository.
+    pub(crate) trunk_checks: BTreeMap<String, TrunkCheck>,
 }
 
 /// Response body for `GET .../runs/{run_id}/nodes/{node_id}/context` and `/start`.

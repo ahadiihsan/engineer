@@ -7,7 +7,7 @@ use crate::error::{IcmError, Result};
 use crate::model::{
     is_task_settings_locked, normalize_task_depends_on, validate_task_dependencies, ManagedTask,
     ManagedTaskAgentConfig, ManagedTaskMeta, ManagedTaskPriority, ManagedTaskSeverity,
-    ManagedTaskStatus,
+    ManagedTaskStatus, TaskExecRecord, TaskExecStatus,
 };
 use crate::paths::validate_slug;
 use crate::store::{OpenRun, Workplace};
@@ -177,6 +177,53 @@ impl OpenRun<'_> {
         Ok(changed)
     }
 
+    /// Opens a task again because its work turned out to be wrong, and keeps `reason` with it.
+    /// Merged work is on the trunk already, so that has to be sent back instead.
+    pub fn fail_task(
+        &mut self,
+        task_id: &str,
+        node_id: &str,
+        attempt: u32,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ManagedTask> {
+        let mut task = self.required_task(task_id)?.clone();
+        self.ensure_status_allowed(&task, ManagedTaskStatus::Open)?;
+        let mut execution = self.execution.clone();
+        let record = execution
+            .tasks
+            .entry(task_id.to_owned())
+            .or_insert_with(|| never_run(&task, attempt));
+        if record.status == TaskExecStatus::Running {
+            return Err(IcmError::InvalidTransition(format!(
+                "cannot fail managed task '{task_id}' while its agent is running"
+            )));
+        }
+        record.status = TaskExecStatus::Failed;
+        record.last_error = Some(reason.to_owned());
+        record.updated_at = Some(now);
+
+        let note = format!(
+            "### Verification Failed ({node_id} attempt {attempt} at {})\n\n{reason}\n",
+            now.to_rfc3339()
+        );
+        task.body = match task.body.trim_end_matches('\n') {
+            "" => note,
+            body => format!("{body}\n\n{note}"),
+        };
+        task.meta.status = ManagedTaskStatus::Open;
+        task.meta.updated_at = now;
+        self.save_task(&task)?;
+        self.save_execution(execution)?;
+        Ok(task)
+    }
+
+    /// Whether the work of a task is on the trunk, and nobody asked to do it again.
+    pub fn is_merged(&self, task_id: &str) -> bool {
+        let record = self.execution.tasks.get(task_id);
+        record.is_some_and(|record| record.status == TaskExecStatus::Merged)
+    }
+
     pub fn required_task(&self, task_id: &str) -> Result<&ManagedTask> {
         let found = self.tasks.iter().find(|task| task.meta.id == task_id);
         found.ok_or_else(|| {
@@ -249,13 +296,10 @@ impl OpenRun<'_> {
         task: &ManagedTask,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        if let Some(executor) = &task.meta.executor_node_id {
-            self.workflow.required_node(executor)?;
-        }
+        let owner = owning_node(&self.workflow, task)?;
         if task.meta.target_repo.is_none() && task.meta.target_paths.is_empty() {
             return Ok(());
         }
-        let owner = owning_node(&self.workflow, task)?;
         let latest = self.run.latest_execution(&owner.id);
         let attempt = latest.map_or(1, |exec| exec.attempt);
         let context = self
@@ -283,6 +327,17 @@ impl OpenRun<'_> {
         if needs_reconciling && status != ManagedTaskStatus::ReconciliationRequired {
             return Err(IcmError::InvalidTransition(format!(
                 "task '{id}' has to be reconciled before its status can change"
+            )));
+        }
+        if self.is_merged(id) && status != task.meta.status {
+            let way_out = match task.meta.status {
+                ManagedTaskStatus::Done => "send the work back to an earlier step to change it",
+                ManagedTaskStatus::Cancelled => "create a new task to change it",
+                // Older versions of ecplane left some merged tasks open. Those can be settled.
+                _ => return Ok(()),
+            };
+            return Err(IcmError::InvalidTransition(format!(
+                "the work of task '{id}' is already merged; {way_out}"
             )));
         }
         // A task may leave its repository out, but once an agent has a branch there is work to merge.
@@ -334,4 +389,24 @@ fn not_blank(value: Option<String>) -> Option<String> {
     value
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
+}
+
+/// The record of a task that no agent has worked on.
+fn never_run(task: &ManagedTask, attempt: u32) -> TaskExecRecord {
+    TaskExecRecord {
+        task_id: task.meta.id.clone(),
+        status: TaskExecStatus::Idle,
+        task_exec_attempt: 1,
+        executor_attempt: attempt,
+        executor_node_id: task.meta.executor_node_id.clone(),
+        repo: task.meta.target_repo.clone(),
+        branch: None,
+        worktree_path: None,
+        dirty_worktree: false,
+        existing_commits: Vec::new(),
+        scope_violations: Vec::new(),
+        diff_stats: None,
+        last_error: None,
+        updated_at: None,
+    }
 }
