@@ -74,6 +74,66 @@ export interface PullRequest extends PullRequestSummary {
   check_status?: string | null;
 }
 
+export interface WorkspacePullRequests {
+  branches: { repo: string; branch: string }[];
+  pull_requests: PullRequest[];
+  errors: string[];
+}
+
+export interface PullRequestListing<T> {
+  items: T[];
+  omitted: number;
+}
+
+export interface PullRequestCommit {
+  sha: string;
+  short_sha: string;
+  headline: string;
+  author: string;
+  committed_at: string;
+  url: string;
+}
+
+export interface PullRequestCheck {
+  name: string;
+  state: "success" | "failure" | "pending" | "neutral";
+  url: string | null;
+}
+
+export interface PullRequestConversationEntry {
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+  review_state: string | null;
+  inline_comments: PullRequestListing<{
+    path: string;
+    line: number | null;
+    body: string;
+    url: string;
+  }>;
+}
+
+export interface PullRequestFile extends DiffFile {
+  previous_path: string | null;
+}
+
+export interface PullRequestDetail extends PullRequest {
+  body: string;
+  created_at: string;
+  merged_at: string | null;
+  closed_at: string | null;
+  merged_by: string | null;
+  review_decision: string | null;
+  labels: string[];
+  additions: number;
+  deletions: number;
+  commits: PullRequestListing<PullRequestCommit>;
+  checks: PullRequestListing<PullRequestCheck>;
+  conversation: PullRequestListing<PullRequestConversationEntry>;
+  files: PullRequestListing<PullRequestFile>;
+}
+
 export interface WorkItemAttachment {
   id: string;
   filename: string;

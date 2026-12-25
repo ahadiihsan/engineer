@@ -188,7 +188,7 @@ pub fn valid_repository(name: &str) -> bool {
 }
 
 /// The GitHub repository a folder belongs to: its `origin`, else its first GitHub remote.
-async fn folder_repository_name(path: &std::path::Path) -> Option<String> {
+pub(crate) async fn folder_repository_name(path: &std::path::Path) -> Option<String> {
     let remotes = github_remotes(path).await;
     remotes
         .iter()
@@ -324,7 +324,7 @@ fn pull_request_state(pull: &PullJson) -> PullRequestState {
     }
 }
 
-fn pull_request_conflict(state: PullRequestState, mergeable: Option<bool>) -> bool {
+pub(crate) fn pull_request_conflict(state: PullRequestState, mergeable: Option<bool>) -> bool {
     matches!(state, PullRequestState::Draft | PullRequestState::Open) && mergeable == Some(false)
 }
 
@@ -400,12 +400,15 @@ async fn fetch_pull_request_checks(repo: &str, sha: &str) -> Result<Option<Strin
 
 async fn resolve_pull_request(repo: &str, pull: PullJson) -> Result<PullRequest, String> {
     let state = pull_request_state(&pull);
-    let mergeable = if matches!(state, PullRequestState::Draft | PullRequestState::Open) {
-        fetch_pull_request_mergeable(repo, pull.number).await?
-    } else {
-        None
+    let mergeable = async {
+        if matches!(state, PullRequestState::Draft | PullRequestState::Open) {
+            fetch_pull_request_mergeable(repo, pull.number).await
+        } else {
+            Ok(None)
+        }
     };
-    let check_status = fetch_pull_request_checks(repo, &pull.head.sha).await?;
+    let (mergeable, check_status) =
+        tokio::try_join!(mergeable, fetch_pull_request_checks(repo, &pull.head.sha))?;
     Ok(PullRequest {
         repo: repo.to_string(),
         number: pull.number,
@@ -425,6 +428,30 @@ pub async fn resolve_branch_pull_requests(
     branch: &str,
 ) -> Result<Vec<PullRequest>, String> {
     let pulls = fetch_branch_pull_requests(repo, branch).await?;
+    let mut resolved = Vec::with_capacity(pulls.len());
+    for pull in pulls {
+        resolved.push(resolve_pull_request(repo, pull).await?);
+    }
+    Ok(normalize_pull_requests(resolved))
+}
+
+/// The pull requests that describe a branch now: every open or draft one, else the
+/// most recent finished one.
+fn current_pull_requests(mut pulls: Vec<PullJson>) -> Vec<PullJson> {
+    pulls.sort_by_key(|pull| std::cmp::Reverse(pull.number));
+    if pulls.iter().any(|pull| pull.state == "open") {
+        pulls.retain(|pull| pull.state == "open");
+    } else {
+        pulls.truncate(1);
+    }
+    pulls
+}
+
+pub(crate) async fn resolve_current_pull_requests(
+    repo: &str,
+    branch: &str,
+) -> Result<Vec<PullRequest>, String> {
+    let pulls = current_pull_requests(fetch_branch_pull_requests(repo, branch).await?);
     let mut resolved = Vec::with_capacity(pulls.len());
     for pull in pulls {
         resolved.push(resolve_pull_request(repo, pull).await?);
@@ -1342,6 +1369,33 @@ mod tests {
                 .insert(target.to_string(), branch.to_string());
         }
         save_execution_state(&item.dir, &state).unwrap();
+    }
+
+    #[test]
+    fn current_pull_requests_prefers_open_then_latest_finished() {
+        let numbers = |pulls: Vec<PullJson>| -> Vec<u64> {
+            current_pull_requests(pulls)
+                .iter()
+                .map(|pull| pull.number)
+                .collect()
+        };
+        let merged = Some("2026-12-20T00:00:00Z");
+        assert_eq!(
+            numbers(vec![
+                pull_json(1, "open", false, None),
+                pull_json(2, "closed", false, None),
+                pull_json(3, "open", true, None),
+            ]),
+            [3, 1]
+        );
+        assert_eq!(
+            numbers(vec![
+                pull_json(4, "closed", false, merged),
+                pull_json(5, "closed", false, None),
+            ]),
+            [5]
+        );
+        assert!(numbers(Vec::new()).is_empty());
     }
 
     #[test]

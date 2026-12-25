@@ -9,9 +9,12 @@ import {
 import { cx } from "@/utils/cx";
 import { DiffReviewPane } from "./DiffReviewPane";
 import { FilePreviewPane } from "./FilePreviewPane";
+import type { PullRequestsState } from "../utils/usePullRequests";
+import { PullRequestIcon } from "./PullRequestLinks";
+import { PullRequestPane } from "./PullRequestPane";
 import { TerminalPane } from "./TerminalPane";
 
-export type RightPanelTabKind = "terminal" | "file" | "diff";
+export type RightPanelTabKind = "terminal" | "file" | "diff" | "pull_request";
 
 export interface RightPanelTab {
   id: string;
@@ -30,6 +33,7 @@ export interface WorkspaceRightPanelProps {
   tabs: RightPanelTab[];
   activeTabId: string | null;
   theme?: "light" | "dark";
+  pullRequests?: PullRequestsState;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewTerminal?: () => void;
@@ -41,6 +45,7 @@ export function WorkspaceRightPanel({
   tabs,
   activeTabId,
   theme = "dark",
+  pullRequests,
   onSelectTab,
   onCloseTab,
   onNewTerminal,
@@ -80,6 +85,15 @@ export function WorkspaceRightPanel({
                 ) : tab.kind === "diff" ? (
                   <RiGitCommitLine
                     aria-hidden
+                    className={cx(
+                      "size-3.5 shrink-0",
+                      isActive
+                        ? "text-foreground-icon-primary"
+                        : "text-foreground-icon-tertiary",
+                    )}
+                  />
+                ) : tab.kind === "pull_request" ? (
+                  <PullRequestIcon
                     className={cx(
                       "size-3.5 shrink-0",
                       isActive
@@ -218,6 +232,24 @@ export function WorkspaceRightPanel({
                     workspace={tab.workspace}
                     focusFileKey={tab.focusFileKey}
                     active={isActive}
+                  />
+                </div>
+              );
+            }
+            if (tab.kind === "pull_request" && pullRequests) {
+              return (
+                <div
+                  key={tab.id}
+                  className={cx(
+                    "h-full min-h-0 w-full flex-1",
+                    isActive ? "flex" : "hidden",
+                  )}
+                >
+                  <PullRequestPane
+                    workspace={tab.workspace}
+                    pullRequests={pullRequests}
+                    active={isActive}
+                    theme={theme}
                   />
                 </div>
               );

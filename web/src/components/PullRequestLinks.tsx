@@ -1,5 +1,5 @@
 import type { ComponentType, SyntheticEvent } from "react";
-import type { PullRequestSummary } from "../types";
+import type { PullRequest, PullRequestSummary } from "../types";
 import { cx } from "@/utils/cx";
 
 type IconProps = {
@@ -101,6 +101,19 @@ export function pullRequestVisual(pr: Pick<PullRequestSummary, "state" | "confli
     return { Icon: DraftIcon, tone: "text-foreground-icon-secondary" };
   }
   return { Icon: PullRequestIcon, tone: "text-notification-success-foreground" };
+}
+
+const CHECK_LABEL: Record<string, string> = {
+  success: "checks passing",
+  failure: "checks failing",
+  pending: "checks running",
+};
+
+export function pullRequestStatusLabel(pr: PullRequest): string {
+  const parts = [`Pull request #${pr.number}: ${pr.state}`];
+  if (pr.conflict) parts.push("merge conflicts");
+  if (pr.check_status && CHECK_LABEL[pr.check_status]) parts.push(CHECK_LABEL[pr.check_status]);
+  return parts.join(", ");
 }
 
 function stop(event: SyntheticEvent) {
