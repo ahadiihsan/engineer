@@ -612,6 +612,9 @@ fn handle_get_node_context(
         .run
         .latest_execution(node_id)
         .ok_or_else(|| format!("Execution not found for node '{node_id}'"))?;
+    let work_item = store
+        .load_work_item(work_item_id)
+        .map_err(|e| e.to_string())?;
     let context_drift = detect_context_drift(&snapshot);
     let decisions = store
         .read_decisions(work_item_id, run_id, node_id, exec.attempt)
@@ -657,6 +660,10 @@ fn handle_get_node_context(
 
     Ok(json!({
         "work_item_id": work_item_id,
+        "work_item": {
+            "title": work_item.title,
+            "objective": work_item.objective,
+        },
         "run_id": run_id,
         "node_id": node.id,
         "attempt": exec.attempt,
@@ -1724,6 +1731,11 @@ mod tests {
         assert_eq!(ctx_payload["attempt"], 1);
         assert_eq!(ctx_payload["status"], "running");
         assert_eq!(ctx_payload["instructions"], "Draft the design doc.");
+        assert_eq!(ctx_payload["work_item"]["title"], "ICM MCP Test");
+        assert_eq!(
+            ctx_payload["work_item"]["objective"],
+            "Verify all 9 icm_* MCP tools"
+        );
         assert_eq!(ctx_payload["session_boundary"]["enforcement"], "Advisory");
         assert_eq!(
             ctx_payload["context_snapshot"]["reference_files"]

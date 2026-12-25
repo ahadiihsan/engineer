@@ -29,6 +29,7 @@ use crate::icm::dto::{
     EnforcementBoundarySummary, InstallTemplateBody, InstallTemplateResponse, PolicyPreviewRequest,
     PolicyPreviewResponse, SavePolicyBody, SaveWorkflowBody, ValidationResponse,
 };
+use crate::icm::handlers_runtime_ext::parse_icm_session_meta;
 use crate::icm::{icm_err_to_api, parse_scope, workplace_of};
 use crate::AppState;
 
@@ -786,6 +787,31 @@ struct BoardWorkItemEntry {
     workflow: Option<WorkflowDef>,
     execution_state: RunExecutionState,
     tasks: Vec<ManagedTask>,
+    waiting: Vec<WaitingAgent>,
+}
+
+/// An agent of the shown run that stands still until a person answers it.
+#[derive(Debug, Clone, serde::Serialize)]
+struct WaitingAgent {
+    node_id: String,
+    task_id: Option<String>,
+}
+
+async fn waiting_agents(state: &AppState, workspace: &str, run: &WorkflowRun) -> Vec<WaitingAgent> {
+    let sessions = state
+        .chat_hub
+        .waiting_sessions(workspace, &run.work_item_id)
+        .await;
+    sessions
+        .iter()
+        .filter_map(|session_id| {
+            let (node_id, _, task_id) = parse_icm_session_meta(&run.id, session_id);
+            Some(WaitingAgent {
+                node_id: node_id?,
+                task_id,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1185,12 +1211,17 @@ async fn get_workspace_board(
             } else {
                 (None, None, RunExecutionState::default(), Vec::new())
             };
+        let waiting = match &run {
+            Some(run) => waiting_agents(&state, &ws.id, run).await,
+            None => Vec::new(),
+        };
         items.push(BoardWorkItemEntry {
             work_item,
             run,
             workflow,
             execution_state,
             tasks,
+            waiting,
         });
     }
 

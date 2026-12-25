@@ -745,7 +745,7 @@ async fn merge_task_handler(
                 .map_err(icm_err_to_api)?;
         }
         return Err(ApiError::conflict(format!(
-            "merge conflict merging '{task_branch}' into '{trunk_branch}': {}",
+            "This task and the merged work changed the same lines of {}. Merge '{trunk_branch}' into '{task_branch}' and settle that there, then merge the task again.",
             files.join(", ")
         )));
     }
@@ -922,10 +922,10 @@ async fn integrate_trunk_handler(
             .map_err(ApiError::conflict)?;
             if let IcmMergeOutcome::Conflict { files } = outcome {
                 return Err(ApiError::conflict(format!(
-                    "conflict integrating '{}' into '{}': {}",
+                    "'{base}' and the merged tasks changed the same lines of {}. Merge '{base}' into '{}' and settle that there, then check and integrate it again.",
+                    files.join(", "),
                     trunk.trunk_branch,
-                    trunk.base_branch,
-                    files.join(", ")
+                    base = trunk.base_branch,
                 )));
             }
             trunk.integrated = true;
@@ -2378,6 +2378,51 @@ pub(in crate::icm) mod tests {
         assert_eq!(merged["trunk"]["integrated"], false);
         assert_eq!(merged["trunk"]["handoff_pr_url"], Value::Null);
         assert_eq!(merged["trunk"]["verification"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_the_base_branch_is_explained_and_changes_nothing() {
+        let env = setup_task_env();
+        let (wi_id, run_id) = seed_exec_workflow_and_run(&env, false).await;
+        create_build_task(&env, &run_id, "t-1", json!(["src/a.rs"])).await;
+        let files = [("src/a.rs", "pub fn a() {}\n")];
+        seed_task_branch_with_files(&env, &wi_id, &run_id, "t-1", &files, 1);
+        let merge = json!({
+            "expected_attempt": 1,
+            "expected_task_exec_attempt": 1,
+            "actor_id": "alice",
+            "actor_role": "lead"
+        });
+        let merge_uri = run_url(&env, &run_id, "tasks/t-1/merge");
+        let (st, merged) = send_json(&env.router, "POST", &merge_uri, Some(merge)).await;
+        assert_eq!(st, StatusCode::OK, "merge: {merged}");
+        let base = merged["trunk"]["base_branch"]
+            .as_str()
+            .expect("base")
+            .to_owned();
+        fs::write(env.repo.join("src/a.rs"), "pub fn b() {}\n").expect("write");
+        git(&env.repo, &["add", "src/a.rs"]);
+        git(&env.repo, &["commit", "-m", "made elsewhere"]);
+        let before = branch_commit(&env.repo, &base);
+
+        let (st, refused) = send_json(
+            &env.router,
+            "POST",
+            &run_url(&env, &run_id, "trunks/app/integrate"),
+            Some(json!({ "mode": "merge", "actor_id": "alice" })),
+        )
+        .await;
+
+        assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+        let message = refused.to_string();
+        for part in ["src/a.rs", &base, "settle that there"] {
+            assert!(message.contains(part), "{part} in {message}");
+        }
+        assert_eq!(branch_commit(&env.repo, &base), before);
+        let ws = load_ws(&env.state, &env.ws_id).expect("ws");
+        let store = env.state.icm.store_for(&env.state.global_config_path, &ws);
+        let state = store.load_execution_state(&wi_id, &run_id).expect("state");
+        assert!(!state.trunks["app"].integrated);
     }
 
     #[tokio::test]

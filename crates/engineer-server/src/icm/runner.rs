@@ -12,9 +12,9 @@ use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    ContextSnapshot, ExecutionProfile, ManagedTask, ManagedTaskAgentMode, ManagedTaskStatus,
-    NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkState,
-    WorkflowDef, WorkflowRun,
+    ContextSnapshot, ExecutionProfile, IcmWorkItem, ManagedTask, ManagedTaskAgentMode,
+    ManagedTaskStatus, NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus,
+    TrunkState, WorkflowDef, WorkflowRun,
 };
 use engineer_icm::task_scope::{is_owned_by, task_allowed_paths};
 use engineer_icm::{IcmStore, OpenRun};
@@ -29,6 +29,7 @@ use crate::icm::git::{
 };
 use crate::icm::handlers_runs::{open_run, RUN_LOCK_TIMEOUT_MS};
 use crate::icm::settle::has_running_task;
+use crate::icm::step_prompt::assignment;
 use crate::icm::supervisor::{mark_unsettled, schedule, stop_agents, RunKey, Schedule};
 use crate::icm::task_recovery::{record_launch_failure, requeue_stopped_tasks};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
@@ -147,6 +148,7 @@ pub fn select_eligible_tasks(
 /// Mounted files are listed by logical source (never granting broad repo access),
 /// and reference files are listed for on-demand retrieval only.
 pub fn build_task_prompt(
+    work_item: &IcmWorkItem,
     task: &ManagedTask,
     snapshot: &ContextSnapshot,
     branch: &str,
@@ -165,7 +167,10 @@ pub fn build_task_prompt(
         snapshot.node_id, snapshot.attempt, snapshot.epoch
     ));
 
-    out.push_str("\n## Authorized Write Scope (Enforced at Merge Gate)\n");
+    out.push('\n');
+    out.push_str(&assignment(work_item));
+
+    out.push_str("## Authorized Write Scope (Enforced at Merge Gate)\n");
     if effective_allowed.is_empty() {
         out.push_str("- Narrowed target paths: (none specified beyond node repository policy)\n");
     } else {
@@ -329,7 +334,11 @@ pub(super) fn launch_task_execution(
     let wt_dir = task_worktree_dir(&repo_path, &run.id, &task.meta.id);
 
     // Validate task target scope and build the strict prompt before touching git.
-    let prompt = build_task_prompt(task, &snapshot, &task_branch).map_err(icm_err_to_api)?;
+    let work_item = store
+        .load_work_item(&run.work_item_id)
+        .map_err(icm_err_to_api)?;
+    let prompt =
+        build_task_prompt(&work_item, task, &snapshot, &task_branch).map_err(icm_err_to_api)?;
 
     ensure_run_trunk(&repo_path, &base_branch, &trunk_branch).map_err(ApiError::conflict)?;
     exec_state
@@ -1090,6 +1099,17 @@ mod tests {
 
     #[test]
     fn build_task_prompt_validates_target_subset_and_scopes_prompt() {
+        let work_item = IcmWorkItem {
+            id: "wi-1".to_owned(),
+            title: "Greet groups".to_owned(),
+            objective: "Names, joined.".to_owned(),
+            work_type: "feature".to_owned(),
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            active_run_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
         let targets = vec![ResolvedTarget {
             repo: "api".to_owned(),
             mode: TargetAccessMode::ReadWrite,
@@ -1112,8 +1132,12 @@ mod tests {
             Some("api"),
             &["src/backend/mod.rs"],
         );
-        let prompt =
-            build_task_prompt(&ok_task, &snapshot, "icm/run-1/t-ok").expect("valid prompt");
+        let prompt = build_task_prompt(&work_item, &ok_task, &snapshot, "icm/run-1/t-ok")
+            .expect("valid prompt");
+        assert!(
+            prompt.contains("Title: Greet groups\n") && prompt.contains("\nNames, joined.\n"),
+            "agents must know what their task is a part of: {prompt}"
+        );
         assert!(prompt.contains("src/backend/mod.rs"));
         assert!(prompt.contains("icm/run-1/t-ok"));
         assert!(prompt.contains(".env"));
@@ -1136,7 +1160,7 @@ mod tests {
             &["src/frontend/app.tsx"],
         );
         assert!(matches!(
-            build_task_prompt(&bad_scope, &snapshot, "icm/run-1/t-bad"),
+            build_task_prompt(&work_item, &bad_scope, &snapshot, "icm/run-1/t-bad"),
             Err(IcmError::ScopeViolation(_))
         ));
 
@@ -1153,7 +1177,7 @@ mod tests {
             &[".env"],
         );
         assert!(matches!(
-            build_task_prompt(&bad_exclude, &snapshot, "icm/run-1/t-env"),
+            build_task_prompt(&work_item, &bad_exclude, &snapshot, "icm/run-1/t-env"),
             Err(IcmError::ScopeViolation(_))
         ));
     }

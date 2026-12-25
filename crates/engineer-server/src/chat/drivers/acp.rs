@@ -14,9 +14,10 @@ use crate::chat::drivers::queue::{
 };
 use crate::chat::transport::join_prompt_with_attachments;
 use crate::chat::{
-    apply_common_env, now_timestamp, sanitize_thinking_level, should_auto_approve_acp,
-    AgentFolders, ApprovalKind, ChatAttachmentRef, ChatBlock, ChatEmitter, ChatLaunchConfig,
-    ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption, PendingApproval, PromptMode,
+    apply_common_env, ecplane_tools_env, now_timestamp, sanitize_thinking_level,
+    should_auto_approve_acp, AgentFolders, ApprovalKind, ChatAttachmentRef, ChatBlock, ChatEmitter,
+    ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
+    PendingApproval, PromptMode,
 };
 
 async fn write_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
@@ -117,6 +118,33 @@ pub(crate) fn acp_tool_call_input(update: &Value) -> Option<Value> {
         return None;
     }
     Some(parsed)
+}
+
+/// A permission the agent waits for: the id of its request, and its options to allow and to deny.
+type PendingPermission = (Value, Option<String>, Option<String>);
+
+/// Nobody answers a permission of a turn that was stopped. The agent still expects an answer to each.
+async fn withdraw_permissions<W: AsyncWrite + Unpin>(
+    stdin: &mut W,
+    emitter: &ChatEmitter,
+    pending: &mut HashMap<String, PendingPermission>,
+) -> Result<(), String> {
+    let withdrawn = std::mem::take(pending);
+    for key in withdrawn.keys() {
+        emitter.resolve_approval(key, "expired").await;
+    }
+    for (rpc_id, ..) in withdrawn.into_values() {
+        write_rpc(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": { "outcome": { "outcome": "cancelled" } },
+            }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn write_session_prompt<W: AsyncWrite + Unpin>(
@@ -516,8 +544,7 @@ where
     let mut model_config_id = None;
     let mut turn = AcpTurnState::default();
     let mut last_reported_cost_usd: f64 = 0.0;
-    let mut pending_perms: HashMap<String, (Value, Option<String>, Option<String>)> =
-        HashMap::new();
+    let mut pending_perms: HashMap<String, PendingPermission> = HashMap::new();
     let mut prompt_queue = PromptQueue::default();
 
     loop {
@@ -647,6 +674,7 @@ where
                                     "params": { "sessionId": sid }
                                 }),
                             ).await;
+                            withdraw_permissions(&mut stdin, &emitter, &mut pending_perms).await?;
                             if turn.active_prompt_req_id.is_none() {
                                 emitter.set_turn_active(false, "interrupted").await;
                             }
@@ -692,10 +720,10 @@ where
                                         "name": "engineer",
                                         "command": exe.to_string_lossy(),
                                         "args": ["mcp"],
-                                        "env": [
-                                            { "name": "ENGINEER_WORKSPACE", "value": cfg.workspace },
-                                            { "name": "ENGINEER_ITEM", "value": cfg.item_id },
-                                        ]
+                                        "env": ecplane_tools_env(&cfg)
+                                            .into_iter()
+                                            .map(|(name, value)| json!({ "name": name, "value": value }))
+                                            .collect::<Vec<_>>(),
                                     }])
                                 })
                                 .unwrap_or_else(|| json!([]));
@@ -902,6 +930,7 @@ where
                                     )
                                     .await;
                                 turn.active_prompt_req_id = None;
+                                withdraw_permissions(&mut stdin, &emitter, &mut pending_perms).await?;
                                 emitter.set_turn_active(false, turn_end_status(&val)).await;
                                 if boundary == BoundaryDecision::FinishAndDispatchNext {
                                     if let Some(sid) = acp_session_id.as_deref() {
@@ -1069,6 +1098,7 @@ where
                                             }),
                                         )
                                         .await?;
+                                        withdraw_permissions(&mut stdin, &emitter, &mut pending_perms).await?;
                                         turn.step_cancel_sent = true;
                                     }
                                 }
@@ -2295,6 +2325,62 @@ mod tests {
         harness.expect_no_request().await;
         assert!(harness.queued_prompts().await.is_empty());
         assert_eq!(harness.state_messages().await.len(), 1);
+    }
+
+    /// Starts a turn in which the agent asks for permission. Returns the id of the turn's request.
+    async fn turn_that_asks(harness: &mut AcpHarness) -> Value {
+        harness.become_ready().await;
+        harness.send_prompt("prompt-1", "turn A");
+        let turn_id = harness.next_request().await["id"].clone();
+        harness
+            .send_runner(json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sid-1",
+                    "toolCall": { "title": "npm test" },
+                    "options": [{ "optionId": "yes", "kind": "allow_once" }]
+                }
+            }))
+            .await;
+        harness
+            .collect_events_until(|event| event["type"] == "approval_request")
+            .await;
+        assert!(harness.running.waits_for_person().await);
+        turn_id
+    }
+
+    #[tokio::test]
+    async fn stopping_a_turn_withdraws_its_open_permissions() {
+        let mut harness = AcpHarness::new(None, None, None);
+        turn_that_asks(&mut harness).await;
+
+        harness.interrupt();
+        assert_eq!(harness.next_request().await["method"], "session/cancel");
+        let answer = harness.next_request().await;
+        assert_eq!(answer["id"], 77);
+        assert_eq!(answer["result"]["outcome"]["outcome"], "cancelled");
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "approval_resolved" && event["decision"] == "expired"
+            })
+            .await;
+        assert!(!harness.running.waits_for_person().await);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_leaves_no_permission_open() {
+        let mut harness = AcpHarness::new(None, None, None);
+        let turn_id = turn_that_asks(&mut harness).await;
+
+        harness.respond_prompt_result(turn_id, None).await;
+        harness
+            .collect_events_until(|event| {
+                event["type"] == "turn_state" && event["active_turn"] == false
+            })
+            .await;
+        assert!(!harness.running.waits_for_person().await);
     }
 
     #[tokio::test]
