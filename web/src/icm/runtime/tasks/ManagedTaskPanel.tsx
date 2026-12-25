@@ -5,6 +5,7 @@ import * as icmApi from "../../api";
 import type {
   ActorProfile, ManagedTask, NodeExecution, ReconcileTaskAction, RunDetailDto, WorkspaceCatalogDto,
 } from "../../types";
+import { taskActivity } from "../agentActivity";
 import { ActionError, useActor, useRunAction } from "../runActions";
 import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
 import { AddTaskModal } from "./AddTaskModal";
@@ -12,7 +13,7 @@ import { ManagedTaskCard } from "./ManagedTaskCard";
 import { ReconcileTaskDialog } from "./ReconcileTaskDialog";
 import { buildDependencyMermaid, sortTasksBySchedule, taskView } from "./taskModel";
 import { taskPatch } from "./taskPatch";
-import { TaskToolbar } from "./TaskToolbar";
+import { type StepLink, TaskToolbar } from "./TaskToolbar";
 import { TrunkList } from "./TrunkList";
 
 interface ManagedTaskPanelProps {
@@ -22,7 +23,10 @@ interface ManagedTaskPanelProps {
   executions: ReadonlyMap<string, NodeExecution>;
   actors: ActorProfile[];
   refresh: () => Promise<void>;
+  /** The agent sessions of the run. */
+  sessions: readonly icmApi.RunSessionSummary[];
   highlightTaskId?: string | null;
+  currentStep?: StepLink | null;
   onOpenTaskSession?: (taskId: string) => void;
   onOpenTaskDiff?: (taskId: string) => void;
 }
@@ -38,20 +42,6 @@ function useWorkspaceCatalog(workspaceId: string) {
     return () => { active = false; };
   }, [workspaceId]);
   return catalog;
-}
-
-/** The tasks that have a recorded agent session. */
-function useTasksWithSession(workspaceId: string, { id: runId, work_item_id, updated_at }: RunDetailDto) {
-  const [taskIds, setTaskIds] = useState<ReadonlySet<string>>(() => new Set());
-  useEffect(() => {
-    let active = true;
-    icmApi.listRunSessions(workspaceId, runId, { work_item_id }).then(
-      (sessions) => { if (active) setTaskIds(new Set(sessions.flatMap(({ task_id }) => task_id ?? []))); },
-      () => { if (active) setTaskIds(new Set()); },
-    );
-    return () => { active = false; };
-  }, [workspaceId, runId, work_item_id, updated_at]);
-  return taskIds;
 }
 
 /** Which cards are open, and which one was asked for last. */
@@ -80,11 +70,10 @@ function useTaskFocus(highlightTaskId: string | null) {
 }
 
 export function ManagedTaskPanel({
-  workspaceId, run, tasks, executions, actors, refresh, highlightTaskId, onOpenTaskSession, onOpenTaskDiff,
+  workspaceId, run, tasks, executions, actors, refresh, sessions, highlightTaskId, currentStep = null, onOpenTaskSession, onOpenTaskDiff,
 }: ManagedTaskPanelProps) {
   const theme = useThemeMode();
   const catalog = useWorkspaceCatalog(workspaceId);
-  const tasksWithSession = useTasksWithSession(workspaceId, run);
   const focus = useTaskFocus(highlightTaskId ?? null);
   const action = useRunAction(refresh);
   const actor = useActor(workspaceId);
@@ -108,7 +97,8 @@ export function ManagedTaskPanel({
         view={view}
         allTasks={sortedTasks}
         catalog={catalog}
-        hasSession={Boolean(view.record) || tasksWithSession.has(id)}
+        activity={taskActivity(id, sessions)}
+        hasSession={Boolean(view.record) || sessions.some(({ task_id }) => task_id === id)}
         expanded={focus.isExpanded(id)}
         highlighted={focus.focusedId === id}
         busy={action.busy}
@@ -135,8 +125,10 @@ export function ManagedTaskPanel({
         tasks={tasks}
         tasksById={tasksById}
         executions={executions}
+        sessions={sessions}
         action={action}
         map={hasDependencies ? { id: mapId, isOpen: isMapOpen, toggle: () => setMapOpen((open) => !open) } : null}
+        currentStep={currentStep}
         onAddTask={() => setAdding(true)}
       />
       <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
@@ -147,12 +139,12 @@ export function ManagedTaskPanel({
               <div id={mapId} className="rounded-panel border border-line bg-ground/40 p-4">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <span className="text-caption font-semibold text-ink-soft">Task dependency map</span>
-                  <span className="text-micro font-normal text-ink-soft">Queue sorted by Priority → Severity → Order → ID</span>
+                  <span className="text-micro font-normal text-ink-soft">Agents take tasks by priority, then severity, then order</span>
                 </div>
                 <RichMarkdown content={buildDependencyMermaid(sortedTasks)} theme={theme} stripLeadingH1={false} />
               </div>
             )}
-            {!sortedTasks.length && <p className="text-body text-ink-soft">No managed tasks in this run.</p>}
+            {!sortedTasks.length && <p className="text-body text-ink-soft">There are no coding tasks yet. A planning step can create them, or you add one yourself.</p>}
             {sortedTasks.map(renderTask)}
             <TrunkList workspaceId={workspaceId} run={run} actors={actors} action={action} />
           </div>
@@ -177,7 +169,7 @@ export function ManagedTaskPanel({
           run={run}
           actors={actors}
           actor={actor}
-          action={action}
+          page={action}
           onClose={() => setReconcile(null)}
         />
       )}

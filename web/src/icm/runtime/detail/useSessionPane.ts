@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
-import * as icmApi from "../../api";
+import { useState } from "react";
 import type { ManagedTask, NodeDef, NodeExecStatus, NodeExecution, RunDetailDto } from "../../types";
+import type { AgentSessions } from "../agentActivity";
 
 /** What the pane beside the work shows. "stage" follows the step that is selected. */
 export type SessionTarget =
@@ -29,48 +29,21 @@ export function attemptSessionId(run: RunDetailDto, nodeId: string, attempt: num
   return `${run.id}:${nodeId}:attempt-${attempt}`;
 }
 
-function useRunSessions(workspaceId: string, itemId: string, runId: string | null) {
-  const [sessions, setSessions] = useState<icmApi.RunSessionSummary[]>([]);
-  const [isLoading, setLoading] = useState(false);
-  const load = useCallback(async () => {
-    if (!runId) {
-      setSessions([]);
-      return;
-    }
-    setLoading(true);
-    try {
-      setSessions(await icmApi.listRunSessions(workspaceId, runId, { work_item_id: itemId }));
-    } catch {
-      // Keep the previous list on a transient error.
-    } finally {
-      setLoading(false);
-    }
-  }, [workspaceId, runId, itemId]);
-  return { sessions, isLoading, load };
-}
-
 /** The pane beside the work: a step's session, a task's session, a task's changes, or the history. */
-export function useSessionPane({ workspaceId, itemId, runId, run, tasks, executions, stageNode, change }: {
-  workspaceId: string;
-  itemId: string;
-  runId: string | null;
+export function useSessionPane({ run, tasks, executions, stageNode, agentSessions }: {
   run: RunDetailDto | undefined;
   tasks: ManagedTask[];
   executions: ReadonlyMap<string, NodeExecution>;
   /** The step selected on the page, else the one being worked on. */
   stageNode: NodeDef | null;
-  change: number;
+  agentSessions: AgentSessions;
 }) {
   const [isOpen, setOpen] = useState(false);
   const [view, setView] = useState<"chat" | "history">("chat");
   const [filter, setFilter] = useState<SessionFilter>("stage");
   const [target, setTarget] = useState<SessionTarget>({ kind: "stage" });
   const [prompt, setPrompt] = useState<StagePrompt | null>(null);
-  const { sessions, isLoading, load } = useRunSessions(workspaceId, itemId, runId);
-
-  useEffect(() => {
-    if (isOpen && runId) void load();
-  }, [isOpen, runId, change, load]);
+  const { sessions, isLoading, reload } = agentSessions;
 
   const findTask = (kind: "task" | "diff") =>
     (target.kind === kind ? tasks.find(({ meta }) => meta.id === target.taskId) : undefined) ?? null;
@@ -85,11 +58,14 @@ export function useSessionPane({ workspaceId, itemId, runId, run, tasks, executi
     setTarget(next);
     setView("chat");
     setOpen(true);
+    void reload();
   }
 
   return {
     isVisible: isOpen && Boolean(diffTask || task || (node && execution)),
     isSessionOpen: isOpen && !diffTask,
+    /** The session of the selected step is on screen already. */
+    isShowingStage: isOpen && view === "chat" && target.kind === "stage",
     view,
     filter,
     setFilter,
@@ -126,17 +102,20 @@ export function useSessionPane({ workspaceId, itemId, runId, run, tasks, executi
     dismissPrompt: () => setPrompt(null),
     /** Leaves a task behind when a step is selected. A session picked from the history stays. */
     leaveTask: () => setTarget((prev) => (prev.kind === "session" ? prev : { kind: "stage" })),
-    toggle: () => setOpen((open) => !open),
+    toggle: () => {
+      setOpen((open) => !open);
+      void reload();
+    },
     toggleHistory: () => {
       setView((prev) => (prev === "history" ? "chat" : "history"));
-      void load();
+      void reload();
     },
     close: () => setOpen(false),
     closeDiff: () => {
       setTarget({ kind: "stage" });
       setOpen(false);
     },
-    reload: load,
+    reload,
   };
 }
 

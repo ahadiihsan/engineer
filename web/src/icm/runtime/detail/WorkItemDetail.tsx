@@ -4,6 +4,7 @@ import type {
   ActorProfile, IcmWorkItem, NodeDef, NodeExecStatus, NodeExecution, WorkflowDef, WorkflowRefInfo,
 } from "../../types";
 import { getPrimaryActiveNode, orderedWorkNodes, workItemStatusBadge } from "../board/model";
+import { runActivities, sessionsOfStep, useAgentSessions, waitingAgents } from "../agentActivity";
 import { RunGraphCanvas } from "../RunGraphCanvas";
 import { ActionError, latestExecutions, useRunAction } from "../runActions";
 import type { RewindPrompt } from "../step/parityPrompt";
@@ -102,11 +103,13 @@ export function WorkItemDetail({
   const selectedExecution = selectedStage ? executions.get(selectedStage.id) : undefined;
   const graphNode = run?.workflow.nodes.find(({ id }) => id === graphNodeId);
   const graphExecution = graphNode && executions.get(graphNode.id);
-  const pane = useSessionPane({
-    workspaceId, itemId, runId, run, tasks, executions, stageNode: stageAtWork, change,
-  });
+  const agentSessions = useAgentSessions({ workspaceId, itemId, runId, run });
+  const { sessions } = agentSessions;
+  const pane = useSessionPane({ run, tasks, executions, stageNode: stageAtWork, agentSessions });
+  const activities = run && runActivities({ run, tasks, nodes: stageNodes, executions, sessions });
   const entry = run && {
     work_item: run.work_item, run, workflow: run.workflow, execution_state: run.execution_state, tasks,
+    waiting: waitingAgents(sessions),
   };
 
   async function updateTags(tags: string[]) {
@@ -165,6 +168,13 @@ export function WorkItemDetail({
       pane.show({ kind: "session", id: session.id, nodeId: session.node_id, attempt });
       setTabKey(nodeTab(session.node_id));
     }
+  }
+
+  /** Leads to the question of the agent that waits in a step, or nowhere when it is on screen. */
+  function answerAgentOf(nodeId: string, execution: NodeExecution) {
+    const waiting = sessionsOfStep(nodeId, execution, sessions).filter(({ waits_for_person }) => waits_for_person);
+    if (waiting.some(({ task_id }) => !task_id)) return pane.isShowingStage ? undefined : () => pane.show({ kind: "stage" });
+    return waiting.length > 0 ? () => pickSession(waiting[0]) : undefined;
   }
 
   /** Opens the session of the step that holds the work, with a question about an earlier step. */
@@ -243,6 +253,7 @@ export function WorkItemDetail({
                 executions={executions}
                 selectedKey={tabKey}
                 taskCount={tasks.length}
+                activities={activities}
                 started
                 collapsed={rail.isCollapsed}
                 onToggleCollapse={rail.toggle}
@@ -272,9 +283,14 @@ export function WorkItemDetail({
                         execution={selectedExecution}
                         actors={actors}
                         refresh={refresh}
+                        tasks={tasks}
+                        activity={activities?.get(selectedStage.id)}
                         draft={unsaved.drafts[selectedStage.id]}
                         onDraftChange={(change) => unsaved.change(selectedStage.id, change)}
-                        onOpenAgent={() => pane.show({ kind: "stage" })}
+                        onOpenAgent={pane.isShowingStage ? undefined : () => pane.show({ kind: "stage" })}
+                        onAnswerAgent={answerAgentOf(selectedStage.id, selectedExecution)}
+                        onOpenTasks={() => selectTab("tasks")}
+                        onOpenStep={(nodeId) => selectTab(nodeTab(nodeId))}
                         onRequestRewindPrompt={askHolder}
                       />
                     </div>
@@ -289,10 +305,10 @@ export function WorkItemDetail({
                         actors={actors}
                         refresh={refresh}
                         highlightTaskId={highlightTaskId}
-                        onOpenTaskSession={(taskId) => {
-                          pane.show({ kind: "task", taskId });
-                          void pane.reload();
-                        }}
+                        currentStep={currentNode && isWorkedOn(currentNode.kind.type)
+                          ? { name: currentNode.name, onOpen: () => selectTab(nodeTab(currentNode.id)) } : null}
+                        sessions={sessions}
+                        onOpenTaskSession={(taskId) => pane.show({ kind: "task", taskId })}
                         onOpenTaskDiff={pane.showDiff}
                       />
                     </div>
@@ -314,10 +330,7 @@ export function WorkItemDetail({
                         executions={executions}
                         actors={actors}
                         refresh={refresh}
-                        onShowSession={() => {
-                          pane.show({ kind: "task", taskId: diffTask.meta.id });
-                          void pane.reload();
-                        }}
+                        onShowSession={() => pane.show({ kind: "task", taskId: diffTask.meta.id })}
                         onClose={pane.closeDiff}
                       />
                     ) : (

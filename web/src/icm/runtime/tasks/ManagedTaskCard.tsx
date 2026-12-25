@@ -1,6 +1,7 @@
 import { RiArrowDownSLine } from "@remixicon/react";
 import type { ManagedTask, WorkspaceCatalogDto } from "../../types";
 import { cx } from "@/ds/cx";
+import type { AgentActivity } from "../agentActivity";
 import { TaskActions, type TaskCommands } from "./TaskActions";
 import { TaskDetails } from "./TaskDetails";
 import type { TaskView } from "./taskModel";
@@ -13,6 +14,8 @@ interface ManagedTaskCardProps extends TaskCommands {
   view: TaskView;
   allTasks: ManagedTask[];
   catalog: WorkspaceCatalogDto | null;
+  /** What the agent of this task does. */
+  activity: AgentActivity;
   hasSession: boolean;
   expanded: boolean;
   highlighted: boolean;
@@ -23,7 +26,7 @@ interface ManagedTaskCardProps extends TaskCommands {
 }
 
 export function ManagedTaskCard({
-  view, allTasks, catalog, hasSession, expanded, highlighted, busy, patch, onToggle, onJumpToTask, ...commands
+  view, allTasks, catalog, activity, hasSession, expanded, highlighted, busy, patch, onToggle, onJumpToTask, ...commands
 }: ManagedTaskCardProps) {
   const { task, record } = view;
   const { meta } = task;
@@ -45,7 +48,7 @@ export function ManagedTaskCard({
             type="button"
             aria-expanded={expanded}
             onClick={onToggle}
-            className="group/task flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-ink"
+            className="group/task flex min-w-0 grow basis-60 cursor-pointer items-center gap-2 text-start outline-none focus-visible:ring-2 focus-visible:ring-ink"
           >
             <RiArrowDownSLine
               aria-hidden
@@ -54,7 +57,7 @@ export function ManagedTaskCard({
                 !expanded && "-rotate-90",
               )}
             />
-            <span className="truncate text-heading text-ink">{meta.title}</span>
+            <span className="min-w-0 wrap-anywhere text-heading text-balance text-ink">{meta.title}</span>
             <span className="shrink-0 font-mono text-caption text-ink-soft">{meta.id}</span>
           </button>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -65,12 +68,12 @@ export function ManagedTaskCard({
                 <span className="text-fail">−{diffStats.deletions}</span>
               </span>
             )}
-            <TaskBadges {...view} />
+            <TaskBadges view={view} activity={activity} />
           </div>
         </div>
         <TaskSummary view={view} />
         <TaskProblems record={record} />
-        <TaskActions view={view} hasSession={hasSession} busy={busy} {...commands} />
+        <TaskActions view={view} activity={activity} hasSession={hasSession} busy={busy} {...commands} />
       </div>
       {expanded && (
         <div className="flex flex-col border-t border-line">

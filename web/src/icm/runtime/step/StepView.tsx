@@ -16,17 +16,14 @@ export function StepView(props: StepViewProps) {
   const step = useStep(props);
   const [isPanelOpen, setPanelOpen] = useState(false);
   if (props.layout === "panel") return <StepPanel step={step} onClose={props.onClose} />;
+  const { tasks, activity, onOpenAgent, onAnswerAgent, onOpenTasks, onOpenStep, onRequestRewindPrompt, draft, onDraftChange } = props;
   return <>
     <StepPage
-      step={step}
+      {...{ step, tasks, activity, onOpenAgent, onAnswerAgent, onOpenTasks, onOpenStep, onRequestRewindPrompt, draft, onDraftChange }}
       onOpenDetails={() => {
         step.reloadContext();
         setPanelOpen(true);
       }}
-      onOpenAgent={props.onOpenAgent}
-      onRequestRewindPrompt={props.onRequestRewindPrompt}
-      draft={props.draft}
-      onDraftChange={props.onDraftChange}
     />
     {isPanelOpen && <StepPanel step={step} onClose={() => setPanelOpen(false)} />}
   </>;

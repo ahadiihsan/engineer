@@ -7,22 +7,17 @@ import { SearchField } from "@/ds/TextField";
 import type { WorkspaceSummary } from "../../types";
 import * as icmApi from "../api";
 import { ErrorNotice } from "../fields";
-import type { ActorProfile, BoardWorkItemEntry, IcmWorkItem, ManagedTask, NodeDef, WorkflowAssignmentsResponse, WorkspaceBoardResponse } from "../types";
+import type { ActorProfile, BoardWorkItemEntry, IcmWorkItem, WorkflowAssignmentsResponse, WorkspaceBoardResponse } from "../types";
 import { BoardColumn } from "./board/BoardColumn";
-import { deriveColumnsFromWorkflow, resolveColumnMark, resolveTaskColumn, resolveWorkItemColumn, workflowKey } from "./board/model";
+import { resolveColumnMark, workflowKey } from "./board/model";
 import { NewWorkItemMenu } from "./board/NewWorkItemMenu";
+import { boardColumnsOf, placeOnBoard } from "./board/placement";
 import { TaskGroup } from "./board/TaskGroup";
 import { WorkItemCard } from "./board/WorkItemCard";
 import { WorkItemDetail } from "./detail/WorkItemDetail";
 import { CreateIcmWorkItemModal, IcmIntakeChatModal } from "./IcmNewWorkItem";
 import { WorkflowAssignmentsModal } from "./WorkflowAssignmentsModal";
 import { WorkspaceGroupPicker } from "./WorkspaceGroupPicker";
-
-interface GroupedTaskEntry {
-  workspaceId: string;
-  entry: BoardWorkItemEntry;
-  task: ManagedTask;
-}
 
 const SELECTED_RUN_WORKSPACES_KEY = "engineer.icm.selectedRunWorkspaces";
 
@@ -180,11 +175,7 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
     return null;
   }, [selectedWsIds, boards]);
 
-  const boardColumns = useMemo(() => {
-    const derived = deriveColumnsFromWorkflow(activeWfDef);
-    if (derived.length > 0) return derived;
-    return ["Start", "Active", "Done"];
-  }, [activeWfDef]);
+  const boardColumns = useMemo(() => boardColumnsOf(activeWfDef), [activeWfDef]);
 
   const allEntries = useMemo(() => {
     const list: Array<{ workspaceId: string; entry: BoardWorkItemEntry }> = [];
@@ -209,41 +200,10 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
     return list;
   }, [selectedWsIds, boards, search]);
 
-  const itemsByCol = useMemo(() => {
-    const map = new Map<string, Array<{ workspaceId: string; entry: BoardWorkItemEntry; activeNode: NodeDef | null }>>();
-    const tasksMap = new Map<string, GroupedTaskEntry[]>();
-    for (const col of boardColumns) {
-      map.set(col, []);
-      tasksMap.set(col, []);
-    }
-    for (const { workspaceId: wsId, entry } of allEntries) {
-      const resolved = resolveWorkItemColumn(entry, boardColumns, activeWfDef);
-      if (entry.tasks.length > 0) {
-        const activeCol = resolved.column;
-        const activeTaskCols = new Set<string>();
-        // Show managed task cards in their executor/origin column while the work item is still
-        // in that column or the task is not yet done/cancelled. Once a work item advances past
-        // Execution with all tasks done, hide the stale duplicate cards and show a task badge
-        // on the parent work item card in its current column (matching legacy Board).
-        for (const task of entry.tasks) {
-          const col = resolveTaskColumn(task, entry, boardColumns, activeWfDef);
-          const isFinished = task.meta.status === "done" || task.meta.status === "cancelled";
-          if (!isFinished || col === activeCol) {
-            tasksMap.get(col)?.push({ workspaceId: wsId, entry, task });
-            activeTaskCols.add(col);
-          }
-        }
-        // Keep the parent work item card visible if its active node is NOT solely executing those tasks
-        const hasTaskInSameCol = activeTaskCols.has(activeCol);
-        if (!hasTaskInSameCol || entry.run?.status === "completed") {
-          map.get(activeCol)?.push({ workspaceId: wsId, entry, activeNode: resolved.activeNode });
-        }
-      } else {
-        map.get(resolved.column)?.push({ workspaceId: wsId, entry, activeNode: resolved.activeNode });
-      }
-    }
-    return { map, tasksMap };
-  }, [allEntries, boardColumns, activeWfDef]);
+  const rowsByColumn = useMemo(
+    () => placeOnBoard(allEntries, boardColumns, activeWfDef),
+    [allEntries, boardColumns, activeWfDef],
+  );
 
   function toggleWorkspace(wsId: string) {
     setSelectedWsIds((prev) => {
@@ -337,44 +297,37 @@ export function RunBoardView({ workspaceId, workspaces, onOpenDesigner }: {
       ) : (
         <div className="flex min-h-0 flex-1 items-stretch gap-3 overflow-x-auto p-3 sm:p-4">
           {boardColumns.map((col, colIdx) => {
-            const colItems = itemsByCol.map.get(col) ?? [];
-            const colTasks = itemsByCol.tasksMap.get(col) ?? [];
-
-            // The tasks of one work item stay together under it.
-            const taskGroups = new Map<string, { workspaceId: string; entry: BoardWorkItemEntry; tasks: ManagedTask[] }>();
-            for (const row of colTasks) {
-              const key = `${row.workspaceId}:${row.entry.work_item.id}`;
-              const group = taskGroups.get(key) ?? { workspaceId: row.workspaceId, entry: row.entry, tasks: [] };
-              taskGroups.set(key, { ...group, tasks: [...group.tasks, row.task] });
-            }
-
+            const rows = rowsByColumn.get(col) ?? [];
             return (
               <BoardColumn
                 key={col}
                 index={colIdx}
                 name={col}
                 mark={resolveColumnMark(col, colIdx, boardColumns.length)}
-                count={colItems.length + colTasks.length}
+                count={rows.reduce((count, { card, tasks }) => count + (card ? 1 : 0) + tasks.length, 0)}
               >
-                {colItems.map(({ workspaceId: wsId, entry, activeNode }) => (
-                  <WorkItemCard
-                    key={`${wsId}:${entry.work_item.id}`}
-                    entry={entry}
-                    workspaceId={isMultiWs ? wsId : undefined}
-                    activeNode={activeNode}
-                    onOpen={() => openItem(wsId, entry)}
-                  />
-                ))}
-                {[...taskGroups.values()].map((group) => (
-                  <TaskGroup
-                    key={`tasks:${group.workspaceId}:${group.entry.work_item.id}`}
-                    entry={group.entry}
-                    workspaceId={group.workspaceId}
-                    tasks={group.tasks}
-                    showsWorkspace={isMultiWs}
-                    onOpenItem={() => openItem(group.workspaceId, group.entry)}
-                    onOpenTask={(taskId) => openItem(group.workspaceId, group.entry, taskId)}
-                  />
+                {rows.map(({ workspaceId: wsId, entry, card, tasks }) => (
+                  <div key={`${wsId}:${entry.work_item.id}`} className="flex flex-col gap-1.5">
+                    {card && (
+                      <WorkItemCard
+                        entry={entry}
+                        workspaceId={isMultiWs ? wsId : undefined}
+                        activeNode={card.activeNode}
+                        onOpen={() => openItem(wsId, entry)}
+                      />
+                    )}
+                    {tasks.length > 0 && (
+                      <TaskGroup
+                        entry={entry}
+                        workspaceId={wsId}
+                        tasks={tasks}
+                        showsWorkspace={isMultiWs}
+                        hasHeading={!card}
+                        onOpenItem={() => openItem(wsId, entry)}
+                        onOpenTask={(taskId) => openItem(wsId, entry, taskId)}
+                      />
+                    )}
+                  </div>
                 ))}
               </BoardColumn>
             );

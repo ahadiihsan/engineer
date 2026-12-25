@@ -1059,6 +1059,8 @@ export interface BoardWorkItemEntry {
   workflow?: WorkflowDef | null;
   execution_state: RunExecutionState;
   tasks: ManagedTask[];
+  /** The agents of the run that stand still until a person answers them. */
+  waiting?: { node_id: string; task_id?: string | null }[];
 }
 
 export interface WorkspaceBoardResponse {

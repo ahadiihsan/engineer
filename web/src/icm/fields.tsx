@@ -45,10 +45,11 @@ export function TipLabel({ text, tip }: { text: string; tip: string }) {
 }
 
 export function Choice<T extends string>({
-  label, tip, value, options, onChange, placeholder, disabled, triggerClassName,
+  label, isLabelHidden, tip, value, options, onChange, placeholder, disabled, triggerClassName,
 }: {
-  /** Empty when the row it sits in already says what it is: the placeholder names it then. */
   label: string;
+  /** When what is around it already says what it is. The label is then only read aloud. */
+  isLabelHidden?: boolean;
   /** Explains the label, behind an InfoTip. */
   tip?: string;
   value: T | null;
@@ -59,7 +60,6 @@ export function Choice<T extends string>({
   triggerClassName?: string;
 }) {
   const selectedOption = options.find(([id]) => id === value);
-  const isLabelOurs = Boolean(tip) || !label;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       {tip && (
@@ -68,8 +68,8 @@ export function Choice<T extends string>({
         </span>
       )}
       <Select
-        label={label || placeholder || "Choose"}
-        isLabelHidden={isLabelOurs}
+        label={label}
+        isLabelHidden={isLabelHidden || Boolean(tip)}
         size="small"
         className={cx("min-w-0", triggerClassName)}
         value={value}

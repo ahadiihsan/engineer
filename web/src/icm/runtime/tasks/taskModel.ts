@@ -1,7 +1,7 @@
 import { agentLabel } from "../../../components/AgentIcon";
 import { readable } from "../../fields";
 import type {
-  ManagedTask, ManagedTaskAgentConfig, ManagedTaskPriority, ManagedTaskSeverity, NodeExecution, RunDetailDto,
+  ManagedTask, ManagedTaskAgentConfig, ManagedTaskPriority, ManagedTaskSeverity, NodeDef, NodeExecution, RunDetailDto,
   TaskExecRecord,
 } from "../../types";
 import { taskOwner } from "../runActions";
@@ -10,6 +10,8 @@ import type { TagTone } from "@/ds/Tag";
 export const immutableTaskStates = new Set(["done", "cancelled", "reconciliation_required"]);
 /** The last attempt ended without a result, so the task can run again. */
 export const stoppedExecStates = new Set(["failed", "interrupted"]);
+/** The agent handed in its work, and a person decides on it. */
+export const reviewExecStates = new Set(["awaiting_review", "conflict"]);
 export const lockingExecStates = new Set(["running", "awaiting_review", "conflict", "merged"]);
 
 export const priorityRank: Record<ManagedTaskPriority, number> = {
@@ -63,6 +65,12 @@ export function sortTasksBySchedule(tasks: ManagedTask[]): ManagedTask[] {
     if (oA !== oB) return oA - oB;
     return a.meta.id.localeCompare(b.meta.id);
   });
+}
+
+/** The tasks that a coding step is made of, or null when it is no coding step. */
+export function codingTasks(run: RunDetailDto, node: NodeDef, tasks: ManagedTask[]): ManagedTask[] | null {
+  if (node.profile !== "execution") return null;
+  return tasks.filter((task) => task.meta.status !== "cancelled" && taskOwner(run.workflow, task)?.id === node.id);
 }
 
 export function isTaskStopped(task: ManagedTask, record?: TaskExecRecord): boolean {

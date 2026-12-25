@@ -38,6 +38,27 @@ export const TasksUnderTheirWorkItem: Story = {
         workspaceId="board-demo"
         tasks={ENTRIES.running.tasks}
         showsWorkspace={false}
+        hasHeading
+        onOpenItem={nothing}
+        onOpenTask={nothing}
+      />
+    </div>
+  ),
+};
+
+const WAITING = { ...ENTRIES.running, waiting: [{ node_id: "backend_dev", task_id: "T-102" }] };
+
+/** Below the card of its work item a list needs no heading. An agent that waits stands out on both. */
+export const TasksUnderACard: Story = {
+  render: () => (
+    <div className="flex w-72 flex-col gap-1.5">
+      <Card entry={WAITING} />
+      <TaskGroup
+        entry={WAITING}
+        workspaceId="board-demo"
+        tasks={WAITING.tasks}
+        showsWorkspace={false}
+        hasHeading={false}
         onOpenItem={nothing}
         onOpenTask={nothing}
       />
@@ -61,6 +82,7 @@ export const Columns: Story = {
           workspaceId="board-demo"
           tasks={ENTRIES.running.tasks}
           showsWorkspace={false}
+          hasHeading
           onOpenItem={nothing}
           onOpenTask={nothing}
         />

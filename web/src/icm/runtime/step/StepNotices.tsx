@@ -14,39 +14,44 @@ export function SkippedNotice() {
   );
 }
 
-function shieldReason({ node, execution }: Step, downstream: NodeDef | null): string {
+function shieldReason({ node, execution, revisionTargets }: Step, downstream: NodeDef | null, isOver: boolean): string {
   if (execution.status === "awaiting_approval") {
-    return "Artifact is shielded while awaiting approval. Send back or reject to make changes.";
+    return `Nobody can change this while it waits for approval. ${revisionTargets.length ? "Send it back or reject it" : "Reject it"} to have it changed.`;
   }
   if (execution.status === "failed") {
-    return "Artifact is shielded because this attempt failed. Retry to start a new editable attempt.";
+    return "This attempt failed, so its documents are kept as they are. Retry the step to work on them again.";
   }
   if (downstream) {
-    return `Passed by ${downstream.name}. To change ${node.name}, ask ${downstream.name}'s session to propose a rewind.`;
+    return `${downstream.name} already builds on this. To change ${node.name}, ask the agent of ${downstream.name} to go back to it.`;
   }
-  return "Artifact is shielded because this step is completed. Reopen to make changes.";
+  if (isOver) {
+    return `The workflow has ended, so this step stays as it is.${revisionTargets.length ? " To change something, send it back to an earlier step." : ""}`;
+  }
+  return "This step is completed. Reopen it to make changes.";
 }
 
 /** Says why the documents cannot be changed right now, and offers the way to change them. */
-export function ShieldNotice({ step, downstream, onAskRewind }: {
+export function ShieldNotice({ step, downstream, isOver, onAskRewind }: {
   step: Step;
   downstream: NodeDef | null;
+  /** Whether the work went from here to the end of the workflow. */
+  isOver: boolean;
   onAskRewind?: () => void;
 }) {
   const { status } = step.execution;
   const { busy } = step.action;
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-ground/70 px-4 py-3 text-compact font-normal text-ink-soft">
-      <div className="flex min-w-0 flex-1 items-start gap-2">
+      <div className="flex min-w-0 flex-1 basis-48 items-start gap-2">
         <RiLockLine aria-hidden className="mt-0.5 size-4 shrink-0 text-ink-soft" />
-        <p className="min-w-0">{shieldReason(step, downstream)}</p>
+        <p className="min-w-0">{shieldReason(step, downstream, isOver)}</p>
       </div>
       {status === "failed" && (
         <Button size="small" variant="secondary" icon={RiRefreshLine} isDisabled={busy} onPress={() => void step.retry()}>
           Retry step
         </Button>
       )}
-      {status === "completed" && !downstream && (
+      {status === "completed" && !downstream && !isOver && (
         <Button size="small" variant="secondary" icon={RiRefreshLine} isDisabled={busy} onPress={() => void step.reopen()}>
           Reopen step
         </Button>
