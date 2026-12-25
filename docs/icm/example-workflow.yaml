@@ -1,0 +1,74 @@
+# A small ICM workflow: plan the work, build it, check it.
+# docs/icm/README.md explains the parts. `crates/engineer-icm/tests/documented_example.rs`
+# checks that this file stays valid.
+id: plan_build_check
+scope: workspace
+name: Plan, build, check
+
+nodes:
+  - id: start
+    name: Start
+    kind: { type: start }
+
+  - id: plan
+    name: Plan
+    kind: { type: task }
+    instructions: Write plan.md, then create one managed task per change.
+    participant: { kind: agent, runner: claude }
+    profile: cognitive
+    targets:
+      - { repo: app, mode: read_only }
+    outputs:
+      - { path: plan.md, description: What will change and why. }
+    task_policy:
+      managed_tasks:
+        task_group: app
+        generates_tasks: true
+        min_tasks_required: 1
+        completion_rule: { mode: explicit_complete }
+    governance:
+      approval_required: true
+      approver_roles: [tech_lead]
+
+  - id: build
+    name: Build
+    kind: { type: task }
+    participant: { kind: agent, runner: claude }
+    profile: execution
+    requires_repo: true
+    targets:
+      - { repo: app, mode: read_write, allowed_paths: [src, tests] }
+    inputs:
+      - { node_id: plan, path: plan.md, require_approved: true }
+    task_policy:
+      managed_tasks:
+        task_group: app
+        executes_tasks: true
+        max_parallel_tasks: 2
+        completion_rule: { mode: all_done }
+
+  - id: check
+    name: Check
+    kind: { type: task }
+    instructions: Run icm_run_verification. If it fails, request a revision.
+    participant: { kind: agent, runner: claude }
+    profile: cognitive
+    targets:
+      - { repo: app, mode: read_only }
+    outputs:
+      - { path: verification-report.md }
+
+  - id: end
+    name: End
+    kind: { type: end }
+
+edges:
+  - { id: start_plan, from: start, to: plan }
+  - { id: plan_build, from: plan, to: build }
+  - { id: build_check, from: build, to: check }
+  - id: check_end
+    from: check
+    to: end
+    label: verified
+    condition: { type: compare, field: trunks.all_verified, op: eq, value: true }
+  - { id: check_plan, from: check, to: plan, kind: revision, label: plan again }
