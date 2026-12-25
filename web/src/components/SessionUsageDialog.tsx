@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { RiInformationLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Popover, PopoverHeader, PopoverTrigger } from "@/components/base/popover/popover";
+import { IconButton } from "@/ds/Button";
+import { Popover } from "@/ds/Popover";
 
 interface SessionUsage {
   model: string | null;
@@ -63,14 +63,14 @@ function UsageDetails({ url, activeTurn }: { url: string; activeTurn: boolean })
   return (
     <>
       {usage.tokens_are_estimated && (
-        <p className="mb-3 text-caption-1-regular text-text-secondary">
+        <p className="mb-3 text-caption font-normal text-ink-soft">
           Token counts are estimated from the session transcript.
         </p>
       )}
       <dl className="flex flex-col gap-2">
         {rows.map(([label, value]) => (
           <div key={label} className="flex justify-between gap-3">
-            <dt className="text-text-secondary">{label}</dt>
+            <dt className="text-ink-soft">{label}</dt>
             <dd className="min-w-0 break-words text-end tabular-nums">{value}</dd>
           </div>
         ))}
@@ -81,20 +81,14 @@ function UsageDetails({ url, activeTurn }: { url: string; activeTurn: boolean })
 
 export function SessionUsageDialog({ url, activeTurn }: { url: string; activeTurn: boolean }) {
   return (
-    <PopoverTrigger>
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        iconOnly
-        leadingIcon={RiInformationLine}
-        aria-label="Session usage"
-        title="Session usage"
-      />
-      <Popover placement="top end" className="p-2" dialogClassName="text-caption-1-regular text-text-primary">
-        <PopoverHeader title="Session usage" />
+    <Popover
+      title="Session usage"
+      placement="top end"
+      trigger={<IconButton variant="quiet" size="tiny" icon={RiInformationLine} label="Session usage" />}
+    >
+      <div className="text-caption font-normal text-ink">
         <UsageDetails url={url} activeTurn={activeTurn} />
-      </Popover>
-    </PopoverTrigger>
+      </div>
+    </Popover>
   );
 }

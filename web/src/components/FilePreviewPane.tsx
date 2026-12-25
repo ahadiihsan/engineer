@@ -4,21 +4,21 @@ import {
   RiBookmarkLine,
   RiFolderOpenLine,
 } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
-import { Spinner } from "@/components/base/spinner/spinner";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
 import type { DirectoryFilePreview, ResourceVectorStatus } from "../types";
 import { formatBytes } from "../utils/attachments";
 import { highlightCodeLines } from "../utils/highlight";
 import { RichMarkdown } from "./RichMarkdown";
+import { IconButton } from "@/ds/Button";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Spinner } from "@/ds/Spinner";
+import { Status, type State } from "@/ds/Status";
+import { cx } from "@/ds/cx";
 
-function statusDotColor(status?: ResourceVectorStatus | null): "green" | "yellow" | "indigo" {
-  if (status === "synced") return "green";
-  if (status === "indexing") return "indigo";
-  return "yellow";
+function contextState(status?: ResourceVectorStatus | null): State {
+  if (status === "synced") return "done";
+  if (status === "indexing") return "live";
+  if (status === "error" || status === "missing") return "failed";
+  return "idle";
 }
 
 export function FilePreviewPane({
@@ -160,8 +160,8 @@ export function FilePreviewPane({
 
   if (loading && !preview) {
     return (
-      <div className="flex flex-1 items-center justify-center gap-2 p-6 text-body-2-regular text-text-tertiary">
-        <Spinner size="sm" />
+      <div className="flex flex-1 items-center justify-center gap-2 p-6 text-compact font-normal text-ink-soft">
+        <Spinner size="small" />
         Loading file…
       </div>
     );
@@ -170,8 +170,8 @@ export function FilePreviewPane({
   if (error && !preview) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-        <p className="text-body-2-medium text-text-error-primary">{error}</p>
-        <p className="max-w-xs break-all font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
+        <p className="text-compact text-fail">{error}</p>
+        <p className="max-w-xs break-all font-mono text-caption font-normal text-ink-soft" dir="ltr">
           {fileRef || resourceId}
         </p>
       </div>
@@ -181,12 +181,12 @@ export function FilePreviewPane({
   if (!preview) return null;
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-background-primary-default">
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface">
       {/* Header */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-3.5 py-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
         <div className="min-w-0">
-          <p className="truncate text-body-2-semibold text-text-primary">{preview.filename}</p>
-          <p className="truncate font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
+          <p className="truncate text-compact font-semibold text-ink">{preview.filename}</p>
+          <p className="truncate font-mono text-caption font-normal text-ink-soft" dir="ltr">
             {preview.target_id === "__workspace__"
               ? preview.path
               : `${preview.target_id}/${preview.path}`}
@@ -197,45 +197,27 @@ export function FilePreviewPane({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {preview.in_context && (
-            <Chip
-              variant="caption"
-              color={preview.context_status === "synced" ? "lime" : "yellow"}
-            >
-              <StatusDot
-                color={statusDotColor(preview.context_status)}
-                halo={false}
-                className="me-1"
-              />
-              {preview.context_status ?? "linked"}
-            </Chip>
+            <Status state={contextState(preview.context_status)}>{preview.context_status ?? "linked"}</Status>
           )}
-          <Button
+          <IconButton
             size="small"
             variant={preview.in_context ? "primary" : "secondary"}
-            iconOnly
-            leadingIcon={preview.in_context ? RiBookmarkFill : RiBookmarkLine}
-            disabled={toggling}
-            title={
+            icon={preview.in_context ? RiBookmarkFill : RiBookmarkLine}
+            isDisabled={toggling}
+            label={
               preview.in_context
                 ? "Unlink from Context Resources"
                 : "Include in Context Resources"
             }
-            aria-label={
-              preview.in_context
-                ? "Unlink from Context Resources"
-                : "Include in Context Resources"
-            }
-            onClick={() => void toggleContextLink()}
+            onPress={() => void toggleContextLink()}
           />
           {onOpenInDirectory && preview.target_id !== "__workspace__" && (
-            <Button
+            <IconButton
               size="small"
               variant="secondary"
-              iconOnly
-              leadingIcon={RiFolderOpenLine}
-              title="Open in Directory view"
-              aria-label="Open in Directory view"
-              onClick={() =>
+              icon={RiFolderOpenLine}
+              label="Open in Directory view"
+              onPress={() =>
                 onOpenInDirectory({
                   targetId: preview.target_id,
                   path: preview.path,
@@ -248,7 +230,7 @@ export function FilePreviewPane({
       </div>
 
       {error && (
-        <div className="shrink-0 border-b border-border-error-default bg-background-secondary-default px-3.5 py-1.5 text-caption-1-regular text-text-error-primary">
+        <div className="shrink-0 border-b border-fail bg-ground px-3.5 py-1.5 text-caption font-normal text-fail">
           {error}
         </div>
       )}
@@ -265,7 +247,7 @@ export function FilePreviewPane({
             <RichMarkdown content={preview.content} stripLeadingH1={false} theme={theme} />
           ) : (
             <div
-              className="code-hljs font-mono text-caption-1-regular leading-5 text-text-primary"
+              className="code-hljs font-mono text-caption font-normal leading-5 text-ink"
               dir="ltr"
             >
               {highlightedLines.map((lineHtml, idx) => {
@@ -281,10 +263,10 @@ export function FilePreviewPane({
                     data-side-preview-line={lineNum}
                     className={cx(
                       "flex gap-3 rounded px-1.5",
-                      isHit && "bg-status-yellow-background",
+                      isHit && "bg-ink/6",
                     )}
                   >
-                    <span className="w-9 shrink-0 select-none text-end tabular-nums text-text-tertiary">
+                    <span className="w-9 shrink-0 select-none text-end tabular-nums text-ink-soft">
                       {lineNum}
                     </span>
                     <span
@@ -297,7 +279,7 @@ export function FilePreviewPane({
             </div>
           )}
           {preview.truncated && (
-            <p className="mt-3 text-caption-1-regular text-text-tertiary">
+            <p className="mt-3 text-caption font-normal text-ink-soft">
               Preview truncated at 256 KB.
             </p>
           )}

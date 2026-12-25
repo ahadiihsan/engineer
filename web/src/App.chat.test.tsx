@@ -70,7 +70,7 @@ it("sends a prompt, shows the reply, and refreshes the board when the turn ends"
   const loads = boardLoads();
   socket.receive(
     { type: "user_message", message: chatMessage("u1", "user", "Generate the brief") },
-    { type: "turn_state", active_turn: true },
+    { type: "turn_state", active_turn: true, status: "running" },
     { type: "assistant_delta", kind: "text", delta: "Reading the inq" },
   );
   expect(screen.getByText("Reading the inq")).toBeTruthy();
@@ -78,7 +78,7 @@ it("sends a prompt, shows the reply, and refreshes the board when the turn ends"
 
   socket.receive(
     { type: "assistant_message", message: chatMessage("a1", "assistant", "The brief is written") },
-    { type: "turn_state", active_turn: false },
+    { type: "turn_state", active_turn: false, status: "idle" },
   );
   expect(screen.getByText("The brief is written")).toBeTruthy();
   expect(screen.queryByText("Reading the inq")).toBeNull();

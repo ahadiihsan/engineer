@@ -3,6 +3,7 @@
 **/*.rs.bk
 /web/node_modules/
 /web/dist/
+/web/storybook-static/
 *.tsbuildinfo
 __pycache__/
 *.pyc

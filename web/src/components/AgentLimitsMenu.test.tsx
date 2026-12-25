@@ -8,7 +8,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(["sidebar", "topbar"] as const)("shows each Command Code quota window in the %s", async (layout) => {
+it.each(["sidebar", "rail", "topbar"] as const)("shows each Command Code limit in the %s", async (place) => {
   // React Aria uses CSS.escape when opening the popover. JSDOM omits it.
   vi.stubGlobal("CSS", { escape: (value: string) => value });
 
@@ -30,15 +30,14 @@ it.each(["sidebar", "topbar"] as const)("shows each Command Code quota window in
   render(
     <AgentLimitsMenu
       limits={limits}
-      loading={false}
+      isLoading={false}
       onRefresh={() => {}}
-      layout={layout}
-      sidebarCollapsed={false}
+      place={place}
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: /Agent remaining usage limits/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Agent limits, Command Code 75% left" }));
 
-  const dialog = await screen.findByRole("dialog", { name: "Agent Limits" });
+  const dialog = await screen.findByRole("dialog", { name: "Agent limits" });
   const meters = within(dialog).getAllByRole("meter");
   expect(meters).toHaveLength(3);
   limits[0].windows.forEach((window, index) => {

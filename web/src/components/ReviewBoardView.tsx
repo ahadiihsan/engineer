@@ -1,8 +1,9 @@
 import { RiArrowLeftLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
 import { RichMarkdown } from "./RichMarkdown";
-import { cx } from "@/utils/cx";
 import type { Stage, WorkItemSummary } from "../types";
+import { Button } from "@/ds/Button";
+import { Notice } from "@/ds/Notice";
+import { cx } from "@/ds/cx";
 
 export type ReviewArtifactState = {
   key: string;
@@ -47,18 +48,18 @@ export function ReviewBoardView({
 
   return (
     <section className="flex flex-1 flex-col lg:min-h-0 lg:flex-row">
-      <div className="flex w-full shrink-0 flex-col border-b border-separator-border bg-background-primary-default lg:w-72 lg:border-b-0 lg:border-e">
-        <div className="flex items-center justify-between gap-2 border-b border-separator-border px-4 py-3">
-          <Button variant="ghost" size="small" leadingIcon={RiArrowLeftLine} onClick={onBackToBoard}>
+      <div className="flex w-full shrink-0 flex-col border-b border-line bg-surface lg:w-72 lg:border-b-0 lg:border-e">
+        <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+          <Button variant="quiet" size="small" icon={RiArrowLeftLine} onPress={onBackToBoard}>
             Board
           </Button>
-          <span className="text-caption-1-medium text-text-secondary">
+          <span className="text-caption text-ink-soft">
             Waiting for gate · {reviewItems.length}
           </span>
         </div>
         <div className="flex max-h-48 flex-col gap-2 overflow-y-auto p-3 lg:max-h-none lg:flex-1">
           {reviewItems.length === 0 ? (
-            <div className="p-6 text-center text-body-regular text-text-tertiary">
+            <div className="p-6 text-center text-body text-ink-soft">
               All gates clear. Nothing is awaiting approval right now.
             </div>
           ) : (
@@ -69,20 +70,20 @@ export function ReviewBoardView({
                 onClick={() => onSelectItem(item)}
                 aria-pressed={isSelected(item)}
                 className={cx(
-                  "rounded-xl border p-3 cursor-pointer transition-colors flex flex-col gap-1.5",
+                  "rounded-card border p-3 cursor-pointer transition-colors flex flex-col gap-1.5",
                   actionFocus,
                   isSelected(item)
-                    ? "border-accent-500 bg-accent-50/40"
-                    : "border-separator-border bg-background-secondary-default hover:border-accent-400"
+                    ? "border-ink bg-ink/2"
+                    : "border-line bg-ground hover:border-ink/45"
                 )}
               >
                 <span className="flex w-full min-w-0 items-center justify-between gap-2">
-                  <span className="block text-caption-1-semibold font-mono text-text-secondary">{item.id}</span>
-                  <span className="block text-caption-2-medium font-mono text-text-tertiary">{item.stage}</span>
+                  <span className="block text-caption font-semibold font-mono text-ink-soft">{item.id}</span>
+                  <span className="block text-micro font-mono text-ink-soft">{item.stage}</span>
                 </span>
-                <span className="block text-body-medium text-text-primary">{item.title}</span>
+                <span className="block text-label text-ink">{item.title}</span>
                 {item.workspace && (
-                  <span className="block truncate font-mono text-caption-2-medium text-text-tertiary">
+                  <span className="block truncate font-mono text-micro text-ink-soft">
                     {item.workspace}
                   </span>
                 )}
@@ -92,22 +93,22 @@ export function ReviewBoardView({
         </div>
       </div>
 
-      <div className="flex min-w-0 flex-1 flex-col bg-background-primary-default lg:min-h-0">
-        {statusMsg && <p role="status" className="px-4 py-2 text-body-regular text-text-secondary">{statusMsg}</p>}
+      <div className="flex min-w-0 flex-1 flex-col bg-surface lg:min-h-0">
+        {statusMsg && <p role="status" className="px-4 py-2 text-body text-ink-soft">{statusMsg}</p>}
         {activeReviewItem ? (
           <>
-            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-separator-border px-4 py-3 sm:px-6">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3 sm:px-6">
               <div>
-                <h2 className="text-title-3-semibold text-text-primary wrap-anywhere">
+                <h2 className="text-title text-ink wrap-anywhere">
                   {activeReviewItem.id} — {activeReviewItem.title}
                 </h2>
-                <div className="text-caption-1-medium text-text-secondary mt-0.5">
+                <div className="text-caption text-ink-soft mt-0.5">
                   {activeReviewItem.workspace ? `${activeReviewItem.workspace} · ` : ""}
                   Stage: {stageBadgeLabel(activeReviewItem.stage)} · {reviewFile}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button variant="secondary" size="small" onClick={() => onOpenWorkspace(activeReviewItem)}>
+                <Button variant="secondary" size="small" onPress={() => onOpenWorkspace(activeReviewItem)}>
                   Open Workspace
                 </Button>
                 {activeReviewItem.gate === "rewind_required" ? (
@@ -115,14 +116,14 @@ export function ReviewBoardView({
                     <Button
                       variant="secondary"
                       size="small"
-                      onClick={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "rewind-resolve", { apply: false })}
+                      onPress={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "rewind-resolve", { apply: false })}
                     >
                       Override
                     </Button>
                     <Button
                       variant="primary"
                       size="small"
-                      onClick={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "rewind-resolve", { apply: true })}
+                      onPress={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "rewind-resolve", { apply: true })}
                     >
                       Approve Patch &amp; Rewind
                     </Button>
@@ -131,8 +132,8 @@ export function ReviewBoardView({
                   <Button
                     variant="primary"
                     size="small"
-                    disabled={!canApproveReview}
-                    onClick={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "approve-advance")}
+                    isDisabled={!canApproveReview}
+                    onPress={() => onRunItemAction(activeReviewItem.workspace ?? "", activeReviewItem.id, "approve-advance")}
                   >
                     Approve &amp; Advance →
                   </Button>
@@ -141,19 +142,19 @@ export function ReviewBoardView({
             </div>
             <div className="flex-1 p-4 sm:p-6 lg:overflow-y-auto">
               {!reviewPreview ? (
-                <p role="status" className="text-body-regular text-text-secondary">Loading stage artifact…</p>
+                <p role="status" className="text-body text-ink-soft">Loading stage artifact…</p>
               ) : reviewPreview.status === "missing" ? (
-                <p className="text-body-regular text-text-secondary">No stage artifact available.</p>
+                <p className="text-body text-ink-soft">No stage artifact available.</p>
               ) : reviewPreview.status === "error" && reviewPreview.content === null ? (
-                <p role="alert" className="text-body-regular text-text-error-primary">
+                <p role="alert" className="text-body text-fail">
                   {reviewPreview.error || "Could not load stage artifact."}
                 </p>
               ) : (
                 <>
                   {reviewPreview.status === "error" && (
-                    <p role="alert" className="mb-3 rounded-lg border border-notification-error-background bg-notification-error-background/15 px-3 py-2 text-caption-1-medium text-text-error-primary">
+                    <Notice tone="error" className="mb-3">
                       {reviewPreview.error || "Could not refresh stage artifact. Showing last loaded content."}
-                    </p>
+                    </Notice>
                   )}
                   <RichMarkdown
                     content={reviewPreview.content ?? ""}

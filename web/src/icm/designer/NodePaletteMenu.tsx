@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { RiAddLine, RiArrowRightSLine, RiSearchLine } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { CloseButton } from "@/components/base/buttons/close-button";
-import { cx } from "@/utils/cx";
+import { RiAddLine, RiArrowRightSLine, RiSearchLine, RiCloseLine } from "@remixicon/react";
 import type { NodeKind } from "../types";
 import { KindIcon, kindTileClass, nodeLabels } from "./CustomNodes";
+import { IconButton } from "@/ds/Button";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 interface PaletteItem {
   type: NodeKind["type"];
@@ -161,25 +161,25 @@ export function NodePaletteMenu({
       role="dialog"
       aria-label={title}
       className={cx(
-        "flex w-[320px] flex-col overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default shadow-xl",
+        "flex w-[320px] flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-modal",
         className,
       )}
     >
       <div className="flex items-start justify-between gap-2 px-3.5 pt-3 pb-2">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
-            <span className="truncate text-body-2-semibold text-text-primary">{title}</span>
+            <span className="truncate text-compact font-semibold text-ink">{title}</span>
           </div>
           {subtitle && (
-            <p className="mt-0.5 truncate text-caption-1-regular text-text-secondary">{subtitle}</p>
+            <p className="mt-0.5 truncate text-caption font-normal text-ink-soft">{subtitle}</p>
           )}
         </div>
-        <CloseButton size="2xs" aria-label="Close add node menu" onClick={onClose} />
+        <IconButton icon={RiCloseLine} size="tiny" label="Close add node menu" onPress={onClose} />
       </div>
 
       <div className="px-3 pb-2.5">
-        <div className="flex h-8 items-center gap-2 rounded-lg border border-border-button-default bg-background-secondary-default/60 px-2.5 transition-colors duration-150 focus-within:border-border-button-active focus-within:bg-background-primary-default">
-          <RiSearchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+        <div className="flex h-8 items-center gap-2 rounded-control border border-line-strong bg-ground/60 px-2.5 transition-colors duration-150 focus-within:border-ink/50 focus-within:bg-surface">
+          <RiSearchLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
           <input
             ref={searchRef}
             type="text"
@@ -191,7 +191,7 @@ export function NodePaletteMenu({
               setActiveIndex(0);
             }}
             onKeyDown={handleSearchKeyDown}
-            className="min-w-0 flex-1 bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-tertiary"
+            className="min-w-0 flex-1 bg-transparent text-compact font-normal text-ink outline-none placeholder:text-ink-soft"
           />
           {query && (
             <button
@@ -201,7 +201,7 @@ export function NodePaletteMenu({
                 setActiveIndex(0);
                 searchRef.current?.focus();
               }}
-              className="cursor-pointer rounded px-1 text-caption-2-medium text-text-tertiary hover:text-text-primary"
+              className="cursor-pointer rounded px-1 text-micro text-ink-soft hover:text-ink"
             >
               Clear
             </button>
@@ -209,10 +209,10 @@ export function NodePaletteMenu({
         </div>
       </div>
 
-      <div className="flex max-h-[min(460px,calc(100vh-220px))] flex-col gap-2 overflow-y-auto border-t border-separator-border px-2 py-2">
+      <div className="flex max-h-[min(460px,calc(100vh-220px))] flex-col gap-2 overflow-y-auto border-t border-line px-2 py-2">
         {filteredGroups.length > 0 ? filteredGroups.map((group) => (
           <div key={group.label} className="flex flex-col gap-0.5">
-            <span className="px-2 pb-1 text-caption-2-semibold uppercase tracking-wide text-text-tertiary">
+            <span className="px-2 pb-1 text-micro font-semibold uppercase tracking-wide text-ink-soft">
               {group.label}
             </span>
             {group.items.map((item) => {
@@ -229,30 +229,30 @@ export function NodePaletteMenu({
                   onMouseEnter={() => { if (!disabled && enabledIdx >= 0) setActiveIndex(enabledIdx); }}
                   onClick={() => onSelect(item.type)}
                   className={cx(
-                    "group/item flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2 py-1.5 text-start transition-colors duration-150",
-                    "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                    "group/item flex w-full cursor-pointer items-center gap-2.5 rounded-card px-2 py-1.5 text-start transition-colors duration-150",
+                    "outline-none focus-visible:ring-2 focus-visible:ring-ink",
                     "disabled:cursor-not-allowed disabled:opacity-50",
-                    isActive ? "bg-background-secondary-default" : "hover:bg-background-secondary-default",
+                    isActive ? "bg-ground" : "hover:bg-ground",
                   )}
                 >
                   <span
                     aria-hidden
-                    className={cx("grid size-8 shrink-0 place-items-center rounded-lg", kindTileClass(item.type, "cognitive"))}
+                    className={cx("grid size-8 shrink-0 place-items-center rounded-control", kindTileClass(item.type, "cognitive"))}
                   >
                     <KindIcon kind={item.type} profile="cognitive" className="size-4" />
                   </span>
                   <div className="flex min-w-0 flex-1 flex-col">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-body-2-semibold text-text-primary">
+                      <span className="truncate text-compact font-semibold text-ink">
                         {nodeLabels[item.type]}
                       </span>
                       {isExistingStart && (
-                        <Chip variant="caption" color="neutral" className="rounded-full px-1.5 py-0">
+                        <Tag tone="outline" className="rounded-full px-1.5 py-0">
                           Added
-                        </Chip>
+                        </Tag>
                       )}
                     </div>
-                    <span className="truncate text-caption-1-regular text-text-secondary">
+                    <span className="truncate text-caption font-normal text-ink-soft">
                       {item.description}
                     </span>
                   </div>
@@ -260,7 +260,7 @@ export function NodePaletteMenu({
                     <RiArrowRightSLine
                       aria-hidden
                       className={cx(
-                        "size-4 shrink-0 text-foreground-icon-tertiary transition-opacity duration-150",
+                        "size-4 shrink-0 text-ink-soft transition-opacity duration-150",
                         isActive ? "opacity-100" : "opacity-0 group-hover/item:opacity-100",
                       )}
                     />
@@ -271,8 +271,8 @@ export function NodePaletteMenu({
           </div>
         )) : (
           <div className="flex flex-col items-center gap-2 px-4 py-6 text-center">
-            <RiAddLine aria-hidden className="size-5 text-foreground-icon-tertiary" />
-            <p className="text-body-2-medium text-text-primary">No matching node types</p>
+            <RiAddLine aria-hidden className="size-5 text-ink-soft" />
+            <p className="text-compact text-ink">No matching node types</p>
             <button
               type="button"
               onClick={() => {
@@ -280,7 +280,7 @@ export function NodePaletteMenu({
                 setActiveIndex(0);
                 searchRef.current?.focus();
               }}
-              className="cursor-pointer text-caption-1-medium text-accent-600 hover:underline"
+              className="cursor-pointer text-caption text-ink hover:underline"
             >
               Clear search
             </button>
@@ -288,7 +288,7 @@ export function NodePaletteMenu({
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-separator-border bg-background-secondary-default/55 px-3 py-1.5 text-caption-2-regular text-text-tertiary">
+      <div className="flex items-center justify-between border-t border-line bg-ground/55 px-3 py-1.5 text-micro font-normal text-ink-soft">
         <span>↑↓ move · ↵ add</span>
         <span>Esc close</span>
       </div>

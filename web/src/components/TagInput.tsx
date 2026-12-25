@@ -1,7 +1,7 @@
 import { useMemo, useState, type KeyboardEvent } from "react";
 import { RiCloseLine, RiPriceTag3Line } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { cx } from "@/utils/cx";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 export function normalizeTag(raw: string): string {
   return raw
@@ -37,16 +37,15 @@ export function TagChip({
 }) {
   const interactive = Boolean(onClick);
   const content = (
-    <Chip
-      variant="caption"
-      color={active ? "blue" : "soft"}
+    <Tag
+      tone={active ? "outline" : "soft"}
       className={cx(
-        "gap-1 rounded-md px-1.5 py-0.5 text-caption-1-medium",
-        interactive && "cursor-pointer hover:bg-background-secondary-hover",
+        "gap-1 rounded-md px-1.5 py-0.5 text-caption",
+        interactive && "cursor-pointer hover:bg-ink/6",
         className,
       )}
     >
-      <span className="text-text-tertiary">#</span>
+      <span className="text-ink-soft">#</span>
       <span>{tag}</span>
       {onRemove && (
         <button
@@ -56,12 +55,12 @@ export function TagChip({
             onRemove();
           }}
           aria-label={`Remove tag ${tag}`}
-          className="inline-flex size-3.5 items-center justify-center rounded-sm text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="inline-flex size-3.5 items-center justify-center rounded-sm text-ink-soft outline-none transition-colors duration-150 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
         >
           <RiCloseLine aria-hidden className="size-3" />
         </button>
       )}
-    </Chip>
+    </Tag>
   );
 
   if (interactive) {
@@ -70,7 +69,7 @@ export function TagChip({
         type="button"
         onClick={onClick}
         aria-pressed={active}
-        className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="inline-flex rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         {content}
       </button>
@@ -132,18 +131,18 @@ export function TagInput({
   return (
     <div className={cx("flex flex-col gap-1.5", className)}>
       {label && (
-        <span className="text-caption-1-medium text-text-secondary">{label}</span>
+        <span className="text-caption text-ink-soft">{label}</span>
       )}
       <div
         className={cx(
-          "flex flex-wrap items-center gap-1.5 rounded-xl border border-border-button-default bg-background-primary-default transition-colors duration-150",
+          "flex flex-wrap items-center gap-1.5 rounded-card border border-line-strong bg-surface transition-colors duration-150",
           compact ? "min-h-8 px-2 py-1" : "min-h-10 px-2.5 py-1.5",
-          focused && "border-border-focus-ring ring-2 ring-border-focus-ring/20",
+          focused && "border-ink ring-2 ring-ink/20",
           disabled && "opacity-60",
         )}
       >
         {tags.length === 0 && compact && (
-          <RiPriceTag3Line aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+          <RiPriceTag3Line aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
         )}
         {tags.map((tag) => (
           <TagChip
@@ -165,15 +164,15 @@ export function TagInput({
             }}
             placeholder={tags.length === 0 ? placeholder : "Add…"}
             className={cx(
-              "min-w-20 flex-1 bg-transparent text-text-primary placeholder:text-text-placeholder outline-none",
-              compact ? "text-caption-1-regular" : "text-body-2-regular",
+              "min-w-20 flex-1 bg-transparent text-ink placeholder:text-ink-soft outline-none",
+              compact ? "text-caption font-normal" : "text-compact font-normal",
             )}
           />
         )}
       </div>
       {focused && availableSuggestions.length > 0 && (
         <div className="flex flex-wrap items-center gap-1">
-          <span className="text-caption-2-regular text-text-tertiary">Existing:</span>
+          <span className="text-micro font-normal text-ink-soft">Existing:</span>
           {availableSuggestions.map((s) => (
             <button
               key={s}
@@ -182,7 +181,7 @@ export function TagInput({
                 e.preventDefault();
                 commit(s);
               }}
-              className="rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium text-text-secondary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary"
+              className="rounded-md bg-ground px-1.5 py-0.5 text-micro text-ink-soft transition-colors duration-150 hover:bg-ink/6 hover:text-ink"
             >
               #{s}
             </button>

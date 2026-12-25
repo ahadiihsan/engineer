@@ -16,11 +16,10 @@ import {
   RiListOrdered,
   RiListUnordered,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
-import { Label } from "@/components/base/input/label";
-import { cx } from "@/utils/cx";
 import { RichMarkdown } from "./RichMarkdown";
+import { Button } from "@/ds/Button";
+import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
+import { cx } from "@/ds/cx";
 
 type EditorMode = "write" | "split" | "preview";
 
@@ -172,8 +171,8 @@ export function MarkdownEditor({
     <div className={cx("flex flex-col gap-1.5", fillHeight && "min-h-0 flex-1", className)}>
       {label && (
         <div className="flex shrink-0 items-center justify-between gap-2">
-          <Label htmlFor={textareaId}>{label}</Label>
-          <span className="rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-medium text-text-secondary">
+          <label htmlFor={textareaId} className="text-label text-ink">{label}</label>
+          <span className="rounded-md bg-ink/6 px-1.5 py-0.5 text-caption text-ink-soft">
             Markdown
           </span>
         </div>
@@ -181,96 +180,76 @@ export function MarkdownEditor({
 
       <div
         className={cx(
-          "flex flex-col overflow-hidden rounded-2lg border border-border-button-default bg-background-primary-default focus-within:ring-2 focus-within:ring-border-focus-ring",
+          "flex flex-col overflow-hidden rounded-control border border-line-strong bg-surface focus-within:ring-2 focus-within:ring-ink",
           fillHeight && "min-h-0 flex-1",
         )}
       >
         {/* Toolbar + View Mode Switcher */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-2.5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-ground px-2.5 py-2">
           <div className={cx("flex flex-wrap items-center gap-1.5", mode === "preview" && "pointer-events-none opacity-45")}>
-            <ButtonGroup size="small" aria-label="Text formatting">
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiH2}
-                aria-label="Heading"
-                title="Heading (## )"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyLinePrefix("## ")}
+            <ButtonGroup label="Text formatting">
+              <GroupButton
+                icon={RiH2}
+                label="Heading"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyLinePrefix("## ")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiBold}
-                aria-label="Bold"
-                title="Bold (⌘B)"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyWrap("**", "**", "bold text")}
+              <GroupButton
+                icon={RiBold}
+                label="Bold"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyWrap("**", "**", "bold text")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiItalic}
-                aria-label="Italic"
-                title="Italic (⌘I)"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyWrap("*", "*", "italic text")}
+              <GroupButton
+                icon={RiItalic}
+                label="Italic"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyWrap("*", "*", "italic text")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiCodeLine}
-                aria-label="Inline code"
-                title="Inline code"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyWrap("`", "`", "code")}
+              <GroupButton
+                icon={RiCodeLine}
+                label="Inline code"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyWrap("`", "`", "code")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiCodeBoxLine}
-                aria-label="Code block"
-                title="Code block"
-                disabled={disabled || mode === "preview"}
-                onClick={applyCodeBlock}
+              <GroupButton
+                icon={RiCodeBoxLine}
+                label="Code block"
+                isDisabled={disabled || mode === "preview"}
+                onPress={applyCodeBlock}
               />
             </ButtonGroup>
 
-            <ButtonGroup size="small" aria-label="Lists and blocks">
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiListUnordered}
-                aria-label="Bullet list"
-                title="Bullet list"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyLinePrefix("- ")}
+            <ButtonGroup label="Lists and blocks">
+              <GroupButton
+                icon={RiListUnordered}
+                label="Bullet list"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyLinePrefix("- ")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiListOrdered}
-                aria-label="Numbered list"
-                title="Numbered list"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyLinePrefix("1. ")}
+              <GroupButton
+                icon={RiListOrdered}
+                label="Numbered list"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyLinePrefix("1. ")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiListCheck3}
-                aria-label="Checklist"
-                title="Checklist"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyLinePrefix("- [ ] ")}
+              <GroupButton
+                icon={RiListCheck3}
+                label="Checklist"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyLinePrefix("- [ ] ")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiDoubleQuotesL}
-                aria-label="Quote"
-                title="Quote"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyLinePrefix("> ")}
+              <GroupButton
+                icon={RiDoubleQuotesL}
+                label="Quote"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyLinePrefix("> ")}
               />
-              <ButtonGroupItem
-                iconOnly
-                leadingIcon={RiLink}
-                aria-label="Link"
-                title="Link (⌘K)"
-                disabled={disabled || mode === "preview"}
-                onClick={() => applyWrap("[", "](https://)", "link text")}
+              <GroupButton
+                icon={RiLink}
+                label="Link"
+                isDisabled={disabled || mode === "preview"}
+                onPress={() => applyWrap("[", "](https://)", "link text")}
               />
             </ButtonGroup>
           </div>
@@ -278,38 +257,38 @@ export function MarkdownEditor({
           <div className="ms-auto flex items-center gap-2">
             {template && (
               <Button
-                variant="ghost"
+                variant="quiet"
                 size="small"
-                leadingIcon={RiFileTextLine}
-                disabled={disabled}
-                onClick={handleInsertTemplate}
+                icon={RiFileTextLine}
+                isDisabled={disabled}
+                onPress={handleInsertTemplate}
               >
                 {templateLabel}
               </Button>
             )}
-            <ButtonGroup size="small" aria-label="Editor view mode">
-              <ButtonGroupItem
-                leadingIcon={RiEditLine}
-                selected={mode === "write"}
-                onClick={() => setMode("write")}
+            <ButtonGroup label="Editor view mode">
+              <GroupButton
+                icon={RiEditLine}
+                isSelected={mode === "write"}
+                onPress={() => setMode("write")}
               >
                 Write
-              </ButtonGroupItem>
-              <ButtonGroupItem
-                leadingIcon={RiLayoutColumnLine}
-                selected={mode === "split"}
+              </GroupButton>
+              <GroupButton
+                icon={RiLayoutColumnLine}
+                isSelected={mode === "split"}
                 className="hidden md:inline-flex"
-                onClick={() => setMode("split")}
+                onPress={() => setMode("split")}
               >
                 Split
-              </ButtonGroupItem>
-              <ButtonGroupItem
-                leadingIcon={RiEyeLine}
-                selected={mode === "preview"}
-                onClick={() => setMode("preview")}
+              </GroupButton>
+              <GroupButton
+                icon={RiEyeLine}
+                isSelected={mode === "preview"}
+                onPress={() => setMode("preview")}
               >
                 Preview
-              </ButtonGroupItem>
+              </GroupButton>
             </ButtonGroup>
           </div>
         </div>
@@ -318,7 +297,7 @@ export function MarkdownEditor({
         <div
           className={cx(
             fillHeight ? "min-h-[280px] flex-1" : "h-[340px] min-h-0",
-            mode === "split" && "grid grid-cols-1 divide-y divide-separator-border md:grid-cols-2 md:divide-x md:divide-y-0",
+            mode === "split" && "grid grid-cols-1 divide-y divide-line md:grid-cols-2 md:divide-x md:divide-y-0",
           )}
         >
           {mode !== "preview" && (
@@ -332,15 +311,15 @@ export function MarkdownEditor({
               placeholder={placeholder}
               spellCheck
               className={cx(
-                "block h-full min-h-0 w-full resize-none border-0 bg-background-primary-default p-3.5 outline-none",
-                "font-mono text-body-regular text-text-primary placeholder:text-text-tertiary",
-                "disabled:cursor-not-allowed disabled:text-input-disabled-text",
+                "block h-full min-h-0 w-full resize-none border-0 bg-surface p-3.5 outline-none",
+                "font-mono text-body text-ink placeholder:text-ink-soft",
+                "disabled:cursor-not-allowed disabled:text-ink-soft",
               )}
             />
           )}
 
           {mode !== "write" && (
-            <div className="h-full min-h-0 overflow-auto bg-background-secondary-default/40 p-3.5">
+            <div className="h-full min-h-0 overflow-auto bg-ground/40 p-3.5">
               <RichMarkdown
                 content={value}
                 theme={theme}
@@ -352,7 +331,7 @@ export function MarkdownEditor({
         </div>
 
         {/* Status Bar */}
-        <div className="flex items-center justify-between gap-2 border-t border-separator-border bg-background-secondary-default px-3 py-1.5 text-caption-1-regular text-text-tertiary">
+        <div className="flex items-center justify-between gap-2 border-t border-line bg-ground px-3 py-1.5 text-caption font-normal text-ink-soft">
           <span className="truncate">
             GFM Markdown &amp; Mermaid supported
             <span className="hidden sm:inline"> · ⌘B bold · ⌘I italic · ⌘K link</span>

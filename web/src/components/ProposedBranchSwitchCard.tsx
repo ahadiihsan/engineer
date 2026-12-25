@@ -5,9 +5,9 @@ import {
   RiCloseLine,
   RiGitBranchLine,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Chip } from "@/components/base/badges/chip";
 import type { WorkspaceGitStatus } from "../types";
+import { Button } from "@/ds/Button";
+import { Tag } from "@/ds/Tag";
 
 export interface ProposedBranchSwitch {
   branch?: string;
@@ -118,56 +118,56 @@ export function ProposedBranchSwitchCard({
   const targetLabel = proposal.branch ?? proposal.worktreePath ?? "target";
 
   return (
-    <div className="my-2 flex flex-col gap-3 rounded-2xl border border-border-button-default bg-background-secondary-default p-4">
+    <div className="my-2 flex flex-col gap-3 rounded-panel border border-line-strong bg-ground p-4">
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg bg-accent-50 text-accent-600">
+          <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-control bg-ink/4 text-ink">
             <RiGitBranchLine aria-hidden className="size-4" />
           </span>
           <div className="flex min-w-0 flex-col">
-            <span className="text-body-2-medium text-text-primary">
+            <span className="text-compact text-ink">
               Switch workspace branch{proposal.worktreePath ? " / worktree" : ""}
             </span>
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-caption-1-regular text-text-secondary">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-caption font-normal text-ink-soft">
               {currentBranch && <span>{currentBranch}</span>}
-              {currentBranch && <RiArrowRightLine aria-hidden className="size-3 text-foreground-icon-tertiary" />}
-              <span className="text-text-primary">{targetLabel}</span>
-              {proposal.create && <Chip variant="caption" color="blue">New</Chip>}
+              {currentBranch && <RiArrowRightLine aria-hidden className="size-3 text-ink-soft" />}
+              <span className="text-ink">{targetLabel}</span>
+              {proposal.create && <Tag tone="outline">New</Tag>}
             </div>
           </div>
         </div>
 
         {state === "accepted" && (
-          <Chip variant="caption" color="lime">Switched</Chip>
+          <Tag>Switched</Tag>
         )}
         {state === "declined" && (
-          <Chip variant="caption" color="neutral">Declined</Chip>
+          <Tag tone="outline">Declined</Tag>
         )}
       </div>
 
       {proposal.worktreePath && proposal.branch && (
-        <p className="truncate font-mono text-caption-2-regular text-text-tertiary" title={proposal.worktreePath}>
+        <p className="truncate font-mono text-micro font-normal text-ink-soft" title={proposal.worktreePath}>
           Worktree: {proposal.worktreePath}
         </p>
       )}
 
       {proposal.reason && (
-        <p className="text-body-2-regular text-text-secondary">{proposal.reason}</p>
+        <p className="text-compact font-normal text-ink-soft">{proposal.reason}</p>
       )}
 
       {error && (
-        <p role="alert" className="rounded-lg bg-status-rose-background px-2.5 py-1.5 text-caption-1-regular text-text-error-primary">
+        <p role="alert" className="rounded-control bg-fail/8 px-2.5 py-1.5 text-caption font-normal text-fail">
           {error}
         </p>
       )}
 
       {state === "accepted" ? (
-        <p className="text-caption-1-regular text-text-secondary">
-          Workspace <span className="font-medium text-text-primary">{workspace}</span> is now on{" "}
-          <span className="font-mono text-text-primary">{switchedTo ?? targetLabel}</span>. New work-item branches will branch from here.
+        <p className="text-caption font-normal text-ink-soft">
+          Workspace <span className="font-medium text-ink">{workspace}</span> is now on{" "}
+          <span className="font-mono text-ink">{switchedTo ?? targetLabel}</span>. New work-item branches will branch from here.
         </p>
       ) : state === "declined" ? (
-        <p className="text-caption-1-regular text-text-secondary">
+        <p className="text-caption font-normal text-ink-soft">
           Kept the workspace on its current branch.
         </p>
       ) : (
@@ -175,18 +175,18 @@ export function ProposedBranchSwitchCard({
           <Button
             variant="primary"
             size="small"
-            leadingIcon={RiCheckLine}
-            disabled={state === "switching"}
-            onClick={() => void accept()}
+            icon={RiCheckLine}
+            isDisabled={state === "switching"}
+            onPress={() => void accept()}
           >
             {state === "switching" ? "Switching…" : "Accept & switch"}
           </Button>
           <Button
             variant="secondary"
             size="small"
-            leadingIcon={RiCloseLine}
-            disabled={state === "switching"}
-            onClick={() => setState("declined")}
+            icon={RiCloseLine}
+            isDisabled={state === "switching"}
+            onPress={() => setState("declined")}
           >
             Decline
           </Button>

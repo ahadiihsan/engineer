@@ -26,13 +26,9 @@ import {
   RiToolsLine,
   RiVideoLine,
 } from "@remixicon/react";
-import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { ComposerLoader } from "@/components/application/composer-loader/composer-loader";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
+import { Button as AriaButton, ListBox, ListBoxItem, Popover as AriaPopover, Select as AriaSelect, SelectValue } from "react-aria-components";
+import { ComposerLoader } from "../chat/ComposerLoader";
+import { Thinking } from "../chat/Thinking";
 import { AgentSelector } from "./AgentSelector";
 import { ChangedFilesCard } from "./ChangedFilesCard";
 import { ModelSelector } from "./ModelSelector";
@@ -58,6 +54,11 @@ import {
   parseMentions,
   serializeMentions,
 } from "../utils/mentions";
+import { Button, IconButton } from "@/ds/Button";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
+import { floatBox, floatRow, focusRing, popMotion, stateMotion } from "@/ds/styles";
 
 /** The upload answer leaves out where the file is on disk. */
 type UploadedAttachment = Omit<ChatAttachmentRef, "path">;
@@ -155,6 +156,51 @@ function summarizeToolInput(name: string, input: unknown): string {
   return "";
 }
 
+const APPROVAL_LEVELS: readonly { id: ChatApprovalLevel; short: string; label: string }[] = [
+  { id: "ask", short: "Ask", label: "Ask approvals" },
+  { id: "auto_edits", short: "Auto-edits", label: "Auto-edits" },
+  { id: "auto", short: "Auto", label: "Auto" },
+];
+
+/** How much the agent may do without asking. A quiet pill in the composer: the short name on it, the full one in the list. */
+function ApprovalLevelPicker({ value, onChange }: { value: ChatApprovalLevel; onChange: (level: ChatApprovalLevel) => void }) {
+  return (
+    <AriaSelect
+      aria-label="Approval mode"
+      value={value}
+      onChange={(key) => {
+        const picked = APPROVAL_LEVELS.find(({ id }) => id === key);
+        if (picked) onChange(picked.id);
+      }}
+    >
+      <AriaButton
+        className={cx(
+          "flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-caption text-ink-soft data-hovered:bg-ground data-hovered:text-ink data-pressed:bg-ink/6",
+          stateMotion,
+          focusRing,
+        )}
+      >
+        <RiShieldCheckLine aria-hidden className="size-4 shrink-0" />
+        <SelectValue>{({ selectedText }) => selectedText || "Auto"}</SelectValue>
+      </AriaButton>
+      <AriaPopover placement="top start" offset={6} className={cx("flex min-w-44 flex-col p-1.5 font-sans", floatBox, popMotion)}>
+        <ListBox items={APPROVAL_LEVELS} className="flex flex-col gap-0.5 outline-none">
+          {(level) => (
+            <ListBoxItem
+              id={level.id}
+              textValue={level.short}
+              className={cx("group flex items-center gap-2.5 px-2.5 py-2 text-compact text-ink data-selected:font-medium", floatRow)}
+            >
+              <span className="min-w-0 flex-1">{level.label}</span>
+              <RiCheckLine aria-hidden className="invisible size-4 shrink-0 group-data-selected:visible" />
+            </ListBoxItem>
+          )}
+        </ListBox>
+      </AriaPopover>
+    </AriaSelect>
+  );
+}
+
 function attachmentIcon(filename: string) {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
   if (["csv", "xls", "xlsx", "tsv"].includes(ext)) return RiTableLine;
@@ -235,45 +281,45 @@ function ToolCallCard({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-0.5 text-start text-caption text-ink-soft transition-colors hover:text-ink cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         {isRunning && (
           <span
             aria-label="Running"
-            className="size-1.5 shrink-0 rounded-full bg-accent-500 animate-pulse"
+            className="size-1.5 shrink-0 rounded-full bg-ink motion-safe:animate-pulse"
           />
         )}
-        <span className="shrink-0 text-text-secondary group-hover:text-text-primary">
+        <span className="shrink-0 text-ink-soft group-hover:text-ink">
           {name === "commandExecution" ? "Command" : name === "fileChange" ? "File changes" : name === "mcpToolCall" ? "Tool" : name}
         </span>
         {summary && (
-          <span className="truncate font-mono text-caption-2-regular text-text-tertiary">
+          <span className="truncate font-mono text-micro font-normal text-ink-soft">
             {summary}
           </span>
         )}
         {isError && (
-          <span className="shrink-0 text-caption-2-semibold text-text-error-primary">
+          <span className="shrink-0 text-micro font-semibold text-fail">
             failed
           </span>
         )}
         {open ? (
           <RiArrowDownSLine
             aria-hidden
-            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+            className="size-3.5 shrink-0 text-ink-soft group-hover:text-ink-soft"
           />
         ) : (
           <RiArrowRightSLine
             aria-hidden
-            className="size-3.5 shrink-0 text-foreground-icon-tertiary group-hover:text-foreground-icon-secondary"
+            className="size-3.5 shrink-0 text-ink-soft group-hover:text-ink-soft"
           />
         )}
       </button>
       {open && (
-        <div className="mt-1.5 flex flex-col gap-2 rounded-xl border border-separator-border bg-background-secondary-default p-3">
+        <div className="mt-1.5 flex flex-col gap-2 rounded-card border border-line bg-ground p-3">
           {input !== null && input !== undefined && (
             <div>
-              <div className="mb-1 text-caption-2-semibold text-text-tertiary">Input</div>
-              <pre className="max-h-40 overflow-auto rounded-lg bg-background-primary-default p-2 font-mono text-caption-2-medium text-text-secondary whitespace-pre-wrap wrap-anywhere">
+              <div className="mb-1 text-micro font-semibold text-ink-soft">Input</div>
+              <pre className="max-h-40 overflow-auto rounded-control bg-surface p-2 font-mono text-micro text-ink-soft whitespace-pre-wrap wrap-anywhere">
                 {typeof input === "string" ? input : JSON.stringify(input, null, 2)}
               </pre>
             </div>
@@ -281,8 +327,8 @@ function ToolCallCard({
           {!result && progress && <ActivityOutput text={progress} />}
           {result && (
             <div>
-              <div className="mb-1 text-caption-2-semibold text-text-tertiary">Output</div>
-              <pre className="max-h-56 overflow-auto rounded-lg bg-background-primary-default p-2 font-mono text-caption-2-medium text-text-primary whitespace-pre-wrap wrap-anywhere">
+              <div className="mb-1 text-micro font-semibold text-ink-soft">Output</div>
+              <pre className="max-h-56 overflow-auto rounded-control bg-surface p-2 font-mono text-micro text-ink whitespace-pre-wrap wrap-anywhere">
                 {result.output || "(empty output)"}
               </pre>
               {result.images && result.images.length > 0 && (
@@ -292,7 +338,7 @@ function ToolCallCard({
                       key={img.id}
                       type="button"
                       onClick={() => onPreviewImage(img.url, img.filename)}
-                      className="size-16 overflow-hidden rounded-lg border border-separator-border cursor-pointer hover:border-accent-500"
+                      className="size-16 overflow-hidden rounded-control border border-line cursor-pointer hover:border-ink"
                     >
                       <img src={img.url} alt={img.filename} className="size-full object-cover" />
                     </button>
@@ -314,17 +360,17 @@ function ReasoningBlock({ text }: { text: string }) {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="group inline-flex items-center gap-1 rounded-md py-0.5 text-start text-caption-1-medium text-text-tertiary transition-colors hover:text-text-secondary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="group inline-flex items-center gap-1 rounded-md py-0.5 text-start text-caption text-ink-soft transition-colors hover:text-ink-soft cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         <span>Thought process</span>
         {open ? (
-          <RiArrowDownSLine aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+          <RiArrowDownSLine aria-hidden className="size-3.5 text-ink-soft" />
         ) : (
-          <RiArrowRightSLine aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+          <RiArrowRightSLine aria-hidden className="size-3.5 text-ink-soft" />
         )}
       </button>
       {open && (
-        <div className="mt-1.5 border-s-2 border-separator-border ps-3 text-caption-1-regular text-text-secondary whitespace-pre-wrap wrap-anywhere">
+        <div className="mt-1.5 border-s-2 border-line ps-3 text-caption font-normal text-ink-soft whitespace-pre-wrap wrap-anywhere">
           {text}
         </div>
       )}
@@ -361,21 +407,16 @@ function WorkStepsGroup({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-1 text-start text-caption-1-medium text-text-secondary transition-colors hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="group inline-flex max-w-full items-center gap-1.5 rounded-md py-1 text-start text-caption text-ink-soft transition-colors hover:text-ink cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         <Icon aria-hidden className="size-4 shrink-0" />
         {isLive ? (
-          <AgentThinking
-            variant="wave"
-            label={label}
-            showTimer
-            className="min-w-0 text-caption-1-medium"
-          />
+          <Thinking label={label} showTimer className="min-w-0 text-caption text-inherit" />
         ) : (
           <span>{label}</span>
         )}
         {failedCount > 0 && (
-          <span className="shrink-0 text-caption-2-semibold text-text-error-primary">
+          <span className="shrink-0 text-micro font-semibold text-fail">
             · {failedCount} failed
           </span>
         )}
@@ -392,7 +433,7 @@ function WorkStepsGroup({
         )}
       </button>
       {open && (
-        <div className="mt-1.5 ms-2 flex min-w-0 flex-col gap-1.5 border-s border-separator-border ps-3">
+        <div className="mt-1.5 ms-2 flex min-w-0 flex-col gap-1.5 border-s border-line ps-3">
           {items.map((item) => {
             const { block } = item;
             if (block.type === "reasoning") {
@@ -422,8 +463,8 @@ function UserTextBubble({ text }: { text: string }) {
   const hasMentions = segments.some((s) => s.type === "mention");
 
   return (
-    <div className="flex max-w-[72%] flex-col items-end gap-1">
-      <div className="w-full rounded-2xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-body-2-regular leading-relaxed text-text-primary">
+    <div className="flex max-w-[72%] flex-col items-end gap-1 motion-safe:animate-rise-in">
+      <div className="w-full rounded-panel rounded-ee-md bg-ink/6 px-3.5 py-2.5 text-compact font-normal leading-relaxed text-ink inset-ring inset-ring-ink/6">
         <div
           className={cx(
             "whitespace-pre-wrap wrap-anywhere",
@@ -438,19 +479,19 @@ function UserTextBubble({ text }: { text: string }) {
                   <span
                     key={i}
                     title={mentionLabel(seg)}
-                    className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-separator-border bg-background-tertiary-default px-1.5 py-px align-baseline text-caption-1-medium text-text-primary"
+                    className="mx-0.5 inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-ink/6 px-1.5 py-px align-baseline text-caption text-ink"
                   >
-                    <span aria-hidden className="shrink-0 text-text-tertiary">@</span>
-                    <Icon aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                    <span aria-hidden className="shrink-0 text-ink-soft">@</span>
+                    <Icon aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                     <span className="truncate">
                       {seg.kind === "gh-issue" ? (
                         <>
-                          <span className="text-text-tertiary">gh-issue </span>
+                          <span className="text-ink-soft">gh-issue </span>
                           {seg.target}/{seg.path}
                         </>
                       ) : (
                         <>
-                          <span className="text-text-tertiary">{seg.target}/</span>
+                          <span className="text-ink-soft">{seg.target}/</span>
                           {seg.path}
                         </>
                       )}
@@ -464,7 +505,7 @@ function UserTextBubble({ text }: { text: string }) {
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="mt-1.5 rounded text-caption-1-medium text-text-tertiary hover:text-text-primary cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="mt-1.5 rounded text-caption text-ink-soft hover:text-ink cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-ink"
           >
             {expanded ? "Show less" : "Show full prompt"}
           </button>
@@ -497,9 +538,9 @@ function ApprovalCard({
     };
 
     return (
-      <div className="rounded-2xl border border-accent-300 bg-background-primary-default p-3.5 shadow-xs flex flex-col gap-3">
-        <div className="flex items-center gap-2 text-caption-1-semibold text-text-primary">
-          <RiShieldCheckLine aria-hidden className="size-4 text-accent-600" />
+      <div className="rounded-panel border border-ink/30 bg-surface p-3.5 shadow-rest flex flex-col gap-3">
+        <div className="flex items-center gap-2 text-caption font-semibold text-ink">
+          <RiShieldCheckLine aria-hidden className="size-4 text-ink" />
           <span>Agent question</span>
         </div>
         {approval.questions.map((q) => {
@@ -508,11 +549,11 @@ function ApprovalCard({
           return (
             <div key={q.id || q.question} className="flex flex-col gap-1.5">
               {q.header && (
-                <div className="text-caption-2-semibold uppercase tracking-wide text-text-tertiary">
+                <div className="text-micro font-semibold uppercase tracking-wide text-ink-soft">
                   {q.header}
                 </div>
               )}
-              <div className="text-body-medium text-text-primary">{q.question}</div>
+              <div className="text-label text-ink">{q.question}</div>
               {q.options.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
                   {q.options.map((opt) => {
@@ -522,8 +563,8 @@ function ApprovalCard({
                         key={opt.label}
                         variant={chosen ? "primary" : "secondary"}
                         size="small"
-                        title={opt.description || undefined}
-                        onClick={() =>
+                        tip={opt.description || undefined}
+                        onPress={() =>
                           setSelectedAnswers((prev) => {
                             const prevList = prev[key] ?? [];
                             if (q.multi_select) {
@@ -552,7 +593,7 @@ function ApprovalCard({
                       [key]: e.target.value ? [e.target.value] : [],
                     }))
                   }
-                  className="rounded-lg border border-border-button-default bg-background-secondary-default px-3 py-1.5 text-body-regular text-text-primary outline-none focus:border-border-focus-ring"
+                  className="rounded-control border border-line-strong bg-ground px-3 py-1.5 text-body text-ink outline-none focus:border-ink"
                 />
               )}
             </div>
@@ -560,17 +601,17 @@ function ApprovalCard({
         })}
         <div className="flex justify-end gap-2">
           <Button
-            variant="ghost"
+            variant="quiet"
             size="small"
-            onClick={() => onAnswer(approval.request_id, "deny")}
+            onPress={() => onAnswer(approval.request_id, "deny")}
           >
             Dismiss
           </Button>
           <Button
             variant="primary"
             size="small"
-            leadingIcon={RiCheckLine}
-            onClick={() => onAnswer(approval.request_id, "allow_once", buildAnswerPayload())}
+            icon={RiCheckLine}
+            onPress={() => onAnswer(approval.request_id, "allow_once", buildAnswerPayload())}
           >
             Submit answer
           </Button>
@@ -580,29 +621,29 @@ function ApprovalCard({
   }
 
   return (
-    <div className="rounded-2xl border border-separator-border bg-status-yellow-background p-3.5 flex flex-col gap-2.5">
+    <div className="rounded-panel border border-line bg-ink/6 p-3.5 flex flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-2 text-caption-1-semibold text-status-yellow-text">
+        <span className="flex items-center gap-2 text-caption font-semibold text-ink">
           <RiShieldCheckLine aria-hidden className="size-4 shrink-0" />
           <span>Permission requested: {approval.tool_name}</span>
         </span>
       </div>
-      <div className="rounded-lg bg-background-primary-default/80 px-3 py-2 font-mono text-caption-2-medium text-text-primary whitespace-pre-wrap wrap-anywhere">
+      <div className="rounded-control bg-surface/80 px-3 py-2 font-mono text-micro text-ink whitespace-pre-wrap wrap-anywhere">
         {approval.summary}
       </div>
       <div className="flex flex-wrap justify-end gap-2">
         <Button
           variant="secondary"
           size="small"
-          onClick={() => onAnswer(approval.request_id, "deny")}
+          onPress={() => onAnswer(approval.request_id, "deny")}
         >
           Deny
         </Button>
         <Button
           variant="primary"
           size="small"
-          leadingIcon={RiCheckLine}
-          onClick={() => onAnswer(approval.request_id, "allow_once")}
+          icon={RiCheckLine}
+          onPress={() => onAnswer(approval.request_id, "allow_once")}
         >
           Allow once
         </Button>
@@ -887,7 +928,7 @@ export function AgentChatView({
 
   return (
     <div
-      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default"
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface"
       onDragOver={(e) => {
         if (readOnly) return;
         e.preventDefault();
@@ -897,7 +938,7 @@ export function AgentChatView({
       onDrop={handleDrop}
     >
       {dragging && (
-        <div className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-accent-500 bg-accent-50/80 text-body-medium text-accent-700">
+        <div className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center rounded-panel border-2 border-dashed border-ink bg-ink/3 text-label text-ink">
           Drop images or files to attach
         </div>
       )}
@@ -915,9 +956,12 @@ export function AgentChatView({
         >
           <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
             {visibleMessages.length === 0 && !activeTurn && (
-              <div className="my-auto flex flex-col items-center gap-2 py-12 text-center text-caption-1-regular text-text-tertiary">
-                <RiImageLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                <span>Send a message or paste/drop an image to start collaborating.</span>
+              <div className="relative isolate my-auto flex flex-col items-center gap-3 py-16 text-center text-body text-ink-soft motion-safe:animate-rise-in">
+                <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
+                <span className="inline-flex size-11 items-center justify-center rounded-card border border-line bg-surface text-ink-soft shadow-rest">
+                  <RiImageLine aria-hidden className="size-5" />
+                </span>
+                <span className="max-w-xs text-pretty">Send a message or paste/drop an image to start collaborating.</span>
                 {!readOnly && suggestions && suggestions.length > 0 && (
                   <div className="mt-2 flex flex-wrap justify-center gap-2">
                     {suggestions.map((suggestion) => (
@@ -925,9 +969,9 @@ export function AgentChatView({
                         key={suggestion.label}
                         variant="secondary"
                         size="small"
-                        leadingIcon={RiSparklingLine}
-                        disabled={!connected || uploadingAny}
-                        onClick={() => sendSuggestion(suggestion.prompt)}
+                        icon={RiSparklingLine}
+                        isDisabled={!connected || uploadingAny}
+                        onPress={() => sendSuggestion(suggestion.prompt)}
                       >
                         {suggestion.label}
                       </Button>
@@ -985,11 +1029,11 @@ export function AgentChatView({
                       key={msg.id}
                       className={cx(spacingClass, "flex items-center gap-3 py-1")}
                     >
-                      <span className="h-px flex-1 bg-separator-border" />
-                      <span className="shrink-0 text-caption-2-medium text-text-tertiary">
+                      <span className="h-px flex-1 bg-line" />
+                      <span className="shrink-0 text-micro text-ink-soft">
                         {systemText}
                       </span>
-                      <span className="h-px flex-1 bg-separator-border" />
+                      <span className="h-px flex-1 bg-line" />
                     </div>
                   );
                 }
@@ -998,7 +1042,7 @@ export function AgentChatView({
                     key={msg.id}
                     className={cx(
                       spacingClass,
-                      "flex items-start gap-2 rounded-xl border border-separator-border bg-background-secondary-default px-3 py-2 text-caption-1-regular text-text-error-primary"
+                      "flex items-start gap-2 rounded-card border border-line bg-ground px-3 py-2 text-caption font-normal text-fail"
                     )}
                   >
                     <RiErrorWarningLine aria-hidden className="size-4 shrink-0 mt-0.5" />
@@ -1021,9 +1065,9 @@ export function AgentChatView({
                 return (
                   <div key={msg.id} className={cx(spacingClass, "flex flex-col items-end gap-1.5")}>
                     {delivery && (
-                      <Chip variant="caption" color={delivery.mode === "steer" ? "blue" : "gray"}>
+                      <Tag tone={delivery.mode === "steer" ? "outline" : "soft"}>
                         {delivery.mode === "steer" ? "Steering prompt" : "Queued follow-up"}
-                      </Chip>
+                      </Tag>
                     )}
                     {images.length > 0 && (
                       <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
@@ -1033,7 +1077,7 @@ export function AgentChatView({
                               key={attachment.id}
                               type="button"
                               onClick={() => setLightbox({ url: attachment.url, alt: attachment.filename })}
-                              className="size-16 overflow-hidden rounded-xl border border-separator-border cursor-pointer hover:border-accent-500"
+                              className="size-16 overflow-hidden rounded-card border border-line cursor-pointer hover:border-ink"
                             >
                               <img
                                 src={attachment.url}
@@ -1047,7 +1091,7 @@ export function AgentChatView({
                               href={attachment.url}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-separator-border bg-background-secondary-default px-2.5 py-1.5 text-caption-1-medium text-text-primary hover:border-accent-400"
+                              className="inline-flex items-center gap-1.5 rounded-control border border-line bg-ground px-2.5 py-1.5 text-caption text-ink hover:border-ink/45"
                             >
                               <RiFileTextLine aria-hidden className="size-3.5" />
                               <span className="max-w-40 truncate">{attachment.filename}</span>
@@ -1071,7 +1115,7 @@ export function AgentChatView({
                     }
                     if (block.type === "questions") {
                       if (readOnly || !pendingQuestions.has(msg.id)) {
-                        return <div className="whitespace-pre-wrap wrap-anywhere text-body-regular text-text-secondary">{block.text}</div>;
+                        return <div className="whitespace-pre-wrap wrap-anywhere text-body text-ink-soft">{block.text}</div>;
                       }
                       return (
                         <ChatQuestions
@@ -1100,7 +1144,7 @@ export function AgentChatView({
                     }
                     if (block.type === "text") {
                       return (
-                        <div className="chat-prose min-w-0 text-text-primary">
+                        <div className="chat-prose min-w-0 text-ink">
                           <RichMarkdown
                             content={block.text}
                             theme={theme}
@@ -1130,7 +1174,7 @@ export function AgentChatView({
                           onClick={() =>
                             setLightbox({ url: block.attachment.url, alt: block.attachment.filename })
                           }
-                          className="size-24 overflow-hidden rounded-xl border border-separator-border cursor-pointer hover:border-accent-500"
+                          className="size-24 overflow-hidden rounded-card border border-line cursor-pointer hover:border-ink"
                         >
                           <img
                             src={block.attachment.url}
@@ -1151,7 +1195,7 @@ export function AgentChatView({
               <div className={cx(visibleMessages.length > 0 && "mt-3", "flex flex-col gap-1.5")}>
                 {liveThinking && <ReasoningBlock text={liveThinking} />}
                 {liveText ? (
-                  <div className={cx("chat-prose min-w-0 text-text-primary", liveThinking && "mt-1.5")}>
+                  <div className={cx("chat-prose min-w-0 text-ink", liveThinking && "mt-1.5")}>
                     <RichMarkdown
                       content={liveText}
                       theme={theme}
@@ -1161,7 +1205,7 @@ export function AgentChatView({
                     />
                   </div>
                 ) : !hasLiveWorkGroup ? (
-                  <AgentThinking variant="wave" label="Working" showTimer />
+                  <Thinking label="Working" showTimer />
                 ) : null}
               </div>
             )}
@@ -1179,7 +1223,7 @@ export function AgentChatView({
             {footerSlot}
           </div>
         </div>
-        <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
+        <ScrollFade progress={fade.progress} />
       </div>
 
       {/* Queued prompts */}
@@ -1188,11 +1232,11 @@ export function AgentChatView({
           <div className="mx-auto w-full max-w-3xl">
             <section
               aria-label="Queued prompts"
-              className="flex flex-col gap-1.5 rounded-2xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5"
+              className="flex flex-col gap-1.5 rounded-panel border border-line bg-ground px-3.5 py-2.5"
             >
-              <div className="flex items-center gap-1.5 text-caption-2-semibold text-text-secondary">
+              <div className="flex items-center gap-1.5 text-micro font-semibold text-ink-soft">
                 <span>Queued prompts</span>
-                <span className="rounded-full bg-background-tertiary-default px-1.5 tabular-nums text-text-tertiary">
+                <span className="rounded-full bg-ink/6 px-1.5 tabular-nums text-ink-soft">
                   {orderedQueuedPrompts.length}
                 </span>
               </div>
@@ -1200,25 +1244,25 @@ export function AgentChatView({
                 {orderedQueuedPrompts.map((item) => (
                   <li
                     key={item.id}
-                    className="flex items-start gap-2 rounded-xl border border-separator-border bg-background-primary-default px-2.5 py-1.5"
+                    className="flex items-start gap-2 rounded-card border border-line bg-surface px-2.5 py-1.5"
                   >
                     <span
                       aria-hidden
-                      className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-background-tertiary-default text-caption-2-semibold tabular-nums text-text-secondary"
+                      className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-ink/6 text-micro font-semibold tabular-nums text-ink-soft"
                     >
                       {item.order}
                     </span>
                     <div className="min-w-0 flex-1">
                       {item.mode && (
-                        <span className="text-caption-2-medium text-text-secondary">
+                        <span className="text-micro text-ink-soft">
                           {item.mode === "steer" ? "After next tool step" : "After current turn"}
                         </span>
                       )}
-                      <p className="line-clamp-2 text-caption-1-medium text-text-primary">
+                      <p className="line-clamp-2 text-caption text-ink">
                         {item.text}
                       </p>
                       {item.attachments.length > 0 && (
-                        <span className="mt-0.5 inline-flex max-w-full items-center gap-1 text-caption-2-regular text-text-tertiary">
+                        <span className="mt-0.5 inline-flex max-w-full items-center gap-1 text-micro font-normal text-ink-soft">
                           <RiFileLine aria-hidden className="size-3 shrink-0" />
                           <span className="truncate">
                             {item.attachments.length === 1
@@ -1234,7 +1278,7 @@ export function AgentChatView({
                         aria-label="Remove queued prompt"
                         title="Remove queued prompt"
                         onClick={() => onRemoveQueuedPrompt(item.id)}
-                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                        className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft outline-none transition-colors hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
                       >
                         <RiCloseLine aria-hidden className="size-3.5" />
                       </button>
@@ -1249,26 +1293,26 @@ export function AgentChatView({
 
       {/* Composer */}
       {!readOnly && (
-        <div className="shrink-0 bg-background-primary-default px-5 pb-3.5 pt-1.5">
+        <div className="shrink-0 bg-surface px-5 pb-3.5 pt-1.5">
           <div className="mx-auto w-full max-w-3xl">
           {/* Context bar tucked behind the composer card */}
-          <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-separator-border bg-background-secondary-default px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption-1-medium text-text-secondary">
+          <div className="mx-4 flex items-center justify-between gap-3 rounded-t-2xl border border-b-0 border-line bg-ground px-3.5 pt-1.5 pb-3.5 -mb-2.5 text-caption text-ink-soft">
             <div className="flex min-w-0 items-center gap-3">
               {branchControl ?? (branch && (
                 <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+                  <RiGitBranchLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                   <span className="truncate">{branch}</span>
                 </span>
               ))}
               <span className="inline-flex min-w-0 items-center gap-1.5">
-                <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
+                <RiFolderLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                 <span className="truncate">{workspace}</span>
               </span>
               {resourcesControl}
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {typeof contextPercent === "number" && (
-                <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-text-secondary">
+                <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums text-ink-soft">
                   <svg className="size-3.5 -rotate-90" viewBox="0 0 16 16" aria-hidden>
                     <circle
                       cx="8"
@@ -1277,7 +1321,7 @@ export function AgentChatView({
                       fill="none"
                       stroke="currentColor"
                       strokeWidth="2"
-                      className="text-separator-border-strong"
+                      className="text-line-strong"
                     />
                     <circle
                       cx="8"
@@ -1291,7 +1335,7 @@ export function AgentChatView({
                       strokeDashoffset={
                         2 * Math.PI * 6 * (1 - Math.max(0, Math.min(100, contextPercent)) / 100)
                       }
-                      className="text-foreground-icon-secondary"
+                      className="text-ink-soft"
                     />
                   </svg>
                   <span>{Math.round(contextPercent)}%</span>
@@ -1304,11 +1348,10 @@ export function AgentChatView({
           </div>
 
           <ComposerLoader
-            active={activeTurn}
-            radius={22}
-            className="relative z-10 w-full rounded-[22px] shadow-sm"
+            isActive={activeTurn}
+            className="relative z-10 w-full rounded-[22px] shadow-lift transition-shadow duration-200 ease-out focus-within:shadow-[var(--shadow-halo),var(--shadow-lift)]"
           >
-            <div className="flex w-full flex-col gap-2.5 rounded-[22px] border border-separator-border bg-transparent px-3.5 pt-3 pb-2.5">
+            <div className="flex w-full flex-col gap-2.5 rounded-[22px] border border-line-strong bg-transparent px-3.5 pt-3 pb-2.5 transition-[border-color] duration-200 ease-out focus-within:border-ink/45">
               {attachments.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {attachments.map((att) => {
@@ -1318,8 +1361,8 @@ export function AgentChatView({
                       <div
                         key={att.localId}
                         className={cx(
-                          "group relative flex size-14 shrink-0 flex-col justify-between overflow-hidden rounded-xl border bg-background-primary-default",
-                          att.error ? "border-border-error-default" : "border-separator-border"
+                          "group relative flex size-14 shrink-0 flex-col justify-between overflow-hidden rounded-card border bg-surface",
+                          att.error ? "border-fail" : "border-line"
                         )}
                       >
                         {/* Animated perimeter progress border while uploading */}
@@ -1341,7 +1384,7 @@ export function AgentChatView({
                               strokeLinecap="round"
                               pathLength={100}
                               strokeDasharray={`${Math.max(12, pct)} 100`}
-                              className="text-accent-500 transition-[stroke-dasharray] duration-200 ease-out"
+                              className="text-ink transition-[stroke-dasharray] duration-200 ease-out"
                               style={{
                                 animation:
                                   pct < 15
@@ -1364,18 +1407,18 @@ export function AgentChatView({
                         ) : (
                           <div className="flex size-full flex-col justify-between p-1.5">
                             <div className="flex items-start justify-between gap-1">
-                              <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-background-secondary-default text-foreground-icon-secondary">
+                              <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-ground text-ink-soft">
                                 <FileIcon aria-hidden className="size-3.5" />
                               </span>
                             </div>
-                            <span className="truncate text-caption-2-medium text-text-secondary">
+                            <span className="truncate text-micro text-ink-soft">
                               {att.filename}
                             </span>
                           </div>
                         )}
 
                         {att.uploading ? (
-                          <span className="absolute right-1 top-1 z-20 rounded bg-background-primary-default/90 px-1 text-caption-2-semibold tabular-nums text-accent-500">
+                          <span className="absolute right-1 top-1 z-20 rounded bg-surface/90 px-1 text-micro font-semibold tabular-nums text-ink">
                             {pct}%
                           </span>
                         ) : (
@@ -1398,8 +1441,8 @@ export function AgentChatView({
                             className={cx(
                               "absolute right-1 top-1 z-20 flex size-4 items-center justify-center rounded-full cursor-pointer transition-colors",
                               att.previewUrl
-                                ? "bg-text-primary/65 text-background-primary-default hover:bg-text-primary"
-                                : "bg-background-tertiary-default text-text-secondary hover:bg-background-tertiary-hover hover:text-text-primary"
+                                ? "bg-ink/65 text-surface hover:bg-ink"
+                                : "bg-ink/6 text-ink-soft hover:bg-ink/10 hover:text-ink"
                             )}
                           >
                             <RiCloseLine aria-hidden className="size-3" />
@@ -1408,7 +1451,7 @@ export function AgentChatView({
 
                         {att.error && (
                           <span
-                            className="absolute bottom-1 right-1 z-20 flex size-4 items-center justify-center rounded-full bg-text-error-primary text-caption-2-semibold text-background-primary-default"
+                            className="absolute bottom-1 right-1 z-20 flex size-4 items-center justify-center rounded-full bg-fail text-micro font-semibold text-surface"
                             title={att.error}
                           >
                             !
@@ -1460,41 +1503,15 @@ export function AgentChatView({
                       e.target.value = "";
                     }}
                   />
-                  <Button
+                  <IconButton
                     variant="secondary"
                     size="small"
-                    iconOnly
-                    leadingIcon={RiAddLine}
-                    aria-label="Attach image or file"
-                    title="Attach image or file"
-                    className="size-8 rounded-full border-transparent bg-background-secondary-default shadow-none hover:bg-background-secondary-hover"
-                    onClick={() => fileInputRef.current?.click()}
+                    icon={RiAddLine}
+                    label="Attach image or file"
+                    className="size-8 rounded-full border-transparent bg-ink/6 shadow-none data-hovered:border-transparent data-hovered:bg-ink/10 data-pressed:bg-ink/14"
+                    onPress={() => fileInputRef.current?.click()}
                   />
-                  <Select
-                    aria-label="Approval mode"
-                    size="sm"
-                    selectedKey={approvalLevel}
-                    onSelectionChange={(key) => {
-                      if (key) onChangeApprovalLevel(String(key) as ChatApprovalLevel);
-                    }}
-                    triggerClassName="rounded-full border-transparent bg-transparent px-2.5 py-1 text-caption-1-medium text-text-secondary shadow-none hover:border-transparent hover:bg-background-secondary-default [&>svg]:hidden"
-                    renderValue={({ selectedText }) => (
-                      <span className="inline-flex items-center gap-1.5">
-                        <RiShieldCheckLine aria-hidden className="size-4 text-foreground-icon-secondary" />
-                        <span>{selectedText || "Auto"}</span>
-                      </span>
-                    )}
-                  >
-                    <SelectItem id="ask" textValue="Ask">
-                      Ask approvals
-                    </SelectItem>
-                    <SelectItem id="auto_edits" textValue="Auto-edits">
-                      Auto-edits
-                    </SelectItem>
-                    <SelectItem id="auto" textValue="Auto">
-                      Auto
-                    </SelectItem>
-                  </Select>
+                  <ApprovalLevelPicker value={approvalLevel} onChange={onChangeApprovalLevel} />
                 </div>
 
                 <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
@@ -1517,68 +1534,63 @@ export function AgentChatView({
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     {activeTurn && (
-                      <Button
+                      <IconButton
                         variant="secondary"
                         size="small"
-                        iconOnly
-                        leadingIcon={RiStopFill}
-                        aria-label="Stop response"
-                        title="Stop response"
+                        icon={RiStopFill}
+                        label="Stop response"
                         className="size-8 rounded-full"
-                        onClick={onInterrupt}
+                        onPress={onInterrupt}
                       />
                     )}
-                    <Button
+                    <IconButton
                       variant="secondary"
                       size="small"
-                      iconOnly
-                      leadingIcon={RiMicLine}
-                      aria-label={listening ? "Stop voice input" : "Voice input"}
-                      title={
+                      icon={RiMicLine}
+                      label={
                         !speechSupported
                           ? "Voice input is not supported in this browser"
                           : listening
                             ? "Stop voice input"
                             : "Voice input"
                       }
-                      disabled={!speechSupported || !connected}
+                      isDisabled={!speechSupported || !connected}
                       className={cx(
-                        "size-8 rounded-full border-separator-border bg-background-primary-default shadow-xs",
-                        listening && "border-accent-500 bg-accent-50 text-accent-600"
+                        "size-8 rounded-full border-transparent bg-transparent shadow-none data-hovered:border-transparent data-hovered:bg-ink/6",
+                        listening && "border-ink bg-ink text-surface data-hovered:border-ink data-hovered:bg-ink data-pressed:border-ink data-pressed:bg-ink motion-safe:animate-pulse"
                       )}
-                      onClick={toggleVoiceInput}
+                      onPress={toggleVoiceInput}
                     />
                     {canChooseDelivery ? (
                       <>
                         <Button
                           variant="secondary"
                           size="small"
-                          title="Redirect after the next tool step"
-                          disabled={!canSend}
-                          onClick={() => submitMessage("steer")}
+                          tip="Redirect after the next tool step"
+                          isDisabled={!canSend}
+                          onPress={() => submitMessage("steer")}
                         >
                           Steer
                         </Button>
                         <Button
                           variant="primary"
                           size="small"
-                          title="Send after the current turn finishes (Enter)"
-                          disabled={!canSend}
-                          onClick={() => submitMessage()}
+                          tip="Send after the current turn finishes (Enter)"
+                          isDisabled={!canSend}
+                          onPress={() => submitMessage()}
                         >
                           Queue
                         </Button>
                       </>
                     ) : (
-                      <Button
+                      <IconButton
                         variant="primary"
                         size="small"
-                        iconOnly
-                        leadingIcon={RiArrowUpLine}
-                        aria-label="Send message"
+                        icon={RiArrowUpLine}
+                        label="Send message"
                         className="size-8 rounded-full"
-                        disabled={!canSend}
-                        onClick={() => submitMessage()}
+                        isDisabled={!canSend}
+                        onPress={() => submitMessage()}
                       />
                     )}
                   </div>
@@ -1597,13 +1609,13 @@ export function AgentChatView({
           aria-modal="true"
           aria-label={lightbox.alt}
           onClick={() => setLightbox(null)}
-          className="fixed inset-0 z-200 flex items-center justify-center bg-black/80 p-6"
+          className="fixed inset-0 z-200 flex items-center justify-center bg-(--scrim-deep) p-6"
         >
           <button
             type="button"
             aria-label="Close image preview"
             onClick={() => setLightbox(null)}
-            className="absolute right-4 top-4 flex size-9 items-center justify-center rounded-full bg-background-primary-default text-text-primary cursor-pointer"
+            className="absolute right-4 top-4 flex size-9 items-center justify-center rounded-full bg-surface text-ink cursor-pointer"
           >
             <RiCloseLine aria-hidden className="size-5" />
           </button>
@@ -1611,7 +1623,7 @@ export function AgentChatView({
             src={lightbox.url}
             alt={lightbox.alt}
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[88vh] max-w-[92vw] rounded-xl object-contain shadow-lg"
+            className="max-h-[88vh] max-w-[92vw] rounded-card object-contain shadow-float"
           />
         </div>
       )}

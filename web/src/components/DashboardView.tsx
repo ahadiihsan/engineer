@@ -1,5 +1,3 @@
-"use client";
-
 import { useMemo } from "react";
 import {
   RiAlertLine,
@@ -17,21 +15,25 @@ import {
   RiTimeLine,
   RiTokenSwapLine,
 } from "@remixicon/react";
-import { StatCards, type Stat } from "@/components/application/dashboard/stat-cards";
-import { Chip, type ChipColor } from "@/components/base/badges/chip";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Meter } from "@/components/base/meter/meter";
-import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from "@/components/base/table/table";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
 import {
   STAGES,
   type AgentSetting,
+  type DashboardAttention,
+  type DashboardSession,
   type DashboardSummary,
+  type SessionUsageRow,
   type Stage,
   type WorkspaceSummary,
 } from "../types";
 import { AgentIcon, agentLabel } from "./AgentIcon";
+import { Meter } from "../dashboard/Meter";
+import { Panel, PanelEmpty } from "../dashboard/Panel";
+import { StatCards, type Stat } from "../dashboard/StatCards";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { StatusMark, type State } from "@/ds/Status";
+import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from "@/ds/Table";
+import { Tag, type TagTone } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 const STAGE_LABELS: Record<Stage, string> = {
   triage: "Triage",
@@ -68,6 +70,43 @@ function formatTimeAgo(iso: string): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   return `${diffDay}d ago`;
+}
+
+const ATTENTION_ROWS = 6;
+const MIN_ACTIVE_BAR_PERCENT = 12;
+const EMPTY_BAR_PERCENT = 6;
+const LIST_ROW =
+  "flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-start outline-none transition-[background-color] duration-150 hover:bg-ink/6 focus-visible:inset-ring-2 focus-visible:inset-ring-ink";
+
+/** A blocked ticket or a rewind is a failure; a gate waits on the reader; the rest only names what is ready. */
+function attentionTone(kind: DashboardAttention["kind"]): TagTone {
+  if (kind === "rewind" || kind === "blocked") return "fail";
+  if (kind === "gate") return "strong";
+  return "outline";
+}
+
+function runnerState(runner: { running: number; available: boolean; enabled: boolean }): State {
+  if (runner.running > 0) return "live";
+  return runner.available && runner.enabled ? "done" : "idle";
+}
+
+/** A recent session in the shape of a usage row, for when no usage has been recorded. */
+function asUsageSession(session: DashboardSession): SessionUsageRow {
+  return {
+    session_id: session.id,
+    workspace: session.workspace,
+    work_item_id: session.work_item_id,
+    work_item_title: session.work_item_title,
+    runner: session.runner,
+    mode: session.mode,
+    model: null,
+    messages: 0,
+    tool_calls: 0,
+    total_tokens: 0,
+    cost_usd: 0,
+    is_estimated: false,
+    created_at: session.created_at,
+  };
 }
 
 export function DashboardView({
@@ -162,9 +201,7 @@ export function DashboardView({
         label: "Active work items",
         value: String(totals.workItems),
         delta: `${features}F · ${issues}I`,
-        deltaColor: totals.workItems > 0 ? "lime" : "neutral",
-        tone: "blue",
-        caption: `${totals.drafts} drafts · ${delivered} in delivery`,
+        note: `${totals.drafts} drafts · ${delivered} in delivery`,
         hint: "Non-draft, non-archived work items across all registered workspaces.",
       },
       {
@@ -172,9 +209,7 @@ export function DashboardView({
         label: "Ticket completion",
         value: totals.ticketsTotal > 0 ? `${completionPct}%` : "0%",
         delta: `${totals.ticketsDone}/${totals.ticketsTotal}`,
-        deltaColor: completionPct >= 50 ? "lime" : "neutral",
-        tone: "emerald",
-        caption: `${totals.ticketsInProgress} in progress · ${totals.ticketsAwaitingReview} verifying`,
+        note: `${totals.ticketsInProgress} in progress · ${totals.ticketsAwaitingReview} verifying`,
         hint: "Share of implementation tickets marked done across all workspaces.",
       },
       {
@@ -182,10 +217,8 @@ export function DashboardView({
         label: "Gate attention",
         value: String(gateCount),
         delta: gateCount === 0 ? "Clear" : "Action",
-        deltaColor: gateCount === 0 ? "lime" : "rose",
-        trend: gateCount === 0 ? "down" : "up",
-        tone: "orange",
-        caption: `${totals.awaitingApproval} awaiting approval · ${totals.ticketsBlocked} blocked`,
+        deltaTone: gateCount === 0 ? "soft" : "strong",
+        note: `${totals.awaitingApproval} awaiting approval · ${totals.ticketsBlocked} blocked`,
         hint: "Work items awaiting gate approval or rewind, plus blocked or failed tickets.",
       },
       {
@@ -193,23 +226,16 @@ export function DashboardView({
         label: "Engineer AI usage",
         value: `${hasEst && totalTokens > 0 ? "~" : ""}${formatTokens(totalTokens)}`,
         delta: formatUsd(estCost, hasEst),
-        deltaColor: totalTokens > 0 ? "lime" : "neutral",
-        tone: "purple",
-        caption: `${totals.sessionsTotal} sessions · ${totals.sessionsRunning} live`,
+        note: `${totals.sessionsTotal} sessions · ${totals.sessionsRunning} live`,
         hint: "Tokens and estimated cost across all Engineer platform agent sessions.",
       },
     ];
   }, [totals, aiUsage, dashboard]);
 
   const attentionQueue = useMemo(() => {
-    const badgeColorFor = (kind: string): ChipColor => {
-      if (kind === "rewind" || kind === "blocked") return "rose";
-      if (kind === "gate") return "yellow";
-      return "cyan";
-    };
     return (dashboard?.attention_queue ?? []).map((entry) => ({
       ...entry,
-      badgeColor: badgeColorFor(entry.kind),
+      tone: attentionTone(entry.kind),
     }));
   }, [dashboard]);
 
@@ -279,50 +305,39 @@ export function DashboardView({
     if (!t) return [];
     const maxPart = Math.max(1, t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.reasoning_tokens);
     return [
-      { label: "Input", value: t.input_tokens, max: maxPart, tone: "accent" as const },
-      { label: "Output", value: t.output_tokens, max: maxPart, tone: "success" as const },
-      { label: "Cache read", value: t.cache_read_tokens, max: maxPart, tone: "accent" as const },
-      { label: "Cache write", value: t.cache_write_tokens, max: maxPart, tone: "warning" as const },
-      { label: "Reasoning", value: t.reasoning_tokens, max: maxPart, tone: "warning" as const },
+      { label: "Input", value: t.input_tokens, max: maxPart },
+      { label: "Output", value: t.output_tokens, max: maxPart },
+      { label: "Cache read", value: t.cache_read_tokens, max: maxPart },
+      { label: "Cache write", value: t.cache_write_tokens, max: maxPart },
+      { label: "Reasoning", value: t.reasoning_tokens, max: maxPart },
     ];
   }, [aiUsage]);
 
+  const hasEstimates = aiUsage?.totals.has_estimated_sessions ?? false;
+  const workspaceCount = dashboard?.workspaces.length ?? workspaces.length;
+  const ticketsMax = Math.max(1, totals.ticketsTotal);
+  const sessions = aiUsage?.top_sessions.length ? aiUsage.top_sessions : recentSessions.map(asUsageSession);
+
   return (
     <section className="relative flex min-h-0 flex-1 flex-col">
-      {/* Scrollable dashboard content */}
       <div className="relative min-h-0 flex-1">
         <div onScroll={fade.onScroll} className="h-full overflow-y-auto p-3 @lg/shell:px-4">
           <div className="mx-auto flex max-w-7xl flex-col gap-6">
-            {/* Row 1: KPI Stat Cards */}
-            <StatCards variant="footer" stats={kpiStats} columns={4} />
+            <StatCards stats={kpiStats} />
 
-            {/* Row 2: Engineer AI Usage Analytics (Token Breakdown + 14-Day Daily Tape) */}
             <div className="grid gap-6 lg:grid-cols-2">
-              {/* Token Breakdown */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Session Token Breakdown</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Tokens consumed across Engineer chat &amp; terminal sessions
-                      {aiUsage?.totals.has_estimated_sessions ? " (~ includes transcript estimates)" : ""}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Chip variant="caption" color="purple">
-                      <RiCoinLine aria-hidden className="me-1 size-3" />
-                      {formatUsd(aiUsage?.totals.estimated_cost_usd ?? 0, aiUsage?.totals.has_estimated_sessions)}
-                    </Chip>
-                  </div>
-                </div>
-
+              <Panel
+                title="Session Token Breakdown"
+                description={`Tokens consumed across Engineer chat & terminal sessions${hasEstimates ? " (~ includes transcript estimates)" : ""}`}
+                action={
+                  <Tag tone="outline">
+                    <RiCoinLine aria-hidden className="size-3" />
+                    {formatUsd(aiUsage?.totals.estimated_cost_usd ?? 0, hasEstimates)}
+                  </Tag>
+                }
+              >
                 {!aiUsage || aiUsage.totals.total_sessions === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiTokenSwapLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">
-                      No Engineer agent sessions recorded yet.
-                    </p>
-                  </div>
+                  <PanelEmpty icon={RiTokenSwapLine}>No Engineer agent sessions recorded yet.</PanelEmpty>
                 ) : (
                   <>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -332,90 +347,61 @@ export function DashboardView({
                           label={part.label}
                           value={part.value}
                           maxValue={part.max}
-                          valueLabel={formatTokens(part.value)}
-                          size="sm"
-                          tone={part.tone}
+                          valueText={formatTokens(part.value)}
                         />
                       ))}
                     </div>
-                    <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-background-secondary-default px-4 py-3 text-caption-1-medium text-text-secondary">
+                    <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-card bg-ground px-4 py-3 text-caption tabular-nums text-ink-soft">
                       <span>{aiUsage.totals.total_messages} messages</span>
                       <span>{aiUsage.totals.total_tool_calls} tool calls</span>
                       <span>{formatTokens(aiUsage.totals.total_tokens)} total tokens</span>
                     </div>
                   </>
                 )}
-              </div>
+              </Panel>
 
-              {/* 14-Day Daily Activity Tape */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">14-Day AI Activity</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Daily Engineer session token volume over the last two weeks
-                    </p>
-                  </div>
-                  <Chip variant="caption" color="blue">
-                    {aiUsage?.daily.filter((d) => d.sessions > 0).length ?? 0} active days
-                  </Chip>
-                </div>
-
-                <div className="flex flex-1 items-end gap-1.5 rounded-2xl border border-separator-border bg-background-secondary-default p-4 min-h-36">
+              <Panel
+                title="14-Day AI Activity"
+                description="Daily Engineer session token volume over the last two weeks"
+                action={<Tag tone="outline">{aiUsage?.daily.filter((d) => d.sessions > 0).length ?? 0} active days</Tag>}
+              >
+                <div className="flex min-h-36 flex-1 items-end gap-1.5 rounded-card border border-line bg-ground p-4">
                   {(aiUsage?.daily ?? []).map((day) => {
-                    const heightPct = day.tokens > 0
-                      ? Math.max(12, Math.round((day.tokens / maxDailyTokens) * 100))
-                      : 6;
+                    const heightPct =
+                      day.tokens > 0
+                        ? Math.max(MIN_ACTIVE_BAR_PERCENT, Math.round((day.tokens / maxDailyTokens) * 100))
+                        : EMPTY_BAR_PERCENT;
                     return (
                       <div
                         key={day.date}
-                        className="group flex flex-1 flex-col items-center justify-end gap-1.5 h-full"
+                        className="group flex h-full flex-1 flex-col items-center justify-end gap-1.5"
                         title={`${day.date}: ${day.sessions} sessions · ${formatTokens(day.tokens)} tokens · ${formatUsd(day.cost_usd)}`}
                       >
                         <div className="flex w-full flex-1 items-end">
                           <div
                             className={cx(
-                              "w-full rounded-full transition-all duration-200",
-                              day.tokens > 0
-                                ? "bg-accent-500 group-hover:bg-accent-600"
-                                : "bg-background-tertiary-default",
+                              "w-full rounded-full transition-[height,background-color] duration-200 ease-out",
+                              day.tokens > 0 ? "bg-ink/70 group-hover:bg-ink" : "bg-ink/8",
                             )}
                             style={{ height: `${heightPct}%` }}
                           />
                         </div>
-                        <span className="text-caption-2-regular text-text-tertiary">
-                          {day.date.slice(8)}
-                        </span>
+                        <span className="text-micro font-normal tabular-nums text-ink-soft">{day.date.slice(8)}</span>
                       </div>
                     );
                   })}
                 </div>
-              </div>
+              </Panel>
             </div>
 
-            {/* Row 3: Pipeline Stage Distribution + Ticket Execution & Diff Footprint */}
             <div className="grid gap-6 lg:grid-cols-2">
-              {/* Pipeline Stage Distribution */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Playbook Pipeline</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Active work items by stage across all workspaces
-                    </p>
-                  </div>
-                  <Chip variant="caption" color="blue">
-                    {totals.workItems} active
-                  </Chip>
-                </div>
-
+              <Panel
+                title="Playbook Pipeline"
+                description="Active work items by stage across all workspaces"
+                action={<Tag tone="outline">{totals.workItems} active</Tag>}
+              >
                 {totals.workItems === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiFileList3Line aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">
-                      No active work items across registered workspaces.
-                    </p>
-                  </div>
+                  <PanelEmpty icon={RiFileList3Line}>No active work items across registered workspaces.</PanelEmpty>
                 ) : (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     {stageCounts.map((entry) => (
@@ -424,228 +410,155 @@ export function DashboardView({
                         label={entry.label}
                         value={entry.count}
                         maxValue={maxStageCount}
-                        valueLabel={`${entry.count}`}
-                        size="sm"
-                        tone={entry.stage === "delivery" ? "success" : "accent"}
+                        valueText={`${entry.count}`}
                       />
                     ))}
                   </div>
                 )}
-              </div>
+              </Panel>
 
-              {/* Ticket Execution & Diff Footprint */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Ticket Execution &amp; Code Diff</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Task statuses and worktree changes across active tickets
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Chip variant="caption" color="lime">
-                      +{totals.additions}
-                    </Chip>
-                    <Chip variant="caption" color="rose">
-                      -{totals.deletions}
-                    </Chip>
-                  </div>
-                </div>
-
+              <Panel
+                title="Ticket Execution & Code Diff"
+                description="Task statuses and worktree changes across active tickets"
+                action={
+                  <>
+                    <Tag>+{totals.additions}</Tag>
+                    <Tag>-{totals.deletions}</Tag>
+                  </>
+                }
+              >
                 <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
                   <Meter
                     label="Done"
                     variant="dashes"
-                    size="sm"
-                    tone="success"
+                    tone="quiet"
                     value={totals.ticketsDone}
-                    maxValue={Math.max(1, totals.ticketsTotal)}
-                    valueLabel={`${totals.ticketsDone} / ${totals.ticketsTotal}`}
+                    maxValue={ticketsMax}
+                    valueText={`${totals.ticketsDone} / ${totals.ticketsTotal}`}
                   />
                   <Meter
                     label="In Progress"
                     variant="dashes"
-                    size="sm"
-                    tone="accent"
+                    tone="quiet"
                     value={totals.ticketsInProgress}
-                    maxValue={Math.max(1, totals.ticketsTotal)}
-                    valueLabel={`${totals.ticketsInProgress}`}
+                    maxValue={ticketsMax}
+                    valueText={`${totals.ticketsInProgress}`}
                   />
                   <Meter
                     label="Verification"
                     variant="dashes"
-                    size="sm"
-                    tone="warning"
                     value={totals.ticketsAwaitingReview}
-                    maxValue={Math.max(1, totals.ticketsTotal)}
-                    valueLabel={`${totals.ticketsAwaitingReview}`}
+                    maxValue={ticketsMax}
+                    valueText={`${totals.ticketsAwaitingReview}`}
                   />
                   <Meter
                     label="Blocked / Failed"
                     variant="dashes"
-                    size="sm"
-                    tone={totals.ticketsBlocked > 0 ? "error" : "accent"}
+                    tone="fail"
                     value={totals.ticketsBlocked}
-                    maxValue={Math.max(1, totals.ticketsTotal)}
-                    valueLabel={`${totals.ticketsBlocked}`}
+                    maxValue={ticketsMax}
+                    valueText={`${totals.ticketsBlocked}`}
                   />
                 </div>
 
-                <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-background-secondary-default px-4 py-3">
-                  <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
-                    <RiCodeSSlashLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+                <div className="mt-auto flex flex-wrap items-center justify-between gap-2 rounded-card bg-ground px-4 py-3">
+                  <div className="flex items-center gap-2 text-caption text-ink-soft">
+                    <RiCodeSSlashLine aria-hidden className="size-4" />
                     <span>{totals.filesChanged} files changed in active worktrees</span>
                   </div>
-                  <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
-                    <RiGitBranchLine aria-hidden className="size-4 text-foreground-icon-secondary" />
+                  <div className="flex items-center gap-2 text-caption text-ink-soft">
+                    <RiGitBranchLine aria-hidden className="size-4" />
                     <span>
                       {dashboard?.tickets_running ?? 0} running · {dashboard?.tickets_merged ?? 0} merged
                     </span>
                   </div>
                 </div>
-              </div>
+              </Panel>
             </div>
 
-            {/* Row 4: Attention Queue + Agent Runners Usage */}
             <div className="grid gap-6 lg:grid-cols-2">
-              {/* Attention & Gate Queue */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Attention Queue</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Gates awaiting approval, rewinds, and tickets ready for review
-                    </p>
-                  </div>
-                  <Chip variant="caption" color={attentionQueue.length === 0 ? "lime" : "orange"}>
-                    {attentionQueue.length} items
-                  </Chip>
-                </div>
-
+              <Panel
+                title="Attention Queue"
+                description="Gates awaiting approval, rewinds, and tickets ready for review"
+                action={<Tag tone={attentionQueue.length === 0 ? "soft" : "strong"}>{attentionQueue.length} items</Tag>}
+              >
                 {attentionQueue.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiShieldCheckLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">
-                      All gates and execution queues are clear.
-                    </p>
-                  </div>
+                  <PanelEmpty icon={RiShieldCheckLine}>All gates and execution queues are clear.</PanelEmpty>
                 ) : (
-                  <ul className="divide-y divide-separator-border overflow-hidden rounded-2xl border border-separator-border">
-                    {attentionQueue.slice(0, 6).map((entry) => (
+                  <ul className="divide-y divide-line overflow-hidden rounded-card border border-line">
+                    {attentionQueue.slice(0, ATTENTION_ROWS).map((entry) => (
                       <li key={entry.key}>
-                        <button
-                          type="button"
-                          onClick={() => onSelectWorkItem(entry.item_id, entry.workspace)}
-                          className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-start transition-colors duration-150 hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
-                        >
+                        <button type="button" onClick={() => onSelectWorkItem(entry.item_id, entry.workspace)} className={LIST_ROW}>
                           <div className="flex min-w-0 items-center gap-3">
                             {entry.kind === "blocked" || entry.kind === "rewind" ? (
-                              <RiAlertLine aria-hidden className="size-4 shrink-0 text-text-error-primary" />
+                              <RiAlertLine aria-hidden className="size-4 shrink-0 text-fail" />
                             ) : (
-                              <RiGitPullRequestLine aria-hidden className="size-4 shrink-0 text-accent-500" />
+                              <RiGitPullRequestLine aria-hidden className="size-4 shrink-0 text-ink" />
                             )}
                             <div className="min-w-0">
-                              <p className="truncate text-body-medium text-text-primary">{entry.title}</p>
-                              <p className="truncate text-caption-1-regular text-text-secondary">{entry.subtitle}</p>
+                              <p className="truncate text-label text-ink">{entry.title}</p>
+                              <p className="truncate text-caption font-normal text-ink-soft">{entry.subtitle}</p>
                             </div>
                           </div>
-                          <Chip variant="caption" color={entry.badgeColor} className="shrink-0">
-                            {entry.badge}
-                          </Chip>
+                          <Tag tone={entry.tone}>{entry.badge}</Tag>
                         </button>
                       </li>
                     ))}
                   </ul>
                 )}
-              </div>
+              </Panel>
 
-              {/* Agent Runners & Usage */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Agent Runners &amp; Usage</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Token volume, sessions, and estimated cost per runner on Engineer
-                    </p>
-                  </div>
-                  <Chip variant="caption" color="purple">
-                    {runnerRows.filter((r) => r.available && r.enabled).length} ready
-                  </Chip>
-                </div>
-
+              <Panel
+                title="Agent Runners & Usage"
+                description="Token volume, sessions, and estimated cost per runner on Engineer"
+                action={<Tag tone="outline">{runnerRows.filter((r) => r.available && r.enabled).length} ready</Tag>}
+              >
                 {runnerRows.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiRobot2Line aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">
-                      No agent telemetry recorded yet.
-                    </p>
-                  </div>
+                  <PanelEmpty icon={RiRobot2Line}>No agent telemetry recorded yet.</PanelEmpty>
                 ) : (
                   <div className="flex flex-col gap-3">
                     {runnerRows.map((runner) => (
-                      <div
-                        key={runner.id}
-                        className="flex flex-col gap-2 rounded-2xl border border-separator-border bg-background-secondary-default p-3.5"
-                      >
+                      <div key={runner.id} className="flex flex-col gap-2 rounded-card border border-line bg-ground p-3.5">
                         <div className="flex items-center justify-between gap-3">
                           <div className="flex min-w-0 items-center gap-2.5">
                             <AgentIcon runner={runner.id} size={16} />
-                            <span className="truncate text-body-medium text-text-primary">{runner.label}</span>
-                            <StatusDot
-                              color={runner.running > 0 ? "green" : runner.available && runner.enabled ? "indigo" : "yellow"}
-                              halo={false}
-                            />
-                            <span className="text-caption-1-regular text-text-secondary">
+                            <span className="truncate text-label text-ink">{runner.label}</span>
+                            <StatusMark state={runnerState(runner)} />
+                            <span className="text-caption font-normal tabular-nums text-ink-soft">
                               {runner.sessions} sess · {runner.toolCalls} tools
                             </span>
                           </div>
                           <div className="flex shrink-0 items-center gap-1.5">
-                            <Chip variant="caption" color="soft">
-                              {formatTokens(runner.tokens)} tok
-                            </Chip>
-                            <Chip variant="caption" color="soft">
-                              {formatUsd(runner.costUsd)}
-                            </Chip>
+                            <Tag>{formatTokens(runner.tokens)} tok</Tag>
+                            <Tag>{formatUsd(runner.costUsd)}</Tag>
                           </div>
                         </div>
                         <Meter
-                          aria-label={`${runner.label} token usage`}
+                          label={`${runner.label} token usage`}
+                          isLabelHidden
                           value={runner.tokens}
                           maxValue={maxRunnerTokens}
-                          showValueLabel={false}
-                          size="sm"
-                          tone={runner.running > 0 ? "success" : "accent"}
+                          valueText={`${formatTokens(runner.tokens)} tokens`}
+                          tone={runner.running > 0 ? "ink" : "quiet"}
                         />
                       </div>
                     ))}
                   </div>
                 )}
-              </div>
+              </Panel>
             </div>
 
-            {/* Row 5: Cross-Workspace Summary Table + Top/Recent Sessions */}
             <div className="grid gap-6 xl:grid-cols-5">
-              {/* Workspaces Table */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5 xl:col-span-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Workspaces Summary</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Click a row to toggle its visibility on the Board
-                    </p>
-                  </div>
-                  <Chip variant="caption" color="soft">
-                    {dashboard?.workspaces.length ?? workspaces.length} registered
-                  </Chip>
-                </div>
-
-                {(dashboard?.workspaces.length ?? workspaces.length) === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiFolder3Line aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">No registered workspaces.</p>
-                  </div>
+              <Panel
+                title="Workspaces Summary"
+                description="Click a row to toggle its visibility on the Board"
+                action={<Tag>{workspaceCount} registered</Tag>}
+                className="xl:col-span-3"
+              >
+                {workspaceCount === 0 ? (
+                  <PanelEmpty icon={RiFolder3Line}>No registered workspaces.</PanelEmpty>
                 ) : (
-                  <Table aria-label="Workspaces summary" size="sm">
+                  <Table label="Workspaces summary">
                     <TableHeader>
                       <TableColumn isRowHeader>Workspace</TableColumn>
                       <TableColumn>Repos</TableColumn>
@@ -659,47 +572,40 @@ export function DashboardView({
                         const attention = ws.awaiting_approval_count + ws.rewind_required_count + ws.tickets_blocked;
                         const isSelected = selectedWorkspaces.includes(ws.id);
                         return (
-                          <TableRow key={ws.id} onAction={() => onToggleWorkspace(ws.id)}>
+                          <TableRow key={ws.id} onAction={() => onToggleWorkspace(ws.id)} className="cursor-pointer">
                             <TableCell>
                               <div className="flex items-center gap-2">
-                                <StatusDot
-                                  color={isSelected ? "green" : ws.missing_targets_count > 0 ? "yellow" : "indigo"}
-                                  halo={false}
-                                />
-                                <span className="font-mono text-body-medium text-text-primary">{ws.id}</span>
-                                {isSelected && (
-                                  <Chip variant="caption" color="blue">
-                                    Selected
-                                  </Chip>
-                                )}
+                                <StatusMark state={isSelected ? "done" : ws.missing_targets_count > 0 ? "attention" : "idle"} />
+                                <span className="font-mono text-label text-ink">{ws.id}</span>
+                                {isSelected && <Tag tone="outline">Selected</Tag>}
                               </div>
                             </TableCell>
                             <TableCell>
-                              <span className="text-body-regular text-text-secondary">
+                              <span className="text-body text-ink-soft">
                                 {ws.targets_count}
                                 {ws.missing_targets_count > 0 && (
-                                  <span className="ms-1 text-text-error-primary">({ws.missing_targets_count} missing)</span>
+                                  <span className="ms-1 text-fail">({ws.missing_targets_count} missing)</span>
                                 )}
                               </span>
                             </TableCell>
                             <TableCell>
-                              <span className="text-body-medium text-text-primary">{ws.work_items_total}</span>
+                              <span className="text-label text-ink">{ws.work_items_total}</span>
                             </TableCell>
                             <TableCell>
-                              <span className="text-body-regular text-text-secondary">
+                              <span className="text-body text-ink-soft">
                                 {ws.tickets_done}/{ws.tickets_total}
                               </span>
                             </TableCell>
                             <TableCell>
-                              <Chip variant="caption" color={attention > 0 ? "orange" : "lime"}>
+                              <Tag tone={attention > 0 ? "strong" : "soft"}>
                                 {attention > 0 ? `${attention} pending` : "Clear"}
-                              </Chip>
+                              </Tag>
                             </TableCell>
                             <TableCell>
-                              <span className="text-body-regular text-text-secondary">
+                              <span className="text-body text-ink-soft">
                                 {ws.sessions_total}
                                 {ws.sessions_running > 0 && (
-                                  <span className="ms-1 text-status-lime-text">({ws.sessions_running} live)</span>
+                                  <span className="ms-1 text-ink">({ws.sessions_running} live)</span>
                                 )}
                               </span>
                             </TableCell>
@@ -709,45 +615,20 @@ export function DashboardView({
                     </TableBody>
                   </Table>
                 )}
-              </div>
+              </Panel>
 
-              {/* Recent / Top Sessions */}
-              <div className="flex flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-5 xl:col-span-2">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-headline-medium text-text-primary">Top &amp; Recent Sessions</h2>
-                    <p className="text-caption-1-regular text-text-secondary">
-                      Highest-token and latest Engineer sessions
-                    </p>
-                  </div>
-                  <RiTimeLine aria-hidden className="size-4 text-foreground-icon-tertiary" />
-                </div>
-
-                {(aiUsage?.top_sessions.length ?? 0) === 0 && recentSessions.length === 0 ? (
-                  <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-separator-border bg-background-secondary-default p-6 text-center">
-                    <RiTerminalBoxLine aria-hidden className="size-6 text-foreground-icon-tertiary" />
-                    <p className="text-body-regular text-text-secondary">
-                      No agent sessions recorded yet.
-                    </p>
-                  </div>
+              <Panel
+                title="Top & Recent Sessions"
+                description="Highest-token and latest Engineer sessions"
+                action={<RiTimeLine aria-hidden className="size-4 text-ink-soft" />}
+                className="xl:col-span-2"
+              >
+                {sessions.length === 0 ? (
+                  <PanelEmpty icon={RiTerminalBoxLine}>No agent sessions recorded yet.</PanelEmpty>
                 ) : (
-                  <ul className="divide-y divide-separator-border overflow-hidden rounded-2xl border border-separator-border">
-                    {(aiUsage?.top_sessions.length ? aiUsage.top_sessions : recentSessions.map((s) => ({
-                      session_id: s.id,
-                      workspace: s.workspace,
-                      work_item_id: s.work_item_id,
-                      work_item_title: s.work_item_title,
-                      runner: s.runner,
-                      mode: s.mode,
-                      model: null,
-                      messages: 0,
-                      tool_calls: 0,
-                      total_tokens: 0,
-                      cost_usd: 0,
-                      is_estimated: false,
-                      created_at: s.created_at,
-                    }))).map((session) => (
-                      <li key={session.session_id}>
+                  <ul className="divide-y divide-line overflow-hidden rounded-card border border-line">
+                    {sessions.map((session) => (
+                      <li key={[session.workspace, session.work_item_id, session.session_id].join("/")}>
                         <button
                           type="button"
                           onClick={() => {
@@ -755,15 +636,15 @@ export function DashboardView({
                               onSelectWorkItem(session.work_item_id, session.workspace);
                             }
                           }}
-                          className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-3 text-start transition-colors duration-150 hover:bg-background-secondary-hover outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+                          className={LIST_ROW}
                         >
                           <div className="flex min-w-0 items-center gap-3">
                             <AgentIcon runner={session.runner} size={16} />
                             <div className="min-w-0">
-                              <p className="truncate text-body-medium text-text-primary">
+                              <p className="truncate text-label text-ink">
                                 {session.work_item_title || session.work_item_id}
                               </p>
-                              <p className="truncate text-caption-1-regular text-text-secondary">
+                              <p className="truncate text-caption font-normal text-ink-soft">
                                 {session.workspace} · {session.mode}
                                 {session.messages > 0 ? ` · ${session.messages} msgs` : ""}
                                 {" · "}{formatTimeAgo(session.created_at)}
@@ -771,14 +652,12 @@ export function DashboardView({
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1.5">
-                            <Chip variant="caption" color="soft">
+                            <Tag>
                               {session.is_estimated && session.total_tokens > 0 ? "~" : ""}
                               {formatTokens(session.total_tokens)} tok
-                            </Chip>
+                            </Tag>
                             {session.cost_usd > 0 && (
-                              <Chip variant="caption" color="purple">
-                                {formatUsd(session.cost_usd, session.is_estimated)}
-                              </Chip>
+                              <Tag tone="outline">{formatUsd(session.cost_usd, session.is_estimated)}</Tag>
                             )}
                           </div>
                         </button>
@@ -786,11 +665,11 @@ export function DashboardView({
                     ))}
                   </ul>
                 )}
-              </div>
+              </Panel>
             </div>
           </div>
         </div>
-        <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default dark:from-background-full" />
+        <ScrollFade progress={fade.progress} on="ground" />
       </div>
     </section>
   );

@@ -8,9 +8,9 @@ import {
   RiListCheck3,
   RiTimeLine,
 } from "@remixicon/react";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
 import type { Activity, ActivityRow } from "../utils/chatActivity";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { cx } from "@/ds/cx";
 
 const failed = (s: string) =>
   ["failed", "denied", "errored", "notFound", "system error", "timedOut"].includes(s);
@@ -40,11 +40,11 @@ export function ActivityOutput({ text }: { text: string }) {
       <pre
         onScroll={fade.onScroll}
         tabIndex={0}
-        className="max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-lg bg-background-secondary-default p-2 font-mono text-caption-2-medium text-text-secondary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="max-h-64 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-control bg-ground p-2 font-mono text-micro text-ink-soft outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         {text}
       </pre>
-      <ScrollFade progress={fade.progress} surfaceClassName="from-background-secondary-default" />
+      <ScrollFade progress={fade.progress} on="ground" />
     </div>
   );
 }
@@ -57,28 +57,28 @@ function Row({ row }: { row: ActivityRow }) {
       ) : (
         <span
           className={cx(
-            "mx-1 size-2 shrink-0 rounded-full border border-separator-border",
-            running(row.status) && "bg-accent-500 motion-safe:animate-pulse",
+            "mx-1 size-2 shrink-0 rounded-full border border-line",
+            running(row.status) && "bg-ink motion-safe:animate-pulse",
           )}
         />
       )}
-      <span className="min-w-0 flex-1 wrap-anywhere text-text-secondary">
+      <span className="min-w-0 flex-1 wrap-anywhere text-ink-soft">
         {row.title === "spawnAgent" ? "Start agent" : row.title}
       </span>
-      <span className={cx("shrink-0", failed(row.status) && "text-text-error-primary")}>
+      <span className={cx("shrink-0", failed(row.status) && "text-fail")}>
         {label(row.status)}
       </span>
       <Duration row={row} />
     </>
   );
-  const style = "flex items-center gap-2 py-1 text-caption-2-medium text-text-tertiary";
+  const style = "flex items-center gap-2 py-1 text-micro text-ink-soft";
   if (!row.detail) return <div className={style}>{line}</div>;
   return (
     <details>
       <summary
         className={cx(
           style,
-          "cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+          "cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ink",
         )}
       >
         {line}
@@ -130,12 +130,12 @@ export function ChatActivity({ activity: a }: { activity: Activity }) {
     <>
       <Icon aria-hidden className="size-4 shrink-0" />
       <span className="shrink-0 max-w-full truncate">{title}</span>
-      {summary && <span className="min-w-0 text-caption-2-medium text-text-tertiary">{summary}</span>}
+      {summary && <span className="min-w-0 text-micro text-ink-soft">{summary}</span>}
     </>
   );
   const style = cx(
-    "flex max-w-full items-center gap-1.5 py-1 text-caption-1-medium text-text-secondary",
-    problem && "text-text-error-primary",
+    "flex max-w-full items-center gap-1.5 py-1 text-caption text-ink-soft",
+    problem && "text-fail",
   );
   if (!a.detail && !a.rows.length) return <div className={style}>{line}</div>;
   return (
@@ -143,13 +143,13 @@ export function ChatActivity({ activity: a }: { activity: Activity }) {
       <summary
         className={cx(
           style,
-          "cursor-pointer rounded-md hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+          "cursor-pointer rounded-md hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink",
         )}
       >
         {line}
         <RiArrowRightSLine aria-hidden className="size-4 shrink-0 group-open/activity:rotate-90" />
       </summary>
-      <div className="ms-2 flex min-w-0 flex-col gap-1 border-s border-separator-border ps-3">
+      <div className="ms-2 flex min-w-0 flex-col gap-1 border-s border-line ps-3">
         {a.detail && <ActivityOutput text={a.detail} />}
         {a.rows.map((row) => (
           <Row key={row.id} row={row} />

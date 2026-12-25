@@ -4,12 +4,12 @@ import {
   RiGitCommitLine,
   RiRefreshLine,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Spinner } from "@/components/base/spinner/spinner";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
 import { highlightSingleLine } from "../utils/highlight";
 import type { WorkspaceDiffFile, WorkspaceDiffResponse } from "../types";
+import { IconButton } from "@/ds/Button";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Spinner } from "@/ds/Spinner";
+import { cx } from "@/ds/cx";
 
 function parseHunkStarts(header: string): { oldStart: number; newStart: number } {
   const m = header.match(/@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@/);
@@ -32,35 +32,35 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
   return (
     <section
       data-diff-file={focusKey}
-      className="border-b border-separator-border last:border-b-0"
+      className="border-b border-line last:border-b-0"
     >
-      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-3.5 py-2">
+      <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-line bg-ground px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <RiFileCodeLine
-            className="size-3.5 shrink-0 text-foreground-icon-secondary"
+            className="size-3.5 shrink-0 text-ink-soft"
             aria-hidden
           />
-          <span className="truncate text-body-2-medium text-text-primary">{name}</span>
-          <span className="truncate font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
+          <span className="truncate text-compact text-ink">{name}</span>
+          <span className="truncate font-mono text-caption font-normal text-ink-soft" dir="ltr">
             {file.target_id}
             {dir ? `/${dir}` : ""}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5 font-mono text-caption-1-medium tabular-nums">
-          {file.additions > 0 && <span className="text-status-lime-text">+{file.additions}</span>}
-          {file.deletions > 0 && <span className="text-status-rose-text">−{file.deletions}</span>}
+        <div className="flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
+          {file.additions > 0 && <span className="text-ink">+{file.additions}</span>}
+          {file.deletions > 0 && <span className="text-fail">−{file.deletions}</span>}
         </div>
       </div>
 
-      <div className="code-hljs overflow-x-auto bg-background-primary-default font-mono text-caption-1-regular leading-5" dir="ltr">
+      <div className="code-hljs overflow-x-auto bg-surface font-mono text-caption font-normal leading-5" dir="ltr">
         {file.hunks.length === 0 ? (
-          <p className="px-4 py-3 text-text-tertiary">No textual diff hunks.</p>
+          <p className="px-4 py-3 text-ink-soft">No textual diff hunks.</p>
         ) : (
           file.hunks.map((hunk, hIdx) => {
             let { oldStart, newStart } = parseHunkStarts(hunk.header);
             return (
               <div key={`${focusKey}-h${hIdx}`}>
-                <div className="bg-background-secondary-default/60 px-3.5 py-1 text-caption-1-regular text-text-tertiary">
+                <div className="bg-ground/60 px-3.5 py-1 text-caption font-normal text-ink-soft">
                   {hunk.header}
                 </div>
                 {hunk.lines.map((rawLine, lIdx) => {
@@ -79,15 +79,15 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
                         isDel && "diff-line-del",
                       )}
                     >
-                      <span className="w-9 shrink-0 select-none pe-2 text-end tabular-nums text-text-tertiary">
+                      <span className="w-9 shrink-0 select-none pe-2 text-end tabular-nums text-ink-soft">
                         {oldNo || newNo}
                       </span>
                       <span
                         className={cx(
                           "w-4 shrink-0 select-none text-center",
-                          isAdd && "text-status-lime-text",
-                          isDel && "text-status-rose-text",
-                          !isAdd && !isDel && "text-text-tertiary",
+                          isAdd && "text-ink",
+                          isDel && "text-fail",
+                          !isAdd && !isDel && "text-ink-soft",
                         )}
                       >
                         {isAdd ? "+" : isDel ? "−" : " "}
@@ -157,30 +157,28 @@ export function DiffReviewPane({
   }, [active, diff, focusFileKey]);
 
   return (
-    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-background-primary-default">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-3.5 py-2.5">
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-surface">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <RiGitCommitLine className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-          <span className="truncate text-body-2-semibold text-text-primary">Changes</span>
+          <RiGitCommitLine className="size-4 shrink-0 text-ink-soft" aria-hidden />
+          <span className="truncate text-compact font-semibold text-ink">Changes</span>
           {diff && (
-            <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption-1-medium tabular-nums">
-              <span className="text-text-tertiary">
+            <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
+              <span className="text-ink-soft">
                 {diff.files_changed} {diff.files_changed === 1 ? "file" : "files"}
               </span>
-              <span className="text-status-lime-text">+{diff.total_additions}</span>
-              <span className="text-status-rose-text">−{diff.total_deletions}</span>
+              <span className="text-ink">+{diff.total_additions}</span>
+              <span className="text-fail">−{diff.total_deletions}</span>
             </span>
           )}
         </div>
-        <Button
+        <IconButton
           size="small"
           variant="secondary"
-          iconOnly
-          leadingIcon={RiRefreshLine}
-          aria-label="Refresh diff"
-          title="Refresh diff"
-          disabled={loading}
-          onClick={() => void loadDiff()}
+          icon={RiRefreshLine}
+          label="Refresh diff"
+          isDisabled={loading}
+          onPress={() => void loadDiff()}
         />
       </div>
 
@@ -188,17 +186,17 @@ export function DiffReviewPane({
         <ScrollFade progress={fade.progress} />
         <div onScroll={fade.onScroll} className="h-full overflow-y-auto">
           {loading && !diff ? (
-            <div className="flex items-center justify-center gap-2 p-8 text-body-2-regular text-text-tertiary">
-              <Spinner size="sm" />
+            <div className="flex items-center justify-center gap-2 p-8 text-compact font-normal text-ink-soft">
+              <Spinner size="small" />
               Loading diff…
             </div>
           ) : error ? (
-            <div className="p-6 text-body-2-regular text-text-error-primary">{error}</div>
+            <div className="p-6 text-compact font-normal text-fail">{error}</div>
           ) : !diff || diff.files_changed === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 p-10 text-center">
-              <RiGitCommitLine className="size-7 text-foreground-icon-quaternary" aria-hidden />
-              <p className="text-body-medium text-text-primary">No uncommitted changes</p>
-              <p className="text-body-2-regular text-text-secondary">
+              <RiGitCommitLine className="size-7 text-ink-soft" aria-hidden />
+              <p className="text-label text-ink">No uncommitted changes</p>
+              <p className="text-compact font-normal text-ink-soft">
                 Changes made across workspace repositories will appear here.
               </p>
             </div>

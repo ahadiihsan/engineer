@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { RiArrowDownSLine, RiSearchLine } from "@remixicon/react";
-import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
-import { cx } from "@/utils/cx";
+import { Button as AriaButton } from "react-aria-components";
 import type { ChatModelOption } from "../types";
+import { cx } from "@/ds/cx";
+import { Popover } from "@/ds/Popover";
+import { focusRing, stateMotion } from "@/ds/styles";
 
 /** Open-ended: runners may advertise tiers outside this list (e.g. "ultra"). */
 export type EffortKey =
@@ -250,6 +252,7 @@ export function ModelSelector({
   const [localEffort, setLocalEffort] = useState<EffortKey>("medium");
 
   const [query, setQuery] = useState("");
+  const valueId = useId();
 
   const groups = useMemo(() => groupModels(availableModels), [availableModels]);
   const showSearch = groups.length >= SEARCH_MIN_GROUPS;
@@ -388,216 +391,213 @@ export function ModelSelector({
     effortStops.findIndex((s) => s.key === activeEffort.key)
   );
 
-  return (
-    <PopoverTrigger isOpen={isOpen} onOpenChange={setIsOpen}>
-      <button
-        type="button"
-        disabled={disabled || (availableModels.length === 0 && !defaultLabel)}
-        aria-label={ariaLabelledBy ? undefined : "Model and thinking level"}
-        aria-labelledby={ariaLabelledBy}
-        className={cx(
-          "inline-flex max-w-52 items-center gap-1 transition-colors cursor-pointer",
-          "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          "disabled:cursor-not-allowed disabled:opacity-50",
-          triggerVariant === "field"
-            ? "h-8 justify-between gap-1.5 rounded-2lg border border-border-button-default bg-background-primary-default px-2.5 text-body-2-medium text-text-primary shadow-xs hover:border-border-button-hover hover:bg-background-primary-hover"
-            : "rounded-full px-2.5 py-1 text-caption-1-medium text-text-secondary hover:bg-background-secondary-default hover:text-text-primary disabled:hover:bg-transparent",
-          triggerClassName
-        )}
-      >
+  const trigger = (
+    <AriaButton
+      isDisabled={disabled || (availableModels.length === 0 && !defaultLabel)}
+      aria-label={ariaLabelledBy ? undefined : "Model and thinking level"}
+      aria-labelledby={ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined}
+      className={cx(
+        "inline-flex max-w-52 cursor-pointer items-center gap-1 data-disabled:cursor-not-allowed data-disabled:opacity-50",
+        stateMotion,
+        focusRing,
+        triggerVariant === "field"
+          ? "h-8 justify-between gap-1.5 rounded-control border border-line-strong bg-surface px-2.5 text-compact text-ink shadow-rest data-hovered:border-ink/35 data-hovered:bg-ground"
+          : "rounded-full px-2.5 py-1 text-caption text-ink-soft data-hovered:bg-ground data-hovered:text-ink",
+        triggerClassName,
+      )}
+    >
+      <span id={valueId} className="inline-flex min-w-0 flex-1 items-center gap-1">
         <span className="truncate">{triggerLabel}</span>
-        {triggerEffortLabel && (
-          <span className="shrink-0 text-text-tertiary">· {triggerEffortLabel}</span>
-        )}
-        {availableModels.length > 0 && (
-          <RiArrowDownSLine
+        {triggerEffortLabel && <span className="shrink-0 text-ink-soft">· {triggerEffortLabel}</span>}
+      </span>
+      {availableModels.length > 0 && (
+        <RiArrowDownSLine
+          aria-hidden
+          className={cx("size-3.5 shrink-0 text-ink-soft transition-[rotate] duration-150", isOpen && "rotate-180")}
+        />
+      )}
+    </AriaButton>
+  );
+
+  return (
+    <Popover
+      trigger={trigger}
+      label="Models and effort"
+      placement={placement}
+      isOpen={isOpen}
+      onOpenChange={setIsOpen}
+      className="w-72 p-2.5"
+    >
+      {/* Models section */}
+      <div className="px-2 pt-1 pb-1 text-caption text-ink-soft">
+        Models
+      </div>
+
+      {showSearch && (
+        <div className="relative px-1 pb-1.5">
+          <RiSearchLine
             aria-hidden
-            className={cx(
-              "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150",
-              isOpen && "rotate-180"
-            )}
+            className="pointer-events-none absolute start-3.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-soft"
           />
-        )}
-      </button>
-
-      <Popover
-        placement={placement}
-        offset={8}
-        aria-label="Models and effort"
-        className="w-72 p-1.5"
-        dialogClassName="gap-0 p-1"
-      >
-        {/* Models section */}
-        <div className="px-2 pt-1 pb-1 text-caption-1-medium text-text-tertiary">
-          Models
+          <input
+            type="search"
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search models…"
+            aria-label="Search models"
+            className="h-8 w-full rounded-card border border-line-strong bg-surface ps-8 pe-2.5 text-label text-ink outline-none placeholder:text-ink-soft focus:border-ink"
+          />
         </div>
+      )}
 
-        {showSearch && (
-          <div className="relative px-1 pb-1.5">
-            <RiSearchLine
+      <div
+        role="radiogroup"
+        aria-label="Model"
+        className="flex max-h-56 flex-col gap-0.5 overflow-y-auto"
+      >
+        {defaultLabel && !query.trim() && (
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!currentModel}
+            onClick={() => {
+              onSelectDefault?.();
+              setIsOpen(false);
+            }}
+            className={cx(
+              "flex w-full items-center justify-between gap-3 rounded-card px-2.5 py-2 text-start text-label transition-colors cursor-pointer",
+              "outline-none focus-visible:ring-2 focus-visible:ring-ink",
+              !currentModel
+                ? "bg-ground text-ink"
+                : "text-ink hover:bg-ground/70"
+            )}
+          >
+            <span className="truncate">{defaultLabel}</span>
+            <span
               aria-hidden
-              className="pointer-events-none absolute start-3.5 top-1/2 size-3.5 -translate-y-1/2 text-foreground-icon-secondary"
-            />
-            <input
-              type="search"
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search models…"
-              aria-label="Search models"
-              className="h-8 w-full rounded-xl border border-border-button-default bg-background-primary-default ps-8 pe-2.5 text-body-medium text-text-primary outline-none placeholder:text-text-tertiary focus:border-border-focus-ring"
-            />
-          </div>
-        )}
-
-        <div
-          role="radiogroup"
-          aria-label="Model"
-          className="flex max-h-56 flex-col gap-0.5 overflow-y-auto"
-        >
-          {defaultLabel && !query.trim() && (
-            <button
-              type="button"
-              role="radio"
-              aria-checked={!currentModel}
-              onClick={() => {
-                onSelectDefault?.();
-                setIsOpen(false);
-              }}
               className={cx(
-                "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-start text-body-medium transition-colors cursor-pointer",
-                "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                "flex size-4 shrink-0 items-center justify-center rounded-full transition-colors",
                 !currentModel
-                  ? "bg-background-secondary-default text-text-primary"
-                  : "text-text-primary hover:bg-background-secondary-default/70"
+                  ? "bg-ink"
+                  : "border border-ink/35 bg-transparent"
               )}
             >
-              <span className="truncate">{defaultLabel}</span>
+              {!currentModel && (
+                <span className="size-1.5 rounded-full bg-surface" />
+              )}
+            </span>
+          </button>
+        )}
+        {visibleGroups.map((group) => {
+          const isSelected = activeSelection?.group.key === group.key;
+          return (
+            <button
+              key={group.key}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              onClick={() => handleSelectGroup(group)}
+              className={cx(
+                "flex w-full items-center justify-between gap-3 rounded-card px-2.5 py-2 text-start text-label transition-colors cursor-pointer",
+                "outline-none focus-visible:ring-2 focus-visible:ring-ink",
+                isSelected
+                  ? "bg-ground text-ink"
+                  : "text-ink hover:bg-ground/70"
+              )}
+            >
+              <span className="truncate">{group.baseName}</span>
               <span
                 aria-hidden
                 className={cx(
                   "flex size-4 shrink-0 items-center justify-center rounded-full transition-colors",
-                  !currentModel
-                    ? "bg-accent-500"
-                    : "border border-border-button-hover bg-transparent"
+                  isSelected
+                    ? "bg-ink"
+                    : "border border-ink/35 bg-transparent"
                 )}
               >
-                {!currentModel && (
-                  <span className="size-1.5 rounded-full bg-background-primary-default" />
+                {isSelected && (
+                  <span className="size-1.5 rounded-full bg-surface" />
                 )}
               </span>
             </button>
-          )}
-          {visibleGroups.map((group) => {
-            const isSelected = activeSelection?.group.key === group.key;
-            return (
-              <button
-                key={group.key}
-                type="button"
-                role="radio"
-                aria-checked={isSelected}
-                onClick={() => handleSelectGroup(group)}
-                className={cx(
-                  "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-start text-body-medium transition-colors cursor-pointer",
-                  "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                  isSelected
-                    ? "bg-background-secondary-default text-text-primary"
-                    : "text-text-primary hover:bg-background-secondary-default/70"
-                )}
-              >
-                <span className="truncate">{group.baseName}</span>
-                <span
-                  aria-hidden
-                  className={cx(
-                    "flex size-4 shrink-0 items-center justify-center rounded-full transition-colors",
-                    isSelected
-                      ? "bg-accent-500"
-                      : "border border-border-button-hover bg-transparent"
-                  )}
-                >
-                  {isSelected && (
-                    <span className="size-1.5 rounded-full bg-background-primary-default" />
-                  )}
-                </span>
-              </button>
-            );
-          })}
-          {visibleGroups.length === 0 && (
-            <div className="px-2.5 py-2 text-body-medium text-text-tertiary">
-              No models match “{query.trim()}”
-            </div>
-          )}
-        </div>
-
-        {showEffortSection && (
-          <>
-            {/* Divider */}
-            <div className="my-2 border-t border-separator-border" />
-
-            {/* Effort / Thinking level section */}
-            <div className="px-2 pb-1.5">
-              <div className="flex items-baseline gap-1.5 text-caption-1-medium">
-                <span className="text-text-tertiary">Effort</span>
-                <span className="text-text-primary">{activeEffort.label}</span>
-              </div>
-
-              <div className="mt-2 flex items-center justify-between text-caption-2-medium text-text-tertiary">
-                <span>Faster</span>
-                <span>Smarter</span>
-              </div>
-
-              <div
-                role="radiogroup"
-                aria-label="Effort"
-                onKeyDown={(e) => {
-                  if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-                    e.preventDefault();
-                    const next = effortStops[Math.min(effortStops.length - 1, activeStopIndex + 1)];
-                    if (next) handleSelectEffort(next);
-                  } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-                    e.preventDefault();
-                    const prev = effortStops[Math.max(0, activeStopIndex - 1)];
-                    if (prev) handleSelectEffort(prev);
-                  }
-                }}
-                className="mt-1.5 grid h-8 items-center rounded-xl bg-background-secondary-default p-1"
-                style={{
-                  gridTemplateColumns: `repeat(${effortStops.length}, minmax(0, 1fr))`,
-                }}
-              >
-                {effortStops.map((stop) => {
-                  const selected = stop.key === activeEffort.key;
-                  return (
-                    <button
-                      key={stop.key}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      aria-label={stop.label}
-                      title={stop.label}
-                      onClick={() => handleSelectEffort(stop)}
-                      className={cx(
-                        "flex h-full items-center justify-center rounded-lg transition-all cursor-pointer",
-                        "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                        selected
-                          ? "border border-border-button-default bg-background-primary-default shadow-xs"
-                          : "hover:bg-background-secondary-hover/60"
-                      )}
-                    >
-                      {!selected && (
-                        <span
-                          aria-hidden
-                          className="h-2.5 w-0.5 rounded-full bg-border-button-hover"
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </>
+          );
+        })}
+        {visibleGroups.length === 0 && (
+          <div className="px-2.5 py-2 text-label text-ink-soft">
+            No models match “{query.trim()}”
+          </div>
         )}
-      </Popover>
-    </PopoverTrigger>
+      </div>
+
+      {showEffortSection && (
+        <>
+          {/* Divider */}
+          <div className="my-2 border-t border-line" />
+
+          {/* Effort / Thinking level section */}
+          <div className="px-2 pb-1.5">
+            <div className="flex items-baseline gap-1.5 text-caption">
+              <span className="text-ink-soft">Effort</span>
+              <span className="text-ink">{activeEffort.label}</span>
+            </div>
+
+            <div className="mt-2 flex items-center justify-between text-micro text-ink-soft">
+              <span>Faster</span>
+              <span>Smarter</span>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Effort"
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  const next = effortStops[Math.min(effortStops.length - 1, activeStopIndex + 1)];
+                  if (next) handleSelectEffort(next);
+                } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                  e.preventDefault();
+                  const prev = effortStops[Math.max(0, activeStopIndex - 1)];
+                  if (prev) handleSelectEffort(prev);
+                }
+              }}
+              className="mt-1.5 grid h-8 items-center rounded-card bg-ground p-1"
+              style={{
+                gridTemplateColumns: `repeat(${effortStops.length}, minmax(0, 1fr))`,
+              }}
+            >
+              {effortStops.map((stop) => {
+                const selected = stop.key === activeEffort.key;
+                return (
+                  <button
+                    key={stop.key}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={stop.label}
+                    title={stop.label}
+                    onClick={() => handleSelectEffort(stop)}
+                    className={cx(
+                      "flex h-full items-center justify-center rounded-control transition-[background-color,border-color,box-shadow] cursor-pointer",
+                      "outline-none focus-visible:ring-2 focus-visible:ring-ink",
+                      selected
+                        ? "border border-line-strong bg-surface shadow-rest"
+                        : "hover:bg-ink/4"
+                    )}
+                  >
+                    {!selected && (
+                      <span
+                        aria-hidden
+                        className="h-2.5 w-0.5 rounded-full bg-ink/35"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+    </Popover>
   );
 }

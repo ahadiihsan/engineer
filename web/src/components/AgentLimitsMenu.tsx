@@ -1,219 +1,120 @@
-"use client";
-
 import { RiArrowRightSLine, RiDashboard3Line, RiRefreshLine } from "@remixicon/react";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { Meter, type MeterTone } from "@/components/base/meter/meter";
-import { Popover, PopoverHeader, PopoverTrigger } from "@/components/base/popover/popover";
-import { cx } from "@/utils/cx";
-import type { AgentLimit, NavigationLayout } from "../types";
+import { Button as AriaButton } from "react-aria-components";
+import { IconButton } from "@/ds/Button";
+import { cx } from "@/ds/cx";
+import { Meter } from "@/ds/Meter";
+import { Popover } from "@/ds/Popover";
+import { focusRing } from "@/ds/styles";
+import type { AgentLimit } from "../types";
 import { AgentIcon } from "./AgentIcon";
 
-type QuotaTone = Exclude<MeterTone, "accent">;
+/** At or below this share, a limit is shown as nearly used up. */
+const LOW_PERCENT = 20;
+/** More than this does not fit in the menu button. */
+const MAX_IN_BUTTON = 3;
 
-const quotaDotColors = {
-  success: "bg-notification-success-foreground",
-  warning: "bg-chart-8-active",
-  error: "bg-notification-error-foreground",
-} satisfies Record<QuotaTone, string>;
+type Place = "topbar" | "sidebar" | "rail";
 
-function remainingTone(remaining: number): QuotaTone {
-  if (remaining <= 20) return "error";
-  if (remaining <= 45) return "warning";
-  return "success";
+const BUTTON_LOOKS: Record<Place, string> = {
+  topbar: "h-10 min-w-10 rounded-control px-2",
+  sidebar: "h-10 w-full rounded-card border border-line bg-surface px-1.5 shadow-rest data-hovered:border-line-strong",
+  rail: "size-10 rounded-full border border-line bg-surface shadow-rest data-hovered:border-line-strong",
+};
+
+const windowsOf = (agent: AgentLimit) => (agent.status === "ok" ? agent.windows : []);
+
+function agentState({ available, enabled, status }: AgentLimit): string {
+  if (!available) return "Not installed";
+  if (!enabled) return "Off";
+  return status === "error" ? "Can't read limits" : "Ready";
 }
 
-function AgentLimitsList({ limits, compact }: { limits: AgentLimit[]; compact: boolean }) {
-  const fade = useScrollFade();
-
+function LimitsSummary({ agents, place }: { agents: AgentLimit[]; place: Place }) {
   return (
-    <div className="relative flex min-h-0 flex-col">
-      <ul
-        aria-label="Agent quota windows"
-        tabIndex={0}
-        onScroll={fade.onScroll}
-        className="min-h-0 max-h-104 divide-y divide-separator-border overflow-y-auto overscroll-contain px-5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
-      >
-        {limits.map((agent) => {
-          const windows = agent.status === "ok" ? agent.windows : [];
-          return (
-            <li key={agent.id} className={cx("flex flex-col", compact ? "gap-2 py-3" : "gap-3 py-4")}>
-              <div className={cx("flex items-center gap-x-3 gap-y-1", compact ? "flex-wrap" : "justify-between")}>
-                <div className="flex min-w-0 items-center gap-2">
-                  <AgentIcon runner={agent.id} size={18} />
-                  <span className="text-body-semibold text-text-primary">{agent.label}</span>
-                </div>
-                {windows.length > 0 ? (
-                  !compact ? (
-                    <span className="shrink-0 font-mono text-body-2-regular text-text-secondary">
-                      {Math.round(windows[0].remaining_percent)}% left
-                    </span>
-                  ) : null
-                ) : (
-                  <div className="ms-auto flex shrink-0 items-center gap-1">
-                    <StatusDot
-                      color={
-                        !agent.available || !agent.enabled
-                          ? "yellow"
-                          : agent.status === "error"
-                            ? "yellow"
-                            : "indigo"
-                      }
-                      halo={false}
-                    />
-                    <span className="text-caption-2-regular text-text-tertiary">
-                      {!agent.available
-                        ? "Missing"
-                        : !agent.enabled
-                          ? "Off"
-                          : agent.status === "error"
-                            ? "Auth"
-                            : "Ready"}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {windows.length > 0 ? (
-                <div className="flex flex-col gap-3">
-                  {windows.map((w) => (
-                    <Meter
-                      key={w.label}
-                      aria-label={`${agent.label} ${w.label} remaining`}
-                      value={Math.round(w.remaining_percent)}
-                      maxValue={100}
-                      size={compact ? "md" : "lg"}
-                      tone={remainingTone(w.remaining_percent)}
-                      label={<span className="text-body-2-regular text-text-secondary">{w.label}</span>}
-                      valueLabel={`${Math.round(w.remaining_percent)}%`}
-                    />
-                  ))}
-                </div>
-              ) : agent.note ? (
-                <p className="truncate text-caption-2-regular text-text-tertiary" title={agent.note}>
-                  {agent.note}
-                </p>
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
-      <ScrollFade progress={fade.progress} />
-    </div>
+    <span aria-hidden className={cx("items-center", place === "topbar" ? "hidden gap-3 xl:flex" : "flex w-full justify-between")}>
+      {agents.map(({ id, windows: [{ remaining_percent: left }] }) => (
+        <span key={id} className={cx("flex items-center", place === "topbar" ? "gap-1.5 text-compact" : "gap-1 text-caption")}>
+          <AgentIcon runner={id} size={place === "topbar" ? 16 : 14} />
+          <span className={cx("tabular-nums", left <= LOW_PERCENT && "text-fail")}>{Math.round(left)}%</span>
+        </span>
+      ))}
+      {place === "sidebar" && <RiArrowRightSLine className="size-3.5 shrink-0 rtl:rotate-180" />}
+    </span>
   );
 }
 
-export function AgentLimitsMenu({
-  limits,
-  loading,
-  onRefresh,
-  layout,
-  sidebarCollapsed,
-}: {
+function LimitsList({ limits }: { limits: AgentLimit[] }) {
+  return (
+    <ul aria-label="Agent limits" className="flex flex-col gap-5">
+      {limits.map((agent) => {
+        const windows = windowsOf(agent);
+        return (
+          <li key={agent.id} className="flex flex-col gap-2.5">
+            <div className="flex items-center gap-2">
+              <AgentIcon runner={agent.id} size={18} />
+              <span className="text-label">{agent.label}</span>
+              {windows.length === 0 && <span className="ms-auto text-caption text-ink-soft">{agentState(agent)}</span>}
+            </div>
+            {windows.map(({ label, remaining_percent: left }) => (
+              <Meter
+                key={label}
+                owner={agent.label}
+                label={label}
+                value={Math.round(left)}
+                valueText={`${Math.round(left)}% left`}
+                isLow={left <= LOW_PERCENT}
+              />
+            ))}
+            {windows.length === 0 && agent.note && <p className="text-caption text-ink-soft wrap-anywhere">{agent.note}</p>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+interface AgentLimitsMenuProps {
   limits: AgentLimit[];
-  loading: boolean;
+  isLoading: boolean;
   onRefresh: () => void;
-  layout: NavigationLayout;
-  sidebarCollapsed: boolean;
-}) {
+  place: Place;
+}
+
+/** How much each agent can still be used. */
+export function AgentLimitsMenu({ limits, isLoading, onRefresh, place }: AgentLimitsMenuProps) {
   if (limits.length === 0) return null;
 
-  const usesSidebar = layout === "sidebar";
-  const expandSidebarOnDesktop = usesSidebar && !sidebarCollapsed;
-  const summary = limits
-    .filter((agent) => agent.status === "ok" && agent.windows.length > 0)
-    .slice(0, 3)
-    .map((agent) => ({
-      id: agent.id,
-      label: agent.label,
-      remaining: agent.windows[0].remaining_percent,
-    }));
+  const summary = limits.filter((agent) => windowsOf(agent).length > 0).slice(0, MAX_IN_BUTTON);
+  const hasSummary = summary.length > 0 && place !== "rail";
+  const name = [
+    "Agent limits",
+    ...summary.map(({ label, windows: [first] }) => `${label} ${Math.round(first.remaining_percent)}% left`),
+  ].join(", ");
 
   return (
-    <PopoverTrigger>
-      <Button
-        variant="ghost"
-        aria-label={["Agent remaining usage limits", ...summary.map(
-          ({ label, remaining }) => `${label} ${Math.round(remaining)}% left`,
-        )].join(", ")}
-        className={cx(
-          "group h-11 min-w-11 px-2 md:h-10 md:min-w-10",
-          usesSidebar
-            ? cx(
-                "rounded-full border border-separator-border bg-background-primary-default px-0 shadow-xs hover:bg-background-primary-hover aria-expanded:border-text-primary",
-                expandSidebarOnDesktop && "lg:w-full lg:rounded-xl lg:px-1 lg:focus-visible:ring-offset-0",
-                expandSidebarOnDesktop && summary.length > 0 && "lg:[&>span]:w-full lg:[&>span]:px-0",
-              )
-            : "rounded-lg bg-transparent hover:bg-transparent active:bg-transparent",
-        )}
-      >
-        <RiDashboard3Line
-          aria-hidden
+    <Popover
+      title="Agent limits"
+      placement={place === "topbar" ? "bottom end" : "end bottom"}
+      action={<IconButton icon={RiRefreshLine} label="Refresh agent limits" isPending={isLoading} onPress={onRefresh} />}
+      trigger={
+        <AriaButton
           className={cx(
-            "size-5 text-foreground-icon-secondary group-hover:text-foreground-icon-primary",
-            summary.length > 0 && (expandSidebarOnDesktop ? "lg:hidden" : !usesSidebar && "xl:hidden"),
+            "flex shrink-0 cursor-pointer items-center justify-center text-ink-soft transition-colors duration-150 data-hovered:text-ink",
+            BUTTON_LOOKS[place],
+            focusRing,
           )}
-        />
-        {summary.length > 0 && (!usesSidebar || expandSidebarOnDesktop) && (
-          <span aria-hidden className={cx(
-            "hidden items-center",
-            usesSidebar ? "w-full justify-between gap-px lg:flex" : "gap-3 xl:flex",
-          )}>
-            {summary.map(({ id, label, remaining }) => (
-              <span
-                key={id}
-                title={`${label} ${Math.round(remaining)}% left`}
-                className={cx(
-                  "flex items-center text-text-secondary group-hover:text-text-primary",
-                  usesSidebar
-                    ? "gap-0.5 text-caption-1-medium not-first:border-s not-first:border-separator-border not-first:ps-1"
-                    : "gap-1.5 text-body-2-medium",
-                )}
-              >
-                <AgentIcon runner={id} size={usesSidebar ? 12 : 16} />
-                <span className="tabular-nums">{Math.round(remaining)}%</span>
-                <StatusDot
-                  halo={false}
-                  className={cx(
-                    usesSidebar ? "size-1.5" : "size-2",
-                    quotaDotColors[remainingTone(remaining)],
-                  )}
-                />
-              </span>
-            ))}
-            {usesSidebar && <RiArrowRightSLine className="size-3 shrink-0 text-foreground-icon-tertiary rtl:rotate-180" />}
-          </span>
-        )}
-      </Button>
-
-      <Popover
-        showArrow
-        placement={usesSidebar ? "end bottom" : "bottom end"}
-        className={cx("p-0", usesSidebar ? "w-80 max-w-[calc(100vw-5.5rem)] rounded-xl" : "w-72")}
-        dialogClassName="max-h-[inherit] gap-0 p-0"
-      >
-        <div className={cx(
-          "flex shrink-0 items-center justify-between gap-3 px-5",
-          usesSidebar ? "pb-0 pt-2" : "border-b border-separator-border py-4",
-        )}>
-          <PopoverHeader
-            title={<span className="text-headline-semibold">Agent Limits</span>}
-            description={usesSidebar ? undefined : "Live quota windows"}
+        >
+          <span className="sr-only">{name}</span>
+          {/* Without room for the numbers, the icon stands in for them. */}
+          <RiDashboard3Line
+            aria-hidden
+            className={cx("size-5", hasSummary && (place === "topbar" ? "xl:hidden" : "hidden"))}
           />
-          <Button
-            variant="ghost"
-            iconOnly
-            leadingIcon={RiRefreshLine}
-            onClick={onRefresh}
-            disabled={loading}
-            aria-label="Refresh agent usage limits"
-            title="Refresh agent usage limits"
-            className={cx("size-11 rounded-lg bg-transparent text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary", loading && "motion-safe:[&>svg]:animate-spin")}
-          />
-        </div>
-        <AgentLimitsList limits={limits} compact={usesSidebar} />
-      </Popover>
-    </PopoverTrigger>
+          {hasSummary && <LimitsSummary agents={summary} place={place} />}
+        </AriaButton>
+      }
+    >
+      <LimitsList limits={limits} />
+    </Popover>
   );
 }

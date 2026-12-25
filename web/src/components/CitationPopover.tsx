@@ -148,30 +148,30 @@ export function CitationPopover({
         visibility: position ? "visible" : "hidden",
         maxHeight: "calc(100vh - 16px)",
       }}
-      className="z-50 w-72 max-w-[calc(100vw-16px)] overflow-y-auto rounded-xl border border-separator-border bg-background-primary-default p-3 text-start text-text-primary shadow-lg"
+      className="z-50 w-72 max-w-[calc(100vw-16px)] overflow-y-auto rounded-card border border-line bg-surface p-3 text-start text-ink shadow-float"
     >
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center gap-2">
-          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-separator-border bg-background-secondary-default text-caption-2-semibold tabular-nums text-text-secondary">
+          <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-line bg-ground text-micro font-semibold tabular-nums text-ink-soft">
             {citation.id}
           </span>
-          <span className="rounded-md bg-accent-50 px-1.5 py-0.5 text-caption-2-semibold text-accent-600">
+          <span className="rounded-md bg-ink/4 px-1.5 py-0.5 text-micro font-semibold text-ink">
             {citation.kind === "code" ? "Code" : "Resource"}
           </span>
         </div>
         {primaryTitle && (
-          <div className="text-caption-1-semibold text-text-primary wrap-anywhere">
+          <div className="text-caption font-semibold text-ink wrap-anywhere">
             {primaryTitle}
           </div>
         )}
         {citation.symbol && citation.symbol !== primaryTitle && (
-          <div className="text-caption-2-medium text-text-tertiary wrap-anywhere">{citation.symbol}</div>
+          <div className="text-micro text-ink-soft wrap-anywhere">{citation.symbol}</div>
         )}
         {rangeLabel && (
-          <div className="text-caption-2-medium text-text-tertiary">{rangeLabel}</div>
+          <div className="text-micro text-ink-soft">{rangeLabel}</div>
         )}
         {excerpt && (
-          <p className="line-clamp-4 text-caption-1-regular text-text-secondary wrap-anywhere">
+          <p className="line-clamp-4 text-caption font-normal text-ink-soft wrap-anywhere">
             {excerpt}
           </p>
         )}

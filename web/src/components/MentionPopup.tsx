@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { MENU_ITEM, MENU_ITEM_ACTIVE } from "@/components/base/dropdown/menu-styles";
-import { cx } from "@/utils/cx";
 import type {
   MentionFileItem,
   MentionFilesResponse,
   MentionIssuesResponse,
 } from "../types";
 import { mentionIcon, mentionToken } from "../utils/mentions";
+import { cx } from "@/ds/cx";
+import { floatBox, floatRow } from "@/ds/styles";
 
 const ISSUE_PREFIX = "gh-";
 
@@ -161,18 +161,16 @@ export function MentionPopup({ workspace, query, onClose, onSelect }: MentionPop
     <div
       role="listbox"
       aria-label={source === "issues" ? "GitHub issue mentions" : "File mentions"}
-      className={cx(
-        "absolute inset-x-0 bottom-full z-110 mb-2 max-h-72 overflow-y-auto rounded-2xl border border-border-button-default bg-background-primary-default p-1.5 shadow-dropdown",
-      )}
+      className={cx("absolute inset-x-0 bottom-full z-110 mb-2 max-h-72 overflow-y-auto p-1.5", floatBox)}
     >
       <div ref={listRef} className="flex w-full flex-col gap-0.5 outline-none">
         {failed && (
-          <div className="px-2.5 py-2 text-body-2-regular text-text-tertiary">
+          <div className="px-2.5 py-2 text-compact font-normal text-ink-soft">
             Couldn&apos;t load {source}.
           </div>
         )}
         {isEmpty && (
-          <div className="px-2.5 py-2 text-body-2-regular text-text-tertiary">
+          <div className="px-2.5 py-2 text-compact font-normal text-ink-soft">
             No {source} match.
           </div>
         )}
@@ -200,37 +198,33 @@ export function MentionPopup({ workspace, query, onClose, onSelect }: MentionPop
                 onSelect(item);
               }}
               onMouseEnter={() => setHighlight(idx)}
-              className={cx(
-                MENU_ITEM,
-                "gap-2.5 px-2.5 py-1.5 text-start",
-                idx === highlight && MENU_ITEM_ACTIVE,
-              )}
+              className={cx("flex w-full items-center gap-2.5 px-2.5 py-1.5 text-start text-ink", floatRow, idx === highlight && "bg-ink/6")}
             >
               <Icon
                 aria-hidden
-                className="size-4 shrink-0 text-foreground-icon-tertiary"
+                className="size-4 shrink-0 text-ink-soft"
               />
               {isIssue ? (
-                <span className="min-w-0 flex-1 truncate text-body-2-regular">
-                  <span className="text-text-tertiary">#{issueNumber}</span>
-                  <span className="text-text-tertiary"> · </span>
-                  <span className="text-text-primary">{item.title}</span>
+                <span className="min-w-0 flex-1 truncate text-compact font-normal">
+                  <span className="text-ink-soft">#{issueNumber}</span>
+                  <span className="text-ink-soft"> · </span>
+                  <span className="text-ink">{item.title}</span>
                 </span>
               ) : (
-                <span className="min-w-0 flex-1 text-body-2-regular">
-                  <span className="text-text-tertiary">{item.target}/</span>
-                  {dirPart && <span className="text-text-tertiary">{dirPart}</span>}
-                  <span className="text-text-primary">{basename}</span>
+                <span className="min-w-0 flex-1 text-compact font-normal">
+                  <span className="text-ink-soft">{item.target}/</span>
+                  {dirPart && <span className="text-ink-soft">{dirPart}</span>}
+                  <span className="text-ink">{basename}</span>
                 </span>
               )}
-              <span className="max-w-[10rem] shrink-0 truncate rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-2-medium text-text-tertiary">
+              <span className="max-w-[10rem] shrink-0 truncate rounded-md bg-ink/6 px-1.5 py-0.5 text-micro text-ink-soft">
                 {isIssue ? repo : item.kind === "dir" ? "dir" : "file"}
               </span>
             </button>
           );
         })}
         {loading && items.length === 0 && (
-          <div className="px-2.5 py-2 text-body-2-regular text-text-tertiary">Loading…</div>
+          <div className="px-2.5 py-2 text-compact font-normal text-ink-soft">Loading…</div>
         )}
       </div>
     </div>
