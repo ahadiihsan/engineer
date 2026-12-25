@@ -12,7 +12,8 @@ use chrono::Utc;
 use engineer_core::config::{init_workspace, WorkspaceConfig};
 use engineer_icm::engine::{start_run, CompleteNodeInput, NodeAction, RunCommand};
 use engineer_icm::model::{
-    ManagedTaskStatus, PolicyScope, RunExecutionState, TaskExecRecord, TaskExecStatus, WorkflowDef,
+    ManagedTaskStatus, NodeExecStatus, PolicyScope, RunExecutionState, TaskExecRecord,
+    TaskExecStatus, WorkflowDef,
 };
 use engineer_icm::{IcmStore, NewTask, OpenRun, TaskChanges};
 use serde_json::{json, Value};
@@ -642,4 +643,93 @@ async fn a_restart_marks_running_tasks_as_interrupted_even_beside_damaged_items(
     assert!(why.is_some_and(|why| why.contains("ecplane stopped")));
     assert_eq!(records.tasks["t-2"].status, TaskExecStatus::Merged);
     assert!(env.worktree("t-1").exists());
+}
+
+impl Env {
+    /// Merges a task of `build`, has `review` send the work back to `spec`, and finishes `spec`
+    /// again, so that `build` can start its second attempt with `t-1` still to be reconciled.
+    async fn sent_back_after_a_merge(&self) {
+        self.running_task("t-1");
+        self.change(|open| {
+            let mut task = open.required_task("t-1").expect("task").clone();
+            task.meta.status = ManagedTaskStatus::Done;
+            open.save_task(&task).expect("save task");
+            let mut records = open.execution.clone();
+            records.active = false;
+            records.tasks.get_mut("t-1").expect("record").status = TaskExecStatus::Merged;
+            let trunk = json!({
+                "repo": "app", "base_branch": "main", "trunk_branch": "icm/run-1/trunk",
+                "merged_tasks": ["t-1"],
+            });
+            let trunk = serde_json::from_value(trunk).expect("trunk");
+            records.trunks.insert("app".to_owned(), trunk);
+            open.save_execution(records).expect("save record");
+            send_back(open, "review", 1);
+        });
+        self.change(|open| start(open, &self.ws, "spec", 2));
+        self.change(|open| finish(open, "spec", 2));
+    }
+
+    async fn keep(&self, task_id: &str) {
+        let body = json!({ "action": "retain", "actor_id": "alice" });
+        let (status, reply) = self.post(&format!("tasks/{task_id}/reconcile"), body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["meta"]["status"], "done");
+    }
+
+    async fn start_build(&self) {
+        let (status, reply) = self
+            .post("nodes/build/start", json!({ "expected_attempt": 2 }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+
+    fn build_status(&self) -> NodeExecStatus {
+        let run = self.store().load_run("wi-1", "run-1").expect("run");
+        run.latest_execution("build").expect("build").status
+    }
+}
+
+#[tokio::test]
+async fn a_step_with_only_kept_work_finishes_by_itself() {
+    let kept_last = setup();
+    kept_last.sent_back_after_a_merge().await;
+    kept_last.start_build().await;
+    assert_eq!(kept_last.build_status(), NodeExecStatus::Running);
+    kept_last.keep("t-1").await;
+    assert_eq!(kept_last.build_status(), NodeExecStatus::Completed);
+
+    let kept_first = setup();
+    kept_first.sent_back_after_a_merge().await;
+    kept_first.keep("t-1").await;
+    kept_first.start_build().await;
+    assert_eq!(kept_first.build_status(), NodeExecStatus::Completed);
+}
+
+#[tokio::test]
+async fn a_step_that_was_itself_sent_back_waits_for_a_change() {
+    let env = setup();
+    env.sent_back_after_a_merge().await;
+    env.change(|open| {
+        let mut run = open.run.clone();
+        let build = run.latest_execution_mut("build").expect("build");
+        build.revision_reason = Some("a test is missing".to_owned());
+        env.store().save_run(&run).expect("save run");
+    });
+    env.start_build().await;
+    env.keep("t-1").await;
+    assert_eq!(env.build_status(), NodeExecStatus::Running);
+}
+
+#[tokio::test]
+async fn a_step_that_is_tried_again_does_not_finish_without_a_decision_to_keep_its_work() {
+    let env = setup();
+    env.sent_back_after_a_merge().await;
+    env.change(|open| {
+        let mut task = open.required_task("t-1").expect("task").clone();
+        task.meta.status = ManagedTaskStatus::Done;
+        open.save_task(&task).expect("save task");
+    });
+    env.start_build().await;
+    assert_eq!(env.build_status(), NodeExecStatus::Running);
 }

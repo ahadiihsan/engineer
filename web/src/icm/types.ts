@@ -616,10 +616,21 @@ export interface TrunkState {
   merged_tasks: string[];
   integrated: boolean;
   handoff_pr_url?: string | null;
+  verification?: TrunkVerification | null;
+}
+
+/** The result of the last check of a trunk. */
+export interface TrunkVerification {
+  commit: string;
+  outcome: "passed" | "failed" | "no_command";
+  exit_code?: number | null;
+  /** The end of what the command printed. */
+  output?: string | null;
+  checked_at: string;
 }
 
 /** What the last check of a trunk says about the code that is on it now. */
-export type TrunkCheck = "not_checked" | "no_command" | "passed" | "failed" | "outdated";
+export type TrunkCheck = "not_checked" | "no_command" | "running" | "passed" | "failed" | "outdated";
 
 export interface RunExecutionState {
   active: boolean;
@@ -744,6 +755,8 @@ export interface RunDetailDto extends WorkflowRun {
   execution_state: RunExecutionState;
   /** How the check of each trunk stands, by repository. */
   trunk_checks: Record<string, TrunkCheck>;
+  /** Whether the workspace only integrates code that passed its check. */
+  requires_passing_check: boolean;
 }
 
 export type SessionBoundary =

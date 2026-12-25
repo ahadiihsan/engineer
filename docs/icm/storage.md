@@ -103,6 +103,7 @@ Tasks and delivery, in `handlers_tasks.rs` and `handlers_runtime_ext.rs`:
 | `/runs/{run_id}/tasks/{task_id}/revise-scope` | POST |
 | `/runs/{run_id}/execution/start` | POST |
 | `/runs/{run_id}/execution/stop` | POST |
+| `/runs/{run_id}/trunks/{repo}/check` | POST |
 | `/runs/{run_id}/trunks/{repo}/integrate` | POST |
 
 ## Errors

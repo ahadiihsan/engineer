@@ -2775,6 +2775,7 @@ fn a_step_that_needs_verified_work_says_so_and_nothing_else() {
         commit: "abc".into(),
         command: None,
         exit_code: Some(0),
+        output: None,
         checked_at: t0(),
     });
     complete(&mut run, &trunks).unwrap();

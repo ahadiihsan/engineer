@@ -22,6 +22,8 @@ export interface WorkspaceSettingsBody {
   folders: string[];
   /** Addresses of GitHub organization Projects. */
   projects: string[];
+  /** The commands that changed, by folder. An empty one removes it. */
+  check_commands: Record<string, string>;
   dev_execution: DevExecutionConfig;
 }
 

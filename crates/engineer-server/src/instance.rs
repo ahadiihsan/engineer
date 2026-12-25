@@ -152,6 +152,12 @@ fn find_listening_pid_on_port(port: u16) -> Option<u32> {
     }
 }
 
+/// An instance that is checking code needs a moment to remove its copy of that code.
+#[cfg(unix)]
+const STOP_LIMIT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 async fn stop_existing_engineer(pid: u32, port: u16) -> bool {
     if !is_engineer_process(pid) {
         return false;
@@ -166,11 +172,12 @@ async fn stop_existing_engineer(pid: u32, port: u16) -> bool {
             .stderr(Stdio::null())
             .status();
 
-        for _ in 0..60 {
+        let polls = STOP_LIMIT.as_millis() / STOP_POLL_INTERVAL.as_millis();
+        for _ in 0..polls {
             if !is_process_alive(pid) {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(STOP_POLL_INTERVAL).await;
         }
 
         let _ = Command::new("kill")
@@ -268,7 +275,22 @@ pub async fn bind_with_takeover(
     ))
 }
 
-/// Resolves on Ctrl-C (SIGINT) or Unix SIGTERM so `engineer ui` shuts down cleanly
+/// Resolves when the terminal ecplane runs in is closed. Without a terminal it never does, so that
+/// `nohup` keeps working.
+#[cfg(unix)]
+async fn terminal_closed() {
+    use tokio::signal::unix::{signal, SignalKind};
+    // Listening replaces what the process inherited, so it must not happen without a terminal.
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            hangup.recv().await;
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
+/// Resolves on Ctrl-C (SIGINT), a closed terminal or Unix SIGTERM so `engineer ui` shuts down cleanly
 /// when replaced by a newer instance or stopped by the user.
 pub async fn shutdown_signal() {
     let ctrl_c = async {
@@ -288,10 +310,15 @@ pub async fn shutdown_signal() {
 
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    #[cfg(unix)]
+    let hangup = terminal_closed();
+    #[cfg(not(unix))]
+    let hangup = std::future::pending::<()>();
 
     tokio::select! {
         () = ctrl_c => {},
         () = terminate => {},
+        () = hangup => {},
     }
 }
 

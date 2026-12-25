@@ -4,7 +4,11 @@
 //! work-item state machine: it MUST NOT import `crate::orchestrator` or
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
+mod auto_finish;
 mod chat_sessions;
+mod check_runner;
+#[cfg(test)]
+mod check_runner_tests;
 pub(crate) mod dto;
 pub mod git;
 pub(crate) mod handlers_batch;
@@ -35,6 +39,7 @@ use engineer_icm::{IcmStore, Workplace};
 use tokio::sync::Mutex;
 
 use crate::http::ApiError;
+use crate::icm::check_runner::CheckRunner;
 use crate::icm::supervisor::{RunKey, Supervisor};
 use crate::AppState;
 
@@ -43,6 +48,7 @@ use crate::AppState;
 pub struct IcmService {
     run_locks: Mutex<HashMap<RunKey, Arc<Mutex<()>>>>,
     supervisor: Supervisor,
+    pub(crate) checks: CheckRunner,
 }
 
 impl IcmService {

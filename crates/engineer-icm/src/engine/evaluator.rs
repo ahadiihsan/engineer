@@ -759,6 +759,7 @@ mod tests {
                 commit: "abc".into(),
                 command: None,
                 exit_code: None,
+                output: None,
                 checked_at: chrono::DateTime::UNIX_EPOCH,
             }),
         };

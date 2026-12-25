@@ -88,15 +88,24 @@ After a restart, tasks that were running are interrupted. No agent starts again 
 
 ## Verification
 
-`icm_run_verification` runs the `verify_cmd` of a repository on the trunk, in a separate checkout of that exact commit. ecplane records the result itself, so `trunks.all_verified` does not depend on what an agent writes in its report.
+The check of a repository is its `verify_cmd`, "Check command" in the workspace settings. It runs on the trunk, in a separate checkout of that exact commit. The command must therefore also install what it needs, for example `npm ci && npm test`. ecplane records the result itself, so `trunks.all_verified` does not depend on what an agent writes in its report.
 
-- If the run has no trunk for the repository yet, the command runs in your own checkout, and nothing is recorded.
-- The run is locked while the command runs. Other changes to it may be refused until then.
-- Without a `verify_cmd`, nothing is run. This is recorded and does not count as a failure.
+A check starts in one of three ways:
+
+- By itself, once every task in the repository is merged or cancelled. If more is merged later, it runs again. The workspace setting "Run the check automatically" (`dev_execution.check_automatically`, on by default) turns this off.
+- When a person presses "Run check".
+- When an agent calls `icm_run_verification`. It can also do so from a step that is finished; the step's documents do not change then.
+
+Good to know:
+
+- Work can be merged while a check runs. ecplane then checks the new code before it shows a result.
+- If ecplane stops during a check, there is no result. The check starts again when somebody opens the run.
+- A check ends after 60 minutes and counts as failed. The last 8,000 characters of the output are kept and shown.
 - Merging another task clears the result, so the trunk counts as not checked again.
-- An agent can also run it from a step that is finished. The step's documents do not change then.
+- Without a `verify_cmd`, nothing is run. The page says so, and it does not count as a failure.
+- If the run has no trunk for the repository yet, `icm_run_verification` runs the command in your own checkout and records nothing.
 
-By default the check only informs. The page shows next to the integrate button whether it passed, failed, did not run yet, or is outdated because the trunk was changed outside ecplane since, and a person can integrate anyway. There are two ways to insist on it:
+By default the check only informs. The page shows next to the integrate button whether it is running, passed, failed or did not run yet. It is outdated when the trunk was changed outside ecplane, or the command was changed, since. A person can integrate anyway. There are two ways to insist on it:
 
 - The workspace setting "Require a passing check before integrating" (`dev_execution.require_passing_check`, off by default). Both ways to integrate are then refused unless the check passed on the trunk's current commit. A repository without a `verify_cmd` cannot be integrated while the setting is on.
 - `trunks.all_verified` on the edge before delivery, as `builtin_parity` does. That keeps the workflow from reaching delivery, whatever the setting says.

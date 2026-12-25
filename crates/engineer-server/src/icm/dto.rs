@@ -164,6 +164,8 @@ pub(crate) struct RunDetailDto {
     pub(crate) execution_state: RunExecutionState,
     /// How the check of each trunk stands, by repository.
     pub(crate) trunk_checks: BTreeMap<String, TrunkCheck>,
+    /// The workspace only integrates a trunk that passed its check.
+    pub(crate) requires_passing_check: bool,
 }
 
 /// Response body for `GET .../runs/{run_id}/nodes/{node_id}/context` and `/start`.

@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod context_resources;
+mod ending;
 mod icm;
+mod icm_verification;
 mod sql_bridge;
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +58,7 @@ pub struct JsonRpcError {
 
 /// Runs the MCP server over stdio (newline-delimited JSON-RPC 2.0).
 pub async fn serve_stdio(global_config_path: PathBuf, cwd: PathBuf) -> std::io::Result<()> {
+    ending::watch();
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();

@@ -439,6 +439,9 @@ pub struct TrunkVerification {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The last part of what the command wrote, so that a person can see why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub checked_at: DateTime<Utc>,
 }
 
@@ -460,4 +463,17 @@ pub struct RunExecutionState {
     pub trunks: BTreeMap<String, TrunkState>,
     #[serde(default)]
     pub tasks: BTreeMap<String, TaskExecRecord>,
+}
+
+impl RunExecutionState {
+    /// Records what ecplane itself saw when it checked a trunk, so that nothing rests on what an
+    /// agent writes in its report. Without a trunk there is no merged work to say anything about.
+    #[must_use]
+    pub fn with_trunk_check(&self, repo: &str, check: TrunkVerification) -> Self {
+        let mut recorded = self.clone();
+        if let Some(trunk) = recorded.trunks.get_mut(repo) {
+            trunk.verification = Some(check);
+        }
+        recorded
+    }
 }

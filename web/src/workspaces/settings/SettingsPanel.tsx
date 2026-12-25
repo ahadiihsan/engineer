@@ -6,6 +6,7 @@ import { WorkspaceBranchPicker } from "../../components/WorkspaceBranchPicker";
 import type { WorkspaceSummary } from "../../types";
 import { useAction } from "../../utils/useAction";
 import { openFolder, saveSettings } from "../api";
+import { ChecksSection } from "./ChecksSection";
 import { DefaultModel } from "./DefaultModel";
 import { ExecutionSection } from "./ExecutionSection";
 import { FoldersSection } from "./FoldersSection";
@@ -137,6 +138,7 @@ export function SettingsPanel({ workspace, onChanged, onDirtyChange, onManageFil
               <DefaultModel agent={draft.execution.default_agent} labelId={labelId} onChange={change} isDisabled={isDisabled} />
             )}
           />
+          <ChecksSection draft={draft} onChange={change} isDisabled={isDisabled} />
           {saving.error && <Notice tone="error">{saving.error}</Notice>}
         </div>
       </div>

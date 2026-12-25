@@ -34,6 +34,8 @@ use engineer_icm::{validate_slug, IcmStore, OpenRun};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::http::ApiError;
+use crate::icm::auto_finish::{complete_when_all_kept, has_kept_work, FinishedBy};
+use crate::icm::check_runner::start_checks_when_seen;
 use crate::icm::dto::{
     ApproveNodeRequest, ArtifactWriteQuery, ArtifactWriteResponse, AttemptRequest,
     CompleteNodeRequest, CreateRunRequest, CreateWorkItemRequest, HumanInputRequest,
@@ -43,7 +45,7 @@ use crate::icm::dto::{
 use crate::icm::handlers_definitions::enforcement_summary;
 use crate::icm::settle::settle;
 use crate::icm::supervisor::RunKey;
-use crate::icm::trunk_check::trunk_checks;
+use crate::icm::trunk_check::TrunkCheck;
 use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
@@ -215,6 +217,7 @@ pub(super) async fn commit(
 }
 
 pub(crate) fn build_run_detail(
+    state: &AppState,
     ws: &WorkspaceConfig,
     store: &IcmStore,
     run: &WorkflowRun,
@@ -243,12 +246,20 @@ pub(crate) fn build_run_detail(
         work_item: work_item.clone(),
         workflow: workflow.clone(),
         context_drift,
-        trunk_checks: trunk_checks(ws, &execution_state),
+        trunk_checks: TrunkCheck::of_run(
+            state,
+            ws,
+            store,
+            (&run.work_item_id, &run.id),
+            &execution_state,
+        ),
+        requires_passing_check: ws.dev_execution.require_passing_check,
         execution_state,
     })
 }
 
 fn build_run_detail_from_store(
+    state: &AppState,
     ws: &WorkspaceConfig,
     store: &IcmStore,
     work_item_id: &str,
@@ -258,7 +269,7 @@ fn build_run_detail_from_store(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    build_run_detail(ws, store, run, &work_item, &wf)
+    build_run_detail(state, ws, store, run, &work_item, &wf)
 }
 
 pub(crate) fn resolve_preview_snapshot_for_context(
@@ -575,7 +586,7 @@ async fn create_run(
         start_run(run_id, &work_item, &wf, pinned_policies, Utc::now()).map_err(icm_err_to_api)?;
     let work_item = save_new_run(&store, work_item, &run)?;
 
-    let detail = build_run_detail(&ws, &store, &run, &work_item, &wf)?;
+    let detail = build_run_detail(&state, &ws, &store, &run, &work_item, &wf)?;
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
@@ -590,7 +601,10 @@ async fn get_run(
     let run = store
         .load_run(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    start_checks_when_seen(&state, &key, &store).await;
     Ok(Json(build_run_detail_from_store(
+        &state,
         &ws,
         &store,
         &work_item_id,
@@ -684,13 +698,18 @@ async fn start_node_handler(
 
     let key = RunKey::new(&workspace, &work_item_id, &run_id);
     let (_inproc, mut open) = open_run(&state, &key, &store).await?;
-    open.start_node(
-        &workplace_of(&ws),
-        &node_id,
-        body.expected_attempt,
-        Utc::now(),
-    )
-    .map_err(icm_err_to_api)?;
+    let now = Utc::now();
+    open.start_node(&workplace_of(&ws), &node_id, body.expected_attempt, now)
+        .map_err(icm_err_to_api)?;
+    let by = FinishedBy {
+        actor_id: "ecplane".to_owned(),
+        actor_role: None,
+    };
+    if has_kept_work(&open, &node_id)
+        && complete_when_all_kept(&mut open, &node_id, by, now).map_err(icm_err_to_api)?
+    {
+        settle(&state, &key, &mut open, now).await;
+    }
 
     Ok(Json(build_node_context_response(
         &store,
@@ -890,6 +909,7 @@ async fn complete_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,
@@ -960,6 +980,7 @@ async fn approve_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,
@@ -986,6 +1007,7 @@ async fn retry_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,
@@ -1012,6 +1034,7 @@ async fn reopen_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,
@@ -1046,6 +1069,7 @@ async fn revision_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,
@@ -1118,6 +1142,7 @@ async fn resolve_reconciliation_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &state,
         &ws,
         &store,
         &open.run,

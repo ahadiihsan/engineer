@@ -77,7 +77,7 @@ pub(super) fn can_retry(exec: &NodeExecution) -> bool {
 
 /// Whether the latest attempt is there because somebody sent work back to this step or reopened it.
 /// Only reopening replaces an attempt within one epoch.
-pub(super) fn was_asked_again(run: &WorkflowRun, node_id: &str) -> bool {
+pub fn was_asked_again(run: &WorkflowRun, node_id: &str) -> bool {
     let Some(latest) = run.latest_execution(node_id) else {
         return false;
     };
