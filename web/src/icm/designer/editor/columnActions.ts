@@ -13,8 +13,8 @@ export function getColumnActions(
   { flow }: CanvasView,
 ) {
   const {
-    allColumns, columns, hasNamedColumns, showUngrouped, effectiveCanvasWidth, availableCanvasWidth, nodeGroupMap, countsByColumn,
-    setColumnOrder, setShowUngrouped, setUngroupedCollapsed, setColumnToRemove, setAutoVertical,
+    allColumns, columns, hasNamedColumns, effectiveCanvasWidth, availableCanvasWidth, nodeGroupMap, countsByColumn,
+    setColumnOrder, setUngroupedCollapsed, setColumnToRemove, setAutoVertical,
   } = board;
 
   function addColumn() {
@@ -25,7 +25,7 @@ export function getColumnActions(
       index += 1;
       candidate = `Stage ${index}`;
     }
-    setColumnOrder((prev) => [...deriveBoardColumns(draft.nodes, draft.edges, prev, showUngrouped), candidate]);
+    setColumnOrder((prev) => [...deriveBoardColumns(draft.nodes, draft.edges, prev), candidate]);
     if (namedCount === 0) {
       const hasUngroupedWork = draft.nodes.some(isUngroupedWork);
       if (!hasUngroupedWork) setUngroupedCollapsed(true);
@@ -73,7 +73,6 @@ export function getColumnActions(
 
     setColumnOrder(columns.filter((column) => column !== name && !isUngroupedColumn(column)));
     if (hasNodes) {
-      setShowUngrouped(true);
       setUngroupedCollapsed(false);
       setAutoVertical(true);
     }
@@ -114,7 +113,7 @@ export function getColumnActions(
       (node) => node.id !== nodeId && isUngroupedWork(node),
     );
     setColumnOrder((prev) => {
-      const existing = deriveBoardColumns(draft.nodes, draft.edges, prev, showUngrouped);
+      const existing = deriveBoardColumns(draft.nodes, draft.edges, prev);
       return existing.includes(name) ? prev : [...existing, name];
     });
     if (!hasNamedColumns && !otherUngroupedWork) {
@@ -133,10 +132,7 @@ export function getColumnActions(
       nodes: current.nodes.map((node) => node.id === nodeId ? { ...node, ...patch } : node),
     }));
     if ("board_group" in patch) {
-      if (!patch.board_group) {
-        setShowUngrouped(true);
-        setUngroupedCollapsed(false);
-      }
+      if (!patch.board_group) setUngroupedCollapsed(false);
       setAutoVertical(true);
     }
   }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { OnNodesChange } from "@xyflow/react";
+import type { NodeChange, OnNodesChange } from "@xyflow/react";
 import type { NodeDef, WorkflowDef } from "../../types";
 import { computeVerticalColumnLayout, isUngroupedColumn, VERTICAL_NODE_WIDTH } from "../boardColumns";
 import type { FlowNode } from "../CustomNodes";
@@ -9,20 +9,30 @@ import type { BoardColumns } from "./useBoardColumns";
 import type { CanvasView } from "./useCanvasView";
 import type { WorkflowDraft } from "./useWorkflowDraft";
 
-type NodeSizes = Record<string, { width: number; height: number }>;
+interface CardSize {
+  width: number;
+  height: number;
+}
+
+type NodeSizes = Record<string, CardSize>;
+
+/** The size a card has on screen, or a guess until it has been drawn once. */
+function cardSize(node: NodeDef, measured: NodeSizes): CardSize {
+  return measured[node.id] ?? { width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) };
+}
 
 export type NodeLayout = ReturnType<typeof useNodeLayout>;
 
 /** The sizes that React Flow measured, or null when none of them changed. */
-function collectSizeChanges(changes: Parameters<OnNodesChange<FlowNode>>[0], measuredSizes: NodeSizes): NodeSizes | null {
+function collectSizeChanges(changes: Iterable<NodeChange<FlowNode>>, sizes: NodeSizes): NodeSizes | null {
   let nextSizes: NodeSizes | null = null;
   for (const change of changes) {
     if (change.type === "dimensions" && change.dimensions && change.dimensions.width > 0 && change.dimensions.height > 0) {
-      const prev = measuredSizes[change.id];
+      const prev = sizes[change.id];
       const w = Math.round(change.dimensions.width);
       const h = Math.round(change.dimensions.height);
       if (!prev || Math.abs(prev.width - w) > 1 || Math.abs(prev.height - h) > 1) {
-        if (!nextSizes) nextSizes = { ...measuredSizes };
+        if (!nextSizes) nextSizes = { ...sizes };
         nextSizes[change.id] = { width: w, height: h };
       }
     }
@@ -31,9 +41,16 @@ function collectSizeChanges(changes: Parameters<OnNodesChange<FlowNode>>[0], mea
 }
 
 /** Which nodes and connections show, where they are, and what moving them does to the draft. */
-export function useNodeLayout({ draft, updateDraft, busy }: WorkflowDraft, board: BoardColumns, { flow }: CanvasView) {
+export function useNodeLayout(
+  { draft, updateDraft, busy }: WorkflowDraft,
+  board: BoardColumns,
+  { flow }: CanvasView,
+  selectedId: string | null,
+) {
   const { columns, colWidth, nodeGroupMap, isUngroupedCollapsed, isAutoVertical, setAutoVertical } = board;
   const [measuredSizes, setMeasuredSizes] = useState<NodeSizes>({});
+  /** Sizes from while a card was not selected. A selected card is taller, and the others must not move for that. */
+  const [restingSizes, setRestingSizes] = useState<NodeSizes>({});
 
   const visibleNodeList = useMemo(
     () => (isUngroupedCollapsed
@@ -49,8 +66,8 @@ export function useNodeLayout({ draft, updateDraft, busy }: WorkflowDraft, board
 
   const visualPositions = useMemo(() => {
     if (!isAutoVertical) return null;
-    return computeVerticalColumnLayout(draft.nodes, draft.edges, columns, colWidth);
-  }, [isAutoVertical, draft.nodes, draft.edges, columns, colWidth]);
+    return computeVerticalColumnLayout(draft.nodes, draft.edges, columns, colWidth, (node) => cardSize(node, restingSizes).height);
+  }, [isAutoVertical, draft.nodes, draft.edges, columns, colWidth, restingSizes]);
 
   const branchMetaByNode = useMemo(() => getBranchMeta(draft.edges), [draft.edges]);
 
@@ -59,7 +76,7 @@ export function useNodeLayout({ draft, updateDraft, busy }: WorkflowDraft, board
       visibleNodeList,
       visibleEdgeList,
       (node) => visualPositions?.get(node.id) ?? { x: node.position_x, y: node.position_y },
-      (node) => measuredSizes[node.id] ?? { width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) },
+      (node) => cardSize(node, measuredSizes),
     ),
     [visibleNodeList, visibleEdgeList, visualPositions, measuredSizes],
   );
@@ -80,12 +97,14 @@ export function useNodeLayout({ draft, updateDraft, busy }: WorkflowDraft, board
   }
 
   function getNodeSize(node: NodeDef) {
-    return measuredSizes[node.id] ?? { width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) };
+    return cardSize(node, measuredSizes);
   }
 
   const onNodesChange: OnNodesChange<FlowNode> = (changes) => {
     const nextSizes = collectSizeChanges(changes, measuredSizes);
     if (nextSizes) setMeasuredSizes(nextSizes);
+    const nextResting = collectSizeChanges([...changes].filter((change) => !("id" in change) || change.id !== selectedId), restingSizes);
+    if (nextResting) setRestingSizes(nextResting);
 
     if (busy) return;
     const positions = new Map(
@@ -124,7 +143,7 @@ export function useNodeLayout({ draft, updateDraft, busy }: WorkflowDraft, board
   }
 
   function autoLayout() {
-    const positions = computeVerticalColumnLayout(draft.nodes, draft.edges, columns, colWidth);
+    const positions = computeVerticalColumnLayout(draft.nodes, draft.edges, columns, colWidth, (node) => cardSize(node, restingSizes).height);
     updateDraft(
       (current) => ({
         ...current,

@@ -1,3 +1,5 @@
+// Every canvas draws these cards, so its styles are loaded with them.
+import "@xyflow/react/dist/style.css";
 import type { ReactNode } from "react";
 import { Handle, Position, type EdgeTypes, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 import {
@@ -32,7 +34,7 @@ export const nodeLabels: Record<NodeKind["type"], string> = {
   end: "End",
 };
 
-export const participantLabels: Record<ParticipantSpec["kind"], string> = {
+const participantLabels: Record<ParticipantSpec["kind"], string> = {
   human: "Human",
   agent: "Agent",
   human_agent: "Human + Agent",
@@ -66,25 +68,8 @@ export type FlowNode = Node<{
   quickAddOpen?: boolean;
 }, NodeKind["type"]>;
 
-export function kindTileClass(kind: NodeKind["type"], profile: ExecutionProfile): string {
-  switch (kind) {
-    case "start":
-      return "bg-ink/6 text-ink";
-    case "end":
-      return "bg-fail/8 text-fail";
-    case "approval":
-      return "bg-ink/6 text-ink";
-    case "decision":
-      return "bg-ink/6 text-ink";
-    case "split":
-    case "join":
-      return "bg-ink/6 text-ink";
-    case "task":
-      if (profile === "execution") return "bg-ink/8 text-ink";
-      if (profile === "automation") return "bg-ink/6 text-ink";
-      return "bg-ink/6 text-ink";
-  }
-}
+export const kindTileClass = (kind: NodeKind["type"], profile: ExecutionProfile): string =>
+  (kind === "task" && profile === "execution" ? "bg-ink/8 text-ink" : "bg-ink/6 text-ink");
 
 export function KindIcon({ kind, profile, className }: {
   kind: NodeKind["type"]; profile: ExecutionProfile; className?: string;
@@ -94,7 +79,7 @@ export function KindIcon({ kind, profile, className }: {
     case "start":
       return <RiPlayCircleLine className={cx(cls, "text-ink")} />;
     case "end":
-      return <RiFlagLine className={cx(cls, "text-fail")} />;
+      return <RiFlagLine className={cx(cls, "text-ink")} />;
     case "approval":
       return <RiShieldCheckLine className={cx(cls, "text-ink")} />;
     case "decision":

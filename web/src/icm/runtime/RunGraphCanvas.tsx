@@ -12,9 +12,10 @@ import {
 } from "../designer/boardColumns";
 import { edgeTypes, flowEdge, flowNode, nodeTypes, type FlowNode } from "../designer/CustomNodes";
 import { computeVerticalEdgeRoutes, estimateNodeHeight } from "../designer/edgeRouting";
-import { BoardColumnsLayer, CanvasDock } from "../designer/WorkflowEditor";
+import { BoardColumnsLayer } from "../designer/editor/BoardColumnsLayer";
+import { CanvasDock } from "../designer/editor/CanvasDock";
 import { readable } from "../fields";
-import type { NodeExecution, NodeExecStatus, RunDetailDto } from "../types";
+import type { NodeDef, NodeExecution, NodeExecStatus, RunDetailDto } from "../types";
 import { Status, type State } from "@/ds/Status";
 import { Tag } from "@/ds/Tag";
 
@@ -41,6 +42,10 @@ export function NodeStatus({ execution }: { execution?: NodeExecution }) {
   const status = execution?.status ?? "pending";
   return <Status state={nodeState(status)}>{readable(status)}</Status>;
 }
+
+/** A card of a run is as tall as one in the designer plus its status line. */
+const STATUS_LINE_HEIGHT = 28;
+const runCardHeight = (node: NodeDef): number => estimateNodeHeight(node, true) + STATUS_LINE_HEIGHT;
 
 /**
  * Runtime graph canvas built directly on the exact same components as
@@ -125,7 +130,7 @@ export function RunGraphCanvas({
   );
 
   const visualPositions = useMemo(
-    () => computeVerticalColumnLayout(run.workflow.nodes, run.workflow.edges, columns, colWidth),
+    () => computeVerticalColumnLayout(run.workflow.nodes, run.workflow.edges, columns, colWidth, runCardHeight),
     [run.workflow.nodes, run.workflow.edges, columns, colWidth],
   );
 
@@ -154,7 +159,7 @@ export function RunGraphCanvas({
       visibleNodeList,
       visibleEdgeList,
       (node) => visualPositions.get(node.id) ?? { x: node.position_x, y: node.position_y },
-      (node) => ({ width: VERTICAL_NODE_WIDTH, height: estimateNodeHeight(node, true) + 28 }),
+      (node) => ({ width: VERTICAL_NODE_WIDTH, height: runCardHeight(node) }),
     ),
     [visibleNodeList, visibleEdgeList, visualPositions],
   );

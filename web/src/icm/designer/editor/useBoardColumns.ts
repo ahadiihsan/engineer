@@ -21,7 +21,6 @@ export function useBoardColumns(draft: WorkflowDef, canvasWidth: number | null) 
   const [columnOrder, setColumnOrder] = useState<string[]>(() => (
     deriveBoardColumns(draft.nodes, draft.edges)
   ));
-  const [showUngrouped, setShowUngrouped] = useState(false);
   const [ungroupedCollapsed, setUngroupedCollapsed] = useState(() => {
     const initialCols = deriveBoardColumns(draft.nodes, draft.edges);
     const hasNamed = initialCols.some((name) => !isUngroupedColumn(name));
@@ -33,8 +32,8 @@ export function useBoardColumns(draft: WorkflowDef, canvasWidth: number | null) 
   const [isAutoVertical, setAutoVertical] = useState(() => looksHorizontal(draft.nodes));
 
   const allColumns = useMemo(
-    () => deriveBoardColumns(draft.nodes, draft.edges, columnOrder, showUngrouped),
-    [draft.nodes, draft.edges, columnOrder, showUngrouped],
+    () => deriveBoardColumns(draft.nodes, draft.edges, columnOrder),
+    [draft.nodes, draft.edges, columnOrder],
   );
   const hasNamedColumns = allColumns.some((name) => !isUngroupedColumn(name));
   const canCollapseUngrouped = hasNamedColumns;
@@ -70,7 +69,7 @@ export function useBoardColumns(draft: WorkflowDef, canvasWidth: number | null) 
   const ungroupedCount = countsByColumn.get(UNGROUPED_COLUMN) ?? 0;
 
   return {
-    setColumnOrder, showUngrouped, setShowUngrouped, setUngroupedCollapsed,
+    setColumnOrder, setUngroupedCollapsed,
     columnToRemove, setColumnToRemove, isAutoVertical, setAutoVertical,
     allColumns, hasNamedColumns, canCollapseUngrouped, isUngroupedCollapsed, columns,
     effectiveCanvasWidth, availableCanvasWidth, colWidth, minZoomByColumns, maxZoomByColumn, maxBoardPanX,

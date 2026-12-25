@@ -284,6 +284,65 @@ function resolveLabelCollisions(
   }
 }
 
+/**
+ * The side on which a connection can pass the cards between its two ends and meet the fewest others.
+ * Connections from another column reach those cards from that column's side. On a draw, what fans
+ * out of one card goes left and what gathers in one card goes right, so that the two do not cross.
+ */
+function quieterSide(
+  src: NodeRect,
+  tgt: NodeRect,
+  rects: NodeRect[],
+  rectById: Map<string, NodeRect>,
+  edges: EdgeDef[],
+): "left" | "right" {
+  const passed = new Set(
+    rects
+      .filter((rect) => rect.top >= src.bottom && rect.bottom <= tgt.top && rect.left < src.right && rect.right > src.left)
+      .map((rect) => rect.id),
+  );
+  let left = 0;
+  let right = 0;
+  for (const edge of edges) {
+    if (passed.has(edge.from) === passed.has(edge.to)) continue;
+    const near = rectById.get(passed.has(edge.to) ? edge.to : edge.from);
+    const far = rectById.get(passed.has(edge.to) ? edge.from : edge.to);
+    if (!near || !far) continue;
+    if (far.right < near.left) left += 1;
+    else if (far.left > near.right) right += 1;
+  }
+  if (left !== right) return left > right ? "right" : "left";
+  const forward = edges.filter((edge) => edge.kind === "forward");
+  const gathering = forward.filter((edge) => edge.to === tgt.id).length;
+  const fanning = forward.filter((edge) => edge.from === src.id).length;
+  return gathering > fanning ? "right" : "left";
+}
+
+/** Closer than this, two lines that run beside each other look like one. */
+const CLOSEST_LANES = 10;
+const LANE_STEP = 20;
+
+/** Remembers where lines run up or down, so that the next one can keep clear of them. */
+function trackLanes() {
+  const taken: { x: number; top: number; bottom: number }[] = [];
+  const add = (x: number, y1: number, y2: number) => {
+    taken.push({ x, top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
+  };
+  return {
+    add,
+    /** Takes the lane at `x`, or the first free one further out. */
+    take(x: number, outward: 1 | -1, y1: number, y2: number): number {
+      const isTaken = (lane: number) => taken.some((run) => (
+        Math.abs(run.x - lane) < CLOSEST_LANES && run.top < Math.max(y1, y2) && Math.min(y1, y2) < run.bottom
+      ));
+      let lane = x;
+      while (isTaken(lane)) lane += outward * LANE_STEP;
+      add(lane, y1, y2);
+      return lane;
+    },
+  };
+}
+
 export function computeVerticalEdgeRoutes(
   nodes: NodeDef[],
   edges: EdgeDef[],
@@ -368,9 +427,17 @@ export function computeVerticalEdgeRoutes(
     }
   }
 
+  // Once one line leaves a card sideways, the others that go the same way leave with it:
+  // a line from the bottom would have to cross it.
+  const sideExit = (item: PendingEdge) => `${item.src.id}:${item.tgt.cx > item.src.cx ? "r" : "l"}`;
+  const sideExits = new Set(pending.filter((item) => item.category === "bypass_cross_col").map(sideExit));
+  for (const [index, item] of pending.entries()) {
+    if (item.category === "elbow" && sideExits.has(sideExit(item))) pending[index] = { ...item, category: "bypass_cross_col" };
+  }
+
   // Group cross-column bypasses by (source, direction) so parallel tracks stay planar
   const bypassBySourceDir = new Map<string, PendingEdge[]>();
-  const sameColSkipsBySource = new Map<string, PendingEdge[]>();
+  const sameColSkips: PendingEdge[] = [];
   const revSameColBySpan: PendingEdge[] = [];
   const revLeftUpBySpan: PendingEdge[] = [];
   const revRightUpBySpan: PendingEdge[] = [];
@@ -378,15 +445,12 @@ export function computeVerticalEdgeRoutes(
 
   for (const item of pending) {
     if (item.category === "bypass_cross_col") {
-      const dir = item.tgt.cx > item.src.cx ? "r" : "l";
-      const key = `${item.src.id}:${dir}`;
+      const key = sideExit(item);
       const list = bypassBySourceDir.get(key) ?? [];
       list.push(item);
       bypassBySourceDir.set(key, list);
     } else if (item.category === "side_skip_same_col") {
-      const list = sameColSkipsBySource.get(item.src.id) ?? [];
-      list.push(item);
-      sameColSkipsBySource.set(item.src.id, list);
+      sameColSkips.push(item);
     } else if (item.category === "rev_same_col") {
       revSameColBySpan.push(item);
     } else if (item.category === "rev_left_up") {
@@ -458,36 +522,37 @@ export function computeVerticalEdgeRoutes(
     });
   }
 
-  // 3. Same-column skip edges: clean C-bracket down the LEFT side of the column
-  for (const [, group] of sameColSkipsBySource) {
-    // Shorter span gets the inner (closer) lane so brackets nest cleanly without crossing
-    group.sort((a, b) => (a.tgt.cy - a.src.cy) - (b.tgt.cy - b.src.cy));
-    group.forEach((item, lane) => {
-      const { edge, src, tgt } = item;
-      const minY = src.top;
-      const maxY = tgt.bottom;
-      const bandNodes = rects.filter((rect) => (
-        rect.bottom >= minY && rect.top <= maxY && rect.cx < src.right + 40 && rect.cx > src.left - 120
-      ));
-      const minLeft = Math.min(src.left, tgt.left, ...bandNodes.map((n) => n.left));
-      const gutterX = minLeft - 32 - lane * 20;
-      const exitY = src.cy;
-      const entryY = tgt.cy + centeredOffset(takeSideSlot(tgt.id, "left"), 1, 0);
-      const pts: Point[] = [
-        { x: src.left, y: exitY },
-        { x: gutterX, y: exitY },
-        { x: gutterX, y: entryY },
-        { x: tgt.left, y: entryY },
-      ];
-      const built = roundedPolylinePath(pts, 12);
-      routes.set(edge.id, {
-        id: edge.id,
-        ...built,
-        labelX: gutterX,
-        labelY: (exitY + entryY) / 2,
-        isRevision: false,
-        isBypass: true,
-      });
+  const lanes = trackLanes();
+
+  // 3. Same-column skip edges: a clean bracket round the side of the column that is quieter.
+  //    Shorter spans take their lane first, so that brackets nest without crossing.
+  sameColSkips.sort((a, b) => (a.tgt.cy - a.src.cy) - (b.tgt.cy - b.src.cy));
+  for (const { edge, src, tgt } of sameColSkips) {
+    const side = quieterSide(src, tgt, rects, rectById, edges);
+    const dir = side === "right" ? 1 : -1;
+    const bandNodes = rects.filter((rect) => (
+      rect.bottom >= src.top && rect.top <= tgt.bottom && rect.cx < src.right + (dir === 1 ? 120 : 40) && rect.cx > src.left - (dir === 1 ? 40 : 120)
+    ));
+    const outer = dir === 1
+      ? Math.max(src.right, tgt.right, ...bandNodes.map((n) => n.right))
+      : Math.min(src.left, tgt.left, ...bandNodes.map((n) => n.left));
+    const exitY = src.cy;
+    const entryY = tgt.cy;
+    const gutterX = lanes.take(outer + dir * 32, dir, exitY, entryY);
+    takeSideSlot(tgt.id, side);
+    const pts: Point[] = [
+      { x: src[side], y: exitY },
+      { x: gutterX, y: exitY },
+      { x: gutterX, y: entryY },
+      { x: tgt[side], y: entryY },
+    ];
+    routes.set(edge.id, {
+      id: edge.id,
+      ...roundedPolylinePath(pts, 12),
+      labelX: gutterX,
+      labelY: (exitY + entryY) / 2,
+      isRevision: false,
+      isBypass: true,
     });
   }
 
@@ -578,6 +643,7 @@ export function computeVerticalEdgeRoutes(
         labelY = dropY;
       }
 
+      lanes.add(gutterX, pts[1].y, pts[2].y);
       const built = roundedPolylinePath(pts, 12);
       routes.set(edge.id, {
         id: edge.id,
@@ -592,17 +658,16 @@ export function computeVerticalEdgeRoutes(
 
   // 5. Revision edges: same column (clean RIGHT-side return loop)
   revSameColBySpan.sort((a, b) => Math.abs(a.src.cy - a.tgt.cy) - Math.abs(b.src.cy - b.tgt.cy));
-  revSameColBySpan.forEach((item, lane) => {
-    const { edge, src, tgt } = item;
+  revSameColBySpan.forEach(({ edge, src, tgt }) => {
     const minY = Math.min(src.top, tgt.top);
     const maxY = Math.max(src.bottom, tgt.bottom);
     const bandNodes = rects.filter((rect) => (
       rect.bottom >= minY && rect.top <= maxY && Math.abs(rect.cx - src.cx) <= src.width
     ));
     const maxRight = Math.max(src.right, tgt.right, ...bandNodes.map((n) => n.right));
-    const loopX = maxRight + 38 + lane * 26;
     const exitY = src.cy;
     const entryY = tgt.cy;
+    const loopX = lanes.take(maxRight + 38, 1, exitY, entryY);
     const pts: Point[] = [
       { x: src.right, y: exitY },
       { x: loopX, y: exitY },
@@ -640,7 +705,7 @@ export function computeVerticalEdgeRoutes(
     let labelY: number;
 
     if (blockingLeft.length === 0) {
-      const turnX = tgt.left - 34 - lane * 22;
+      const turnX = lanes.take(tgt.left - 34, -1, exitY, entryY);
       pts = [
         { x: src.left, y: exitY },
         { x: turnX, y: exitY },
@@ -651,7 +716,7 @@ export function computeVerticalEdgeRoutes(
       labelY = exitY;
     } else {
       const belowY = Math.max(src.bottom, ...blockingLeft.map((n) => n.bottom)) + 26 + lane * 20;
-      const turnX = Math.min(tgt.left, ...blockingLeft.map((n) => n.left)) - 30 - lane * 22;
+      const turnX = lanes.take(Math.min(tgt.left, ...blockingLeft.map((n) => n.left)) - 30, -1, belowY, entryY);
       pts = [
         { x: src.left, y: exitY },
         { x: src.left - 24, y: exitY },
@@ -677,11 +742,10 @@ export function computeVerticalEdgeRoutes(
 
   // 7. Revision edges going UP and RIGHT: mirror of #6
   revRightUpBySpan.sort((a, b) => Math.abs(a.src.cy - a.tgt.cy) - Math.abs(b.src.cy - b.tgt.cy));
-  revRightUpBySpan.forEach((item, lane) => {
-    const { edge, src, tgt } = item;
+  revRightUpBySpan.forEach(({ edge, src, tgt }) => {
     const exitY = src.cy;
     const entryY = tgt.cy;
-    const turnX = tgt.right + 34 + lane * 22;
+    const turnX = lanes.take(tgt.right + 34, 1, exitY, entryY);
     const pts: Point[] = [
       { x: src.right, y: exitY },
       { x: turnX, y: exitY },

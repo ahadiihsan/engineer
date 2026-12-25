@@ -11,9 +11,11 @@ export function isUngroupedColumn(name: string): boolean {
 }
 export const VERTICAL_NODE_WIDTH = VERTICAL_CARD_WIDTH;
 export const VERTICAL_NODE_GAP_X = 64;
-export const VERTICAL_ROW_GAP = 148;
+/** Between cards of one row that are stacked because the column is too narrow for them side by side. */
+const VERTICAL_STACK_GAP = 44;
 export const VERTICAL_INTER_ROW_SPACE = 68;
 export const VERTICAL_TOP_PADDING = 44;
+const COLUMN_SIDE_ROOM = 24;
 
 export const MIN_COLUMN_WIDTH = 360;
 
@@ -75,7 +77,6 @@ export function deriveBoardColumns(
   nodes: NodeDef[],
   edges: EdgeDef[],
   orderedColumns: string[] = [],
-  _includeUngrouped = false,
 ): string[] {
   const depth = computeTopologicalDepths(nodes, edges);
   const sortedNodes = [...nodes].sort((a, b) => (
@@ -140,77 +141,81 @@ export function resolveNodeBoardGroup(
   );
 }
 
+type HeightOf = (node: NodeDef) => number;
+
+/** The cards of one column that sit at the same depth. */
+interface RowCell {
+  column: number;
+  depth: number;
+  nodes: NodeDef[];
+}
+
+function rowCells(nodes: NodeDef[], edges: EdgeDef[], columns: string[]): RowCell[] {
+  const depths = computeTopologicalDepths(nodes, edges);
+  const cells = new Map<string, RowCell>();
+  for (const node of nodes) {
+    const column = Math.max(0, columns.indexOf(resolveNodeBoardGroup(node, nodes, edges, columns)));
+    const depth = depths.get(node.id) ?? 0;
+    const key = `${column}:${depth}`;
+    const cell = cells.get(key) ?? { column, depth, nodes: [] };
+    cells.set(key, { ...cell, nodes: [...cell.nodes, node] });
+  }
+  return [...cells.values()].map((cell) => ({
+    ...cell,
+    nodes: [...cell.nodes].sort((a, b) => a.position_y - b.position_y || a.position_x - b.position_x),
+  }));
+}
+
+const cellWidth = (count: number): number => count * VERTICAL_NODE_WIDTH + (count - 1) * VERTICAL_NODE_GAP_X;
+const fitsSideBySide = (count: number, colWidth: number): boolean => cellWidth(count) <= colWidth - COLUMN_SIDE_ROOM;
+
+/** The height a cell takes: its tallest card when they stand side by side, all of them when they are stacked. */
+function cellHeight({ nodes }: RowCell, colWidth: number, heightOf: HeightOf): number {
+  const heights = nodes.map(heightOf);
+  if (fitsSideBySide(nodes.length, colWidth)) return Math.max(...heights);
+  return heights.reduce((total, height) => total + height, 0) + (nodes.length - 1) * VERTICAL_STACK_GAP;
+}
+
+/** Where each row starts. Rows run across all columns, so a stack in one pushes the next row down in every one. */
+function rowTops(cells: RowCell[], colWidth: number, heightOf: HeightOf): Map<number, number> {
+  const heights = new Map<number, number>();
+  for (const cell of cells) {
+    heights.set(cell.depth, Math.max(heights.get(cell.depth) ?? 0, cellHeight(cell, colWidth, heightOf)));
+  }
+  const tops = new Map<number, number>();
+  let top = BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING;
+  for (const depth of [...heights.keys()].sort((a, b) => a - b)) {
+    tops.set(depth, top);
+    top += heights.get(depth)! + VERTICAL_INTER_ROW_SPACE;
+  }
+  return tops;
+}
+
+/**
+ * Places every node in the column of its group, in rows that follow the connections.
+ * Pass the measured heights where they are known: a guess that is too small lets cards overlap.
+ */
 export function computeVerticalColumnLayout(
   nodes: NodeDef[],
   edges: EdgeDef[],
   columns: string[],
   colWidth: number,
+  heightOf: HeightOf = (node) => estimateNodeHeight(node, true),
 ): Map<string, { x: number; y: number }> {
-  const depths = computeTopologicalDepths(nodes, edges);
+  const cells = rowCells(nodes, edges, columns);
+  const tops = rowTops(cells, colWidth, heightOf);
   const positions = new Map<string, { x: number; y: number }>();
 
-  // Group nodes by (columnIndex, depth)
-  const colIndexMap = new Map(columns.map((name, idx) => [name, idx]));
-  const buckets = new Map<string, NodeDef[]>();
-
-  for (const node of nodes) {
-    const group = resolveNodeBoardGroup(node, nodes, edges, columns);
-    const colIdx = colIndexMap.get(group) ?? 0;
-    const d = depths.get(node.id) ?? 0;
-    const key = `${colIdx}:${d}`;
-    const bucket = buckets.get(key) ?? [];
-    bucket.push(node);
-    buckets.set(key, bucket);
+  for (const cell of cells) {
+    const isRow = fitsSideBySide(cell.nodes.length, colWidth);
+    const width = isRow ? cellWidth(cell.nodes.length) : VERTICAL_NODE_WIDTH;
+    const left = cell.column * colWidth + (colWidth - width) / 2;
+    let top = tops.get(cell.depth)!;
+    cell.nodes.forEach((node, index) => {
+      positions.set(node.id, { x: isRow ? left + index * (VERTICAL_NODE_WIDTH + VERTICAL_NODE_GAP_X) : left, y: top });
+      if (!isRow) top += heightOf(node) + VERTICAL_STACK_GAP;
+    });
   }
-
-  // Compute height-aware Y coordinate per topological depth so chipped cards have clean edge-label room
-  const maxDepth = nodes.reduce((acc, node) => Math.max(acc, depths.get(node.id) ?? 0), 0);
-  const rowMaxHeight = new Map<number, number>();
-  for (const node of nodes) {
-    const d = depths.get(node.id) ?? 0;
-    const h = estimateNodeHeight(node, true);
-    rowMaxHeight.set(d, Math.max(rowMaxHeight.get(d) ?? 56, h));
-  }
-  const rowTopY = new Map<number, number>();
-  let cursorY = BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING;
-  for (let d = 0; d <= maxDepth; d++) {
-    rowTopY.set(d, cursorY);
-    cursorY += (rowMaxHeight.get(d) ?? 64) + VERTICAL_INTER_ROW_SPACE;
-  }
-
-  for (const [key, bucket] of buckets) {
-    const [colRaw, depthRaw] = key.split(":");
-    const colIdx = Number(colRaw);
-    const d = Number(depthRaw);
-    const ordered = [...bucket].sort((a, b) => a.position_y - b.position_y || a.position_x - b.position_x);
-    const colLeft = colIdx * colWidth;
-    const baseY = rowTopY.get(d) ?? (BOARD_COLUMN_HEADER_HEIGHT + VERTICAL_TOP_PADDING + d * VERTICAL_ROW_GAP);
-
-    const neededWidth = ordered.length * VERTICAL_NODE_WIDTH + Math.max(0, ordered.length - 1) * VERTICAL_NODE_GAP_X;
-    const fitsSideBySide = neededWidth <= colWidth - 24;
-
-    if (fitsSideBySide) {
-      const startX = colLeft + (colWidth - neededWidth) / 2;
-      ordered.forEach((node, index) => {
-        positions.set(node.id, {
-          x: startX + index * (VERTICAL_NODE_WIDTH + VERTICAL_NODE_GAP_X),
-          y: baseY,
-        });
-      });
-    } else {
-      // Fall back to clean centered vertical stacking when the column is narrow
-      const centerX = colLeft + (colWidth - VERTICAL_NODE_WIDTH) / 2;
-      let stackY = baseY;
-      ordered.forEach((node) => {
-        positions.set(node.id, {
-          x: centerX,
-          y: stackY,
-        });
-        stackY += estimateNodeHeight(node, true) + 44;
-      });
-    }
-  }
-
   return positions;
 }
 

@@ -5,7 +5,7 @@ import * as icmApi from "../api";
 import type { NodeDef, WorkflowDef } from "../types";
 import { choose, press, stubBrowser, type } from "./testing/controls";
 import { settleCanvas, stubCanvasLayout } from "./testing/canvasEnvironment";
-import { makeNode, makeWorkflow } from "./testing/workflowFixture";
+import { makeEdge, makeNode, makeWorkflow } from "./testing/workflowFixture";
 import { WorkflowEditor } from "./WorkflowEditor";
 
 vi.mock("../api", async (original) => ({
@@ -351,6 +351,43 @@ describe("columns", () => {
     type("New column name", "Ship");
     press("Add");
     expect(groups(await save())).toMatchObject({ plan: "Ship" });
+  });
+
+  describe("with cards of their real height", () => {
+    const stacked = () => makeWorkflow({
+      nodes: [makeNode("a", { type: "task" }, { board_group: "One" }), makeNode("b", { type: "task" }, { board_group: "One", position_y: 200 })],
+      edges: [makeEdge("a", "b")],
+    });
+    const gap = ({ nodes: [a, b] }: WorkflowDef) => b.position_y - a.position_y;
+    const place = (id: string) => (canvasNode(id) as HTMLElement).style.transform;
+
+    /** A selected card also shows who takes part, so it is taller. */
+    function drawCards(height: number, selectedHeight = height) {
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+        return this.textContent?.includes("Human") ? selectedHeight : height;
+      });
+    }
+
+    it("leaves a tall card the room it takes", async () => {
+      drawCards(300);
+      await open(stacked());
+      press("Auto-layout");
+      expect(gap(await save())).toBeGreaterThan(300);
+    });
+
+    it("moves no card when one is selected", async () => {
+      drawCards(60, 160);
+      await open(stacked());
+      press("Add board column");
+      await settleCanvas();
+      const before = place("b");
+      select("a");
+      await settleCanvas();
+      expect(canvasNode("a").textContent).toContain("Human");
+      expect(place("b")).toBe(before);
+      press("Auto-layout");
+      expect(gap(await save())).toBeLessThan(160);
+    });
   });
 
   it("lays nodes out in their columns", async () => {

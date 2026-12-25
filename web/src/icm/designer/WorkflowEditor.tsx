@@ -1,5 +1,4 @@
 import { useState } from "react";
-import "@xyflow/react/dist/style.css";
 import type { NodeDef, NodeKind, WorkflowDef, WorkflowSummary } from "../types";
 import { DEFAULT_COLUMN_NAME, UNGROUPED_COLUMN } from "./boardColumns";
 import { ContextPreviewModal } from "./ContextPreviewModal";
@@ -24,8 +23,6 @@ import { EditWorkflowDetailsDialog } from "./WorkflowDetailsDialog";
 import { ConfirmDialog } from "@/ds/Dialog";
 
 // The run graph draws the same columns and dock.
-export { BoardColumnsLayer } from "./editor/BoardColumnsLayer";
-export { CanvasDock } from "./editor/CanvasDock";
 
 export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, onDirtyChange }: {
   workspaceId: string; initialWorkflow: WorkflowDef; summary?: WorkflowSummary; onBack: () => void;
@@ -39,8 +36,8 @@ export function WorkflowEditor({ workspaceId, initialWorkflow, summary, onBack, 
   const board = useBoardColumns(draft, view.canvasWidth);
   const { columnToRemove, setColumnToRemove, countsByColumn } = board;
   const columnActions = getColumnActions(workflow, board, view);
-  const layout = useNodeLayout(workflow, board, view);
   const selection = useEditorSelection();
+  const layout = useNodeLayout(workflow, board, view, selection.nodeId);
   const { nodeId, setNodeId, edgeEdit, setEdgeEdit, paletteTarget, setPaletteTarget } = selection;
   const [editingDetails, setEditingDetails] = useState(false);
   const [preview, setPreview] = useState<NodeDef | null>(null);
