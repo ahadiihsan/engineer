@@ -50,6 +50,7 @@ import type {
   WorkspaceCatalogDto,
 } from "../types";
 import { ActionError, ActorFields, taskOwner, useActor, useRunAction } from "./runActions";
+import { TrunkCheckChip } from "./TrunkCheckChip";
 
 type PanelProps = {
   workspaceId: string;
@@ -1683,6 +1684,7 @@ export function ManagedTaskPanel({
                       <Chip variant="caption" color={trunk.integrated ? "lime" : "neutral"}>
                         {trunk.integrated ? "Integrated" : "Pending integration"}
                       </Chip>
+                      {!trunk.integrated && <TrunkCheckChip check={run.trunk_checks[trunk.repo]} />}
                     </div>
                     <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-body-2-regular">
                       <dt className="text-text-tertiary">Base branch</dt>

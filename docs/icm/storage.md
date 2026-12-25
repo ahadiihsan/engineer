@@ -130,7 +130,7 @@ A 409 means that the run is not in a state that allows the request. The message 
 | `icm_update_internal_task` | Updates a checklist entry |
 | `icm_create_managed_tasks` | Creates tasks, all or none |
 | `icm_update_managed_task` | Changes a task whose settings are not locked |
-| `icm_fail_managed_task` | Marks a task as failed and opens it again, with a reason |
+| `icm_fail_managed_task` | Marks a task that is not merged yet as failed and opens it again, with a reason |
 | `icm_request_human_input` | Asks a person a question |
 | `icm_complete_node` | Finishes a step |
 | `icm_request_revision` | Sends work back to an earlier step |

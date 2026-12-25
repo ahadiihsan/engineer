@@ -4,16 +4,15 @@ Back to the [overview](README.md). Code: [`crates/engineer-server/src/icm`](../.
 
 ## Managed tasks
 
-A planning step creates tasks, and an `execution` step works through them. The owner of a task decides what the task may write and where it is merged. It is, in this order:
+A planning step creates tasks, and an `execution` step works through them. Every task belongs to one step, its owner. The owner decides what the task may write, starts its agent, and waits for it under the `all_done` rule. When work is sent back to the owner, the task has to be reconciled. It is, in this order:
 
 1. the step named in the task's `executor_node_id`;
-2. the only execution step with the same `task_group`. If several share the group, the task has to name its step;
+2. the only execution step with the same `task_group`. If several share the group, it is the one of them that created the task;
 3. the step that created the task.
 
-Starting tasks automatically and the `all_done` rule look at one thing only. If the step has a `task_group`, they take every task of that group. If it has none, they take the tasks that name the step in `executor_node_id`. So:
+A task that several steps could run is refused when it is created, until it names its step.
 
-- give a task the group of its step or, if the step has no group, name the step;
-- do not give two execution steps the same group.
+A step without the `execution` profile, such as a review, runs no tasks. With a `task_group` and the `all_done` rule, it waits for the tasks of that group.
 
 Tasks created through the MCP tools get the group of the step that creates them, unless they name another.
 
@@ -94,10 +93,13 @@ After a restart, tasks that were running are interrupted. No agent starts again 
 - If the run has no trunk for the repository yet, the command runs in your own checkout, and nothing is recorded.
 - The run is locked while the command runs. Other changes to it may be refused until then.
 - Without a `verify_cmd`, nothing is run. This is recorded and does not count as a failure.
-- Merging another task clears the result.
-- If the trunk has moved since the check, integration is refused until it is checked again.
+- Merging another task clears the result, so the trunk counts as not checked again.
+- An agent can also run it from a step that is finished. The step's documents do not change then.
 
-ecplane does not insist on a check before integration, and a failed check does not stop it. A workflow can, with `trunks.all_verified` on the edge before delivery, as `builtin_parity` does.
+By default the check only informs. The page shows next to the integrate button whether it passed, failed, did not run yet, or is outdated because the trunk was changed outside ecplane since, and a person can integrate anyway. There are two ways to insist on it:
+
+- The workspace setting "Require a passing check before integrating" (`dev_execution.require_passing_check`, off by default). Both ways to integrate are then refused unless the check passed on the trunk's current commit. A repository without a `verify_cmd` cannot be integrated while the setting is on.
+- `trunks.all_verified` on the edge before delivery, as `builtin_parity` does. That keeps the workflow from reaching delivery, whatever the setting says.
 
 ## Integration
 

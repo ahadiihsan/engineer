@@ -197,6 +197,7 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
     default_agent: { agent: "claude", model: null, thinking_level: null },
     max_parallel_tasks: 2,
     merge_strategy: "squash",
+    require_passing_check: false,
   };
   const [devExec, setDevExec] = useState<DevExecutionConfig>(savedDevExec);
   const { models: devModels, loadingModels: loadingDevModels } = useAgentModels(devExec.default_agent.agent);
@@ -216,7 +217,8 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
     || (devExec.default_agent.model || "") !== (savedDevExec.default_agent.model || "")
     || (devExec.default_agent.thinking_level || "") !== (savedDevExec.default_agent.thinking_level || "")
     || devExec.max_parallel_tasks !== savedDevExec.max_parallel_tasks
-    || devExec.merge_strategy !== savedDevExec.merge_strategy;
+    || devExec.merge_strategy !== savedDevExec.merge_strategy
+    || devExec.require_passing_check !== savedDevExec.require_passing_check;
   const dirty = Boolean(projectUrl.trim())
     || devExecDirty
     || projects.length !== savedProjects.length
@@ -313,6 +315,7 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
           },
           max_parallel_tasks: Math.max(1, Number(devExec.max_parallel_tasks) || 2),
           merge_strategy: devExec.merge_strategy,
+          require_passing_check: devExec.require_passing_check,
         },
       });
       onClose();
@@ -583,7 +586,19 @@ function WorkspaceModal({ workspace, onChanged, onManageFiles, onClose, asPanel 
                   <SelectItem id="rebase_ff" textValue="Rebase fast-forward">Rebase fast-forward</SelectItem>
                   <SelectItem id="merge" textValue="Merge commit">Merge commit</SelectItem>
                 </Select>
+
               </div>
+              <Switch
+                isSelected={devExec.require_passing_check}
+                isDisabled={busy !== null}
+                onChange={(required) => setDevExec((prev) => ({ ...prev, require_passing_check: required }))}
+                aria-describedby="require-check-help"
+              >
+                Require a passing check before integrating
+              </Switch>
+              <p id="require-check-help" className="text-body-regular text-text-secondary">
+                An ICM run is only integrated when its current code passed the repository&apos;s <code>verify_cmd</code>.
+              </p>
             </section>
             {saveError && <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">{saveError}</p>}
           </div>

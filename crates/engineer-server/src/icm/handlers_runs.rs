@@ -29,6 +29,7 @@ use engineer_icm::model::{
     ManagedTask, NodeDef, NodeExecStatus, ParticipantSpec, PolicyScope, RunExecutionState,
     WorkflowDef, WorkflowRun,
 };
+use engineer_icm::task_scope::waits_for;
 use engineer_icm::{validate_slug, IcmStore, OpenRun};
 use tokio::sync::OwnedMutexGuard;
 
@@ -42,6 +43,7 @@ use crate::icm::dto::{
 use crate::icm::handlers_definitions::enforcement_summary;
 use crate::icm::settle::settle;
 use crate::icm::supervisor::RunKey;
+use crate::icm::trunk_check::trunk_checks;
 use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
@@ -213,6 +215,7 @@ pub(super) async fn commit(
 }
 
 pub(crate) fn build_run_detail(
+    ws: &WorkspaceConfig,
     store: &IcmStore,
     run: &WorkflowRun,
     work_item: &IcmWorkItem,
@@ -240,11 +243,13 @@ pub(crate) fn build_run_detail(
         work_item: work_item.clone(),
         workflow: workflow.clone(),
         context_drift,
+        trunk_checks: trunk_checks(ws, &execution_state),
         execution_state,
     })
 }
 
 fn build_run_detail_from_store(
+    ws: &WorkspaceConfig,
     store: &IcmStore,
     work_item_id: &str,
     run: &WorkflowRun,
@@ -253,7 +258,7 @@ fn build_run_detail_from_store(
     let wf = store
         .load_workflow_version(run.workflow_scope, &run.workflow_id, run.workflow_version)
         .map_err(icm_err_to_api)?;
-    build_run_detail(store, run, &work_item, &wf)
+    build_run_detail(ws, store, run, &work_item, &wf)
 }
 
 pub(crate) fn resolve_preview_snapshot_for_context(
@@ -351,18 +356,9 @@ fn build_node_context_response(
     let all_tasks = store
         .list_managed_tasks(&run.work_item_id, &run.id)
         .map_err(icm_err_to_api)?;
-    let task_group = node
-        .task_policy
-        .managed_tasks
-        .as_ref()
-        .and_then(|p| p.task_group.as_deref());
     let managed_tasks: Vec<ManagedTask> = all_tasks
         .into_iter()
-        .filter(|t| {
-            t.meta.origin_node_id == node_id
-                || t.meta.executor_node_id.as_deref() == Some(node_id)
-                || (task_group.is_some() && t.meta.task_group.as_deref() == task_group)
-        })
+        .filter(|t| t.meta.origin_node_id == node_id || waits_for(wf, node, t))
         .collect();
 
     let awaiting_approval = exec.status == NodeExecStatus::AwaitingApproval;
@@ -579,7 +575,7 @@ async fn create_run(
         start_run(run_id, &work_item, &wf, pinned_policies, Utc::now()).map_err(icm_err_to_api)?;
     let work_item = save_new_run(&store, work_item, &run)?;
 
-    let detail = build_run_detail(&store, &run, &work_item, &wf)?;
+    let detail = build_run_detail(&ws, &store, &run, &work_item, &wf)?;
     Ok((StatusCode::CREATED, Json(detail)))
 }
 
@@ -595,6 +591,7 @@ async fn get_run(
         .load_run(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
     Ok(Json(build_run_detail_from_store(
+        &ws,
         &store,
         &work_item_id,
         &run,
@@ -893,6 +890,7 @@ async fn complete_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,
@@ -962,6 +960,7 @@ async fn approve_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,
@@ -987,6 +986,7 @@ async fn retry_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,
@@ -1012,6 +1012,7 @@ async fn reopen_node_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,
@@ -1045,6 +1046,7 @@ async fn revision_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,
@@ -1116,6 +1118,7 @@ async fn resolve_reconciliation_handler(
     commit(&state, &key, &mut open, &applied, now).await?;
 
     Ok(Json(build_run_detail(
+        &ws,
         &store,
         &open.run,
         &open.work_item,

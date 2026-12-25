@@ -18,6 +18,7 @@ use crate::model::{
     NodeExecStatus, NodeExecution, NodeKind, NodeResult, ReconciliationItem, RevisionRecord,
     RunExecutionState, WorkflowDef, WorkflowRun,
 };
+use crate::task_scope::owning_node;
 use crate::validate::{forward_ancestors, forward_descendants};
 
 /// Retries a failed, blocked or user-cancelled node in the **same `epoch`** by appending
@@ -363,7 +364,7 @@ fn outcome_of(
 /// Rewinds execution to an authorized ancestor `target_node_id`, incrementing
 /// `run.epoch`, superseding `target_node_id` and its forward descendants
 /// (preserving unaffected ancestors and independent parallel branches), marking
-/// managed tasks affected via **either origin OR executor** as
+/// managed tasks affected via **either origin or owner** as
 /// [`ManagedTaskStatus::ReconciliationRequired`], and recording already-merged
 /// trunk commits in `run.reconciliation_items`.
 #[allow(clippy::too_many_arguments)]
@@ -388,24 +389,20 @@ pub(super) fn request_revision(
 
     let new_epoch = run.epoch + 1;
 
-    // Identify and mark affected managed tasks (origin OR executor OR exec_state record).
+    // Identify and mark affected managed tasks (origin, owner or exec_state record).
     let mut known_task_ids = BTreeSet::new();
     let mut affected_task_ids = BTreeSet::new();
     for task in tasks.iter_mut() {
         known_task_ids.insert(task.meta.id.clone());
         let origin_affected = affected.contains(&task.meta.origin_node_id);
-        let executor_affected = task
-            .meta
-            .executor_node_id
-            .as_deref()
-            .is_some_and(|e| affected.contains(e));
+        let owner_affected = owning_node(wf, task).is_ok_and(|owner| affected.contains(&owner.id));
         let exec_record_affected = exec_state
             .tasks
             .get(&task.meta.id)
             .and_then(|rec| rec.executor_node_id.as_deref())
             .is_some_and(|e| affected.contains(e));
 
-        if origin_affected || executor_affected || exec_record_affected {
+        if origin_affected || owner_affected || exec_record_affected {
             affected_task_ids.insert(task.meta.id.clone());
             if task.meta.status != ManagedTaskStatus::Cancelled {
                 task.meta.status = ManagedTaskStatus::ReconciliationRequired;

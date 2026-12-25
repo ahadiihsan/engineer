@@ -1046,7 +1046,6 @@ fn managed_task_min_count_and_all_done_scoping() {
         Err(IcmError::ContractViolation(_))
     ));
 
-    // Adding a Done task in "backend" satisfies AllDone even with fe_open and be_cancelled present.
     let be_done = make_managed_task(
         "T-be-1",
         "plan",
@@ -1056,6 +1055,30 @@ fn managed_task_min_count_and_all_done_scoping() {
         Some("backend"),
         ManagedTaskStatus::Done,
     );
+    // A task that names the step counts too, even without the group of that step.
+    let named_open = make_managed_task(
+        "T-be-named",
+        "plan",
+        1,
+        1,
+        Some("be"),
+        None,
+        ManagedTaskStatus::Open,
+    );
+    let refused = complete_node(
+        &mut run,
+        &wf,
+        &wi,
+        &[be_done.clone(), named_open],
+        "be",
+        1,
+        CompleteNodeInput::default(),
+        &BTreeMap::new(),
+        t0(),
+    );
+    assert!(refused.unwrap_err().to_string().contains("T-be-named"));
+
+    // Adding a Done task in "backend" satisfies AllDone even with fe_open and be_cancelled present.
     complete_node(
         &mut run,
         &wf,
@@ -1628,7 +1651,7 @@ fn request_revision_supersedes_descendants_reconciles_origin_and_executor_and_re
     let wi = work_item("feature");
     // start -> split -> spec -> design -> build -> join -> end
     //                 \-> parallel ----------------^
-    let wf = workflow(
+    let mut wf = workflow(
         vec![
             node("start", NodeKind::Start),
             node("split", NodeKind::Split),
@@ -1656,6 +1679,17 @@ fn request_revision_supersedes_descendants_reconciles_origin_and_executor_and_re
             rev("rev_design_spec", "design", "spec"),
         ],
     );
+
+    let build = wf.nodes.iter_mut().find(|n| n.id == "build").unwrap();
+    build.profile = ExecutionProfile::Execution;
+    build.task_policy.managed_tasks = Some(ManagedTaskPolicy {
+        task_group: Some("backend".into()),
+        generates_tasks: false,
+        executes_tasks: true,
+        min_tasks_required: 0,
+        max_parallel_tasks: 1,
+        completion_rule: ManagedTaskCompletionRule::ExplicitComplete,
+    });
 
     let mut run = start_run("r1".into(), &wi, &wf, BTreeMap::new(), t0()).unwrap();
     start_node(&mut run, &wf, "spec", 1, &[], t0()).unwrap();
@@ -1716,6 +1750,16 @@ fn request_revision_supersedes_descendants_reconciles_origin_and_executor_and_re
             Some("parallel"),
             None,
             ManagedTaskStatus::Done,
+        ),
+        // Belongs to "build" through its group, although no agent worked on it yet.
+        make_managed_task(
+            "T-group",
+            "parallel",
+            1,
+            1,
+            None,
+            Some("backend"),
+            ManagedTaskStatus::Open,
         ),
     ];
     let mut trunks = BTreeMap::new();
@@ -1805,7 +1849,7 @@ fn request_revision_supersedes_descendants_reconciles_origin_and_executor_and_re
         NodeExecStatus::Completed
     );
 
-    // Tasks affected via origin OR executor marked ReconciliationRequired; unaffected untouched.
+    // Tasks affected via origin or owner marked ReconciliationRequired; unaffected untouched.
     assert_eq!(
         tasks[0].meta.status,
         ManagedTaskStatus::ReconciliationRequired
@@ -1815,6 +1859,10 @@ fn request_revision_supersedes_descendants_reconciles_origin_and_executor_and_re
         ManagedTaskStatus::ReconciliationRequired
     );
     assert_eq!(tasks[2].meta.status, ManagedTaskStatus::Done);
+    assert_eq!(
+        tasks[3].meta.status,
+        ManagedTaskStatus::ReconciliationRequired
+    );
 
     // Merged commit on affected task recorded in reconciliation_items (not unaffected T-par).
     assert_eq!(run.reconciliation_items.len(), 1);

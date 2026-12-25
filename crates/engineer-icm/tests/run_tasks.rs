@@ -10,7 +10,7 @@ use common::work_item;
 use engineer_icm::engine::start_run;
 use engineer_icm::model::{
     EnforcementLevel, ManagedTask, ManagedTaskStatus, NodeExecStatus, NodeKind, PolicyScope,
-    RunExecutionState, TaskExecRecord, WorkflowDef,
+    RunExecutionState, TaskExecRecord, TaskExecStatus, WorkflowDef,
 };
 use engineer_icm::{IcmError, IcmStore, NewTask, OpenRun, Result, TaskChanges, Workplace};
 use serde_json::{json, Value};
@@ -155,6 +155,20 @@ fn nothing_is_created_when_one_task_is_not_allowed() {
         assert_eq!(saved_ids(&store), ["taken"], "{task} left something behind");
         assert_eq!(run.tasks.len(), 1);
     }
+}
+
+#[test]
+fn a_task_is_refused_when_two_steps_could_run_it() {
+    let (_tmp, store) = planning_run();
+    let mut run = open(&store);
+    let mut twin = run.workflow.required_node("build").expect("build").clone();
+    twin.id = "build-too".to_owned();
+    run.workflow.nodes.push(twin);
+    let unclear = json!([{ "title": "T", "task_group": "coding" }]);
+    let message = create(&mut run, unclear).expect_err("refused").to_string();
+    assert!(message.contains("executor_node_id"), "{message}");
+    let named = json!([{ "title": "T", "task_group": "coding", "executor_node_id": "build" }]);
+    create(&mut run, named).expect("named");
 }
 
 #[test]
@@ -342,4 +356,97 @@ fn starting_a_step_keeps_what_it_was_started_with() {
     assert_eq!(stored, snapshot);
     let again = run.start_node(&workplace(), "plan", 1, Utc::now());
     assert!(matches!(again, Err(IcmError::InvalidTransition(_))));
+}
+
+/// Stores task `t` with this status, and its agent as somebody who already merged the work.
+fn save_merged(store: &IcmStore, status: ManagedTaskStatus) {
+    let mut run = open(store);
+    let created = create(&mut run, json!([{ "id": "t", "title": "T", "body": "b" }]));
+    let mut task = created.expect("create").remove(0);
+    task.meta.status = status;
+    run.save_task(&task).expect("save task");
+    drop(run);
+    save_record(
+        store,
+        json!({ "status": "merged", "branch": "icm/run-1/t" }),
+    );
+}
+
+#[test]
+fn a_failed_task_is_open_again_and_says_why() {
+    let (_tmp, store) = planning_run();
+    create(
+        &mut open(&store),
+        json!([{ "id": "t", "title": "T", "body": "b" }]),
+    )
+    .expect("create");
+    let failed = open(&store).fail_task("t", "build", 1, "two tests fail", Utc::now());
+    let failed = failed.expect("fail");
+    assert_eq!(failed.meta.status, ManagedTaskStatus::Open);
+    assert!(failed.body.starts_with("b\n\n### "), "{}", failed.body);
+    assert!(failed.body.contains("two tests fail"));
+    let record = &open(&store).execution.tasks["t"];
+    assert_eq!(record.status, TaskExecStatus::Failed);
+    assert_eq!(record.last_error.as_deref(), Some("two tests fail"));
+}
+
+#[test]
+fn a_merged_task_is_not_opened_again_without_sending_work_back() {
+    let (_tmp, store) = planning_run();
+    save_merged(&store, ManagedTaskStatus::Done);
+    let mut run = open(&store);
+    let refused = [
+        run.fail_task("t", "build", 1, "broken", Utc::now()),
+        change(&mut run, "t", json!({ "status": "open" })),
+        change(&mut run, "t", json!({ "status": "cancelled" })),
+    ];
+    for result in refused {
+        let message = result.expect_err("refused").to_string();
+        assert!(message.contains("already merged"), "{message}");
+    }
+    let stored = store.load_managed_task("WI-1", "run-1", "t").expect("load");
+    assert_eq!(
+        (stored.meta.status, stored.body.as_str()),
+        (ManagedTaskStatus::Done, "b")
+    );
+    assert_eq!(run.execution.tasks["t"].status, TaskExecStatus::Merged);
+}
+
+#[test]
+fn failing_a_task_does_not_answer_for_the_person_who_has_to_reconcile_it() {
+    let (_tmp, store) = planning_run();
+    save_merged(&store, ManagedTaskStatus::ReconciliationRequired);
+    let result = open(&store).fail_task("t", "build", 1, "broken", Utc::now());
+    let message = result.expect_err("refused").to_string();
+    assert!(message.contains("reconciled"), "{message}");
+}
+
+#[test]
+fn a_task_cannot_be_failed_while_its_agent_works_on_it() {
+    let (_tmp, store) = planning_run();
+    create(&mut open(&store), json!([{ "id": "t", "title": "T" }])).expect("create");
+    save_record(&store, json!({ "status": "running" }));
+    let result = open(&store).fail_task("t", "build", 1, "broken", Utc::now());
+    let message = result.expect_err("refused").to_string();
+    assert!(message.contains("running"), "{message}");
+}
+
+#[test]
+fn a_cancelled_task_with_merged_work_stays_cancelled() {
+    let (_tmp, store) = planning_run();
+    save_merged(&store, ManagedTaskStatus::Cancelled);
+    let result = change(&mut open(&store), "t", json!({ "status": "open" }));
+    let message = result.expect_err("refused").to_string();
+    assert!(message.contains("create a new task"), "{message}");
+}
+
+#[test]
+fn a_merged_task_that_an_older_version_left_open_can_be_settled() {
+    for status in ["done", "cancelled"] {
+        let (_tmp, store) = planning_run();
+        save_merged(&store, ManagedTaskStatus::Open);
+        let changed = change(&mut open(&store), "t", json!({ "status": status }));
+        let expected: ManagedTaskStatus = serde_json::from_value(json!(status)).expect("status");
+        assert_eq!(changed.expect(status).meta.status, expected);
+    }
 }
