@@ -1,5 +1,5 @@
 import { Button } from "@/ds/Button";
-import { Choice, Lines, TipLabel } from "../../fields";
+import { Lines, TipLabel } from "../../fields";
 import type { NodeDef, PolicySummary, WorkspaceCatalogDto } from "../../types";
 import { PolicyReferences } from "./PolicyReferences";
 import { Section } from "./Section";

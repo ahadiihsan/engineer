@@ -95,6 +95,12 @@ describe("details", () => {
     expect(state.node.instructions).toMatch(/^First\.\n\nCheck that the spec covers scope/);
   });
 
+  it.each(["start", "end", "route", "fork", "merge", "plan", "review"])("says in which column it stands: %s", async (id) => {
+    const { onChange } = open(id, { patch: { board_group: "Discovery" } });
+    await choose(/Board column$/, "Build");
+    expect(onChange).toHaveBeenCalledExactlyOnceWith({ board_group: "Build" });
+  });
+
   it("moves a node to another column and to none", async () => {
     const { onChange } = open("plan");
     await choose(/Board column$/, "Build");

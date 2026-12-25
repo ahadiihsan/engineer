@@ -45,7 +45,7 @@ export function DetailsSection({ node, boardGroups, onAddBoardGroup, onChange }:
         onChange={(description) => onChange({ description })}
       />
       {!isRouting && <BehaviorFields node={node} onChange={onChange} />}
-      {kind === "task" && (boardColumnSelect ?? (
+      {!isRouting && (boardColumnSelect ?? (
         <TextField
           label="Board group"
           size="small"
