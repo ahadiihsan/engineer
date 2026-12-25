@@ -712,6 +712,8 @@ mod tests {
                 id: "rec-1".into(),
                 epoch: 2,
                 kind: "merged_commit".into(),
+                task_id: Some("T-001".into()),
+                repo: Some("app".into()),
                 description: "Commit deadbeef merged prior to rewind".into(),
                 resolved: false,
                 resolution_note: None,

@@ -236,7 +236,14 @@ export function WorkItemDetail({
         ) : (
           <>
             <ActionError error={action.error ?? error} busy={action.busy} refresh={() => void action.reload()} />
-            <Reconciliation workspaceId={workspaceId} run={run} actors={actors} action={action} />
+            <Reconciliation
+              workspaceId={workspaceId}
+              run={run}
+              tasks={tasks}
+              actors={actors}
+              action={action}
+              onOpenTasks={() => selectTab("tasks")}
+            />
             <div className="flex min-h-0 flex-1 bg-surface">
               <StageTimelineRail
                 stageNodes={stageNodes}

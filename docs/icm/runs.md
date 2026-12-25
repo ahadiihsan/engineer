@@ -101,7 +101,12 @@ A revision can affect tasks that already exist. Every task that was created by, 
 
 Sending work back is the only way to open a merged task again. An agent that finds a mistake in merged work has to request a revision too. A cancelled task whose work was merged stays cancelled; changing that work takes a new task.
 
-If such a task was already merged, its commits are still on the trunk. The run then gets a reconciliation item that a person has to resolve before the run can complete.
+If such a task was already merged, its commits are still on the trunk, whatever is decided. The run gets one reconciliation item for it and cannot complete while that is open:
+
+- Retain and Rework settle the item together with the task. The exception is Rework in a step that the run already went on without: the item stays, because nothing else would hold the run.
+- Cancel leaves the item open, because nobody takes care of that code any more. A person leaves it on the trunk or has it taken out with a new task, and then resolves the item. Cancelling a task later, while it is being done again, asks the same.
+
+Sending the run back again does not ask twice about the same task.
 
 ## The state of a run
 

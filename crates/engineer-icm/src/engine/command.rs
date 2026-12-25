@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::finish::CompleteNodeInput;
 use crate::model::{
     ApprovalRecord, IcmWorkItem, InternalTaskStatus, ManagedTask, NodeResult, ResolvedInput,
@@ -31,6 +33,26 @@ pub enum RunCommand {
         actor_id: String,
         note: String,
     },
+    /// Settles a task that was sent back.
+    DecideTask {
+        task_id: String,
+        decision: TaskDecision,
+        actor_id: String,
+    },
+    /// Asks what to do with the code that a task merged before, because it gets cancelled.
+    AskAboutCancelled { task_id: String },
+}
+
+/// What becomes of a task that was sent back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskDecision {
+    /// Still wanted, with the work it has.
+    Retain,
+    /// Do it again.
+    Rework,
+    /// No longer wanted.
+    Cancel,
 }
 
 impl RunCommand {

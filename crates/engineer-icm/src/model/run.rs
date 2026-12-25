@@ -182,6 +182,11 @@ pub struct ReconciliationItem {
     pub id: String,
     pub epoch: u32,
     pub kind: String,
+    /// The task whose merged work this is about, and the repository it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub description: String,
     #[serde(default)]
     pub resolved: bool,
