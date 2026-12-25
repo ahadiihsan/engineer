@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{TargetRepo, WorkspaceConfig};
+use crate::config::WorkspaceConfig;
 use crate::error::{EngineerError, Result};
 use crate::state::WorkItem;
 use crate::work_location::{find_work, RepositoryWork};
@@ -43,15 +43,6 @@ struct VerificationState {
     repositories: BTreeMap<String, VerificationRecord>,
 }
 
-/// The command that checks a repository, if there is one.
-pub(crate) fn verification_command(target: &TargetRepo) -> Option<&str> {
-    target
-        .verify_cmd
-        .as_deref()
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-}
-
 /// Refuses delivery unless the work as it is now passed the current command of every
 /// repository. Returns the repositories that have no command, because nothing checked them.
 pub fn ensure_verified(ws: &WorkspaceConfig, item: &WorkItem) -> Result<Vec<String>> {
@@ -60,7 +51,7 @@ pub fn ensure_verified(ws: &WorkspaceConfig, item: &WorkItem) -> Result<Vec<Stri
     for work in find_work(ws, item)? {
         work.ensure_tickets_are_merged()?;
         let name = &work.target.name;
-        let Some(command) = verification_command(work.target) else {
+        let Some(command) = work.target.check_command() else {
             unchecked.push(name.clone());
             continue;
         };

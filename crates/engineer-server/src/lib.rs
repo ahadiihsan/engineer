@@ -96,6 +96,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
     state.orchestrator.recover_on_startup().await;
     icm::recover_interrupted_tasks(&state);
     let github_listener = tokio::spawn(github::listen(state.clone()));
+    let icm = Arc::clone(&state.icm);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(async move {
@@ -125,6 +126,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
     };
 
     github_listener.abort();
+    icm.checks.stop().await;
     result
 }
 
@@ -428,6 +430,7 @@ mod api_tests {
             Json(settings::WorkspaceSettings {
                 folders: vec![repo.clone()],
                 projects: vec![],
+                check_commands: [(repo.clone(), " npm test ".to_string())].into(),
                 dev_execution: Some(DevExecutionConfig {
                     default_agent: AgentProfile {
                         agent: "codex".to_string(),
@@ -435,6 +438,7 @@ mod api_tests {
                         thinking_level: Some("high".to_string()),
                     },
                     max_parallel_tasks: 4,
+                    check_automatically: false,
                     merge_strategy: MergeStrategy::RebaseFf,
                     require_passing_check: true,
                 }),
@@ -449,7 +453,34 @@ mod api_tests {
             workspaces.0[0].dev_execution.merge_strategy,
             MergeStrategy::RebaseFf
         );
+        assert!(!workspaces.0[0].dev_execution.check_automatically);
         assert!(workspaces.0[0].dev_execution.require_passing_check);
+
+        // 5. A folder that is not named keeps its check command, and an empty one removes it.
+        let saved_command = |check_commands| {
+            let settings = settings::WorkspaceSettings {
+                folders: vec![repo.clone()],
+                projects: vec![],
+                check_commands,
+                dev_execution: None,
+            };
+            let path = AxumPath("demo".to_string());
+            let state = Arc::clone(&state);
+            async move {
+                settings::put_workspace_settings(State(Arc::clone(&state)), path, Json(settings))
+                    .await
+                    .unwrap();
+                load_ws(&state, "demo").unwrap().targets[0]
+                    .verify_cmd
+                    .clone()
+            }
+        };
+        assert_eq!(
+            saved_command(Default::default()).await.as_deref(),
+            Some("npm test")
+        );
+        let removed = [(repo.clone(), String::new())].into();
+        assert_eq!(saved_command(removed).await, None);
     }
 
     #[tokio::test]

@@ -602,6 +602,10 @@ fn run_sql_mcp_ping(
 pub struct WorkspaceSettings {
     pub folders: Vec<PathBuf>,
     pub projects: Vec<String>,
+    /// The command that checks a folder's repository, by folder. An empty one removes it, and a
+    /// folder that is not named keeps the command it has.
+    #[serde(default)]
+    pub check_commands: std::collections::HashMap<PathBuf, String>,
     #[serde(default)]
     pub dev_execution: Option<engineer_core::config::DevExecutionConfig>,
 }
@@ -613,7 +617,16 @@ pub async fn put_workspace_settings(
 ) -> Result<StatusCode, ApiError> {
     let current = load_ws(&state, &workspace)?;
     let mut next = current.clone();
-    next.targets = resolve_folders(body.folders, &current.targets)?;
+    next.targets = resolve_folders(body.folders.clone(), &current.targets)?;
+    for (folder, target) in body.folders.iter().zip(&mut next.targets) {
+        if let Some(command) = body
+            .check_commands
+            .get(folder)
+            .map(|command| command.trim())
+        {
+            target.verify_cmd = (!command.is_empty()).then(|| command.to_owned());
+        }
+    }
     let mut projects = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for input in body.projects {

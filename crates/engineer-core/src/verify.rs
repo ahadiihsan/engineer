@@ -8,9 +8,7 @@ use serde::Serialize;
 use crate::config::{TargetRepo, WorkspaceConfig};
 use crate::error::{EngineerError, Result};
 use crate::state::WorkItem;
-use crate::verification::{
-    save_record, verification_command, VerificationOutcome, VerificationRecord,
-};
+use crate::verification::{save_record, VerificationOutcome, VerificationRecord};
 use crate::work_location::{
     find_work, git, CommitCheckout, RepositoryWork, WorkLocation, GIT_LOCATION_VARIABLES,
 };
@@ -120,7 +118,7 @@ fn check_repository(
     let check = RepositoryCheck {
         target_repo: target.name.clone(),
         outcome: VerificationOutcome::NoCommand,
-        verify_cmd: verification_command(target).map(str::to_owned),
+        verify_cmd: target.check_command().map(str::to_owned),
         exit_code: None,
         diff_stat: diff_stat(target, branch.as_deref()),
         branch,

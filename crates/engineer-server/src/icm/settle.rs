@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 use engineer_icm::model::{ManagedTask, ManagedTaskStatus, RunExecutionState, TaskExecStatus};
 use engineer_icm::{validate_slug, OpenRun};
 
+use crate::icm::check_runner::start_due_checks;
 use crate::icm::git::{release_moved_worktree, task_worktree_dir};
 use crate::icm::supervisor::{agents_called_off, mark_unsaved, stop_agents, RunKey};
 use crate::{load_ws, AppState};
@@ -20,8 +21,8 @@ const CALLED_OFF: &str = "The agent was stopped because its work was called off.
 const AGENT_GONE: &str = "The agent is no longer running.";
 
 /// Stops the agents whose work was called off, sets aside the worktrees of tasks that have to be
-/// reconciled, and marks tasks that count as running without an agent as interrupted. The caller
-/// must hold the run's lock inside this process too.
+/// reconciled, marks tasks that count as running without an agent as interrupted, and starts the
+/// checks that are due. The caller must hold the run's lock inside this process too.
 ///
 /// Problems are logged rather than returned: whatever the run was opened for can still go ahead,
 /// and it is tried again later.
@@ -97,6 +98,7 @@ pub(super) async fn settle(
         }
     }
     supervisor.mark_settled(key);
+    start_due_checks(state, key, open);
 }
 
 pub(super) fn has_running_task(execution: &RunExecutionState) -> bool {

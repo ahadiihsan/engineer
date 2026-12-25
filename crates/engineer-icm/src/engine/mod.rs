@@ -23,4 +23,5 @@ pub use digest::compute_candidate_digest;
 pub use evaluator::{evaluate_condition, EvalContext};
 pub use finish::CompleteNodeInput;
 pub use next_actions::{next_actions, NextAction, NextActionKind};
+pub use redo::was_asked_again;
 pub use work::start_run;

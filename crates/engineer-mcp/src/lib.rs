@@ -26,6 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 mod context_resources;
 mod icm;
+mod icm_verification;
 mod sql_bridge;
 
 #[derive(Debug, Deserialize)]

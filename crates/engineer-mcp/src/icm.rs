@@ -9,27 +9,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use chrono::Utc;
 use engineer_core::config::WorkspaceConfig;
-use engineer_core::work_location::{branch_commit, CommitCheckout};
 use engineer_icm::context::{detect_context_drift, resolve_reference_file, sha256_digest};
 use engineer_icm::engine::{CompleteNodeInput, NodeAction, RunCommand, Waiver};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, NodeExecStatus, RunExecutionState,
-    TaskExecStatus, TrunkVerification, VerificationOutcome, MCP_ACTOR_ID,
+    EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, NodeExecStatus, TaskExecStatus,
+    MCP_ACTOR_ID,
 };
 use engineer_icm::task_scope::waits_for;
 use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore, NewTask, TaskChanges, Workplace};
 use serde_json::{json, Value};
 
+use crate::icm_verification::handle_run_verification;
 use crate::WorkItemScope;
 
-const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
-const VERIFY_OUTPUT_MAX_CHARS: usize = 8_000;
+pub(crate) const RUN_LOCK_TIMEOUT_MS: u64 = 5_000;
 const EXTERNAL_CLIENT_NOTE: &str = "External MCP client session isolation is Advisory; v1 cannot enforce fresh-session or OS-level filesystem isolation for external MCP clients.";
 
 /// Returns JSON schemas for all 12 generic `icm_*` MCP tools.
@@ -410,7 +408,7 @@ fn global_icm_root(global_config_path: &Path) -> PathBuf {
         .join("icm")
 }
 
-fn store_for(global_config_path: &Path, ws: &WorkspaceConfig) -> IcmStore {
+pub(crate) fn store_for(global_config_path: &Path, ws: &WorkspaceConfig) -> IcmStore {
     IcmStore::new(global_icm_root(global_config_path), &ws.artifacts_dir)
 }
 
@@ -424,13 +422,13 @@ fn workplace_of(ws: &WorkspaceConfig) -> Workplace {
     }
 }
 
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("Missing required string argument `{key}`"))
 }
 
-fn opt_non_empty_str(args: &Value, key: &str) -> Option<String> {
+pub(crate) fn opt_non_empty_str(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -451,7 +449,7 @@ fn string_array_arg(obj: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn req_u32(args: &Value, key: &str) -> Result<u32, String> {
+pub(crate) fn req_u32(args: &Value, key: &str) -> Result<u32, String> {
     let val = args
         .get(key)
         .and_then(|v| v.as_u64())
@@ -1188,288 +1186,6 @@ fn handle_request_revision(
     }))
 }
 
-fn truncate_tail(text: &str, max_chars: usize) -> String {
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    let keep: String = text.chars().skip(total - max_chars).collect();
-    format!("...[truncated {} chars]\n{keep}", total - max_chars)
-}
-
-/// Saves what ecplane itself saw, so finishing the step does not rest on what the
-/// agent writes in its report. Without a trunk there is no merged work to check.
-fn with_verification(
-    execution: &RunExecutionState,
-    repo: &str,
-    check: TrunkVerification,
-) -> RunExecutionState {
-    let mut recorded = execution.clone();
-    if let Some(trunk) = recorded.trunks.get_mut(repo) {
-        trunk.verification = Some(check);
-    }
-    recorded
-}
-
-/// The commit a trunk is on now. The check runs on exactly this commit.
-fn trunk_commit(repo: &Path, trunk_branch: &str) -> Result<String, String> {
-    branch_commit(repo, trunk_branch)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("Run trunk '{trunk_branch}' does not exist"))
-}
-
-fn handle_run_verification(
-    args: &Value,
-    ws_override: Option<&str>,
-    global_config_path: &Path,
-    cwd: &Path,
-) -> Result<Value, String> {
-    let work_item_id = req_str(args, "work_item_id")?;
-    let run_id = req_str(args, "run_id")?;
-    let node_id = req_str(args, "node_id")?;
-    let expected_attempt = req_u32(args, "expected_attempt")?;
-    let requested_repo = opt_non_empty_str(args, "repo");
-    let report_path = opt_non_empty_str(args, "report_path")
-        .unwrap_or_else(|| "verification-report.md".to_owned());
-
-    let ws = crate::resolve_ws(ws_override, global_config_path, cwd)?;
-    let store = store_for(global_config_path, &ws);
-    // Loads only what this needs, so that a damaged task cannot keep a result from being stored.
-    let _lock = store
-        .acquire_run_lock(work_item_id, run_id, RUN_LOCK_TIMEOUT_MS)
-        .map_err(|e| e.to_string())?;
-    let run = store
-        .load_run(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let latest = run
-        .latest_attempt(node_id, expected_attempt)
-        .map_err(|e| e.to_string())?;
-    let status = latest.status;
-    // The result belongs to the trunk, so a finished step can still ask for it.
-    let is_finished = status == NodeExecStatus::Completed;
-    if status.is_terminal() && !is_finished {
-        return Err(IcmError::InvalidTransition(format!(
-            "cannot run verification on terminal node '{node_id}' ({status:?})"
-        ))
-        .to_string());
-    }
-
-    let snapshot = store
-        .load_context_snapshot(work_item_id, run_id, node_id, expected_attempt)
-        .ok();
-
-    let target = if let Some(ref repo_name) = requested_repo {
-        ws.targets
-            .iter()
-            .find(|t| t.name == *repo_name)
-            .ok_or_else(|| {
-                format!(
-                    "Target repository '{repo_name}' not found in workspace '{}'",
-                    ws.id
-                )
-            })?
-    } else if let Some(ref snap) = snapshot {
-        let non_wildcard: Vec<&str> = snap
-            .targets
-            .iter()
-            .map(|t| t.repo.as_str())
-            .filter(|r| *r != "*")
-            .collect();
-        if non_wildcard.len() == 1 {
-            let repo_name = non_wildcard[0];
-            ws.targets
-                .iter()
-                .find(|t| t.name == repo_name)
-                .ok_or_else(|| {
-                    format!(
-                        "Authorized target repository '{repo_name}' not found in workspace '{}'",
-                        ws.id
-                    )
-                })?
-        } else if ws.targets.len() == 1 {
-            &ws.targets[0]
-        } else {
-            let available: Vec<&str> = ws.targets.iter().map(|t| t.name.as_str()).collect();
-            return Err(format!(
-                "Specify `repo` when multiple workspace targets exist (available: {})",
-                available.join(", ")
-            ));
-        }
-    } else if ws.targets.len() == 1 {
-        &ws.targets[0]
-    } else {
-        let available: Vec<&str> = ws.targets.iter().map(|t| t.name.as_str()).collect();
-        return Err(format!(
-            "Specify `repo` when multiple workspace targets exist (available: {})",
-            available.join(", ")
-        ));
-    };
-
-    let execution = store
-        .load_execution_state(work_item_id, run_id)
-        .map_err(|e| e.to_string())?;
-    let trunk_opt = execution.trunks.get(&target.name);
-    let commit = trunk_opt
-        .map(|trunk| trunk_commit(&target.path, &trunk.trunk_branch))
-        .transpose()?;
-    let record = |outcome, command: Option<&str>, exit_code| {
-        let Some(commit) = commit.clone() else {
-            return Ok(());
-        };
-        let check = TrunkVerification {
-            outcome,
-            commit,
-            command: command.map(ToOwned::to_owned),
-            exit_code,
-            checked_at: Utc::now(),
-        };
-        let recorded = with_verification(&execution, &target.name, check);
-        store
-            .save_execution_state(work_item_id, run_id, &recorded)
-            .map_err(|e| e.to_string())
-    };
-
-    let Some(cmd) = target
-        .verify_cmd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        record(VerificationOutcome::NoCommand, None, None)?;
-        return Ok(json!({
-            "work_item_id": work_item_id,
-            "run_id": run_id,
-            "node_id": node_id,
-            "attempt": expected_attempt,
-            "repo": target.name,
-            "command": Value::Null,
-            "passed": Value::Null,
-            "message": "This repository has no `verify_cmd` in the workspace settings, so nothing was run. Check the work another way and say so in the report.",
-        }));
-    };
-
-    // The merged work is checked on its own, without touching the user's checkout.
-    let checkout = commit
-        .as_deref()
-        .map(|commit| CommitCheckout::create(&target.path, commit))
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let run_dir = checkout
-        .as_ref()
-        .map_or(target.path.as_path(), CommitCheckout::path);
-
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(run_dir)
-        .output()
-        .map_err(|e| format!("Failed to execute verify_cmd '{cmd}': {e}"))?;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let passed = output.status.success();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = if stderr.trim().is_empty() {
-        stdout.into_owned()
-    } else if stdout.trim().is_empty() {
-        stderr.into_owned()
-    } else {
-        format!("{stdout}\n--- stderr ---\n{stderr}")
-    };
-    let output_excerpt = truncate_tail(combined.trim(), VERIFY_OUTPUT_MAX_CHARS);
-
-    let (diff_label, diff_stat) = if let Some(trunk) = trunk_opt {
-        let range = format!("{}...{}", trunk.base_branch, trunk.trunk_branch);
-        let stat = Command::new("git")
-            .args(["diff", "--stat", &range])
-            .current_dir(&target.path)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        (range, stat)
-    } else {
-        let stat = Command::new("git")
-            .args(["diff", "--stat", "HEAD"])
-            .current_dir(&target.path)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        ("HEAD".to_owned(), stat)
-    };
-    drop(checkout);
-
-    let report_md = format!(
-        "# Verification Report\n\n\
-         - Node: `{node_id}` (attempt {expected_attempt}, epoch {})\n\
-         - Repository: `{}`\n\
-         - Branch: `{}`\n\
-         - Command: `{cmd}`\n\
-         - Result: **{}** (exit code `{exit_code}`)\n\n\
-         ## Diff Summary (`git diff --stat {diff_label}`)\n```\n{}\n```\n\n\
-         ## Command Output\n```\n{}\n```\n",
-        run.epoch,
-        target.name,
-        trunk_opt
-            .map(|t| t.trunk_branch.as_str())
-            .unwrap_or("(base checkout)"),
-        if passed { "PASSED" } else { "FAILED" },
-        if diff_stat.is_empty() {
-            "(no diff)"
-        } else {
-            &diff_stat
-        },
-        if output_excerpt.is_empty() {
-            "(no output)"
-        } else {
-            &output_excerpt
-        },
-    );
-
-    record(
-        if passed {
-            VerificationOutcome::Passed
-        } else {
-            VerificationOutcome::Failed
-        },
-        Some(cmd),
-        Some(exit_code),
-    )?;
-
-    // Submitted and finished steps keep the documents they were submitted with.
-    let is_submitted = is_finished || status == NodeExecStatus::AwaitingApproval;
-    let bytes = report_md.as_bytes();
-    if !is_submitted {
-        store
-            .write_artifact(
-                work_item_id,
-                run_id,
-                node_id,
-                expected_attempt,
-                &report_path,
-                bytes,
-            )
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(json!({
-        "work_item_id": work_item_id,
-        "run_id": run_id,
-        "node_id": node_id,
-        "attempt": expected_attempt,
-        "repo": target.name,
-        "command": cmd,
-        "passed": passed,
-        "exit_code": exit_code,
-        "report_path": (!is_submitted).then_some(report_path),
-        "sha256": sha256_digest(bytes),
-        "diff_stat": diff_stat,
-        "output_excerpt": output_excerpt,
-    }))
-}
-
 fn handle_fail_managed_task(
     args: &Value,
     ws_override: Option<&str>,
@@ -1586,8 +1302,9 @@ mod tests {
         GovernanceSpec, IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, ManagedTaskStatus,
         NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
         ResourceResolutionMode, TargetAccessMode, TargetAccessRule, TaskPolicy, TrunkState,
-        WorkflowDef,
+        VerificationOutcome, WorkflowDef,
     };
+    use std::process::Command;
     use tempfile::TempDir;
 
     const EXPECTED_ICM_TOOLS: &[&str] = &[
@@ -2405,6 +2122,7 @@ mod tests {
             assert_eq!(record.outcome, outcome);
             assert_eq!(record.commit, commit);
             assert_eq!(record.command.as_deref(), command);
+            assert_eq!(record.output.is_some(), command.is_some());
         }
 
         let verify = |id: u64, report_path: &str| {
@@ -2430,6 +2148,37 @@ mod tests {
                 .expect("recorded")
                 .outcome
         };
+
+        // Others can change the run while the check runs, and a result for code that is no longer
+        // on the trunk does not count.
+        let started = repo.join("started");
+        ws.targets[0].verify_cmd = Some(format!(
+            "touch '{0}'; while [ -e '{0}' ]; do sleep 0.05; done",
+            started.display()
+        ));
+        ws.save().expect("save ws");
+        let (is_err, payload, err_text) = std::thread::scope(|scope| {
+            let check = scope.spawn(|| verify(9, "report.md"));
+            while !started.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let lock = store.acquire_run_lock("wi-1", "run-1", 0);
+            git(&["commit", "-q", "--allow-empty", "-m", "newer"]);
+            git(&["branch", "-f", "icm/trunk/run-1"]);
+            let is_free = lock.is_ok();
+            drop(lock);
+            std::fs::remove_file(&started).expect("let it end");
+            assert!(is_free, "the check held on to the run");
+            check.join().expect("check")
+        });
+        assert!(!is_err, "{err_text}");
+        assert_eq!(payload["passed"], true);
+        assert!(payload["message"].as_str().unwrap().contains("changed"));
+        let state = store.load_execution_state("wi-1", "run-1").expect("state");
+        assert_eq!(
+            state.trunks[&name].verification.as_ref().unwrap().commit,
+            commit
+        );
 
         // A failure counts even when its report cannot be written.
         ws.targets[0].verify_cmd = Some("exit 3".to_owned());

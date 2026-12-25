@@ -387,6 +387,16 @@ pub struct TargetRepo {
     pub verify_cmd: Option<String>,
 }
 
+impl TargetRepo {
+    /// The command that checks this repository, if there is one.
+    pub fn check_command(&self) -> Option<&str> {
+        self.verify_cmd
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+    }
+}
+
 fn default_base_branch() -> String {
     "main".to_string()
 }
@@ -458,6 +468,10 @@ fn default_max_parallel_tasks() -> usize {
     2
 }
 
+fn default_check_automatically() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DevExecutionConfig {
     #[serde(default)]
@@ -466,6 +480,9 @@ pub struct DevExecutionConfig {
     pub max_parallel_tasks: usize,
     #[serde(default)]
     pub merge_strategy: MergeStrategy,
+    /// Run the verification command of an ICM run by itself once all its tasks are merged.
+    #[serde(default = "default_check_automatically")]
+    pub check_automatically: bool,
     /// Only integrate an ICM run whose current code passed its verification command.
     #[serde(default)]
     pub require_passing_check: bool,
@@ -477,6 +494,7 @@ impl Default for DevExecutionConfig {
             default_agent: AgentProfile::default(),
             max_parallel_tasks: default_max_parallel_tasks(),
             merge_strategy: MergeStrategy::default(),
+            check_automatically: default_check_automatically(),
             require_passing_check: false,
         }
     }
@@ -990,6 +1008,7 @@ mod tests {
         assert_eq!(ws.dev_execution.max_parallel_tasks, 2);
         assert_eq!(ws.dev_execution.merge_strategy, MergeStrategy::Squash);
         assert_eq!(ws.dev_execution.default_agent.agent, "claude");
+        assert!(ws.dev_execution.check_automatically);
         assert!(!ws.dev_execution.require_passing_check);
         assert_eq!(ws.dev_execution.default_agent.model, None);
         assert_eq!(ws.dev_execution.default_agent.thinking_level, None);
@@ -1003,6 +1022,7 @@ mod tests {
             },
             max_parallel_tasks: 4,
             merge_strategy: MergeStrategy::RebaseFf,
+            check_automatically: false,
             require_passing_check: true,
         };
         updated.save().unwrap();

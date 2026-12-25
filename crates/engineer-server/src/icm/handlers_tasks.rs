@@ -6,7 +6,7 @@
 //! work-item state machine: it MUST NOT import `crate::orchestrator` or
 //! `engineer_core::state::{Stage, Gate, WorkItem, TicketMeta}`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,25 +14,25 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use engineer_icm::context::validate_task_target_subset;
-use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    unsatisfied_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskCompletionRule,
-    ManagedTaskStatus, NodeDef, NodeExecStatus, ScopeExceptionRecord, TaskDiffStats,
-    TaskExecRecord, TaskExecStatus, TrunkState,
+    unsatisfied_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskStatus,
+    ScopeExceptionRecord, TaskDiffStats, TaskExecRecord, TaskExecStatus, TrunkState,
 };
-use engineer_icm::task_scope::{is_owned_by, owning_node, task_repo};
-use engineer_icm::{OpenRun, TaskChanges};
+use engineer_icm::task_scope::{owning_node, task_repo};
+use engineer_icm::TaskChanges;
 
 use crate::http::ApiError;
+use crate::icm::auto_finish::{complete_when_all_kept, complete_when_all_merged, FinishedBy};
 use crate::icm::chat_sessions::AgentChoice;
+use crate::icm::check_runner::start_check;
 use crate::icm::dto::{
     CreateManagedTaskRequest, ExecuteTaskRequest, ExecutionControlResponse, IntegrateMode,
     IntegrateTrunkRequest, IntegrateTrunkResponse, MergeTaskRequest, MergeTaskResponse,
     ReconcileTaskAction, ReconcileTaskRequest, ReviseScopeRequest, ReviseScopeResponse,
-    RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
+    RunDetailDto, RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
 };
 use crate::icm::git::{
     compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base, merge_task_branch,
@@ -94,6 +94,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/icm/workspaces/{workspace}/runs/{run_id}/trunks/{repo}/integrate",
             post(integrate_trunk_handler),
+        )
+        .route(
+            "/api/icm/workspaces/{workspace}/runs/{run_id}/trunks/{repo}/check",
+            post(check_trunk_handler),
         )
 }
 
@@ -247,9 +251,13 @@ async fn update_task_handler(
 
     let key = RunKey::new(&workspace, &work_item_id, &run_id);
     let (_inproc, mut open) = open_run(&state, &key, &store).await?;
-    open.change_task(&workplace_of(&ws), &task_id, changes, Utc::now())
-        .map(Json)
-        .map_err(icm_err_to_api)
+    let now = Utc::now();
+    let task = open
+        .change_task(&workplace_of(&ws), &task_id, changes, now)
+        .map_err(icm_err_to_api)?;
+    // Without this task, everything that is left may be merged already.
+    settle(&state, &key, &mut open, now).await;
+    Ok(Json(task))
 }
 
 async fn reconcile_task_handler(
@@ -261,11 +269,10 @@ async fn reconcile_task_handler(
     let ws = load_ws(&state, &workspace)?;
     let store = state.icm.store_for(&state.global_config_path, &ws);
     let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
-    let _actor_id = validate_non_empty(&body.actor_id, "actor_id")?;
+    let actor_id = validate_non_empty(&body.actor_id, "actor_id")?.to_owned();
 
     let key = RunKey::new(&workspace, &work_item_id, &run_id);
-    let (_inproc, open) = open_run(&state, &key, &store).await?;
-    let run = &open.run;
+    let (_inproc, mut open) = open_run(&state, &key, &store).await?;
     let mut task = open
         .required_task(&task_id)
         .map_err(icm_err_to_api)?
@@ -289,11 +296,11 @@ async fn reconcile_task_handler(
             } else {
                 ManagedTaskStatus::Open
             };
-            task.meta.retained_in_epoch = Some(run.epoch);
+            task.meta.retained_in_epoch = Some(open.run.epoch);
         }
         ReconcileTaskAction::Rework => {
             task.meta.status = ManagedTaskStatus::Open;
-            task.meta.retained_in_epoch = Some(run.epoch);
+            task.meta.retained_in_epoch = Some(open.run.epoch);
             let mut exec_state = open.execution.clone();
             if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
                 if rec.status != TaskExecStatus::Running {
@@ -301,9 +308,7 @@ async fn reconcile_task_handler(
                     rec.scope_violations.clear();
                     rec.last_error = None;
                     rec.updated_at = Some(now);
-                    store
-                        .save_execution_state(&work_item_id, &run_id, &exec_state)
-                        .map_err(icm_err_to_api)?;
+                    open.save_execution(exec_state).map_err(icm_err_to_api)?;
                 }
             }
         }
@@ -313,10 +318,18 @@ async fn reconcile_task_handler(
         }
     }
     task.meta.updated_at = now;
+    open.save_task(&task).map_err(icm_err_to_api)?;
 
-    store
-        .save_managed_task(&work_item_id, &run_id, &task)
-        .map_err(icm_err_to_api)?;
+    if body.action != ReconcileTaskAction::Rework {
+        if let Ok(owner) = owning_node(&open.workflow, &task).map(|owner| owner.id.clone()) {
+            let by = FinishedBy {
+                actor_id,
+                actor_role: None,
+            };
+            complete_when_all_kept(&mut open, &owner, by, now).map_err(icm_err_to_api)?;
+        }
+    }
+    settle(&state, &key, &mut open, now).await;
     Ok(Json(task))
 }
 
@@ -586,54 +599,6 @@ async fn get_task_diff_handler(
     }))
 }
 
-/// Finishes a running step once every task it owns is merged, if its rules say so. A step that
-/// cannot finish yet, for example because a document is missing, stays open for its owner.
-fn complete_when_all_merged(
-    open: &mut OpenRun<'_>,
-    owner: &NodeDef,
-    attempt: u32,
-    (actor_id, actor_role): (String, String),
-    now: DateTime<Utc>,
-) -> engineer_icm::Result<bool> {
-    let is_running = open
-        .run
-        .latest_execution(&owner.id)
-        .is_some_and(|exec| exec.status == NodeExecStatus::Running);
-    let Some(policy) = owner.task_policy.managed_tasks.as_ref() else {
-        return Ok(false);
-    };
-    let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule else {
-        return Ok(false);
-    };
-    let statuses: Vec<ManagedTaskStatus> = open
-        .tasks
-        .iter()
-        .filter(|t| is_owned_by(&open.workflow, t, &owner.id))
-        .map(|t| t.meta.status)
-        .filter(|status| *status != ManagedTaskStatus::Cancelled)
-        .collect();
-    let all_done = statuses.iter().all(|s| *s == ManagedTaskStatus::Done);
-    if !is_running || !all_done || (statuses.is_empty() && !allow_zero_done) {
-        return Ok(false);
-    }
-
-    let submission = CompleteNodeInput {
-        outcome: "tasks_merged".to_owned(),
-        data: BTreeMap::default(),
-        actor_id: Some(actor_id),
-        actor_role: Some(actor_role),
-        summary: format!(
-            "All scoped managed tasks merged into run trunk ({} done)",
-            statuses.len()
-        ),
-    };
-    match open.complete(&owner.id, attempt, submission, now) {
-        Ok(applied) => open.commit(&applied).map(|()| true),
-        Err(IcmError::ContractViolation(_) | IcmError::InvalidTransition(_)) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 async fn merge_task_handler(
     State(state): State<Arc<AppState>>,
     AxumPath((workspace, run_id, task_id)): AxumPath<(String, String, String)>,
@@ -844,14 +809,24 @@ async fn merge_task_handler(
         &mut open,
         &owner,
         body.expected_attempt,
-        (actor_id, actor_role),
+        FinishedBy {
+            actor_id,
+            actor_role: Some(actor_role),
+        },
         now,
     )
     .map_err(icm_err_to_api)?;
     // Finishing the step can satisfy a join, which calls off the branches it no longer needs.
     settle(&state, &key, &mut open, now).await;
 
-    let run_detail = build_run_detail(&ws, &store, &open.run, &open.work_item, &open.workflow)?;
+    let run_detail = build_run_detail(
+        &state,
+        &ws,
+        &store,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
+    )?;
     Ok(Json(MergeTaskResponse {
         task,
         exec_record: updated_rec,
@@ -859,6 +834,30 @@ async fn merge_task_handler(
         node_auto_completed,
         run: run_detail,
     }))
+}
+
+/// Starts the check of a trunk because a person asked for it. The run says when it is over.
+async fn check_trunk_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath((workspace, run_id, repo)): AxumPath<(String, String, String)>,
+    Query(query): Query<RunLookupQuery>,
+) -> Result<Json<RunDetailDto>, ApiError> {
+    let ws = load_ws(&state, &workspace)?;
+    let store = state.icm.store_for(&state.global_config_path, &ws);
+    let work_item_id = resolve_work_item_id(&store, &run_id, query.work_item_id.as_deref())?;
+
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    let (_inproc, open) = open_run(&state, &key, &store).await?;
+    start_check(&state, &key, &repo)?;
+    let detail = build_run_detail(
+        &state,
+        &ws,
+        &store,
+        &open.run,
+        &open.work_item,
+        &open.workflow,
+    )?;
+    Ok(Json(detail))
 }
 
 async fn integrate_trunk_handler(
@@ -897,7 +896,9 @@ async fn integrate_trunk_handler(
             verification: None,
         });
     if ws.dev_execution.require_passing_check {
-        TrunkCheck::of(trunk, &repo_path).ensure_passed(&trunk.trunk_branch)?;
+        let running = state.icm.checks.repos(&store, &work_item_id, &run_id);
+        let check = TrunkCheck::of(trunk, &ws, running.contains(&repo));
+        check.ensure_passed(&trunk.trunk_branch)?;
     }
 
     match body.mode {
@@ -949,7 +950,7 @@ async fn integrate_trunk_handler(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::icm) mod tests {
     use super::*;
     use crate::icm::git::{branch_commit, ensure_run_trunk};
     use crate::icm::supervisor::{register_agent, Agent};
@@ -958,9 +959,9 @@ mod tests {
     use axum::http::{header, Request, StatusCode};
     use engineer_core::config::init_workspace;
     use engineer_icm::model::{
-        ContextPolicyDef, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec, ManagedTaskPolicy,
-        NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
-        TargetAccessMode, TargetAccessRule, WorkflowDef,
+        ContextPolicyDef, EdgeDef, EdgeKind, ExecutionProfile, GovernanceSpec,
+        ManagedTaskCompletionRule, ManagedTaskPolicy, NodeContextSpec, NodeDef, NodeKind,
+        ParticipantSpec, PolicyRef, PolicyScope, TargetAccessMode, TargetAccessRule, WorkflowDef,
     };
     use serde_json::{json, Value};
     use std::fs;
@@ -969,12 +970,12 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt as _;
 
-    struct TaskTestEnv {
+    pub(in crate::icm) struct TaskTestEnv {
         _tmp: TempDir,
-        repo: PathBuf,
-        router: Router,
-        state: Arc<AppState>,
-        ws_id: String,
+        pub(in crate::icm) repo: PathBuf,
+        pub(in crate::icm) router: Router,
+        pub(in crate::icm) state: Arc<AppState>,
+        pub(in crate::icm) ws_id: String,
     }
 
     fn git(cwd: &Path, args: &[&str]) {
@@ -992,7 +993,7 @@ mod tests {
         );
     }
 
-    fn setup_task_env() -> TaskTestEnv {
+    pub(in crate::icm) fn setup_task_env() -> TaskTestEnv {
         let tmp = TempDir::new().expect("tempdir");
         let global_cfg = tmp.path().join("config.yaml");
         let artifacts = tmp.path().join("artifacts");
@@ -1026,7 +1027,7 @@ mod tests {
         }
     }
 
-    async fn send_json(
+    pub(in crate::icm) async fn send_json(
         router: &Router,
         method: &str,
         uri: &str,
@@ -1052,7 +1053,7 @@ mod tests {
         (status, val)
     }
 
-    async fn seed_exec_workflow_and_run(
+    pub(in crate::icm) async fn seed_exec_workflow_and_run(
         env: &TaskTestEnv,
         approval_required: bool,
     ) -> (String, String) {
@@ -1260,7 +1261,7 @@ mod tests {
         ("wi-1".to_owned(), "run-1".to_owned())
     }
 
-    fn seed_task_branch_with_files(
+    pub(in crate::icm) fn seed_task_branch_with_files(
         env: &TaskTestEnv,
         wi_id: &str,
         run_id: &str,
@@ -2155,11 +2156,16 @@ mod tests {
 
     const NO_SUCH_AGENT: &str = "not-an-agent";
 
-    fn run_url(env: &TaskTestEnv, run_id: &str, rest: &str) -> String {
+    pub(in crate::icm) fn run_url(env: &TaskTestEnv, run_id: &str, rest: &str) -> String {
         format!("/api/icm/workspaces/{}/runs/{run_id}/{rest}", env.ws_id)
     }
 
-    async fn create_build_task(env: &TaskTestEnv, run_id: &str, task_id: &str, paths: Value) {
+    pub(in crate::icm) async fn create_build_task(
+        env: &TaskTestEnv,
+        run_id: &str,
+        task_id: &str,
+        paths: Value,
+    ) {
         let (st, body) = send_json(
             &env.router,
             "POST",
@@ -2249,7 +2255,7 @@ mod tests {
         let (old, current) = (head("main"), head(&run_trunk_branch(&run_id)));
         let cases = [
             (None, "not_checked"),
-            (Some((NoCommand, &current)), "no_command"),
+            (Some((NoCommand, &current)), "not_checked"),
             (Some((Failed, &current)), "failed"),
             (Some((Passed, &old)), "outdated"),
             (Some((Failed, &old)), "outdated"),
@@ -2263,6 +2269,8 @@ mod tests {
         for is_required in [true, false] {
             let mut ws = load_ws(&env.state, &env.ws_id).expect("ws");
             ws.dev_execution.require_passing_check = is_required;
+            ws.dev_execution.check_automatically = false;
+            ws.targets[0].verify_cmd = Some("true".to_owned());
             ws.save().expect("save workspace");
             for (check, name) in &cases {
                 let mut state = store.load_execution_state(&wi_id, &run_id).expect("state");
@@ -2272,6 +2280,7 @@ mod tests {
                         commit: commit.clone(),
                         command: None,
                         exit_code: None,
+                        output: None,
                         checked_at: Utc::now(),
                     });
                 store
@@ -2281,6 +2290,7 @@ mod tests {
                 let uri = format!("/api/icm/workspaces/{}/runs/{run_id}", env.ws_id);
                 let (_, detail) = send_json(&env.router, "GET", &uri, None).await;
                 assert_eq!(detail["trunk_checks"]["app"], *name);
+                assert_eq!(detail["requires_passing_check"], is_required);
 
                 let is_allowed = !is_required || *name == "passed";
                 for body in &bodies {
@@ -2336,6 +2346,7 @@ mod tests {
             commit: "abc".to_owned(),
             command: None,
             exit_code: Some(0),
+            output: None,
             checked_at: Utc::now(),
         });
         store
