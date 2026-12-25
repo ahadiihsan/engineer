@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { RiArrowDownSLine, RiCheckLine } from "@remixicon/react";
-import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
-import { cx } from "@/utils/cx";
+import { Button as AriaButton } from "react-aria-components";
 import { AgentIcon, agentLabel } from "./AgentIcon";
+import { cx } from "@/ds/cx";
+import { Popover } from "@/ds/Popover";
+import { focusRing, stateMotion } from "@/ds/styles";
 
 export const DEFAULT_CHAT_RUNNERS = ["claude", "codex", "agy", "opencode", "commandcode"] as const;
 
@@ -21,60 +23,49 @@ export function AgentSelector({
 }: AgentSelectorProps) {
   const [open, setOpen] = useState(false);
 
+  const trigger = (
+    <AriaButton
+      isDisabled={disabled}
+      aria-label={`Agent: ${agentLabel(currentRunner)}`}
+      className={cx(
+        "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-caption text-ink-soft",
+        "data-hovered:bg-ground data-hovered:text-ink data-disabled:cursor-not-allowed data-disabled:opacity-50",
+        stateMotion,
+        focusRing,
+      )}
+    >
+      <AgentIcon runner={currentRunner} size={14} />
+      <span className="max-w-24 truncate">{agentLabel(currentRunner)}</span>
+      <RiArrowDownSLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
+    </AriaButton>
+  );
+
   return (
-    <PopoverTrigger isOpen={open} onOpenChange={setOpen}>
-      <button
-        type="button"
-        disabled={disabled}
-        aria-label={`Agent: ${agentLabel(currentRunner)}`}
-        className={cx(
-          "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-separator-border bg-background-primary-default px-2.5 text-caption-1-medium text-text-secondary transition-colors outline-none",
-          "hover:bg-background-secondary-default hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
-        )}
-      >
-        <AgentIcon runner={currentRunner} size={14} />
-        <span className="max-w-24 truncate">{agentLabel(currentRunner)}</span>
-        <RiArrowDownSLine
-          aria-hidden
-          className="size-3.5 shrink-0 text-foreground-icon-tertiary"
-        />
-      </button>
-      <Popover placement="top end" offset={8} className="w-48 p-1.5">
-        <div className="px-2 py-1 text-caption-2-semibold text-text-tertiary">
-          Switch agent
-        </div>
-        <div className="flex flex-col gap-0.5">
-          {availableRunners.map((runner) => {
-            const active = runner === currentRunner;
-            return (
-              <button
-                key={runner}
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  if (!active) onChangeRunner(runner);
-                }}
-                className={cx(
-                  "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-caption-1-medium transition-colors cursor-pointer outline-none",
-                  active
-                    ? "bg-background-secondary-default text-text-primary"
-                    : "text-text-secondary hover:bg-background-secondary-default hover:text-text-primary",
-                )}
-              >
-                <AgentIcon runner={runner} size={15} />
-                <span className="flex-1 truncate">{agentLabel(runner)}</span>
-                {active && (
-                  <RiCheckLine
-                    aria-hidden
-                    className="size-3.5 shrink-0 text-accent-500"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </Popover>
-    </PopoverTrigger>
+    <Popover trigger={trigger} label="Switch agent" placement="top end" isOpen={open} onOpenChange={setOpen} className="w-48 p-1.5">
+      <div className="px-2 py-1 text-micro font-semibold text-ink-soft">Switch agent</div>
+      <div className="flex flex-col gap-0.5">
+        {availableRunners.map((runner) => {
+          const active = runner === currentRunner;
+          return (
+            <button
+              key={runner}
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                if (!active) onChangeRunner(runner);
+              }}
+              className={cx(
+                "flex w-full cursor-pointer items-center gap-2 rounded-control px-2 py-1.5 text-start text-caption transition-colors outline-none focus-visible:bg-ink/6",
+                active ? "bg-ink/6 text-ink" : "text-ink-soft hover:bg-ink/6 hover:text-ink",
+              )}
+            >
+              <AgentIcon runner={runner} size={15} />
+              <span className="flex-1 truncate">{agentLabel(runner)}</span>
+              {active && <RiCheckLine aria-hidden className="size-3.5 shrink-0 text-ink" />}
+            </button>
+          );
+        })}
+      </div>
+    </Popover>
   );
 }

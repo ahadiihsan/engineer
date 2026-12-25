@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { EdgeLabelRenderer, getSmoothStepPath, type Edge, type EdgeProps } from "@xyflow/react";
 import { RiArrowGoBackLine } from "@remixicon/react";
-import { cx } from "@/utils/cx";
 import type { EdgeDef, EdgeState } from "../types";
 import { arrowHeadPath, type CardinalDir, type ComputedEdgeRoute } from "./edgeRouting";
+import { cx } from "@/ds/cx";
 
 export interface WorkflowEdgeData extends Record<string, unknown> {
   definition: EdgeDef;
@@ -74,20 +74,20 @@ export function WorkflowEdge({
     : "";
 
   const stroke = invalid
-    ? "var(--color-border-error-default)"
+    ? "var(--color-fail)"
     : selected
       ? revision
-        ? "var(--color-accent-600)"
-        : "var(--color-text-primary)"
+        ? "var(--color-ink)"
+        : "var(--color-ink)"
       : hovered
         ? revision
-          ? "var(--color-accent-500)"
-          : "var(--color-text-secondary)"
+          ? "var(--color-ink-soft)"
+          : "var(--color-ink-soft)"
         : state === "activated"
-          ? "var(--color-status-blue-text)"
+          ? "var(--color-ink)"
           : revision
-            ? "var(--color-accent-500)"
-            : "var(--color-text-tertiary)";
+            ? "var(--color-ink-soft)"
+            : "var(--color-line-strong)";
 
   const strokeOpacity = state === "not_taken" && !revision && !active ? 0.42 : revision ? (active ? 1 : 0.78) : active ? 1 : 0.65;
   const strokeWidth = active || state === "activated" ? 2 : 1.5;
@@ -105,7 +105,7 @@ export function WorkflowEdge({
           <path
             d={path}
             fill="none"
-            stroke="var(--color-background-primary-default)"
+            stroke="var(--color-surface)"
             strokeWidth={6}
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -171,24 +171,24 @@ export function WorkflowEdge({
               }}
               title={revision ? `Revision: ${labelText}` : `Connection: ${labelText}`}
               className={cx(
-                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-caption-2-medium leading-none whitespace-nowrap shadow-xs transition-[border-color,background-color,color,box-shadow] duration-150",
+                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-micro leading-none whitespace-nowrap shadow-rest transition-[border-color,background-color,color,box-shadow] duration-150",
                 data?.onSelect ? "cursor-pointer" : "cursor-default",
                 invalid
-                  ? "border-border-error-default bg-notification-error-background text-notification-error-foreground"
+                  ? "border-fail bg-fail/8 text-fail"
                   : revision
                     ? active
-                      ? "border-accent-500 bg-background-primary-default text-accent-600 ring-2 ring-accent-500/20"
-                      : "border-dashed border-accent-500/55 bg-background-primary-default text-accent-600"
+                      ? "border-ink bg-surface text-ink ring-2 ring-ink/20"
+                      : "border-dashed border-ink/55 bg-surface text-ink"
                     : active
-                      ? "border-text-primary bg-background-primary-default text-text-primary ring-2 ring-border-focus-ring/20"
+                      ? "border-ink bg-surface text-ink ring-2 ring-ink/20"
                       : isDefault
-                        ? "border-separator-border bg-background-secondary-default text-text-secondary"
-                        : "border-separator-border bg-background-primary-default text-text-primary hover:border-border-button-hover",
+                        ? "border-line bg-ground text-ink-soft"
+                        : "border-line bg-surface text-ink hover:border-ink/35",
               )}
             >
               {revision && <RiArrowGoBackLine aria-hidden className="size-2.5 shrink-0" />}
               {!revision && hasCondition && (
-                <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-status-purple-text" />
+                <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-ink" />
               )}
               <span>{labelText}</span>
             </button>

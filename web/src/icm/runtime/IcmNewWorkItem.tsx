@@ -1,20 +1,26 @@
 import { useRef, useState, type FormEvent } from "react";
 import { RiCheckLine, RiChat3Line, RiFileList3Line, RiStackLine } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { useThemeMode } from "@/components/application/theme/theme-toggle";
-import { cx } from "@/utils/cx";
+import { Select } from "@/ds/Select";
+import { useThemeMode } from "@/src/utils/theme";
 import { MarkdownEditor } from "../../components/MarkdownEditor";
 import { TagInput, normalizeTags } from "../../components/TagInput";
 import * as icmApi from "../api";
 import { ErrorNotice } from "../fields";
 import type { IcmWorkItem, WorkflowRefInfo } from "../types";
 import { IcmLiveChatPanel } from "./IcmLiveChatPanel";
+import { Button } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 type IcmWorkType = "feature" | "issue" | "product";
+
+const WORK_TYPES: readonly { id: IcmWorkType; label: string }[] = [
+  { id: "feature", label: "Feature" },
+  { id: "issue", label: "Issue" },
+  { id: "product", label: "Product" },
+];
 
 const TEMPLATES: Record<IcmWorkType, string> = {
   feature: [
@@ -125,8 +131,8 @@ export function CreateIcmWorkItemModal({
   }
 
   return (
-    <Modal isOpen={isOpen} onOpenChange={(open) => { if (!open && !creating) onClose(); }} size="full" className="h-full">
-      <ModalHeader
+    <DialogFrame isOpen={isOpen} onOpenChange={(open) => { if (!open && !creating) onClose(); }} size="full" className="h-full">
+      <DialogHeader
         title="New Work Item"
         description={
           appliedWorkflow
@@ -135,7 +141,7 @@ export function CreateIcmWorkItemModal({
         }
       />
       <form noValidate onSubmit={(e) => void handleSubmit(e)} aria-busy={creating} className="flex min-h-0 flex-1 flex-col">
-        <ModalBody className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
+        <DialogBody className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto">
           {error && <ErrorNotice message={error} />}
           <div className={cx(
             "grid shrink-0 grid-cols-1 gap-3",
@@ -144,36 +150,29 @@ export function CreateIcmWorkItemModal({
             {workspaces.length > 1 && (
               <Select
                 label="Workspace"
-                selectedKey={wsId}
-                onSelectionChange={(k) => { if (k) setWsId(String(k)); }}
-              >
-                {workspaces.map((w) => (
-                  <SelectItem key={w} id={w} textValue={w}>{w}</SelectItem>
-                ))}
-              </Select>
+                value={wsId}
+                onChange={setWsId}
+                options={workspaces.map((id) => ({ id, label: id }))}
+              />
             )}
             <Select
               label="Type"
-              selectedKey={workType}
-              onSelectionChange={(k) => { if (k) setWorkType(String(k) as IcmWorkType); }}
-            >
-              <SelectItem id="feature" textValue="Feature">Feature</SelectItem>
-              <SelectItem id="issue" textValue="Issue">Issue</SelectItem>
-              <SelectItem id="product" textValue="Product">Product</SelectItem>
-            </Select>
-            <Input
+              value={workType}
+              onChange={setWorkType}
+              options={WORK_TYPES}
+            />
+            <TextField
               label="ID (optional)"
               placeholder="e.g. wi-sso-login"
               value={id}
               onChange={setId}
               isDisabled={creating}
             />
-            <Input
-              ref={titleRef}
+            <TextField
+              inputRef={titleRef}
               label="Title"
               isRequired
-              isInvalid={attempted && !title.trim()}
-              errorMessage="Enter a title."
+              error="Enter a title."
               placeholder="Short descriptive title"
               value={title}
               onChange={setTitle}
@@ -202,10 +201,10 @@ export function CreateIcmWorkItemModal({
               compact
             />
           </div>
-        </ModalBody>
-        <ModalFooter className="items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2 text-caption-1-regular text-text-secondary">
-            <RiStackLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+        </DialogBody>
+        <DialogFooter className="items-center justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2 text-caption font-normal text-ink-soft">
+            <RiStackLine aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
             <span className="truncate">
               {appliedWorkflow
                 ? `Starts automatically in ${appliedWorkflow.name}`
@@ -213,14 +212,14 @@ export function CreateIcmWorkItemModal({
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <Button variant="secondary" disabled={creating} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={creating || !appliedWorkflow}>
+            <Button variant="secondary" isDisabled={creating} onPress={onClose}>Cancel</Button>
+            <Button variant="primary" type="submit" isDisabled={creating || !appliedWorkflow}>
               {creating ? "Creating…" : "Create work item"}
             </Button>
           </div>
-        </ModalFooter>
+        </DialogFooter>
       </form>
-    </Modal>
+    </DialogFrame>
   );
 }
 
@@ -307,25 +306,25 @@ function ProposedIcmWorkItemsCard({
   }
 
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-separator-border bg-background-primary-default p-4 shadow-2xs">
+    <div className="flex flex-col gap-3 rounded-card border border-line bg-surface p-4 shadow-rest">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <RiFileList3Line aria-hidden className="size-4 text-accent-600" />
-          <span className="text-body-2-semibold text-text-primary">
+          <RiFileList3Line aria-hidden className="size-4 text-ink" />
+          <span className="text-compact font-semibold text-ink">
             Proposed work items ({initialItems.length})
           </span>
         </div>
         {appliedWorkflow && (
-          <Chip variant="caption" color="neutral">{appliedWorkflow.name}</Chip>
+          <Tag tone="outline">{appliedWorkflow.name}</Tag>
         )}
       </div>
       {sourceSummary && (
-        <p className="text-caption-1-regular text-text-secondary">{sourceSummary}</p>
+        <p className="text-caption font-normal text-ink-soft">{sourceSummary}</p>
       )}
       {error && <ErrorNotice message={error} />}
 
       {createdCount !== null ? (
-        <div className="flex items-center gap-2 rounded-lg bg-status-lime-background px-3 py-2 text-body-2-medium text-status-lime-text">
+        <div className="flex items-center gap-2 rounded-control bg-ink/6 px-3 py-2 text-compact text-ink">
           <RiCheckLine aria-hidden className="size-4 shrink-0" />
           <span>Created {createdCount} work {createdCount === 1 ? "item" : "items"} in {workspaceId}.</span>
         </div>
@@ -336,10 +335,10 @@ function ProposedIcmWorkItemsCard({
               <li
                 key={idx}
                 className={cx(
-                  "flex items-start gap-2.5 rounded-lg border p-3 transition-colors",
+                  "flex items-start gap-2.5 rounded-control border p-3 transition-colors",
                   selected[idx]
-                    ? "border-border-button-hover bg-background-secondary-default/50"
-                    : "border-separator-border opacity-60",
+                    ? "border-ink/35 bg-ground/50"
+                    : "border-line opacity-60",
                 )}
               >
                 <input
@@ -347,23 +346,23 @@ function ProposedIcmWorkItemsCard({
                   checked={selected[idx]}
                   onChange={() => setSelected((prev) => prev.map((v, i) => (i === idx ? !v : v)))}
                   aria-label={`Select ${item.title}`}
-                  className="mt-1 size-4 cursor-pointer accent-accent-600"
+                  className="mt-1 size-4 cursor-pointer accent-ink"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Chip variant="caption" color={item.work_type === "issue" ? "rose" : item.work_type === "product" ? "purple" : "blue"}>
+                    <Tag tone={item.work_type === "issue" ? "fail" : item.work_type === "product" ? "outline" : "outline"}>
                       {item.work_type}
-                    </Chip>
-                    {item.id && <span className="font-mono text-caption-2-medium text-text-tertiary">{item.id}</span>}
-                    <span className="text-body-2-semibold text-text-primary">{item.title}</span>
+                    </Tag>
+                    {item.id && <span className="font-mono text-micro text-ink-soft">{item.id}</span>}
+                    <span className="text-compact font-semibold text-ink">{item.title}</span>
                   </div>
-                  <p className="mt-1 line-clamp-2 text-caption-1-regular text-text-secondary">{item.objective}</p>
+                  <p className="mt-1 line-clamp-2 text-caption font-normal text-ink-soft">{item.objective}</p>
                 </div>
               </li>
             ))}
           </ul>
           <div className="flex justify-end">
-            <Button size="small" disabled={submitting || !chosen.length || !appliedWorkflow} onClick={() => void confirm()}>
+            <Button variant="primary" size="small" isDisabled={submitting || !chosen.length || !appliedWorkflow} onPress={() => void confirm()}>
               {submitting ? "Creating…" : `Create ${chosen.length} work ${chosen.length === 1 ? "item" : "items"}`}
             </Button>
           </div>
@@ -388,15 +387,15 @@ export function IcmIntakeChatModal({
 }) {
   const [sessionId] = useState(() => `icm-intake-${Date.now()}`);
   return (
-    <Modal isOpen={isOpen} onOpenChange={(open) => { if (!open) onClose(); }} size="full" className="h-full gap-0 p-0">
-      <ModalHeader
+    <DialogFrame isOpen={isOpen} onOpenChange={(open) => { if (!open) onClose(); }} size="full" className="h-full gap-0 p-0">
+      <DialogHeader
         title="Assisted intake"
         description={
           appliedWorkflow
             ? `Break down a PRD or request into atomic work items for ${workspaceId} (${appliedWorkflow.name}).`
             : `Workspace ${workspaceId} has no workflow assigned yet.`
         }
-        className="border-b border-separator-border px-5 py-3"
+        className="border-b border-line px-5 py-3"
       />
       <div className="flex min-h-0 flex-1 flex-col p-3">
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -432,13 +431,13 @@ export function IcmIntakeChatModal({
           />
         </div>
       </div>
-      <ModalFooter className="border-t border-separator-border px-5 py-2.5">
-        <div className="me-auto flex items-center gap-1.5 text-caption-1-regular text-text-secondary">
-          <RiChat3Line aria-hidden className="size-3.5 text-foreground-icon-tertiary" />
+      <DialogFooter className="border-t border-line px-5 py-2.5">
+        <div className="me-auto flex items-center gap-1.5 text-caption font-normal text-ink-soft">
+          <RiChat3Line aria-hidden className="size-3.5 text-ink-soft" />
           <span>Agent proposals appear inline for review before anything is created.</span>
         </div>
-        <Button variant="secondary" size="small" onClick={onClose}>Close</Button>
-      </ModalFooter>
-    </Modal>
+        <Button variant="secondary" size="small" onPress={onClose}>Close</Button>
+      </DialogFooter>
+    </DialogFrame>
   );
 }

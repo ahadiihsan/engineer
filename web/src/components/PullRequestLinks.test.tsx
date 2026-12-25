@@ -38,56 +38,56 @@ const stateCases: Array<{
     state: "merged",
     conflict: false,
     Icon: MergeIcon,
-    tone: "text-status-purple-text",
+    tone: "text-ink",
   },
   {
     label: "merged with conflict flag",
     state: "merged",
     conflict: true,
     Icon: MergeIcon,
-    tone: "text-status-purple-text",
+    tone: "text-ink",
   },
   {
     label: "closed",
     state: "closed",
     conflict: false,
     Icon: BranchIcon,
-    tone: "text-foreground-icon-tertiary",
+    tone: "text-ink-soft",
   },
   {
     label: "closed with conflict flag",
     state: "closed",
     conflict: true,
     Icon: BranchIcon,
-    tone: "text-foreground-icon-tertiary",
+    tone: "text-ink-soft",
   },
   {
     label: "conflicting draft",
     state: "draft",
     conflict: true,
     Icon: ConflictIcon,
-    tone: "text-status-rose-text",
+    tone: "text-fail",
   },
   {
     label: "conflicting open",
     state: "open",
     conflict: true,
     Icon: ConflictIcon,
-    tone: "text-status-rose-text",
+    tone: "text-fail",
   },
   {
     label: "draft",
     state: "draft",
     conflict: false,
     Icon: DraftIcon,
-    tone: "text-foreground-icon-secondary",
+    tone: "text-ink-soft",
   },
   {
     label: "open",
     state: "open",
     conflict: false,
     Icon: PullRequestIcon,
-    tone: "text-notification-success-foreground",
+    tone: "text-ink",
   },
 ];
 
@@ -166,7 +166,7 @@ describe("PullRequestLinks", () => {
     expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
     expect(link?.getAttribute("title")).toBe(pr.title);
     expect(link?.className).toBe(
-      "inline-flex items-center gap-1 font-mono text-caption-2-medium hover:underline text-notification-success-foreground",
+      "inline-flex items-center gap-1 font-mono text-micro hover:underline text-ink",
     );
     expect(link?.textContent).toBe("#46");
   });

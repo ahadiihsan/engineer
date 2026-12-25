@@ -207,7 +207,7 @@ function CitationChip({
             closeNow();
             onOpenCitation?.(citation);
           }}
-          className="inline-flex cursor-pointer items-center justify-center rounded-full border border-separator-border-strong bg-background-secondary-default px-1.5 text-caption-2-semibold tabular-nums text-text-secondary outline-none transition-colors hover:border-accent-500 hover:bg-accent-50 hover:text-accent-600 focus-visible:border-accent-500 focus-visible:text-accent-600 focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="inline-flex cursor-pointer items-center justify-center rounded-full border border-line-strong bg-ground px-1.5 text-micro font-semibold tabular-nums text-ink-soft outline-none transition-colors hover:border-ink hover:bg-ink/4 hover:text-ink focus-visible:border-ink focus-visible:text-ink focus-visible:ring-2 focus-visible:ring-ink"
         >
           {citation.id}
         </button>
@@ -229,7 +229,7 @@ function CitationChip({
         onPointerLeave={scheduleClose}
         onFocus={openNow}
         onBlur={closeNow}
-        className="inline-flex cursor-default items-center justify-center rounded-full border border-dashed border-separator-border-strong bg-background-secondary-default px-1.5 text-caption-2-semibold tabular-nums text-text-tertiary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="inline-flex cursor-default items-center justify-center rounded-full border border-dashed border-line-strong bg-ground px-1.5 text-micro font-semibold tabular-nums text-ink-soft outline-none focus-visible:ring-2 focus-visible:ring-ink"
       >
         {citation.id}
       </span>
@@ -451,7 +451,7 @@ export function RichMarkdown({
 
           const source = document.createElement("details");
           const summary = document.createElement("summary");
-          summary.className = "min-h-6 cursor-pointer text-caption-1-medium text-text-secondary";
+          summary.className = "min-h-6 cursor-pointer text-caption text-ink-soft";
           summary.textContent = `Diagram source (${idx + 1})`;
           const sourceCode = preEl.cloneNode(true) as HTMLPreElement;
           sourceCode.tabIndex = 0;

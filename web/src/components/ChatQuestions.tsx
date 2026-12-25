@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { RiCheckLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
 import type { ChatQuestion } from "../types";
+import { Button } from "@/ds/Button";
+import { TextField } from "@/ds/TextField";
 
 export function ChatQuestions({
   questions,
@@ -19,7 +19,7 @@ export function ChatQuestions({
   const ready = questions.every((_, i) => answers[i]?.trim());
   return (
     <form
-      className="flex min-w-0 flex-col gap-3 rounded-3xl border border-border-button-default bg-background-primary-default p-4"
+      className="flex min-w-0 flex-col gap-3 rounded-panel border border-line-strong bg-surface p-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (disabled || !ready || submitted) return;
@@ -38,7 +38,7 @@ export function ChatQuestions({
         };
         return (
           <fieldset key={i} disabled={submitted} className="min-w-0">
-            <legend className="mb-2 text-body-medium text-text-primary wrap-anywhere">
+            <legend className="mb-2 text-label text-ink wrap-anywhere">
               {question.title}
             </legend>
             {question.options.length > 0 && (
@@ -50,14 +50,14 @@ export function ChatQuestions({
                     size="small"
                     variant={answer === option ? "primary" : "secondary"}
                     aria-pressed={answer === option}
-                    onClick={() => choose(option)}
+                    onPress={() => choose(option)}
                   >
                     {option}
                   </Button>
                 ))}
               </div>
             )}
-            <Input
+            <TextField
               aria-label={question.title}
               placeholder={question.options.length ? "Or type your own answer" : "Type your answer"}
               value={typed[i] ? answer : ""}
@@ -71,8 +71,8 @@ export function ChatQuestions({
           type="submit"
           variant="primary"
           size="small"
-          leadingIcon={RiCheckLine}
-          disabled={disabled || !ready || submitted}
+          icon={RiCheckLine}
+          isDisabled={disabled || !ready || submitted}
         >
           {submitted ? "Sending…" : "Submit answer"}
         </Button>

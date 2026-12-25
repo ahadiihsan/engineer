@@ -1,11 +1,11 @@
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useThemeMode } from "@/components/application/theme/theme-toggle";
-import { Button } from "@/components/base/buttons/button";
+import { useThemeMode } from "@/src/utils/theme";
 import { AgentChat } from "../../components/AgentChat";
 import type { AgentChatSuggestion } from "../../components/AgentChatView";
 import type { ChatClientMsg } from "../../generated/chat";
 import { disconnectChat, EMPTY_CHAT, reduceChat, type ChatEvent } from "../../utils/chatState";
+import { Button } from "@/ds/Button";
 
 interface IcmLiveChatPanelProps {
   workspace: string;
@@ -89,20 +89,21 @@ export function IcmLiveChatPanel({
   }, []);
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background-primary-default">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface">
       {notice}
       {pendingPrompt && !readOnly && (
-        <div className="flex flex-col gap-2 border-b border-separator-border bg-status-yellow-background/70 px-3 py-2.5 text-caption-1-regular text-status-yellow-text">
+        <div className="flex flex-col gap-2 border-b border-line bg-ink/4 px-3 py-2.5 text-caption font-normal text-ink">
           <p className="font-medium">{pendingPrompt.label ?? "Suggested prompt"}</p>
-          <p className="line-clamp-3 text-text-secondary">{pendingPrompt.text}</p>
+          <p className="line-clamp-3 text-ink-soft">{pendingPrompt.text}</p>
           <div className="flex items-center justify-end gap-1.5">
-            <Button size="xs" variant="secondary" onClick={pendingPrompt.onDismiss}>
+            <Button size="tiny" variant="secondary" onPress={pendingPrompt.onDismiss}>
               Dismiss
             </Button>
             <Button
-              size="xs"
-              disabled={!connected || chat.activeTurn}
-              onClick={() => {
+              variant="primary"
+              size="tiny"
+              isDisabled={!connected || chat.activeTurn}
+              onPress={() => {
                 send({ type: "send_message", text: pendingPrompt.text });
                 pendingPrompt.onDismiss();
               }}
@@ -113,9 +114,9 @@ export function IcmLiveChatPanel({
         </div>
       )}
       {error && (
-        <div className="flex items-center justify-between gap-2 border-b border-separator-border bg-status-yellow-background px-3 py-2 text-body-2-regular text-status-yellow-text">
+        <div className="flex items-center justify-between gap-2 border-b border-line bg-ink/6 px-3 py-2 text-compact font-normal text-ink">
           <span>{error}</span>
-          <Button size="xs" variant="secondary" onClick={() => setReconnectSeq((n) => n + 1)}>
+          <Button size="tiny" variant="secondary" onPress={() => setReconnectSeq((n) => n + 1)}>
             Reconnect
           </Button>
         </div>

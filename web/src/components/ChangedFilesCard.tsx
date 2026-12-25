@@ -6,8 +6,8 @@ import {
   RiFileCodeLine,
   RiGitCommitLine,
 } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
 import type { TurnFileChange } from "../types";
+import { Button } from "@/ds/Button";
 
 export interface ChangedFilesSummary {
   files_changed: number;
@@ -40,37 +40,37 @@ export function ChangedFilesCard({
   if (diff.files_changed === 0) return null;
 
   return (
-    <div className="mt-2 w-full overflow-hidden rounded-2xl border border-separator-border bg-background-primary-default">
-      <div className="flex items-center justify-between gap-2 bg-background-secondary-default px-3.5 py-2">
+    <div className="mt-2 w-full overflow-hidden rounded-panel border border-line bg-surface">
+      <div className="flex items-center justify-between gap-2 bg-ground px-3.5 py-2">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-caption-1-medium text-text-primary outline-none transition-colors hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 text-caption text-ink outline-none transition-colors hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
         >
           <span className="tabular-nums">
             {diff.files_changed} {diff.files_changed === 1 ? "file" : "files"} changed
           </span>
-          <span className="tabular-nums text-status-lime-text">+{diff.total_additions}</span>
-          <span className="tabular-nums text-status-rose-text">−{diff.total_deletions}</span>
+          <span className="tabular-nums text-ink">+{diff.total_additions}</span>
+          <span className="tabular-nums text-fail">−{diff.total_deletions}</span>
           {expanded ? (
-            <RiArrowDownSLine className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />
+            <RiArrowDownSLine className="size-3.5 shrink-0 text-ink-soft" aria-hidden />
           ) : (
-            <RiArrowRightSLine className="size-3.5 shrink-0 text-foreground-icon-tertiary" aria-hidden />
+            <RiArrowRightSLine className="size-3.5 shrink-0 text-ink-soft" aria-hidden />
           )}
         </button>
 
         <Button
           size="small"
           variant="secondary"
-          leadingIcon={RiGitCommitLine}
-          onClick={() => onReview()}
+          icon={RiGitCommitLine}
+          onPress={() => onReview()}
         >
           Review
         </Button>
       </div>
 
       {expanded && (
-        <ul className="divide-y divide-separator-border border-t border-separator-border">
+        <ul className="divide-y divide-line border-t border-line">
           {diff.files.map((file) => {
             const { name, dir } = splitFilePath(file.path);
             const focusKey = `${file.target_id}::${file.path}`;
@@ -79,28 +79,28 @@ export function ChangedFilesCard({
                 <button
                   type="button"
                   onClick={() => onSelectFile(file)}
-                  className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-1.5 text-start transition-colors duration-150 hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
+                  className="flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-1.5 text-start transition-colors duration-150 hover:bg-ink/6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink"
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <RiFileCodeLine
-                      className="size-3.5 shrink-0 text-foreground-icon-secondary"
+                      className="size-3.5 shrink-0 text-ink-soft"
                       aria-hidden
                     />
-                    <span className="truncate text-body-2-medium text-text-primary">{name}</span>
+                    <span className="truncate text-compact text-ink">{name}</span>
                     <span
-                      className="hidden truncate font-mono text-caption-1-regular text-text-tertiary sm:inline"
+                      className="hidden truncate font-mono text-caption font-normal text-ink-soft sm:inline"
                       dir="ltr"
                     >
                       {file.target_id}
                       {dir ? `/${dir}` : ""}
                     </span>
                   </span>
-                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption-1-medium tabular-nums">
+                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-caption tabular-nums">
                     {file.additions > 0 && (
-                      <span className="text-status-lime-text">+{file.additions}</span>
+                      <span className="text-ink">+{file.additions}</span>
                     )}
                     {file.deletions > 0 && (
-                      <span className="text-status-rose-text">−{file.deletions}</span>
+                      <span className="text-fail">−{file.deletions}</span>
                     )}
                   </span>
                 </button>

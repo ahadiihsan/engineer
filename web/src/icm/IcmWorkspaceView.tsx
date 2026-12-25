@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
-import { AlertDialog } from "@/components/base/modal/modal";
+import { ConfirmDialog } from "@/ds/Dialog";
 import type { WorkspaceSummary } from "../types";
-import { WorkspaceEmptyState } from "../components/WorkspaceEmptyState";
+import { Welcome } from "../workspaces/Welcome";
 import { WorkflowDesigner } from "./designer/WorkflowDesigner";
 import { RunBoardView } from "./runtime/RunBoardView";
 
@@ -21,14 +21,12 @@ function readIcmMode(): IcmMode {
 export default function IcmWorkspaceView({
   workspaceId,
   workspaces,
-  theme = "light",
   onDirtyChange,
   onAddWorkspace,
   onOpenSettings,
 }: {
   workspaceId: string;
   workspaces: WorkspaceSummary[];
-  theme?: "light" | "dark";
   onDirtyChange?: (dirty: boolean) => void;
   onAddWorkspace?: () => void;
   onOpenSettings?: () => void;
@@ -64,9 +62,8 @@ export default function IcmWorkspaceView({
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className={mode === "runs" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
         {!workspaceId && onAddWorkspace && onOpenSettings ? (
-          <WorkspaceEmptyState
-            section="icm"
-            theme={theme}
+          <Welcome
+            page="icm"
             onAddWorkspace={onAddWorkspace}
             onOpenSettings={onOpenSettings}
             onOpenDesigner={() => switchMode("designer")}
@@ -92,9 +89,9 @@ export default function IcmWorkspaceView({
       )}
 
       {pendingBack && (
-        <AlertDialog
+        <ConfirmDialog
           isOpen
-          variant="danger"
+          isDanger
           title="Discard unsaved changes?"
           description="Your unsaved edits to this workflow draft will be lost."
           confirmLabel="Discard changes"
@@ -105,7 +102,7 @@ export default function IcmWorkspaceView({
             handleDirtyChange(false);
             switchMode("runs");
           }}
-          onOpenChange={(open) => { if (!open) setPendingBack(false); }}
+          onClose={() => setPendingBack(false)}
         />
       )}
     </div>

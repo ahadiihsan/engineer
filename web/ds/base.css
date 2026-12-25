@@ -1,0 +1,87 @@
+/* What every page needs under the components: fonts, the theme and direction
+ * variants, and the few browser defaults we set once. Loaded by the app and by
+ * Storybook, after Tailwind and theme.css. */
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* The nearest direction wins, so a left-to-right block inside a right-to-left page reads correctly. */
+@custom-variant rtl (&:dir(rtl));
+@custom-variant ltr (&:dir(ltr));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-family: var(--font-sans);
+    font-kerning: normal;
+    background-color: var(--color-ground);
+    color: var(--color-ink);
+  }
+
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  details summary::-webkit-details-marker {
+    display: none;
+  }
+
+  input::-webkit-outer-spin-button,
+  input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+  }
+
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+  }
+
+  /* Below 16px, iOS zooms the page when a field takes focus. */
+  @media (max-width: 639px) {
+    input,
+    select,
+    textarea {
+      font-size: 16px;
+    }
+  }
+}
+
+/* Moves along the reading line turn round where text runs right to left. */
+:dir(rtl) {
+  --inline-sign: -1;
+}
+
+/* Switching theme: the new one grows out of the pressed control (src/utils/theme.ts).
+ * The browser's own cross-fade is off, so only that circle is seen. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+.theme-transitioning,
+.theme-transitioning * {
+  transition: none !important;
+}

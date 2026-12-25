@@ -1,39 +1,52 @@
 import { RiCheckLine } from "@remixicon/react";
-import { SegmentedControl, SegmentedControlItem } from "@/components/base/segmented-control/segmented-control";
-import { cx } from "@/utils/cx";
+import { Radio, RadioGroup } from "react-aria-components";
 import type { NavigationLayout } from "../types";
+import { cx } from "@/ds/cx";
+import { focusRing } from "@/ds/styles";
 
-const navigationOptions = [
+const NAVIGATION_OPTIONS: readonly { id: NavigationLayout; label: string; description: string }[] = [
   { id: "topbar", label: "Top bar", description: "Navigation across the top" },
   { id: "sidebar", label: "Sidebar", description: "Navigation along the left" },
-] as const;
+];
 
+/** A small drawing of each layout as it really looks: the menu sits on the page, the work on a white panel. */
 function NavigationPreview({ layout }: { layout: NavigationLayout }) {
-  const sidebar = layout === "sidebar";
+  const isSidebar = layout === "sidebar";
+  const panel = (
+    <span className="flex min-h-0 min-w-0 flex-1 flex-col gap-1.5 rounded-md border border-line bg-surface p-2 shadow-rest">
+      <span className="h-1 w-1/3 shrink-0 rounded-full bg-line-strong" />
+      <span className="grid min-h-0 flex-1 grid-cols-2 gap-1.5">
+        <span className="rounded-sm border border-line bg-ground" />
+        <span className="rounded-sm border border-line bg-ground" />
+      </span>
+    </span>
+  );
 
   return (
-    <span aria-hidden className="flex aspect-[3/2] w-full items-center justify-center rounded-lg border border-separator-border bg-background-full p-3">
-      <span className={cx(
-        "flex aspect-[3/2] w-full max-w-44 overflow-hidden rounded-md border border-separator-border bg-background-primary-default shadow-xs",
-        !sidebar && "flex-col",
-      )}>
-        <span className={cx(
-          "flex shrink-0 gap-1 bg-text-primary p-1.5 text-background-primary-default",
-          sidebar ? "w-1/4 flex-col" : "h-5 items-center",
-        )}>
-          {["w-4", "w-3", "w-2.5"].map((width) => (
-            <span key={width} className={cx("h-0.5 max-w-full shrink-0 rounded-full bg-current opacity-60", width)} />
-          ))}
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col gap-1.5 p-2">
-          <span className="h-1 w-1/3 shrink-0 rounded-full bg-border-button-default" />
-          <span className="grid min-h-0 flex-1 grid-cols-2 gap-1.5">
-            <span className="rounded-sm border border-separator-border bg-background-secondary-default" />
-            <span className="rounded-sm border border-separator-border bg-background-secondary-default" />
+    <span aria-hidden className="flex aspect-[3/2] w-full items-center justify-center rounded-control border border-line bg-ground p-3">
+      {isSidebar ? (
+        <span className="flex aspect-[3/2] w-full max-w-44 gap-1.5">
+          <span className="flex w-1/4 shrink-0 flex-col gap-1 pt-1">
+            <span className="h-2 rounded-sm bg-ink" />
+            <span className="h-0.5 w-3/4 rounded-full bg-line-strong" />
+            <span className="h-0.5 w-2/3 rounded-full bg-line-strong" />
+            <span className="h-0.5 w-3/4 rounded-full bg-line-strong" />
           </span>
-          <span className="h-1 w-2/3 shrink-0 rounded-full bg-separator-border" />
+          {panel}
         </span>
-      </span>
+      ) : (
+        <span className="flex aspect-[3/2] w-full max-w-44 flex-col gap-1.5">
+          <span className="flex shrink-0 items-center justify-center">
+            <span className="flex items-center gap-1 rounded-full border border-line bg-surface p-0.5 shadow-rest">
+              <span className="size-1.5 rounded-full bg-line-strong" />
+              <span className="h-1.5 w-4 rounded-full bg-ink" />
+              <span className="size-1.5 rounded-full bg-line-strong" />
+              <span className="size-1.5 rounded-full bg-line-strong" />
+            </span>
+          </span>
+          {panel}
+        </span>
+      )}
     </span>
   );
 }
@@ -46,38 +59,44 @@ export function AppearanceSettings({
   onNavigationLayoutChange: (layout: NavigationLayout) => void;
 }) {
   return (
-    <section className="@container/appearance flex flex-col gap-5">
-      <h2 className="text-title-2-semibold text-text-primary">Appearance</h2>
-      <div className="flex flex-col gap-1">
-        <h3 id="navigation-layout-label" className="text-body-semibold text-text-primary">Navigation layout</h3>
-        <p className="text-body-regular text-text-secondary">Choose where the main menu, agent usage, and theme switcher appear.</p>
+    <section className="@container/appearance flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+      <header className="flex flex-col gap-0.5 border-b border-line px-4 py-3.5">
+        <h2 className="text-heading text-ink">Appearance</h2>
+        <p className="text-body text-pretty text-ink-soft">Choose where the main menu, agent usage, and theme switcher appear.</p>
+      </header>
+      <div className="flex flex-col gap-3 px-4 py-3.5">
+        <h3 id="navigation-layout-label" className="text-label text-ink">Navigation layout</h3>
+        <RadioGroup
+          aria-labelledby="navigation-layout-label"
+          value={navigationLayout}
+          onChange={(picked) => {
+            const option = NAVIGATION_OPTIONS.find(({ id }) => id === picked);
+            if (option) onNavigationLayoutChange(option.id);
+          }}
+          className="grid grid-cols-1 items-stretch gap-4 @min-[25rem]/appearance:grid-cols-2"
+        >
+          {NAVIGATION_OPTIONS.map(({ id, label, description }) => (
+            <Radio
+              key={id}
+              value={id}
+              className={cx(
+                "group relative flex min-w-0 cursor-pointer flex-col gap-3 rounded-card border border-line-strong bg-surface p-3 shadow-rest transition-[border-color,box-shadow,translate] duration-200 ease-swift",
+                "data-hovered:border-ink/25 data-hovered:shadow-lift motion-safe:data-hovered:-translate-y-0.5 data-selected:border-ink data-selected:inset-ring data-selected:inset-ring-ink",
+                focusRing,
+              )}
+            >
+              <NavigationPreview layout={id} />
+              <span className="flex flex-col gap-0.5">
+                <span className="text-label text-ink">{label}</span>
+                <span className="text-compact font-normal text-ink-soft">{description}</span>
+              </span>
+              <span aria-hidden className="absolute end-3 top-3 hidden size-6 items-center justify-center rounded-full bg-ink bg-(image:--sheen-ink) text-surface shadow-ink motion-safe:animate-pop-in group-data-selected:flex">
+                <RiCheckLine className="size-4" />
+              </span>
+            </Radio>
+          ))}
+        </RadioGroup>
       </div>
-      <SegmentedControl
-        variant="plain"
-        aria-labelledby="navigation-layout-label"
-        selectedKeys={[navigationLayout]}
-        onSelectionChange={(keys) => onNavigationLayoutChange(keys.has("sidebar") ? "sidebar" : "topbar")}
-        className="grid max-w-xl grid-cols-1 items-stretch gap-4 @min-[25rem]/appearance:grid-cols-2"
-      >
-        {navigationOptions.map(({ id, label, description }) => (
-          <SegmentedControlItem
-            key={id}
-            id={id}
-            aria-labelledby={`navigation-layout-${id}`}
-            aria-describedby={`navigation-description-${id}`}
-            className="group flex min-w-0 flex-col items-stretch justify-start gap-3 rounded-xl border border-separator-border bg-background-primary-default p-3 text-start whitespace-normal shadow-xs hover:border-border-button-hover data-selected:border-text-primary data-selected:ring-1 data-selected:ring-inset data-selected:ring-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus-ring"
-          >
-            <NavigationPreview layout={id} />
-            <span className="flex flex-col gap-1">
-              <span id={`navigation-layout-${id}`} className="text-body-semibold text-text-primary">{label}</span>
-              <span id={`navigation-description-${id}`} className="text-body-2-regular text-text-secondary">{description}</span>
-            </span>
-            <span aria-hidden className="absolute end-3 top-3 hidden size-6 items-center justify-center rounded-full bg-notification-success-foreground text-background-primary-default group-data-selected:flex">
-              <RiCheckLine className="size-4" />
-            </span>
-          </SegmentedControlItem>
-        ))}
-      </SegmentedControl>
     </section>
   );
 }

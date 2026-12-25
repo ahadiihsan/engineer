@@ -1,3 +1,5 @@
+// Every canvas draws these cards, so its styles are loaded with them.
+import "@xyflow/react/dist/style.css";
 import type { ReactNode } from "react";
 import { Handle, Position, type EdgeTypes, type Node, type NodeProps, type NodeTypes } from "@xyflow/react";
 import {
@@ -16,11 +18,11 @@ import {
   RiTerminalBoxLine,
   RiUserLine,
 } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { cx } from "@/utils/cx";
 import type { EdgeDef, EdgeState, ExecutionProfile, NodeDef, NodeKind, ParticipantSpec } from "../types";
 import type { ComputedEdgeRoute } from "./edgeRouting";
 import { WorkflowEdge, type WorkflowFlowEdge } from "./WorkflowEdge";
+import { Tag } from "@/ds/Tag";
+import { cx } from "@/ds/cx";
 
 export const nodeLabels: Record<NodeKind["type"], string> = {
   start: "Start",
@@ -32,7 +34,7 @@ export const nodeLabels: Record<NodeKind["type"], string> = {
   end: "End",
 };
 
-export const participantLabels: Record<ParticipantSpec["kind"], string> = {
+const participantLabels: Record<ParticipantSpec["kind"], string> = {
   human: "Human",
   agent: "Agent",
   human_agent: "Human + Agent",
@@ -66,25 +68,8 @@ export type FlowNode = Node<{
   quickAddOpen?: boolean;
 }, NodeKind["type"]>;
 
-export function kindTileClass(kind: NodeKind["type"], profile: ExecutionProfile): string {
-  switch (kind) {
-    case "start":
-      return "bg-status-lime-background text-status-lime-text";
-    case "end":
-      return "bg-status-rose-background text-status-rose-text";
-    case "approval":
-      return "bg-status-yellow-background text-status-yellow-text";
-    case "decision":
-      return "bg-status-purple-background text-status-purple-text";
-    case "split":
-    case "join":
-      return "bg-status-cyan-background text-status-cyan-text";
-    case "task":
-      if (profile === "execution") return "bg-accent-100 text-accent-600";
-      if (profile === "automation") return "bg-status-orange-background text-status-orange-text";
-      return "bg-status-blue-background text-status-blue-text";
-  }
-}
+export const kindTileClass = (kind: NodeKind["type"], profile: ExecutionProfile): string =>
+  (kind === "task" && profile === "execution" ? "bg-ink/8 text-ink" : "bg-ink/6 text-ink");
 
 export function KindIcon({ kind, profile, className }: {
   kind: NodeKind["type"]; profile: ExecutionProfile; className?: string;
@@ -92,26 +77,26 @@ export function KindIcon({ kind, profile, className }: {
   const cls = cx("size-4 shrink-0", className);
   switch (kind) {
     case "start":
-      return <RiPlayCircleLine className={cx(cls, "text-status-lime-text")} />;
+      return <RiPlayCircleLine className={cx(cls, "text-ink")} />;
     case "end":
-      return <RiFlagLine className={cx(cls, "text-status-rose-text")} />;
+      return <RiFlagLine className={cx(cls, "text-ink")} />;
     case "approval":
-      return <RiShieldCheckLine className={cx(cls, "text-status-yellow-text")} />;
+      return <RiShieldCheckLine className={cx(cls, "text-ink")} />;
     case "decision":
-      return <RiGitBranchLine className={cx(cls, "text-status-purple-text")} />;
+      return <RiGitBranchLine className={cx(cls, "text-ink")} />;
     case "split":
-      return <RiGitForkLine className={cx(cls, "text-status-cyan-text")} />;
+      return <RiGitForkLine className={cx(cls, "text-ink")} />;
     case "join":
-      return <RiGitMergeLine className={cx(cls, "text-status-cyan-text")} />;
+      return <RiGitMergeLine className={cx(cls, "text-ink")} />;
     case "task":
-      if (profile === "execution") return <RiCodeSSlashLine className={cx(cls, "text-accent-600")} />;
-      if (profile === "automation") return <RiTerminalBoxLine className={cx(cls, "text-status-orange-text")} />;
-      return <RiBrainLine className={cx(cls, "text-status-blue-text")} />;
+      if (profile === "execution") return <RiCodeSSlashLine className={cx(cls, "text-ink")} />;
+      if (profile === "automation") return <RiTerminalBoxLine className={cx(cls, "text-ink")} />;
+      return <RiBrainLine className={cx(cls, "text-ink")} />;
   }
 }
 
 function ParticipantIcon({ kind }: { kind: ParticipantSpec["kind"] }) {
-  const cls = "size-3.5 shrink-0 text-text-secondary";
+  const cls = "size-3.5 shrink-0 text-ink-soft";
   switch (kind) {
     case "human":
       return <RiUserLine className={cls} />;
@@ -159,13 +144,13 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
   return (
     <div
       className={cx(
-        "group relative flex flex-col gap-2 rounded-xl border bg-background-primary-default text-text-primary shadow-xs transition-[border-color,box-shadow] duration-150",
+        "group relative flex flex-col gap-2 rounded-card border bg-surface text-ink shadow-rest transition-[border-color,box-shadow] duration-150",
         vertical ? `${cardWidth} px-3 py-2.5` : compact ? `${cardWidth} px-3 py-2.5` : `${cardWidth} p-3`,
         invalid
-          ? "border-border-error-default ring-1 ring-border-error-default"
+          ? "border-fail ring-1 ring-fail"
           : selected
-            ? "border-text-primary shadow-sm ring-2 ring-border-focus-ring/25"
-            : "border-separator-border hover:border-border-button-hover hover:shadow-sm",
+            ? "border-ink shadow-rest ring-2 ring-ink/25"
+            : "border-line hover:border-ink/35 hover:shadow-rest",
       )}
     >
       {definition.kind.type !== "start" && (
@@ -173,7 +158,7 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
           type="target"
           position={vertical ? Position.Top : Position.Left}
           isConnectable={isConnectable}
-          className="!z-30 !size-2.5 !border-[1.5px] !border-background-primary-default !bg-text-tertiary transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-text-primary"
+          className="!z-30 !size-2.5 !border-[1.5px] !border-surface !bg-ink-soft transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-ink"
         />
       )}
 
@@ -181,15 +166,15 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
         <div className="flex min-w-0 items-center gap-2.5">
           <span
             aria-hidden
-            className={cx("grid size-7 shrink-0 place-items-center rounded-lg", kindTileClass(definition.kind.type, definition.profile))}
+            className={cx("grid size-7 shrink-0 place-items-center rounded-control", kindTileClass(definition.kind.type, definition.profile))}
           >
             <KindIcon kind={definition.kind.type} profile={definition.profile} className="size-4" />
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
-            <span className="wrap-break-word text-body-2-semibold leading-tight text-text-primary">
+            <span className="wrap-break-word text-compact font-semibold leading-tight text-ink">
               {definition.name}
             </span>
-            <span className="truncate text-caption-2-regular text-text-tertiary">
+            <span className="truncate text-micro font-normal text-ink-soft">
               {subtitle}
             </span>
           </div>
@@ -200,28 +185,28 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
             <div className="flex min-w-0 items-center gap-2">
               <span
                 aria-hidden
-                className={cx("grid size-7 shrink-0 place-items-center rounded-lg", kindTileClass(definition.kind.type, definition.profile))}
+                className={cx("grid size-7 shrink-0 place-items-center rounded-control", kindTileClass(definition.kind.type, definition.profile))}
               >
                 <KindIcon kind={definition.kind.type} profile={definition.profile} className="size-4" />
               </span>
-              <span className="truncate text-caption-1-semibold uppercase tracking-wide text-text-secondary">
+              <span className="truncate text-caption font-semibold uppercase tracking-wide text-ink-soft">
                 {subtitle}
               </span>
             </div>
             {definition.board_group && (
-              <span className="truncate rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-2-medium text-text-secondary">
+              <span className="truncate rounded-md bg-ground px-1.5 py-0.5 text-micro text-ink-soft">
                 {definition.board_group}
               </span>
             )}
           </div>
-          <span className="wrap-break-word text-body-medium leading-snug text-text-primary">
+          <span className="wrap-break-word text-label leading-snug text-ink">
             {definition.name}
           </span>
         </>
       )}
 
       {!isStructural && (!compact || selected || definition.governance.approval_required) && (
-        <div className="flex flex-wrap items-center gap-1.5 text-caption-1-regular text-text-secondary">
+        <div className="flex flex-wrap items-center gap-1.5 text-caption font-normal text-ink-soft">
           {(!compact || selected) && (
             <span className="inline-flex items-center gap-1">
               <ParticipantIcon kind={definition.participant.kind} />
@@ -229,12 +214,12 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
             </span>
           )}
           {definition.governance.approval_required && (
-            <Chip variant="caption" color="yellow" className="rounded-md px-2 py-0.5">Gate</Chip>
+            <Tag tone="strong" className="rounded-md px-2 py-0.5">Gate</Tag>
           )}
           {(!compact || selected) && definition.task_policy.managed_tasks?.task_group && (
-            <Chip variant="caption" color="cyan" className="rounded-md px-2 py-0.5">
+            <Tag tone="outline" className="rounded-md px-2 py-0.5">
               {definition.task_policy.managed_tasks.task_group}
-            </Chip>
+            </Tag>
           )}
         </div>
       )}
@@ -242,22 +227,22 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
       {definition.kind.type === "decision" && branchMeta && (
         <div className="flex flex-wrap items-center gap-1">
           {branchMeta.outgoingForward === 0 ? (
-            <Chip variant="caption" color="yellow" className="rounded-full px-2 py-0.5">
+            <Tag tone="strong" className="rounded-full px-2 py-0.5">
               Needs branches
-            </Chip>
+            </Tag>
           ) : (
             <>
-              <Chip variant="caption" color="purple" className="rounded-full px-2 py-0.5 tabular-nums">
+              <Tag tone="outline" className="rounded-full px-2 py-0.5 tabular-nums">
                 {branchMeta.outgoingForward} {branchMeta.outgoingForward === 1 ? "branch" : "branches"}
-              </Chip>
+              </Tag>
               {branchMeta.hasDefault ? (
-                <Chip variant="caption" color="neutral" className="rounded-full px-2 py-0.5">
+                <Tag tone="outline" className="rounded-full px-2 py-0.5">
                   Default
-                </Chip>
+                </Tag>
               ) : (
-                <Chip variant="caption" color="yellow" className="rounded-full px-2 py-0.5">
+                <Tag tone="strong" className="rounded-full px-2 py-0.5">
                   No default
-                </Chip>
+                </Tag>
               )}
             </>
           )}
@@ -267,24 +252,24 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
       {definition.kind.type === "split" && branchMeta && (
         <div className="flex flex-wrap items-center gap-1">
           {branchMeta.outgoingForward < 2 ? (
-            <Chip variant="caption" color="neutral" className="rounded-full px-2 py-0.5 tabular-nums">
+            <Tag tone="outline" className="rounded-full px-2 py-0.5 tabular-nums">
               {branchMeta.outgoingForward === 0 ? "Needs 2+ branches" : "1 branch"}
-            </Chip>
+            </Tag>
           ) : (
-            <Chip variant="caption" color="cyan" className="rounded-full px-2 py-0.5 tabular-nums">
+            <Tag tone="outline" className="rounded-full px-2 py-0.5 tabular-nums">
               {branchMeta.outgoingForward} parallel
-            </Chip>
+            </Tag>
           )}
         </div>
       )}
 
       {definition.kind.type === "join" && (
         <div className="flex flex-wrap items-center gap-1">
-          <Chip variant="caption" color="cyan" className="rounded-full px-2 py-0.5">
+          <Tag tone="outline" className="rounded-full px-2 py-0.5">
             {formatJoinSummary(definition.kind.policy)}
-          </Chip>
+          </Tag>
           {branchMeta && branchMeta.incomingForward > 0 && (
-            <span className="text-caption-2-medium text-text-tertiary tabular-nums">
+            <span className="text-micro text-ink-soft tabular-nums">
               {branchMeta.incomingForward} in
             </span>
           )}
@@ -292,9 +277,9 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
       )}
 
       {invalid && (
-        <Chip variant="caption" color="rose" className="self-start rounded-md px-2 py-0.5">
+        <Tag tone="fail" className="self-start rounded-md px-2 py-0.5">
           Validation error
-        </Chip>
+        </Tag>
       )}
 
       {status}
@@ -304,7 +289,7 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
           type="source"
           position={vertical ? Position.Bottom : Position.Right}
           isConnectable={isConnectable}
-          className="!z-30 !size-2.5 !border-[1.5px] !border-background-primary-default !bg-text-tertiary transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-text-primary"
+          className="!z-30 !size-2.5 !border-[1.5px] !border-surface !bg-ink-soft transition-[transform,background-color] duration-150 after:absolute after:-inset-2 after:content-[''] hover:!scale-125 hover:!bg-ink"
         />
       )}
 
@@ -319,13 +304,13 @@ function NodeCard({ data, selected, isConnectable }: NodeProps<FlowNode>) {
             onQuickAdd(definition.id, event.currentTarget);
           }}
           className={cx(
-            "nodrag nopan absolute end-2.5 -bottom-2.5 z-20 grid size-5 cursor-pointer place-items-center rounded-full border shadow-xs transition-[opacity,background-color,border-color,color,transform] duration-150",
-            "outline-none focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+            "nodrag nopan absolute end-2.5 -bottom-2.5 z-20 grid size-5 cursor-pointer place-items-center rounded-full border shadow-rest transition-[opacity,background-color,border-color,color,transform] duration-150",
+            "outline-none focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ink",
             quickAddOpen
-              ? "pointer-events-auto border-text-primary bg-text-primary text-background-primary-default opacity-100"
+              ? "pointer-events-auto border-ink bg-ink text-surface opacity-100"
               : selected
-                ? "pointer-events-auto border-border-button-hover bg-background-primary-default text-text-primary opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default"
-                : "pointer-events-none border-border-button-default bg-background-primary-default text-foreground-icon-secondary opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:border-text-primary hover:bg-text-primary hover:text-background-primary-default",
+                ? "pointer-events-auto border-ink/35 bg-surface text-ink opacity-100 hover:border-ink hover:bg-ink hover:text-surface"
+                : "pointer-events-none border-line-strong bg-surface text-ink-soft opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:border-ink hover:bg-ink hover:text-surface",
           )}
         >
           <RiAddLine aria-hidden className="size-3.5" />

@@ -3,8 +3,8 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { RiRefreshLine } from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { cx } from "@/utils/cx";
+import { Button } from "@/ds/Button";
+import { cx } from "@/ds/cx";
 
 const DARK_TERMINAL_THEME = {
   background: "#0F1012",
@@ -228,15 +228,15 @@ export function TerminalPane({
         onMouseDown={() => termRef.current?.focus()}
       />
       {status === "closed" && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-separator-border bg-background-secondary-default px-3 py-2">
-          <span className="text-caption-1-regular text-text-secondary">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-ground px-3 py-2">
+          <span className="text-caption font-normal text-ink-soft">
             Terminal session closed.
           </span>
           <Button
             variant="secondary"
             size="small"
-            leadingIcon={RiRefreshLine}
-            onClick={() => setReconnectNonce((n) => n + 1)}
+            icon={RiRefreshLine}
+            onPress={() => setReconnectNonce((n) => n + 1)}
           >
             Restart shell
           </Button>

@@ -1,20 +1,13 @@
 import { useId, useState } from "react";
-import {
-  RiArrowDownSLine,
-  RiArrowUpSLine,
-  RiCheckboxCircleLine,
-  RiCloudLine,
-  RiErrorWarningLine,
-  RiKey2Line,
-  RiLoginBoxLine,
-  RiRefreshLine,
-} from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { SpinnerGlyph } from "@/components/base/spinner/spinner";
-import { Switch } from "@/components/base/switch/switch";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
+import { RiArrowDownSLine, RiArrowUpSLine, RiKey2Line, RiLoginBoxLine, RiRefreshLine } from "@remixicon/react";
 import type { GcloudSettings as GcloudSettingsData, GcloudStatus } from "../types";
+import { Button } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Notice } from "@/ds/Notice";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Spinner } from "@/ds/Spinner";
+import { StatusMark } from "@/ds/Status";
+import { Switch } from "@/ds/Switch";
 
 function GcloudErrorDetails({ title, message }: { title: string; message: string }) {
   const [expanded, setExpanded] = useState(false);
@@ -27,52 +20,80 @@ function GcloudErrorDetails({ title, message }: { title: string; message: string
   const hasDetails = lines.length > 1;
 
   return (
-    <div
-      role="alert"
-      className="rounded-xl border border-notification-error-background bg-notification-error-background/15 px-3.5 py-3"
-    >
-      <div className="flex items-start gap-2.5">
-        <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-notification-error-background text-notification-error-foreground">
-          <RiErrorWarningLine aria-hidden className="size-3.5" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <span className="text-body-medium text-text-error-primary">{title}</span>
-            {hasDetails && (
-              <Button
-                variant="ghost"
-                size="xs"
-                trailingIcon={expanded ? RiArrowUpSLine : RiArrowDownSLine}
-                aria-expanded={expanded}
-                aria-controls={detailsId}
-                onClick={() => setExpanded((value) => !value)}
-              >
-                {expanded ? "Hide details" : "Show details"}
-              </Button>
-            )}
+    <div className="flex flex-col gap-2">
+      <Notice
+        tone="error"
+        action={
+          hasDetails && (
+            <Button
+              variant="quiet"
+              size="tiny"
+              trailingIcon={expanded ? RiArrowUpSLine : RiArrowDownSLine}
+              aria-expanded={expanded}
+              aria-controls={detailsId}
+              onPress={() => setExpanded((value) => !value)}
+            >
+              {expanded ? "Hide details" : "Show details"}
+            </Button>
+          )
+        }
+      >
+        <span className="block font-medium">{title}</span>
+        <span className={expanded ? "sr-only" : "line-clamp-2 text-ink-soft"}>{summary}</span>
+      </Notice>
+      <div id={detailsId}>
+        {hasDetails && expanded && (
+          <div className="relative overflow-hidden rounded-control border border-line bg-surface">
+            <pre
+              onScroll={fade.onScroll}
+              className="max-h-48 overflow-auto p-2.5 font-mono text-caption font-normal text-ink-soft whitespace-pre-wrap wrap-anywhere"
+            >
+              {normalized}
+            </pre>
+            <ScrollFade progress={fade.progress} />
           </div>
-          <div id={detailsId}>
-            {hasDetails ? (
-              expanded ? (
-                <div className="relative overflow-hidden rounded-lg border border-separator-border bg-background-primary-default">
-                  <pre
-                    onScroll={fade.onScroll}
-                    className="max-h-48 overflow-auto p-2.5 font-mono text-caption-1-regular text-text-secondary whitespace-pre-wrap wrap-anywhere"
-                  >
-                    {normalized}
-                  </pre>
-                  <ScrollFade progress={fade.progress} surfaceClassName="from-background-primary-default" />
-                </div>
-              ) : (
-                <p className="line-clamp-2 text-body-regular text-text-secondary wrap-anywhere">{summary}</p>
-              )
-            ) : (
-              <p className="text-body-regular text-text-secondary wrap-anywhere">{summary}</p>
-            )}
-          </div>
-        </div>
+        )}
       </div>
     </div>
+  );
+}
+
+function AccountStatus({ status, checking }: { status: GcloudStatus | null; checking: boolean }) {
+  if (checking) {
+    return (
+      <span className="flex min-w-0 items-center gap-2 text-body text-ink-soft">
+        <Spinner size="small" label="Checking the gcloud account" />
+        Checking active gcloud account…
+      </span>
+    );
+  }
+  if (!status) {
+    return (
+      <span className="flex min-w-0 items-center gap-2 text-body text-ink-soft">
+        <StatusMark state="idle" />
+        Account status not checked yet
+      </span>
+    );
+  }
+  if (status.authenticated) {
+    return (
+      <span className="flex min-w-0 items-center gap-2 text-body text-ink">
+        <StatusMark state="done" />
+        <span className="min-w-0 wrap-anywhere">
+          Active account: <code>{status.active_account}</code>
+        </span>
+      </span>
+    );
+  }
+  return (
+    <span className="flex min-w-0 items-center gap-2 text-body text-fail">
+      <StatusMark state="failed" />
+      <span className="min-w-0 wrap-anywhere">
+        {status.needs_reauth
+          ? `Re-authentication required (${status.active_account ?? "active account"})`
+          : status.error || "No active gcloud account found"}
+      </span>
+    </span>
   );
 }
 
@@ -106,92 +127,64 @@ export function GcloudSettings({
   };
 
   return (
-    <section className="flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-3 max-w-2xl">
-        <h2 className="text-title-2-semibold text-text-primary">GCloud CLI</h2>
-      </div>
+    <section className="flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+      <header className="flex flex-col gap-0.5 border-b border-line px-4 py-3.5">
+        <h2 className="text-heading text-ink">GCloud CLI</h2>
+      </header>
 
-      <div className="flex max-w-2xl flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
-        {serverLoaded && !settings && (
-          <p
-            role="alert"
-            className="rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary"
-          >
-            This page is connected to an older Engineer server that does not support GCloud CLI settings yet. Restart{" "}
-            <code>engineer ui</code> and reload the page.
-          </p>
-        )}
+      {serverLoaded && !settings && (
+        <Notice tone="error" className="m-4">
+          This page is connected to an older Engineer server that does not support GCloud CLI settings yet. Restart{" "}
+          <code>engineer ui</code> and reload the page.
+        </Notice>
+      )}
 
-        <div className="flex flex-col gap-3">
+      <div className="divide-y divide-line">
+        <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span id="gcloud-enable-label" className="text-label text-ink">Enable GCloud CLI</span>
+            <p id="gcloud-enable-help" className="text-body text-pretty text-ink-soft">
+              Checks for an active <code>gcloud</code> account on startup and when enabled, prompting to re-authenticate if
+              credentials are missing or expired.
+            </p>
+          </div>
           <Switch
+            aria-labelledby="gcloud-enable-label"
+            aria-describedby="gcloud-enable-help"
             isSelected={enabled}
             isDisabled={!settings || saving}
             onChange={(next) => void handleToggleEnabled(next)}
-            aria-describedby="gcloud-enable-help"
-          >
-            Enable GCloud CLI
-          </Switch>
-          <p id="gcloud-enable-help" className="text-body-regular text-text-secondary">
-            Checks for an active <code>gcloud</code> account on startup and when enabled, prompting to re-authenticate if
-            credentials are missing or expired.
-          </p>
+          />
         </div>
 
-        <div className="border-t border-separator-border pt-3 flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <span id="gcloud-readonly-label" className="text-label text-ink">Read-only mode</span>
+            <p id="gcloud-readonly-help" className="text-body text-pretty text-ink-soft">
+              Always appends a read-only prompt rule to agent sessions so they only run non-mutating{" "}
+              <code>gcloud</code> commands (such as <code>describe</code>, <code>list</code>, <code>get</code>,{" "}
+              <code>logs read</code>).
+            </p>
+          </div>
           <Switch
+            aria-labelledby="gcloud-readonly-label"
+            aria-describedby="gcloud-readonly-help"
             isSelected={readOnly}
             isDisabled={!settings || saving}
             onChange={(next) => void onToggle({ gcloud_read_only: next })}
-            aria-describedby="gcloud-readonly-help"
-          >
-            Read-only mode
-          </Switch>
-          <p id="gcloud-readonly-help" className="text-body-regular text-text-secondary">
-            Always appends a read-only prompt rule to agent sessions so they only run non-mutating{" "}
-            <code>gcloud</code> commands (such as <code>describe</code>, <code>list</code>, <code>get</code>,{" "}
-            <code>logs read</code>).
-          </p>
+          />
         </div>
 
         {enabled && (
-          <div className="border-t border-separator-border pt-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-body-regular">
-              {checking ? (
-                <>
-                  <SpinnerGlyph className="size-4 text-foreground-icon-secondary" />
-                  <span className="text-text-secondary">Checking active gcloud account…</span>
-                </>
-              ) : status?.authenticated ? (
-                <>
-                  <RiCheckboxCircleLine aria-hidden className="size-4 shrink-0 text-text-success-primary" />
-                  <span className="text-text-primary">
-                    Active account: <code>{status.active_account}</code>
-                  </span>
-                </>
-              ) : status ? (
-                <>
-                  <RiErrorWarningLine aria-hidden className="size-4 shrink-0 text-text-error-primary" />
-                  <span className="text-text-error-primary">
-                    {status.needs_reauth
-                      ? `Re-authentication required (${status.active_account ?? "active account"})`
-                      : status.error || "No active gcloud account found"}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <RiCloudLine aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
-                  <span className="text-text-secondary">Account status not checked yet</span>
-                </>
-              )}
-            </div>
-
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <AccountStatus status={status} checking={checking} />
             <div className="flex items-center gap-2">
               <Button
                 variant="secondary"
                 size="small"
-                leadingIcon={RiRefreshLine}
-                disabled={checking || saving}
-                onClick={() => void onCheckStatus(true)}
+                icon={RiRefreshLine}
+                isDisabled={checking || saving}
+                onPress={() => void onCheckStatus(true)}
               >
                 Recheck
               </Button>
@@ -199,9 +192,9 @@ export function GcloudSettings({
                 <Button
                   variant="primary"
                   size="small"
-                  leadingIcon={RiLoginBoxLine}
-                  disabled={checking || saving}
-                  onClick={onOpenAuthModal}
+                  icon={RiLoginBoxLine}
+                  isDisabled={checking || saving}
+                  onPress={onOpenAuthModal}
                 >
                   Authenticate
                 </Button>
@@ -280,18 +273,18 @@ export function GcloudAuthModal({
       : "No active gcloud account was found on this machine.";
 
   return (
-    <Modal isOpen={isOpen} onOpenChange={(open) => { if (!open && !busy) onProceed(); }} size="md">
-      <ModalHeader title={title} description={description} icon={RiCloudLine} />
-      <ModalBody className="flex flex-col gap-3">
+    <DialogFrame isOpen={isOpen} onOpenChange={(open) => { if (!open && !busy) onProceed(); }} size="small">
+      <DialogHeader title={title} description={description} />
+      <DialogBody className="flex flex-col gap-3">
         {status?.active_account && (
-          <div className="rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-primary">
+          <div className="rounded-card border border-line bg-ground px-3.5 py-2.5 text-body text-ink">
             Active account: <code>{status.active_account}</code>
           </div>
         )}
 
-        <div className="rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5 text-caption-1-regular text-text-secondary">
+        <div className="rounded-card border border-line bg-ground px-3.5 py-2.5 text-caption font-normal text-ink-soft">
           Application Default Credentials:{" "}
-          <span className="text-text-primary">{status?.has_adc ? "Configured" : "Not configured"}</span>
+          <span className="text-ink">{status?.has_adc ? "Configured" : "Not configured"}</span>
         </div>
 
         {errorMessage && (
@@ -304,17 +297,17 @@ export function GcloudAuthModal({
         <div className="flex flex-col gap-2 pt-1">
           <Button
             variant="primary"
-            leadingIcon={RiLoginBoxLine}
-            disabled={busy || status?.installed === false}
-            onClick={() => void runLogin("login")}
+            icon={RiLoginBoxLine}
+            isDisabled={busy || status?.installed === false}
+            onPress={() => void runLogin("login")}
           >
             {loginMode === "login" ? "Waiting for gcloud auth login…" : "Sign in (gcloud auth login)"}
           </Button>
           <Button
             variant="secondary"
-            leadingIcon={RiKey2Line}
-            disabled={busy || status?.installed === false}
-            onClick={() => void runLogin("application_default")}
+            icon={RiKey2Line}
+            isDisabled={busy || status?.installed === false}
+            onPress={() => void runLogin("application_default")}
           >
             {loginMode === "application_default"
               ? "Waiting for application-default login…"
@@ -322,9 +315,9 @@ export function GcloudAuthModal({
           </Button>
           <Button
             variant="secondary"
-            leadingIcon={RiRefreshLine}
-            disabled={busy}
-            onClick={() => {
+            icon={RiRefreshLine}
+            isDisabled={busy}
+            onPress={() => {
               setActionError("");
               void onRecheck();
             }}
@@ -333,19 +326,19 @@ export function GcloudAuthModal({
           </Button>
         </div>
 
-        <p className="text-caption-1-regular text-text-secondary">
+        <p className="text-caption font-normal text-ink-soft">
           You can also authenticate in your terminal with <code>gcloud auth login</code> or{" "}
           <code>gcloud auth application-default login</code> and click <strong>Recheck account</strong>.
         </p>
-      </ModalBody>
-      <ModalFooter>
-        <Button variant="secondary" disabled={busy} onClick={() => void onDisableGcloud()}>
+      </DialogBody>
+      <DialogFooter>
+        <Button variant="secondary" isDisabled={busy} onPress={() => void onDisableGcloud()}>
           {disabling ? "Disabling…" : "Disable GCloud"}
         </Button>
-        <Button variant="primary" disabled={busy} onClick={onProceed}>
+        <Button variant="secondary" isDisabled={busy} onPress={onProceed}>
           Proceed
         </Button>
-      </ModalFooter>
-    </Modal>
+      </DialogFooter>
+    </DialogFrame>
   );
 }

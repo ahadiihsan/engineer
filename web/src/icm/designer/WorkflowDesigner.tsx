@@ -10,15 +10,6 @@ import {
   RiListCheck,
   RiShieldLine,
 } from "@remixicon/react";
-import { Chip } from "@/components/base/badges/chip";
-import { StatusDot } from "@/components/base/badges/status-dot";
-import { Button } from "@/components/base/buttons/button";
-import { ButtonGroup, ButtonGroupItem } from "@/components/base/buttons/button-group";
-import { SearchField } from "@/components/base/search-field/search-field";
-import { Spinner } from "@/components/base/spinner/spinner";
-import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from "@/components/base/table/table";
-import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
-import { cx } from "@/utils/cx";
 import type { WorkspaceSummary } from "../../types";
 import * as icmApi from "../api";
 import { ErrorNotice } from "../fields";
@@ -26,6 +17,15 @@ import type { PolicyScope, WorkflowDef, WorkflowSummary } from "../types";
 import { PolicyLibraryView } from "../policies/PolicyLibraryView";
 import { NewWorkflowDialog } from "./WorkflowDetailsDialog";
 import { WorkflowEditor } from "./WorkflowEditor";
+import { Button } from "@/ds/Button";
+import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
+import { ScrollFade, useScrollFade } from "@/ds/ScrollFade";
+import { Spinner } from "@/ds/Spinner";
+import { StatusMark } from "@/ds/Status";
+import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from "@/ds/Table";
+import { Tag } from "@/ds/Tag";
+import { SearchField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 interface WorkflowEntry {
   key: string;
@@ -99,22 +99,22 @@ function saveOpenWorkflow(ref: StoredOpenWorkflow | null) {
 function WorkflowStatusBadges({ summary }: { summary: WorkflowSummary }) {
   if (!summary.latest_version) {
     return (
-      <Chip variant="caption" color="yellow" className="rounded-full px-2.5 py-0.5">
+      <Tag tone="strong" className="rounded-full px-2.5 py-0.5">
         Draft only
-      </Chip>
+      </Tag>
     );
   }
   return (
     <div className="flex items-center gap-1.5">
       {summary.has_draft && (
-        <Chip variant="caption" color="yellow" className="rounded-full px-2 py-0.5">
+        <Tag tone="strong" className="rounded-full px-2 py-0.5">
           Draft
-        </Chip>
+        </Tag>
       )}
-      <Chip variant="caption" color="lime" className="gap-1.5 rounded-full px-2.5 py-0.5">
-        <StatusDot color="green" halo={false} />
+      <Tag className="gap-1.5 rounded-full px-2.5 py-0.5">
+        <StatusMark state="done" />
         v{summary.latest_version}
-      </Chip>
+      </Tag>
     </div>
   );
 }
@@ -122,25 +122,23 @@ function WorkflowStatusBadges({ summary }: { summary: WorkflowSummary }) {
 function WorkflowUsageLabel({ entry, failed }: { entry: WorkflowEntry; failed: boolean }) {
   if (entry.usedIn.length === 1) {
     return (
-      <Chip variant="caption" color="soft" className="max-w-full rounded-full px-2.5 py-0.5">
+      <Tag className="max-w-full rounded-full px-2.5 py-0.5">
         <span className="truncate">Used in {entry.usedIn[0]}</span>
-      </Chip>
+      </Tag>
     );
   }
   if (entry.usedIn.length > 1) {
     return (
-      <Chip
-        variant="caption"
-        color="soft"
+      <Tag
         className="rounded-full px-2.5 py-0.5"
         title={entry.usedIn.join(", ")}
       >
         Used in {entry.usedIn.length} workspaces
-      </Chip>
+      </Tag>
     );
   }
   return (
-    <span className="shrink-0 text-caption-1-regular text-text-tertiary">
+    <span className="shrink-0 text-caption font-normal text-ink-soft">
       {failed && entry.summary.scope === "global" ? "Usage unavailable" : "No runs yet"}
     </span>
   );
@@ -259,8 +257,8 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
 
   if (restoring && !open) {
     return (
-      <div className="grid min-h-0 flex-1 place-items-center bg-background-full">
-        <Spinner size="md" aria-label="Opening workflow" />
+      <div className="grid min-h-0 flex-1 place-items-center bg-ground">
+        <Spinner size="medium" label="Opening workflow" />
       </div>
     );
   }
@@ -305,39 +303,37 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
   const hasFilters = term !== "" || activeFilter !== "all";
 
   const designerNavBar = (
-    <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-separator-border bg-background-primary-default px-3 py-2.5 sm:px-4">
+    <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-3 py-2.5 sm:px-4">
       <div className="flex items-center gap-2.5">
         {onBack && (
           <>
             <Button
               variant="secondary"
               size="small"
-              leadingIcon={RiArrowLeftLine}
-              className="h-10 rounded-lg px-2.5 text-body-2-medium"
-              onClick={onBack}
+              icon={RiArrowLeftLine}
+              className="h-10 rounded-control px-2.5 text-compact"
+              onPress={onBack}
             >
               Runs
             </Button>
-            <span aria-hidden className="h-6 border-s border-separator-border" />
+            <span aria-hidden className="h-6 border-s border-line" />
           </>
         )}
-        <ButtonGroup size="small" aria-label="Workflow Designer sections">
-          <ButtonGroupItem
-            size="small"
-            selected={section === "workflows"}
-            leadingIcon={RiFlowChart}
-            onClick={() => setSection("workflows")}
+        <ButtonGroup label="Workflow Designer sections">
+          <GroupButton
+            isSelected={section === "workflows"}
+            icon={RiFlowChart}
+            onPress={() => setSection("workflows")}
           >
             Workflows
-          </ButtonGroupItem>
-          <ButtonGroupItem
-            size="small"
-            selected={section === "policies"}
-            leadingIcon={RiShieldLine}
-            onClick={() => setSection("policies")}
+          </GroupButton>
+          <GroupButton
+            isSelected={section === "policies"}
+            icon={RiShieldLine}
+            onPress={() => setSection("policies")}
           >
             Context Policies
-          </ButtonGroupItem>
+          </GroupButton>
         </ButtonGroup>
       </div>
     </div>
@@ -355,29 +351,30 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {designerNavBar}
-      <div className="relative flex min-h-0 flex-1 bg-background-full">
+      <div className="relative flex min-h-0 flex-1 bg-ground">
         <section aria-labelledby="workflow-list-title" onScroll={fade.onScroll} className="w-full overflow-y-auto">
           <div className="mx-auto flex max-w-6xl flex-col gap-6 p-4 sm:p-6 lg:p-8">
             <header className="flex flex-wrap items-start justify-between gap-4">
               <div className="flex flex-col gap-1">
                 <div className="flex items-center gap-2.5">
-                  <h2 id="workflow-list-title" className="text-title-1-semibold text-text-primary">
+                  <h2 id="workflow-list-title" className="text-display text-ink">
                     Workflows
                   </h2>
                   {!loading && entries.length > 0 && (
-                    <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-background-tertiary-default px-2 text-caption-1-semibold text-text-secondary tabular-nums">
+                    <span className="inline-flex h-6 min-w-6 items-center justify-center rounded-full bg-ink/6 px-2 text-caption font-semibold text-ink-soft tabular-nums">
                       {entries.length}
                     </span>
                   )}
                 </div>
-                <p className="text-body-regular text-text-secondary">
+                <p className="text-body text-ink-soft">
                   Automated engineering workflows and review playbooks
                 </p>
               </div>
               <Button
-                leadingIcon={RiAddLine}
-                disabled={!!opening}
-                onClick={() => setCreating(true)}
+                variant="primary"
+                icon={RiAddLine}
+                isDisabled={!!opening}
+                onPress={() => setCreating(true)}
               >
                 New workflow
               </Button>
@@ -387,7 +384,7 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
           {!!failed.length && (
             <div className="flex flex-wrap items-center gap-3">
               <ErrorNotice message={`Could not load workflows or usage for ${failed.join(", ")}.`} />
-              <Button size="small" variant="secondary" disabled={loading} onClick={() => setRevision((value) => value + 1)}>
+              <Button size="small" variant="secondary" isDisabled={loading} onPress={() => setRevision((value) => value + 1)}>
                 Retry
               </Button>
             </div>
@@ -405,11 +402,11 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                       aria-pressed={selected}
                       onClick={() => setFilter(option.id)}
                       className={cx(
-                        "inline-flex h-8 cursor-pointer items-center justify-center rounded-lg border px-3 text-body-2-medium whitespace-nowrap transition-[background-color,border-color,color] duration-150 ease",
-                        "outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-border-focus-ring",
+                        "inline-flex h-8 cursor-pointer items-center justify-center rounded-control border px-3 text-compact whitespace-nowrap transition-[background-color,border-color,color] duration-150 ease",
+                        "outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-ink",
                         selected
-                          ? "border-text-primary bg-text-primary text-background-primary-default"
-                          : "border-border-button-default bg-background-primary-default text-text-secondary hover:border-border-button-hover hover:bg-background-primary-hover hover:text-text-primary",
+                          ? "border-ink bg-ink text-surface"
+                          : "border-line-strong bg-surface text-ink-soft hover:border-ink/35 hover:bg-ground hover:text-ink",
                       )}
                     >
                       {option.label}
@@ -420,29 +417,25 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
 
               <div className="flex items-center gap-2">
                 <SearchField
-                  aria-label="Search workflows"
+                  label="Search workflows"
                   size="small"
-                  shape="rounded"
                   placeholder="Search workflows..."
                   value={search}
                   onChange={setSearch}
                   className="sm:w-64"
-                  fieldClassName="border border-border-button-default bg-background-primary-default ring-1"
                 />
-                <ButtonGroup size="small" aria-label="View mode" className="shrink-0">
-                  <ButtonGroupItem
-                    iconOnly
-                    leadingIcon={RiLayoutGridLine}
-                    selected={view === "grid"}
-                    aria-label="Grid view"
-                    onClick={() => setView("grid")}
+                <ButtonGroup label="View mode" className="shrink-0">
+                  <GroupButton
+                    icon={RiLayoutGridLine}
+                    isSelected={view === "grid"}
+                    label="Grid view"
+                    onPress={() => setView("grid")}
                   />
-                  <ButtonGroupItem
-                    iconOnly
-                    leadingIcon={RiListCheck}
-                    selected={view === "list"}
-                    aria-label="List view"
-                    onClick={() => setView("list")}
+                  <GroupButton
+                    icon={RiListCheck}
+                    isSelected={view === "list"}
+                    label="List view"
+                    onPress={() => setView("list")}
                   />
                 </ButtonGroup>
               </div>
@@ -451,7 +444,7 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
 
           {loading && !entries.length ? (
             <div className="grid place-items-center py-16">
-              <Spinner size="md" aria-label="Loading workflows" />
+              <Spinner size="medium" label="Loading workflows" />
             </div>
           ) : visible.length ? (
             view === "grid" ? (
@@ -467,38 +460,35 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                         disabled={!!opening}
                         onClick={() => void openWorkflow(entry)}
                         className={cx(
-                          "group flex h-full w-full cursor-pointer flex-col rounded-2xl border border-separator-border bg-background-primary-default p-5 text-start shadow-2xs",
+                          "group flex h-full w-full cursor-pointer flex-col rounded-panel border border-line bg-surface p-5 text-start shadow-rest",
                           "transition-[border-color,box-shadow,background-color] duration-150 ease",
-                          "hover:border-border-button-hover hover:shadow-xs",
-                          "outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-border-focus-ring",
+                          "hover:border-ink/35 hover:shadow-rest",
+                          "outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-ink",
                           "disabled:cursor-wait",
                           opening && !isOpening && "opacity-70",
                         )}
                       >
                         <div className="flex items-start justify-between gap-3">
-                          <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-background-secondary-default text-foreground-icon-secondary transition-colors duration-150 group-hover:bg-background-tertiary-default group-hover:text-foreground-icon-primary">
+                          <div className="grid size-10 shrink-0 place-items-center rounded-card bg-ground text-ink-soft transition-colors duration-150 group-hover:bg-ink/6 group-hover:text-ink">
                             {isOpening
-                              ? <Spinner size="sm" aria-label="Opening workflow" />
+                              ? <Spinner size="small" label="Opening workflow" />
                               : <RiFlowChart aria-hidden className="size-5" />}
                           </div>
                           <WorkflowStatusBadges summary={entry.summary} />
                         </div>
 
                         <div className="mt-4 flex flex-1 flex-col gap-1.5">
-                          <h3 className="text-headline-semibold text-text-primary">
+                          <h3 className="text-heading text-ink">
                             {entry.summary.name}
                           </h3>
-                          <p className={cx(
-                            "line-clamp-2 text-body-regular",
-                            entry.summary.description ? "text-text-secondary" : "text-text-tertiary",
-                          )}>
+                          <p className="line-clamp-2 text-body text-ink-soft">
                             {entry.summary.description || "No description added"}
                           </p>
                         </div>
 
-                        <div className="mt-5 flex items-center justify-between gap-3 border-t border-separator-border pt-3.5">
-                          <span className="inline-flex min-w-0 items-center gap-1.5 text-caption-1-medium text-text-secondary">
-                            <ScopeIcon aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
+                        <div className="mt-5 flex items-center justify-between gap-3 border-t border-line pt-3.5">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-caption text-ink-soft">
+                            <ScopeIcon aria-hidden className="size-3.5 shrink-0 text-ink-soft" />
                             <span className="truncate">{isGlobal ? "Global" : entry.workspaceId}</span>
                           </span>
                           <div className="min-w-0">
@@ -511,11 +501,7 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                 })}
               </ul>
             ) : (
-              <Table
-                aria-label="Workflows"
-                size="md"
-                containerClassName="rounded-2xl border border-separator-border bg-background-primary-default"
-              >
+              <Table label="Workflows" className="rounded-panel border border-line bg-surface">
                 <TableHeader>
                   <TableColumn isRowHeader className="w-1/2">Workflow</TableColumn>
                   <TableColumn>Scope</TableColumn>
@@ -531,23 +517,20 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                       <TableRow id={entry.key} onAction={() => void openWorkflow(entry)} className="cursor-pointer">
                         <TableCell>
                           <div className="flex items-center gap-3 py-2">
-                            <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-background-secondary-default text-foreground-icon-secondary">
+                            <div className="grid size-9 shrink-0 place-items-center rounded-control bg-ground text-ink-soft">
                               <RiFlowChart aria-hidden className="size-5" />
                             </div>
                             <div className="min-w-0">
-                              <span className="block text-body-2-semibold text-text-primary">{entry.summary.name}</span>
-                              <span className={cx(
-                                "line-clamp-1 text-caption-1-regular",
-                                entry.summary.description ? "text-text-secondary" : "text-text-tertiary",
-                              )}>
+                              <span className="block text-compact font-semibold text-ink">{entry.summary.name}</span>
+                              <span className="line-clamp-1 text-caption font-normal text-ink-soft">
                                 {entry.summary.description || "No description added"}
                               </span>
                             </div>
                           </div>
                         </TableCell>
                         <TableCell>
-                          <span className="inline-flex items-center gap-1.5 text-body-2-regular text-text-secondary">
-                            <ScopeIcon aria-hidden className="size-4 shrink-0 text-foreground-icon-tertiary" />
+                          <span className="inline-flex items-center gap-1.5 text-compact font-normal text-ink-soft">
+                            <ScopeIcon aria-hidden className="size-4 shrink-0 text-ink-soft" />
                             {isGlobal ? "Global" : entry.workspaceId}
                           </span>
                         </TableCell>
@@ -559,8 +542,8 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                         </TableCell>
                         <TableCell>
                           {opening === entry.key
-                            ? <Spinner size="sm" aria-label="Opening workflow" />
-                            : <RiArrowRightSLine aria-hidden className="size-5 text-foreground-icon-secondary rtl:rotate-180" />}
+                            ? <Spinner size="small" label="Opening workflow" />
+                            : <RiArrowRightSLine aria-hidden className="size-5 text-ink-soft rtl:rotate-180" />}
                         </TableCell>
                       </TableRow>
                     );
@@ -569,15 +552,15 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
               </Table>
             )
           ) : (
-            <div className="flex flex-col items-center gap-3 rounded-2xl border border-separator-border bg-background-primary-default px-6 py-16 text-center">
-              <div className="grid size-11 place-items-center rounded-xl bg-background-secondary-default text-foreground-icon-secondary">
+            <div className="flex flex-col items-center gap-3 rounded-panel border border-line bg-surface px-6 py-16 text-center">
+              <div className="grid size-11 place-items-center rounded-card bg-ground text-ink-soft">
                 <RiFlowChart aria-hidden className="size-5" />
               </div>
               <div className="flex flex-col gap-1">
-                <p className="text-headline-medium text-text-primary">
+                <p className="text-heading font-medium text-ink">
                   {hasFilters ? "No matching workflows" : failed.length ? "No workflows loaded" : "No workflows yet"}
                 </p>
-                <p className="text-body-2-regular text-text-secondary">
+                <p className="text-compact font-normal text-ink-soft">
                   {hasFilters
                     ? "Try adjusting your search or filter."
                     : failed.length
@@ -586,11 +569,11 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
                 </p>
               </div>
               {hasFilters ? (
-                <Button size="small" variant="secondary" onClick={() => { setSearch(""); setFilter("all"); }}>
+                <Button size="small" variant="secondary" onPress={() => { setSearch(""); setFilter("all"); }}>
                   Clear filters
                 </Button>
               ) : !failed.length && (
-                <Button size="small" leadingIcon={RiAddLine} disabled={!workspaces.length} onClick={() => setCreating(true)}>
+                <Button variant="primary" size="small" icon={RiAddLine} isDisabled={!workspaces.length} onPress={() => setCreating(true)}>
                   New workflow
                 </Button>
               )}
@@ -598,7 +581,7 @@ export function WorkflowDesigner({ workspaceId, workspaces, active, onDirtyChang
           )}
         </div>
       </section>
-      <ScrollFade progress={fade.progress} surfaceClassName="from-background-full" />
+      <ScrollFade progress={fade.progress} on="ground" />
       {creating && (
         <NewWorkflowDialog
           workspaces={workspaces}

@@ -1,28 +1,21 @@
 import { useState, type FormEvent } from "react";
-import {
-  RiAddLine,
-  RiCheckboxCircleLine,
-  RiDatabase2Line,
-  RiDeleteBinLine,
-  RiEditLine,
-  RiErrorWarningLine,
-  RiLock2Line,
-  RiPlugLine,
-} from "@remixicon/react";
-import { Button } from "@/components/base/buttons/button";
-import { Input } from "@/components/base/input/input";
-import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/modal/modal";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Switch } from "@/components/base/switch/switch";
-import { cx } from "@/utils/cx";
+import { RiAddLine, RiDatabase2Line, RiDeleteBinLine, RiEditLine, RiLock2Line, RiPlugLine } from "@remixicon/react";
 import type {
   DbCredentialView,
-  DbEnvironment,
   DbType,
   SqlMcpSettings as SqlMcpSettingsData,
   SslMode,
   WorkspaceSummary,
 } from "../types";
+import { Button } from "@/ds/Button";
+import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
+import { Notice } from "@/ds/Notice";
+import { Select, type SelectOption } from "@/ds/Select";
+import { StatusMark } from "@/ds/Status";
+import { Switch } from "@/ds/Switch";
+import { Tag } from "@/ds/Tag";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 async function apiRequest(url: string, method = "GET", body?: object) {
   const response = await fetch(url, {
@@ -49,6 +42,7 @@ const DEFAULT_PORTS: Record<DbType, string> = {
 };
 
 const PRESET_ENVIRONMENTS = ["development", "staging", "production"] as const;
+const CUSTOM_ENVIRONMENT = "__custom__";
 
 const ENV_LABELS: Record<string, string> = {
   development: "Development",
@@ -67,6 +61,22 @@ const SSL_LABELS: Record<SslMode, string> = {
   "verify-ca": "Verify CA",
   "verify-full": "Verify Full",
 };
+
+const ENVIRONMENT_OPTIONS: readonly SelectOption<string>[] = [
+  ...PRESET_ENVIRONMENTS.map((id) => ({ id, label: ENV_LABELS[id] })),
+  { id: CUSTOM_ENVIRONMENT, label: "Custom…" },
+];
+
+const DB_TYPE_OPTIONS: readonly SelectOption<DbType>[] = [
+  { id: "postgres", label: "PostgreSQL" },
+  { id: "mysql", label: "MySQL" },
+  { id: "sqlite", label: "SQLite" },
+];
+
+const SSL_OPTIONS: readonly SelectOption<SslMode>[] = (Object.keys(SSL_LABELS) as SslMode[]).map((id) => ({
+  id,
+  label: SSL_LABELS[id],
+}));
 
 type TestResult = { ok: boolean; message: string; latency_ms: number };
 
@@ -136,140 +146,133 @@ export function SqlMcpSettings({
   const credentials = settings?.credentials ?? [];
 
   return (
-    <section className="flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-3 max-w-2xl">
-        <h2 className="text-title-2-semibold text-text-primary">SQL MCP</h2>
-      </div>
+    <div className="flex flex-col gap-6">
+      <section className="flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+        <header className="flex flex-col gap-0.5 border-b border-line px-4 py-3.5">
+          <h2 className="text-heading text-ink">SQL MCP</h2>
+        </header>
 
-      <div className="flex max-w-2xl flex-col gap-4 rounded-3xl border border-border-button-default bg-background-primary-default p-4">
         {serverLoaded && !settings && (
-          <p role="alert" className="rounded-xl border border-border-error-default bg-background-secondary-default px-3.5 py-2.5 text-body-regular text-text-error-primary">
-            This page is connected to an older Engineer server that does not support SQL MCP settings yet. Restart <code>engineer ui</code> and reload the page.
-          </p>
+          <Notice tone="error" className="m-4">
+            This page is connected to an older Engineer server that does not support SQL MCP settings yet. Restart{" "}
+            <code>engineer ui</code> and reload the page.
+          </Notice>
         )}
-        <div className="flex flex-col gap-3">
-          <Switch
-            isSelected={settings?.enabled ?? false}
-            isDisabled={!settings || saving}
-            onChange={(enabled) => void onToggle({ sql_mcp_enabled: enabled })}
-            aria-describedby="sql-mcp-enable-help"
-          >
-            Enable SQL MCP
-          </Switch>
-          <p id="sql-mcp-enable-help" className="text-body-regular text-text-secondary">
-            Integrates <code>@adetxt/sql-mcp</code> so coding agents can inspect schemas and query project databases.
-          </p>
-        </div>
 
-        <div className="border-t border-separator-border pt-3 flex flex-col gap-3">
-          <Switch
-            isSelected={!(settings?.enable_write_operations ?? false)}
-            isDisabled={!settings || saving}
-            onChange={(readOnly) => void onToggle({ sql_mcp_enable_write_operations: !readOnly })}
-            aria-describedby="sql-mcp-readonly-help"
-          >
-            Read-only mode
-          </Switch>
-          <p id="sql-mcp-readonly-help" className="text-body-regular text-text-secondary">
-            Blocks write operations (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code>). Turn off to pass <code>--enable-write-operations</code> to <code>sql-mcp</code>.
-          </p>
-        </div>
-
-        <div className="border-t border-separator-border pt-4 flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-body-medium text-text-primary">Database Credentials</h3>
-              <p className="text-caption-1-regular text-text-secondary">
-                Passwords are encrypted at rest with AES-256-GCM and can only be replaced, never viewed.
+        <div className="divide-y divide-line">
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span id="sql-mcp-enable-label" className="text-label text-ink">Enable SQL MCP</span>
+              <p id="sql-mcp-enable-help" className="text-body text-pretty text-ink-soft">
+                Integrates <code>@adetxt/sql-mcp</code> so coding agents can inspect schemas and query project databases.
               </p>
             </div>
-            <Button
-              variant="secondary"
-              size="small"
-              leadingIcon={RiAddLine}
-              disabled={!settings || saving}
-              onClick={() => {
-                setCredError("");
-                setModalMode({ kind: "create" });
-              }}
-            >
-              Add Credential
-            </Button>
+            <Switch
+              aria-labelledby="sql-mcp-enable-label"
+              aria-describedby="sql-mcp-enable-help"
+              isSelected={settings?.enabled ?? false}
+              isDisabled={!settings || saving}
+              onChange={(enabled) => void onToggle({ sql_mcp_enabled: enabled })}
+            />
           </div>
 
-          {credError && (
-            <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">
-              {credError}
-            </p>
-          )}
-
-          {credentials.length === 0 ? (
-            <div className="rounded-xl border border-separator-border bg-background-secondary-default px-4 py-3 text-body-regular text-text-secondary">
-              No database credentials configured yet.
+          <div className="flex items-start justify-between gap-4 px-4 py-3.5">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span id="sql-mcp-readonly-label" className="text-label text-ink">Read-only mode</span>
+              <p id="sql-mcp-readonly-help" className="text-body text-pretty text-ink-soft">
+                Blocks write operations (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code>). Turn off to pass <code>--enable-write-operations</code> to <code>sql-mcp</code>.
+              </p>
             </div>
-          ) : (
-            <ul className="divide-y divide-separator-border rounded-xl border border-separator-border bg-background-secondary-default">
-              {credentials.map((cred) => (
-                <li key={cred.id} className="flex flex-wrap items-start justify-between gap-3 px-3.5 py-3">
+            <Switch
+              aria-labelledby="sql-mcp-readonly-label"
+              aria-describedby="sql-mcp-readonly-help"
+              isSelected={!(settings?.enable_write_operations ?? false)}
+              isDisabled={!settings || saving}
+              onChange={(readOnly) => void onToggle({ sql_mcp_enable_write_operations: !readOnly })}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section className="flex flex-col overflow-hidden rounded-panel border border-line bg-surface shadow-rest">
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <h3 className="text-heading text-ink">Database Credentials</h3>
+            <p className="text-body text-pretty text-ink-soft">
+              Passwords are encrypted at rest with AES-256-GCM and can only be replaced, never viewed.
+            </p>
+          </div>
+          <Button
+            variant="secondary"
+            size="small"
+            icon={RiAddLine}
+            isDisabled={!settings || saving}
+            onPress={() => {
+              setCredError("");
+              setModalMode({ kind: "create" });
+            }}
+          >
+            Add Credential
+          </Button>
+        </header>
+
+        {credError && (
+          <Notice tone="error" className="m-4">
+            {credError}
+          </Notice>
+        )}
+
+        {credentials.length === 0 ? (
+          <p className="px-4 py-3.5 text-body text-ink-soft">No database credentials configured yet.</p>
+        ) : (
+          <ul className="divide-y divide-line">
+            {credentials.map((cred) => {
+              const boundProjects = cred.projects.filter((proj) => workspaces.some((ws) => ws.id === proj));
+              const testResult = testResults[cred.id];
+              return (
+                <li key={cred.id} className="flex flex-wrap items-start justify-between gap-3 px-4 py-3.5">
                   <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                    <RiDatabase2Line aria-hidden className="mt-0.5 size-4 shrink-0 text-foreground-icon-secondary" />
+                    <RiDatabase2Line aria-hidden className="mt-0.5 size-4 shrink-0 text-ink-soft" />
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-body-medium text-text-primary">{cred.name}</span>
-                        <span className="rounded-full bg-background-primary-default px-2 py-0.5 text-caption-1-medium text-text-secondary border border-separator-border">
-                          {cred.db_type}
-                        </span>
-                        <span className="rounded-full bg-background-primary-default px-2 py-0.5 text-caption-1-medium text-text-secondary border border-separator-border">
-                          {formatEnvironment(cred.environment)}
-                        </span>
+                        <span className="truncate text-label text-ink">{cred.name}</span>
+                        <Tag tone="outline">{cred.db_type}</Tag>
+                        <Tag>{formatEnvironment(cred.environment)}</Tag>
                         {cred.has_password && (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-background-primary-default px-2 py-0.5 text-caption-1-medium text-text-secondary border border-separator-border">
+                          <Tag>
                             <RiLock2Line aria-hidden className="size-3" />
                             Encrypted
-                          </span>
+                          </Tag>
                         )}
                       </div>
-                      <p className="truncate text-caption-1-regular text-text-secondary" dir="ltr">
+                      <p className="truncate text-caption font-normal text-ink-soft" dir="ltr">
                         {cred.db_type === "sqlite"
                           ? cred.database
                           : `${cred.username ? `${cred.username}@` : ""}${cred.host}${cred.port ? `:${cred.port}` : ""}/${cred.database} · SSL: ${SSL_LABELS[cred.ssl_mode]}`}
                       </p>
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        <span className="text-caption-1-regular text-text-tertiary">Projects:</span>
-                        {(() => {
-                          const activeProjects = cred.projects.filter((proj) =>
-                            workspaces.some((ws) => ws.id === proj),
-                          );
-                          if (activeProjects.length === 0) {
-                            return <span className="text-caption-1-regular text-text-tertiary">All workspaces</span>;
-                          }
-                          return activeProjects.map((proj) => (
-                            <span
-                              key={proj}
-                              className="rounded-full border border-separator-border bg-background-primary-default px-2 py-0.5 text-caption-1-medium text-text-primary"
-                            >
+                        <span className="text-caption font-normal text-ink-soft">Projects:</span>
+                        {boundProjects.length === 0 ? (
+                          <span className="text-caption font-normal text-ink-soft">All workspaces</span>
+                        ) : (
+                          boundProjects.map((proj) => (
+                            <Tag key={proj} tone="outline">
                               {proj}
-                            </span>
-                          ));
-                        })()}
+                            </Tag>
+                          ))
+                        )}
                       </div>
-                      {testResults[cred.id] && (
+                      {testResult && (
                         <p
-                          role={testResults[cred.id].ok ? "status" : "alert"}
+                          role={testResult.ok ? "status" : "alert"}
                           className={cx(
-                            "mt-1 inline-flex items-center gap-1.5 text-caption-1-regular wrap-anywhere",
-                            testResults[cred.id].ok ? "text-text-secondary" : "text-text-error-primary",
+                            "mt-1 inline-flex items-center gap-1.5 text-caption font-normal wrap-anywhere",
+                            testResult.ok ? "text-ink-soft" : "text-fail",
                           )}
                         >
-                          {testResults[cred.id].ok ? (
-                            <RiCheckboxCircleLine aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary" />
-                          ) : (
-                            <RiErrorWarningLine aria-hidden className="size-3.5 shrink-0 text-text-error-primary" />
-                          )}
+                          <StatusMark state={testResult.ok ? "done" : "failed"} />
                           <span>
-                            {testResults[cred.id].ok
-                              ? `${testResults[cred.id].message} (${testResults[cred.id].latency_ms} ms)`
-                              : testResults[cred.id].message}
+                            {testResult.ok ? `${testResult.message} (${testResult.latency_ms} ms)` : testResult.message}
                           </span>
                         </p>
                       )}
@@ -277,20 +280,20 @@ export function SqlMcpSettings({
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <Button
-                      variant="ghost"
+                      variant="quiet"
                       size="small"
-                      leadingIcon={RiPlugLine}
-                      disabled={testingId === cred.id || deletingId === cred.id}
-                      onClick={() => void testConnection(cred)}
+                      icon={RiPlugLine}
+                      isDisabled={testingId === cred.id || deletingId === cred.id}
+                      onPress={() => void testConnection(cred)}
                     >
                       {testingId === cred.id ? "Testing…" : "Test"}
                     </Button>
                     <Button
-                      variant="ghost"
+                      variant="quiet"
                       size="small"
-                      leadingIcon={RiEditLine}
-                      disabled={deletingId === cred.id}
-                      onClick={() => {
+                      icon={RiEditLine}
+                      isDisabled={deletingId === cred.id}
+                      onPress={() => {
                         setCredError("");
                         setModalMode({ kind: "edit", cred });
                       }}
@@ -298,22 +301,22 @@ export function SqlMcpSettings({
                       Edit
                     </Button>
                     <Button
-                      variant="ghost"
+                      variant="quiet"
                       size="small"
-                      leadingIcon={RiDeleteBinLine}
-                      disabled={deletingId === cred.id}
-                      onClick={() => void deleteCredential(cred)}
+                      icon={RiDeleteBinLine}
+                      isDisabled={deletingId === cred.id}
+                      onPress={() => void deleteCredential(cred)}
                       aria-label={`Delete ${cred.name}`}
                     >
                       Delete
                     </Button>
                   </div>
                 </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
+              );
+            })}
+          </ul>
+        )}
+      </section>
 
       {modalMode && (
         <DbCredentialModal
@@ -335,7 +338,7 @@ export function SqlMcpSettings({
           onClose={() => setModalMode(null)}
         />
       )}
-    </section>
+    </div>
   );
 }
 
@@ -355,9 +358,9 @@ function DbCredentialModal({
   const isPresetEnv = (PRESET_ENVIRONMENTS as readonly string[]).includes(initialEnv);
   const [name, setName] = useState(editing?.name ?? "");
   const [dbType, setDbType] = useState<DbType>(editing?.db_type ?? "postgres");
-  const [envPreset, setEnvPreset] = useState<string>(isPresetEnv ? initialEnv : "__custom__");
+  const [envPreset, setEnvPreset] = useState<string>(isPresetEnv ? initialEnv : CUSTOM_ENVIRONMENT);
   const [customEnv, setCustomEnv] = useState<string>(isPresetEnv ? "" : initialEnv);
-  const environment = envPreset === "__custom__" ? customEnv.trim() : envPreset;
+  const environment = envPreset === CUSTOM_ENVIRONMENT ? customEnv.trim() : envPreset;
   const [host, setHost] = useState(editing?.host ?? "localhost");
   const [port, setPort] = useState(
     editing?.port !== null && editing?.port !== undefined
@@ -445,15 +448,15 @@ function DbCredentialModal({
   };
 
   return (
-    <Modal isOpen onOpenChange={(open) => !open && !busy && onClose()} size="lg">
-      <ModalHeader
+    <DialogFrame isOpen onOpenChange={(open) => !open && !busy && onClose()} size="medium">
+      <DialogHeader
         title={editing ? `Edit ${editing.name}` : "Add Database Credential"}
         description="Credentials are encrypted at rest. Passwords can only be replaced, never viewed."
       />
       <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
-        <ModalBody className="flex flex-col gap-4">
+        <DialogBody className="flex flex-col gap-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Input
+            <TextField
               label="Name"
               placeholder="Primary Postgres"
               value={name}
@@ -463,19 +466,15 @@ function DbCredentialModal({
             />
             <Select
               label="Environment"
-              selectedKey={envPreset}
-              onSelectionChange={(key) => key && setEnvPreset(String(key))}
+              options={ENVIRONMENT_OPTIONS}
+              value={envPreset}
+              onChange={setEnvPreset}
               isDisabled={busy}
-            >
-              <SelectItem id="development" textValue="Development">Development</SelectItem>
-              <SelectItem id="staging" textValue="Staging">Staging</SelectItem>
-              <SelectItem id="production" textValue="Production">Production</SelectItem>
-              <SelectItem id="__custom__" textValue="Custom">Custom…</SelectItem>
-            </Select>
+            />
           </div>
 
-          {envPreset === "__custom__" && (
-            <Input
+          {envPreset === CUSTOM_ENVIRONMENT && (
+            <TextField
               label="Custom Environment Name"
               placeholder="e.g. qa, uat, sandbox"
               value={customEnv}
@@ -488,28 +487,20 @@ function DbCredentialModal({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Select
               label="Database Type"
-              selectedKey={dbType}
-              onSelectionChange={(key) => key && handleDbTypeChange(String(key) as DbType)}
+              options={DB_TYPE_OPTIONS}
+              value={dbType}
+              onChange={handleDbTypeChange}
               isDisabled={busy}
-            >
-              <SelectItem id="postgres" textValue="PostgreSQL">PostgreSQL</SelectItem>
-              <SelectItem id="mysql" textValue="MySQL">MySQL</SelectItem>
-              <SelectItem id="sqlite" textValue="SQLite">SQLite</SelectItem>
-            </Select>
+            />
 
             {dbType !== "sqlite" && (
               <Select
                 label="SSL Mode"
-                selectedKey={sslMode}
-                onSelectionChange={(key) => key && setSslMode(String(key) as SslMode)}
+                options={SSL_OPTIONS}
+                value={sslMode}
+                onChange={setSslMode}
                 isDisabled={busy}
-              >
-                <SelectItem id="disable" textValue="Disable">Disable</SelectItem>
-                <SelectItem id="prefer" textValue="Prefer">Prefer</SelectItem>
-                <SelectItem id="require" textValue="Require">Require</SelectItem>
-                <SelectItem id="verify-ca" textValue="Verify CA">Verify CA</SelectItem>
-                <SelectItem id="verify-full" textValue="Verify Full">Verify Full</SelectItem>
-              </Select>
+              />
             )}
           </div>
 
@@ -517,7 +508,7 @@ function DbCredentialModal({
             <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-2">
-                  <Input
+                  <TextField
                     label="Host"
                     placeholder="localhost"
                     value={host}
@@ -526,7 +517,7 @@ function DbCredentialModal({
                     isDisabled={busy}
                   />
                 </div>
-                <Input
+                <TextField
                   label="Port"
                   placeholder={DEFAULT_PORTS[dbType]}
                   value={port}
@@ -535,7 +526,7 @@ function DbCredentialModal({
                 />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Input
+                <TextField
                   label="Database"
                   placeholder="app_db"
                   value={database}
@@ -543,7 +534,7 @@ function DbCredentialModal({
                   isRequired
                   isDisabled={busy}
                 />
-                <Input
+                <TextField
                   label="Username"
                   placeholder="postgres"
                   value={username}
@@ -553,7 +544,7 @@ function DbCredentialModal({
               </div>
             </>
           ) : (
-            <Input
+            <TextField
               label="Database File Path"
               placeholder="/path/to/database.sqlite"
               value={database}
@@ -566,9 +557,9 @@ function DbCredentialModal({
           {dbType !== "sqlite" && (
             <div className="flex flex-col gap-2">
               {editing && !replacingPassword ? (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-separator-border bg-background-secondary-default px-3.5 py-2.5">
-                  <div className="flex items-center gap-2 text-body-regular text-text-secondary">
-                    <RiLock2Line aria-hidden className="size-4 text-foreground-icon-secondary" />
+                <div className="flex items-center justify-between gap-3 rounded-card border border-line bg-ground px-3.5 py-2.5">
+                  <div className="flex items-center gap-2 text-body text-ink-soft">
+                    <RiLock2Line aria-hidden className="size-4 text-ink-soft" />
                     <span>
                       {editing.has_password
                         ? "Password is encrypted. It cannot be viewed or edited."
@@ -579,15 +570,15 @@ function DbCredentialModal({
                     type="button"
                     variant="secondary"
                     size="small"
-                    disabled={busy}
-                    onClick={() => setReplacingPassword(true)}
+                    isDisabled={busy}
+                    onPress={() => setReplacingPassword(true)}
                   >
                     Replace Password
                   </Button>
                 </div>
               ) : (
                 <div className="flex flex-col gap-2">
-                  <Input
+                  <TextField
                     label={editing ? "New Password (Replace Only)" : "Password"}
                     type="password"
                     placeholder={editing ? "Enter new password to replace existing" : "Optional"}
@@ -604,10 +595,10 @@ function DbCredentialModal({
                     <div>
                       <Button
                         type="button"
-                        variant="ghost"
+                        variant="quiet"
                         size="small"
-                        disabled={busy}
-                        onClick={() => {
+                        isDisabled={busy}
+                        onPress={() => {
                           setPassword("");
                           setReplacingPassword(false);
                         }}
@@ -621,7 +612,7 @@ function DbCredentialModal({
             </div>
           )}
 
-          <Input
+          <TextField
             label="Additional Options"
             placeholder="connect_timeout=10&application_name=engineer"
             value={extraParams}
@@ -631,12 +622,12 @@ function DbCredentialModal({
           />
 
           <div className="flex flex-col gap-2">
-            <span className="text-body-medium text-text-primary">Bind to Projects</span>
-            <p className="text-caption-1-regular text-text-secondary">
+            <span className="text-label text-ink">Bind to Projects</span>
+            <p className="text-caption font-normal text-ink-soft">
               Select which registered workspaces can access this database. Leave all unselected to allow any workspace.
             </p>
             {workspaces.length === 0 ? (
-              <p className="text-caption-1-regular text-text-tertiary">No registered workspaces found. Leaving all unselected allows any workspace.</p>
+              <p className="text-caption font-normal text-ink-soft">No registered workspaces found. Leaving all unselected allows any workspace.</p>
             ) : (
               <div className="flex flex-wrap gap-2 pt-1">
                 {workspaces.map((ws) => {
@@ -649,10 +640,10 @@ function DbCredentialModal({
                       onClick={() => toggleProject(ws.id)}
                       aria-pressed={selected}
                       className={cx(
-                        "cursor-pointer rounded-full border px-3 py-1 text-caption-1-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                        "cursor-pointer rounded-full border px-3 py-1 text-caption transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink",
                         selected
-                          ? "border-border-focus-ring bg-background-secondary-hover text-text-primary"
-                          : "border-border-button-default bg-background-primary-default text-text-secondary hover:bg-background-secondary-hover",
+                          ? "border-ink bg-ink/6 text-ink"
+                          : "border-line-strong bg-surface text-ink-soft hover:bg-ink/6",
                       )}
                     >
                       {ws.id}
@@ -663,21 +654,17 @@ function DbCredentialModal({
             )}
           </div>
 
-          {error && (
-            <p role="alert" className="whitespace-pre-line wrap-anywhere text-body-regular text-text-error-primary">
-              {error}
-            </p>
-          )}
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" disabled={busy} onClick={onClose}>
+          {error && <Notice tone="error">{error}</Notice>}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" isDisabled={busy} onPress={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" type="submit" disabled={busy}>
+          <Button variant="primary" type="submit" isDisabled={busy}>
             {busy ? "Saving…" : editing ? "Save Changes" : "Add Credential"}
           </Button>
-        </ModalFooter>
+        </DialogFooter>
       </form>
-    </Modal>
+    </DialogFrame>
   );
 }

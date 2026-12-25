@@ -1,15 +1,56 @@
-import { cx } from "@/utils/cx";
 import type { ReactNode } from "react";
-import { RiAddLine, RiDeleteBinLine } from "@remixicon/react";
-import { Select, SelectItem } from "@/components/base/select/select";
-import { Textarea } from "@/components/base/textarea/textarea";
+import { RiAddLine, RiDeleteBinLine, RiInformationLine } from "@remixicon/react";
+import { Button as AriaButton, Tooltip as AriaTooltip, TooltipTrigger } from "react-aria-components";
+import { Select } from "@/ds/Select";
+import { TextField } from "@/ds/TextField";
+import { cx } from "@/ds/cx";
 
 export type ChoiceOption<T extends string> = readonly [T, string] | readonly [T, string, string];
 
+const INFO_TIP_DELAY_MS = 100;
+
+/** A small "i" beside a label. Its text can run to a few lines, so it wraps. */
+export function InfoTip({ text, label = "More information" }: { text: string; label?: string }) {
+  return (
+    <TooltipTrigger delay={INFO_TIP_DELAY_MS}>
+      <AriaButton
+        aria-label={label}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+        className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-full text-ink-soft outline-none transition-colors duration-150 data-hovered:text-ink data-focus-visible:ring-2 data-focus-visible:ring-ink"
+      >
+        <RiInformationLine aria-hidden className="size-3.5" />
+      </AriaButton>
+      <AriaTooltip
+        placement="top"
+        offset={8}
+        className="max-w-72 rounded-control bg-ink px-2 py-1 font-sans text-caption font-normal text-pretty text-surface shadow-lift motion-safe:data-entering:animate-fade-in motion-safe:data-exiting:animate-fade-out"
+      >
+        {text}
+      </AriaTooltip>
+    </TooltipTrigger>
+  );
+}
+
+/** A field label with an InfoTip after it. */
+export function TipLabel({ text, tip }: { text: string; tip: string }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      <span>{text}</span>
+      <InfoTip text={tip} label={`About ${text}`} />
+    </span>
+  );
+}
+
 export function Choice<T extends string>({
-  label, value, options, onChange, placeholder, disabled, triggerClassName,
+  label, tip, value, options, onChange, placeholder, disabled, triggerClassName,
 }: {
-  label: ReactNode;
+  /** Empty when the row it sits in already says what it is: the placeholder names it then. */
+  label: string;
+  /** Explains the label, behind an InfoTip. */
+  tip?: string;
   value: T | null;
   options: ReadonlyArray<ChoiceOption<T>>;
   onChange: (value: T) => void;
@@ -17,42 +58,28 @@ export function Choice<T extends string>({
   disabled?: boolean;
   triggerClassName?: string;
 }) {
-  const hasDescriptions = options.some((option) => Boolean(option[2]));
   const selectedOption = options.find(([id]) => id === value);
+  const isLabelOurs = Boolean(tip) || !label;
   return (
-    <div className="flex min-w-0 flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {tip && (
+        <span className="text-label text-ink">
+          <TipLabel text={label} tip={tip} />
+        </span>
+      )}
       <Select
-        label={label}
-        size="sm"
-        className="min-w-0"
-        triggerClassName={cx("w-full", triggerClassName)}
-        popoverClassName={hasDescriptions ? "max-w-[380px]" : undefined}
-        selectedKey={value}
+        label={label || placeholder || "Choose"}
+        isLabelHidden={isLabelOurs}
+        size="small"
+        className={cx("min-w-0", triggerClassName)}
+        value={value}
         placeholder={placeholder}
         isDisabled={disabled}
-        renderValue={hasDescriptions
-          ? () => <span className="truncate">{selectedOption?.[1] ?? placeholder ?? ""}</span>
-          : undefined}
-        onSelectionChange={(key) => {
-          const option = options.find(([id]) => id === key);
-          if (option) onChange(option[0]);
-        }}
-      >
-        {options.map(([id, title, description]) => (
-          <SelectItem key={id} id={id} textValue={title}>
-            {description ? (
-              <div className="flex flex-col gap-0.5 py-0.5">
-                <span className="text-body-2-medium text-text-primary">{title}</span>
-                <span className="whitespace-normal text-caption-1-regular leading-snug text-text-secondary">
-                  {description}
-                </span>
-              </div>
-            ) : title}
-          </SelectItem>
-        ))}
-      </Select>
-      {hasDescriptions && selectedOption?.[2] && (
-        <p className="text-caption-2-regular leading-snug text-text-tertiary">
+        options={options.map(([id, title, description]) => ({ id, label: title, description }))}
+        onChange={onChange}
+      />
+      {selectedOption?.[2] && (
+        <p className="text-micro font-normal leading-snug text-ink-soft">
           {selectedOption[2]}
         </p>
       )}
@@ -60,20 +87,18 @@ export function Choice<T extends string>({
   );
 }
 
-export function Lines({ label, value, onChange, fieldClassName, hint = "One per line" }: {
+export function Lines({ label, value, onChange, hint = "One per line" }: {
   label: ReactNode;
   value: string[];
   onChange: (value: string[]) => void;
-  fieldClassName?: string;
   hint?: string;
 }) {
   return (
-    <Textarea
+    <TextField
       label={label}
       hint={hint}
       size="small"
       rows={2}
-      fieldClassName={fieldClassName}
       value={value.join("\n")}
       onChange={(text) => onChange(text.split("\n"))}
       onBlur={() => {
@@ -112,17 +137,17 @@ export function Rows<T>({
     <div className="flex flex-col gap-2">
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
-          <h4 className="text-body-2-medium text-text-primary">{label}</h4>
+          <h4 className="text-compact text-ink">{label}</h4>
           {labelExtra}
         </div>
         {description && (
-          <p className="mt-0.5 text-caption-1-regular text-text-tertiary">{description}</p>
+          <p className="mt-0.5 text-caption font-normal text-ink-soft">{description}</p>
         )}
       </div>
       {items.map((item, index) => (
-        <div key={index} className="flex flex-col gap-2.5 rounded-xl border border-separator-border bg-background-primary-default p-3">
-          <div className="flex items-center justify-between gap-2 border-b border-separator-border pb-2">
-            <span className="truncate text-caption-1-semibold text-text-secondary">
+        <div key={index} className="flex flex-col gap-2.5 rounded-card border border-line bg-surface p-3">
+          <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+            <span className="truncate text-caption font-semibold text-ink-soft">
               {itemLabel ? itemLabel(item, index) : `${label} #${index + 1}`}
             </span>
             <button
@@ -130,7 +155,7 @@ export function Rows<T>({
               aria-label={`Remove ${label} entry ${index + 1}`}
               title={`Remove ${label} entry ${index + 1}`}
               onClick={() => onChange(items.filter((_, i) => i !== index))}
-              className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary transition-colors duration-150 hover:bg-notification-error-background hover:text-text-error-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+              className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-ink-soft transition-colors duration-150 hover:bg-fail/8 hover:text-fail outline-none focus-visible:ring-2 focus-visible:ring-ink"
             >
               <RiDeleteBinLine aria-hidden className="size-3.5" />
             </button>
@@ -142,7 +167,7 @@ export function Rows<T>({
         <button
           type="button"
           onClick={() => onChange([...items, create()])}
-          className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-dashed border-border-button-default bg-background-secondary-default/40 px-3 text-body-2-medium text-text-secondary transition-colors duration-150 hover:border-border-button-hover hover:bg-background-secondary-default hover:text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="flex h-9 w-full cursor-pointer items-center justify-center gap-1.5 rounded-card border border-dashed border-line-strong bg-ground/40 px-3 text-compact text-ink-soft transition-colors duration-150 hover:border-ink/35 hover:bg-ground hover:text-ink outline-none focus-visible:ring-2 focus-visible:ring-ink"
         >
           <RiAddLine aria-hidden className="size-4 shrink-0" />
           <span>{buttonLabel}</span>
@@ -157,5 +182,5 @@ export function readable(value: string) {
 }
 
 export function ErrorNotice({ message }: { message: string }) {
-  return <p role="alert" className="rounded-xl bg-notification-error-background p-3 text-body-2-regular text-notification-error-foreground">{message}</p>;
+  return <p role="alert" className="rounded-card bg-fail/8 p-3 text-compact font-normal text-fail">{message}</p>;
 }
