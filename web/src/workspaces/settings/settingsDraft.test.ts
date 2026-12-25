@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { WorkspaceSummary } from "../../types";
-import { bodyOf, draftOf, isSameDraft, parallelTasksError, parseProject } from "./settingsDraft";
+import { bodyOf, draftOf, foldersWithoutCheck, isSameDraft, parallelTasksError, parseProject } from "./settingsDraft";
 
 const workspace: WorkspaceSummary = { id: "alpha", artifacts_dir: "/tmp/alpha", active: true, targets: [], github_projects: [] };
 
@@ -25,4 +25,19 @@ test("knows when something changed", () => {
   expect(isSameDraft(draft, draftOf(workspace))).toBe(true);
   expect(isSameDraft(draft, { ...draft, folders: ["/code"] })).toBe(false);
   expect(bodyOf({ ...draft, parallelTasks: "4" }).dev_execution.max_parallel_tasks).toBe(4);
+});
+
+test("sends only the check commands that changed", () => {
+  const target = { name: "shop", base_branch: "main", exists: true };
+  const saved = draftOf({ ...workspace, targets: [
+    { ...target, path: "/code/shop", verify_cmd: "npm test" },
+    { ...target, path: "/code/api", verify_cmd: "cargo test" },
+  ] });
+  expect(saved.checkCommands["/code/shop"]).toBe("npm test");
+  expect(bodyOf({ ...saved, parallelTasks: "4" }).check_commands).toEqual({});
+  const checkCommands = { ...saved.checkCommands, "/code/shop": "", "/code/api": " cargo test ", "/code/new": "make check" };
+  const edited = { ...saved, checkCommands, folders: [...saved.folders, "/code/new", "/code/other"] };
+  expect(bodyOf(edited).check_commands).toEqual({ "/code/shop": "", "/code/new": "make check" });
+  expect(foldersWithoutCheck(edited)).toEqual(["/code/shop", "/code/other"]);
+  expect(bodyOf({ ...edited, folders: ["/code/api"] }).check_commands).toEqual({});
 });

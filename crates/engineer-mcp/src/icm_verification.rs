@@ -15,6 +15,7 @@ use engineer_icm::model::{
 use engineer_icm::IcmStore;
 use serde_json::{json, Value};
 
+use crate::ending;
 use crate::icm::{opt_non_empty_str, req_str, req_u32, store_for, RUN_LOCK_TIMEOUT_MS};
 
 const NO_COMMAND: &str = "This repository has no `verify_cmd` in the workspace settings, so nothing was run. Check the work another way and say so in the report.";
@@ -82,7 +83,7 @@ pub(crate) fn handle_run_verification(
         VerificationOutcome::Failed
     };
     let is_current = asker.record(&subject, outcome, Some(command), Some(&result))?;
-    let report = render_report(
+    let mut report = render_report(
         &asker,
         epoch,
         &subject,
@@ -90,6 +91,9 @@ pub(crate) fn handle_run_verification(
         &result,
         (&diff_label, &diff_stat),
     );
+    if !is_current {
+        report = format!("{report}\n> {CODE_CHANGED}\n");
+    }
     let report_path = asker
         .write_report(&report_path, report.as_bytes())?
         .then_some(report_path);
@@ -233,6 +237,7 @@ impl Asker<'_> {
 impl Subject<'_> {
     /// Merged work is checked on its own, without touching the user's checkout.
     fn check(&self, command: &str) -> Result<CheckRun, String> {
+        let _running = ending::Check::begin();
         let checkout = self
             .trunk
             .as_ref()
@@ -242,7 +247,7 @@ impl Subject<'_> {
         let folder = checkout
             .as_ref()
             .map_or(self.target.path.as_path(), CommitCheckout::path);
-        run_check(command, folder, &|| false)
+        run_check(command, folder, &ending::is_ending)
             .map_err(|e| format!("Failed to execute verify_cmd '{command}': {e}"))?
             .ok_or_else(|| "The verification was called off".to_owned())
     }

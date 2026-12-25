@@ -199,7 +199,7 @@ test("saves all changed settings together and goes back to the chat", async () =
     body: {
       folders: ["/code/shop", "/code/api"],
       projects: [],
-      check_commands: { "/code/shop": "npm test", "/code/api": "" },
+      check_commands: { "/code/shop": "npm test" },
       dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 4, merge_strategy: "squash", check_automatically: false, require_passing_check: true },
     },
   });

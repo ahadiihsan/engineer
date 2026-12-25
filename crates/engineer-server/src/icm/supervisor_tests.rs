@@ -720,3 +720,16 @@ async fn a_step_that_was_itself_sent_back_waits_for_a_change() {
     env.keep("t-1").await;
     assert_eq!(env.build_status(), NodeExecStatus::Running);
 }
+
+#[tokio::test]
+async fn a_step_that_is_tried_again_does_not_finish_without_a_decision_to_keep_its_work() {
+    let env = setup();
+    env.sent_back_after_a_merge().await;
+    env.change(|open| {
+        let mut task = open.required_task("t-1").expect("task").clone();
+        task.meta.status = ManagedTaskStatus::Done;
+        open.save_task(&task).expect("save task");
+    });
+    env.start_build().await;
+    assert_eq!(env.build_status(), NodeExecStatus::Running);
+}

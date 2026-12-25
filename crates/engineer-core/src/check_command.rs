@@ -3,7 +3,8 @@
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::work_location::GIT_LOCATION_VARIABLES;
@@ -12,6 +13,8 @@ use crate::work_location::GIT_LOCATION_VARIABLES;
 /// watches files ends on the same day.
 const TIME_LIMIT: Duration = Duration::from_secs(60 * 60);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long the last output may take to arrive once the command is over.
+const LAST_OUTPUT_LIMIT: Duration = Duration::from_secs(2);
 /// Only the end of the output is kept, because that is where a command says what went wrong.
 const OUTPUT_MAX_CHARS: usize = 8_000;
 const OUTPUT_MAX_BYTES: usize = 4 * OUTPUT_MAX_CHARS;
@@ -48,20 +51,18 @@ fn run_limited(
     is_called_off: &dyn Fn() -> bool,
 ) -> io::Result<Option<CheckRun>> {
     let mut child = spawn(command, folder)?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let written = Mutex::new(Vec::new());
-    let end = std::thread::scope(|scope| {
-        scope.spawn(|| stdout.map(|pipe| keep_end(pipe, &written)));
-        scope.spawn(|| stderr.map(|pipe| keep_end(pipe, &written)));
-        let end = wait(&mut child, time_limit, is_called_off);
-        // Whatever the command left running would keep the pipes open.
-        end_all(&mut child);
-        end
-    })?;
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (reading, all_read) = mpsc::channel();
+    read_in_background(child.stdout.take(), &written, reading.clone());
+    read_in_background(child.stderr.take(), &written, reading);
+    let end = wait(&mut child, time_limit, is_called_off);
+    // Whatever the command left running would keep the pipes open.
+    end_all(&mut child);
+    let end = end?;
+    // A process that moved out of the command's group still can, so this does not wait for ever.
+    let _: Result<(), RecvTimeoutError> = all_read.recv_timeout(LAST_OUTPUT_LIMIT);
 
-    let written = written
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let written = written.lock().unwrap_or_else(PoisonError::into_inner);
     let output = last_chars(String::from_utf8_lossy(&written).trim());
     Ok(match end {
         End::CalledOff => None,
@@ -130,6 +131,21 @@ fn end_all(child: &mut Child) {
         .status();
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Keeps `reading` until the pipe is closed.
+fn read_in_background(
+    pipe: Option<impl Read + Send + 'static>,
+    written: &Arc<Mutex<Vec<u8>>>,
+    reading: mpsc::Sender<()>,
+) {
+    let written = Arc::clone(written);
+    std::thread::spawn(move || {
+        if let Some(pipe) = pipe {
+            keep_end(pipe, &written);
+        }
+        drop(reading);
+    });
 }
 
 fn keep_end(mut pipe: impl Read, written: &Mutex<Vec<u8>>) {
@@ -221,6 +237,17 @@ mod tests {
         assert!(run.passed);
         assert_eq!(run.output, "done");
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn does_not_wait_for_a_process_that_left_the_group() {
+        let started = Instant::now();
+        // An interactive shell gives its jobs a process group of their own.
+        let run = finished("set -m; sleep 15 & echo done");
+        assert!(run.passed);
+        assert_eq!(run.output, "done");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

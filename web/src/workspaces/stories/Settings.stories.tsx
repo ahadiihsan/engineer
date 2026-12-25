@@ -19,6 +19,7 @@ type Story = StoryObj;
 const nothing = () => {};
 const DRAFT: SettingsDraft = {
   folders: ["/code/shop", "/code/shop-emails"],
+  savedCheckCommands: {},
   checkCommands: { "/code/shop": "npm ci && npm test" },
   projects: [{ title: "Shop roadmap", url: "https://github.com/orgs/example/projects/3" }],
   projectAddress: "",

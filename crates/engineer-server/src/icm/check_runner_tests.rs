@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use engineer_icm::model::{ManagedTaskStatus, NodeExecStatus};
 use serde_json::{json, Value};
 
-use crate::icm::git::{branch_commit, run_trunk_branch};
+use crate::icm::git::{branch_commit, run_trunk_branch, task_worktree_dir};
 use crate::icm::handlers_tasks::tests::{
     create_build_task, run_url, seed_exec_workflow_and_run, seed_task_branch_with_files, send_json,
     setup_task_env, TaskTestEnv,
@@ -160,7 +161,7 @@ async fn a_repository_without_a_command_says_so_from_the_start() {
     assert_eq!(run.state().await, "no_command");
     let (status, reply) = run.send("POST", "trunks/app/check", json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert!(reply.to_string().contains("verify_cmd"), "{reply}");
+    assert!(reply.to_string().contains("no check command"), "{reply}");
     let (status, _) = run.send("POST", "trunks/other/check", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -195,6 +196,81 @@ async fn work_merged_during_a_check_is_checked_as_well() {
     assert_eq!(result["commit"], run.trunk_commit());
     let (status, reply) = run.send("POST", "trunks/app/integrate", integrate).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn looking_at_a_run_starts_a_check_that_became_due_elsewhere() {
+    let run = Checked::new(Some("true"), true, 2).await;
+    run.merge(1).await;
+    // An agent cancels the last open task through its own process.
+    let ws = load_ws(&run.env.state, &run.env.ws_id).expect("ws");
+    let config = &run.env.state.global_config_path;
+    let store = run.env.state.icm.store_for(config, &ws);
+    let (item, id) = (&run.work_item_id, &run.run_id);
+    let mut task = store.load_managed_task(item, id, "t-2").expect("task");
+    task.meta.status = ManagedTaskStatus::Cancelled;
+    store.save_managed_task(item, id, &task).expect("save");
+
+    assert_ne!(run.state().await, "not_checked");
+    run.result().await;
+    assert_eq!(run.state().await, "passed");
+}
+
+#[tokio::test]
+async fn a_result_only_counts_for_the_command_that_gave_it() {
+    let run = Checked::new(Some("true"), true, 1).await;
+    run.merge(1).await;
+    run.result().await;
+    assert_eq!(run.state().await, "passed");
+    for (command, state) in [(Some("exit 1"), "outdated"), (None, "no_command")] {
+        let mut ws = load_ws(&run.env.state, &run.env.ws_id).expect("ws");
+        ws.targets[0].verify_cmd = command.map(str::to_owned);
+        ws.save().expect("save");
+        assert_eq!(run.state().await, state);
+    }
+}
+
+#[tokio::test]
+async fn reworked_code_starts_from_the_trunk_and_is_checked_again() {
+    let run = Checked::new(Some("grep -q better src/1.rs && test -f src/2.rs"), true, 2).await;
+    run.merge(1).await;
+    run.merge(2).await;
+    run.result().await;
+    assert_eq!(run.state().await, "failed");
+
+    let ws = load_ws(&run.env.state, &run.env.ws_id).expect("ws");
+    let config = &run.env.state.global_config_path;
+    let store = run.env.state.icm.store_for(config, &ws);
+    let (item, id) = (&run.work_item_id, &run.run_id);
+    let mut task = store.load_managed_task(item, id, "t-1").expect("task");
+    task.meta.status = ManagedTaskStatus::ReconciliationRequired;
+    store.save_managed_task(item, id, &task).expect("save");
+    let mut state = store.load_run(item, id).expect("run");
+    let build = state.latest_execution_mut("build").expect("build");
+    build.status = NodeExecStatus::Running;
+    store.save_run(&state).expect("save");
+
+    let rework = json!({ "action": "rework", "actor_id": "alice" });
+    let (status, reply) = run.send("POST", "tasks/t-1/reconcile", rework).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let files = [("src/1.rs", "pub fn better() {}\n")];
+    seed_task_branch_with_files(&run.env, item, id, "t-1", &files, 2);
+    let worktree = task_worktree_dir(&run.env.repo, id, "t-1");
+    assert!(worktree.join("src/2.rs").exists(), "it lacks merged work");
+
+    let body = json!({
+        "expected_attempt": 1, "expected_task_exec_attempt": 2,
+        "actor_id": "alice", "actor_role": "lead",
+    });
+    let (status, reply) = run.send("POST", "tasks/t-1/merge", body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    run.result().await;
+    assert_eq!(run.state().await, "passed");
+    let old = format!("icm/{id}/t-1-merged-1");
+    assert!(
+        branch_commit(&run.env.repo, &old).is_ok(),
+        "old work is lost"
+    );
 }
 
 #[tokio::test]

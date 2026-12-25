@@ -20,7 +20,7 @@ pub(crate) enum TrunkCheck {
     Running,
     Passed,
     Failed,
-    /// The trunk moved after it was checked, or its branch cannot be read.
+    /// The trunk or the command changed since the check, or the branch cannot be read.
     Outdated,
 }
 
@@ -45,22 +45,25 @@ impl TrunkCheck {
         if is_running {
             return Self::Running;
         }
+        let Some(command) = command_of(ws, &trunk.repo) else {
+            return Self::NoCommand;
+        };
         let result = trunk
             .verification
             .as_ref()
             .filter(|check| check.outcome != VerificationOutcome::NoCommand);
         let Some(check) = result else {
-            // A command may have been set or removed since somebody asked for a check.
-            return match command_of(ws, &trunk.repo) {
-                Some(_) => Self::NotChecked,
-                None => Self::NoCommand,
-            };
+            return Self::NotChecked;
         };
         let mut targets = ws.targets.iter();
         let is_current = targets
             .find(|target| target.name == trunk.repo)
             .and_then(|target| branch_commit(&target.path, &trunk.trunk_branch).ok())
-            .is_some_and(|head| head == check.commit);
+            .is_some_and(|head| head == check.commit)
+            && check
+                .command
+                .as_deref()
+                .is_none_or(|checked| checked == command);
         match check.outcome {
             _ if !is_current => Self::Outdated,
             VerificationOutcome::Passed => Self::Passed,
@@ -76,7 +79,9 @@ impl TrunkCheck {
             Self::NotChecked => "is not checked yet; run the check",
             Self::Running => "is being checked; wait for the result",
             Self::Failed => "failed its check; fix the code and run the check again",
-            Self::Outdated => "changed after its check; run the check again",
+            Self::Outdated => {
+                "has other code or another check command since its check; run the check again"
+            }
             Self::NoCommand => {
                 "has no check command; set one for the repository in the workspace settings"
             }

@@ -3,7 +3,7 @@ import type { IntegrateMode, TrunkState } from "../../types";
 import { DeliveryModal } from "../tasks/DeliveryModal";
 import { RunCheckButton } from "../tasks/RunCheckButton";
 import { TrunkCheckDetails } from "../tasks/TrunkCheckDetails";
-import { checkOf, integrationBlocker } from "../tasks/trunkChecks";
+import { adviceId, checkAdvice, checkOf, integrationBlocker } from "../tasks/trunkChecks";
 import { TrunkCheckStatus } from "../tasks/TrunkCheckStatus";
 import { Button } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
@@ -44,6 +44,7 @@ export function TrunkIntegration({ step }: { step: Step }) {
                 <Button
                   size="small"
                   variant="secondary"
+                  aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
                   isDisabled={action.busy || trunk.integrated || integrationBlocker(run, trunk) !== null}
                   onPress={() => setSelection({ trunk, mode: "merge" })}
                 >
@@ -52,6 +53,7 @@ export function TrunkIntegration({ step }: { step: Step }) {
                 <Button
                   size="small"
                   variant="secondary"
+                  aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
                   isDisabled={action.busy || integrationBlocker(run, trunk) !== null}
                   onPress={() => setSelection({ trunk, mode: "pr_export" })}
                 >

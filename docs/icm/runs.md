@@ -95,8 +95,8 @@ Revising needs a revision edge, or `allow_unlisted_ancestor_revision` on the ste
 
 A revision can affect tasks that already exist. Every task that was created by, belongs to or ran in a step to be done again becomes `reconciliation_required`, unless it was cancelled. Its agent is stopped and its worktree is set aside. Then somebody decides:
 
-- **Retain**: still wanted, with the work it has. The task belongs to the new epoch. It stays done if it was merged before, and is open again otherwise.
-- **Rework**: do it again. The task is open again.
+- **Retain**: still wanted, with the work it has. The task belongs to the new epoch. It stays done if it was merged before, and is open again otherwise. Once every merged task of a step is retained, the step finishes by itself, by the same rules as after the last merge. A step that was itself sent back stays open, because somebody expects a change in it.
+- **Rework**: do it again. The task is open again. If it was merged before, the new work starts from the trunk, and the old branch is kept with `-merged-1` (or the next free number) after its name.
 - **Cancel**: no longer wanted.
 
 Sending work back is the only way to open a merged task again. An agent that finds a mistake in merged work has to request a revision too. A cancelled task whose work was merged stays cancelled; changing that work takes a new task.

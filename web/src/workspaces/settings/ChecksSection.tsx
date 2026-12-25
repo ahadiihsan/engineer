@@ -31,9 +31,14 @@ function SwitchCard({ title, help, ...control }: SwitchCardProps) {
 
 /** How the merged work of an ICM run is checked before it is integrated. */
 export function ChecksSection({ draft, onChange, isDisabled }: ChecksSectionProps) {
-  const { folders, checkCommands, execution } = draft;
+  const { folders, checkCommands, savedCheckCommands, execution } = draft;
   const missing = foldersWithoutCheck(draft);
   const set = (change: Partial<DevExecutionConfig>) => onChange((prev) => ({ execution: { ...prev.execution, ...change } }));
+  /** The whole path where two folders have the same name. */
+  const nameOf = (path: string) => {
+    const name = folderName(path);
+    return folders.filter((other) => folderName(other) === name).length > 1 ? path : name;
+  };
   const hintFor = (path: string) => {
     if (!missing.includes(path)) return undefined;
     return execution.require_passing_check
@@ -48,9 +53,10 @@ export function ChecksSection({ draft, onChange, isDisabled }: ChecksSectionProp
           {folders.map((path) => (
             <TextField
               key={path}
-              label={`Check command for ${folderName(path)}`}
+              label={`Check command for ${nameOf(path)}`}
               placeholder="e.g. npm ci && npm test"
               isMono
+              rows={savedCheckCommands[path]?.includes("\n") ? 3 : 1}
               value={checkCommands[path] ?? ""}
               hint={hintFor(path)}
               isDisabled={isDisabled}
@@ -64,7 +70,7 @@ export function ChecksSection({ draft, onChange, isDisabled }: ChecksSectionProp
       )}
       <SwitchCard
         title="Run the check automatically"
-        help="Checks the code of an ICM run when its last task is merged, and again when that code changes."
+        help="Checks the code of an ICM run when its last task is merged, and again after more work is merged."
         isSelected={execution.check_automatically}
         isDisabled={isDisabled}
         onChange={(check_automatically) => set({ check_automatically })}

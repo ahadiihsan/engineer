@@ -2,7 +2,7 @@ import { Button } from "@/ds/Button";
 import * as icmApi from "../../api";
 import type { RunDetailDto, TrunkState } from "../../types";
 import type { PanelAction } from "./taskPatch";
-import { canRunCheck } from "./trunkChecks";
+import { canBeChecked, checkOf } from "./trunkChecks";
 
 /** Starts the check of a trunk's current code. Not there when there is nothing to check, or no way to. */
 export function RunCheckButton({ workspaceId, run, trunk, action }: {
@@ -11,10 +11,16 @@ export function RunCheckButton({ workspaceId, run, trunk, action }: {
   trunk: TrunkState;
   action: PanelAction;
 }) {
-  if (!canRunCheck(run, trunk)) return null;
+  if (!canBeChecked(run, trunk)) return null;
   const start = () => icmApi.checkTrunk(workspaceId, run.id, trunk.repo, { work_item_id: run.work_item_id });
   return (
-    <Button size="small" variant="secondary" isDisabled={action.busy} onPress={() => void action.perform(start)}>
+    <Button
+      size="small"
+      variant="secondary"
+      isDisabled={action.busy}
+      isPending={checkOf(run, trunk) === "running"}
+      onPress={() => void action.perform(start)}
+    >
       Run check
     </Button>
   );

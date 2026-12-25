@@ -28,7 +28,7 @@ use crate::icm::{icm_err_to_api, IcmService};
 use crate::{load_ws, AppState};
 
 /// How long ecplane waits at its end for checks to stop and remove their copy of the code.
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The folder of a run and one of its repositories.
@@ -66,7 +66,9 @@ impl CheckRunner {
                 tokio::time::sleep(STOP_POLL_INTERVAL).await;
             }
         };
-        let _ = tokio::time::timeout(STOP_TIMEOUT, all_ended).await;
+        if tokio::time::timeout(STOP_TIMEOUT, all_ended).await.is_err() {
+            eprintln!("icm: stopped before every check had removed its copy of the code");
+        }
     }
 }
 
@@ -108,7 +110,7 @@ impl Job {
             .ok_or_else(|| ApiError::not_found(format!("'{repo}' is not in this workspace")))?;
         let command = target.check_command().ok_or_else(|| {
             ApiError::conflict(format!(
-                "'{repo}' has no check command; set `verify_cmd` for it in the workspace settings"
+                "'{repo}' has no check command; set one in the workspace settings"
             ))
         })?;
         let commit = branch_commit(&target.path, &trunk.trunk_branch)?.ok_or_else(|| {
@@ -222,8 +224,16 @@ async fn check(
             .await
             .map_err(|err| err.to_string())?;
         if !done.is_current() {
-            job = Job::find(state, key, repo).map_err(|err| err.to_string())?;
-            continue;
+            match Job::find(state, key, repo) {
+                Ok(next) => {
+                    job = next;
+                    continue;
+                }
+                // What was found out is about older code, and the pages will say so.
+                Err(why) => {
+                    eprintln!("icm: could not check '{repo}' of run '{run_id}' again: {why}")
+                }
+            }
         }
         let execution = done
             .store
@@ -242,14 +252,47 @@ async fn check(
 /// Starts the checks that ecplane runs by itself. The caller must hold the run's lock inside this
 /// process.
 pub(super) fn start_due_checks(state: &Arc<AppState>, key: &RunKey, open: &OpenRun<'_>) {
-    if open.run.status == RunStatus::Cancelled || !open.execution.trunks.values().any(is_unchecked)
-    {
+    start_due(state, key, open.run.status, &open.tasks, &open.execution);
+}
+
+/// Starts the checks that are due when a person looks at a run. An agent can finish the last work
+/// outside this process, a check ends without a result when ecplane stops, and a repository can
+/// get its command later.
+pub(super) async fn start_checks_when_seen(state: &Arc<AppState>, key: &RunKey, store: &IcmStore) {
+    let (work_item_id, run_id) = (&key.work_item_id, &key.run_id);
+    let execution = || store.load_execution_state(work_item_id, run_id);
+    if !execution().is_ok_and(|execution| execution.trunks.values().any(is_unchecked)) {
+        return;
+    }
+    let lock = state.icm.run_lock(key).await;
+    // Whoever holds the run looks for due checks too.
+    let Ok(_held) = lock.try_lock() else {
+        return;
+    };
+    let (Ok(run), Ok(tasks), Ok(execution)) = (
+        store.load_run(work_item_id, run_id),
+        store.list_managed_tasks(work_item_id, run_id),
+        execution(),
+    ) else {
+        return;
+    };
+    start_due(state, key, run.status, &tasks, &execution);
+}
+
+fn start_due(
+    state: &Arc<AppState>,
+    key: &RunKey,
+    status: RunStatus,
+    tasks: &[ManagedTask],
+    execution: &RunExecutionState,
+) {
+    if status == RunStatus::Cancelled || !execution.trunks.values().any(is_unchecked) {
         return;
     }
     let Ok(ws) = load_ws(state, &key.workspace) else {
         return;
     };
-    for repo in due_repos(&ws, &open.tasks, &open.execution) {
+    for repo in due_repos(&ws, tasks, execution) {
         if let Err(why) = start_check(state, key, repo) {
             eprintln!(
                 "icm: could not check '{repo}' of run '{}': {why}",

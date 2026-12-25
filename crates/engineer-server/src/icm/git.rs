@@ -133,6 +133,30 @@ fn ignore_worktrees_folder(repo: &Path) -> Result<(), String> {
         .map_err(failed)
 }
 
+/// Renames the branch of a merged task that is worked on again, so that the new work starts from
+/// the trunk. Its old commits are not on the trunk when it was squashed, and would conflict with it.
+pub fn set_merged_branch_aside(repo: &Path, run_id: &str, task_id: &str) -> Result<(), String> {
+    let branch = task_branch_name(run_id, task_id);
+    validate_branch_name(repo, &branch)?;
+    if !branch_exists(repo, &branch)? || task_worktree_dir(repo, run_id, task_id).exists() {
+        return Ok(());
+    }
+    let mut number = 1;
+    while branch_exists(repo, &format!("{branch}-merged-{number}"))? {
+        number += 1;
+    }
+    run_git(
+        repo,
+        &[
+            "branch",
+            "-m",
+            &branch,
+            &format!("{branch}-merged-{number}"),
+        ],
+    )
+    .map(drop)
+}
+
 /// Creates a git worktree at `worktree_dir` on `task_branch` branched from `trunk_branch`.
 ///
 /// If `worktree_dir` already exists and is checked out on `task_branch`, returns `Ok(())`.

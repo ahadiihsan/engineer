@@ -36,8 +36,8 @@ use crate::icm::dto::{
 };
 use crate::icm::git::{
     compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base, merge_task_branch,
-    remove_merged_task_worktree, run_trunk_branch, task_branch_name, task_worktree_dir,
-    IcmDiffSummary, IcmMergeOutcome,
+    remove_merged_task_worktree, run_trunk_branch, set_merged_branch_aside, task_branch_name,
+    task_worktree_dir, IcmDiffSummary, IcmMergeOutcome,
 };
 use crate::icm::handlers_runs::{
     build_run_detail, open_run, resolve_work_item_id, RUN_LOCK_TIMEOUT_MS,
@@ -304,6 +304,14 @@ async fn reconcile_task_handler(
             let mut exec_state = open.execution.clone();
             if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
                 if rec.status != TaskExecStatus::Running {
+                    if rec.status == TaskExecStatus::Merged {
+                        let repo = rec.repo.as_deref().unwrap_or_default();
+                        let (repo_path, _) = resolve_ws_target(&ws, repo)?;
+                        set_merged_branch_aside(&repo_path, &run_id, &task_id)
+                            .map_err(ApiError::conflict)?;
+                        rec.branch = None;
+                        rec.worktree_path = None;
+                    }
                     rec.status = TaskExecStatus::Idle;
                     rec.scope_violations.clear();
                     rec.last_error = None;
@@ -895,7 +903,8 @@ async fn integrate_trunk_handler(
             handoff_pr_url: None,
             verification: None,
         });
-    if ws.dev_execution.require_passing_check {
+    // Code that is integrated already only gets a link to its pull request here.
+    if ws.dev_execution.require_passing_check && !trunk.integrated {
         let running = state.icm.checks.repos(&store, &work_item_id, &run_id);
         let check = TrunkCheck::of(trunk, &ws, running.contains(&repo));
         check.ensure_passed(&trunk.trunk_branch)?;

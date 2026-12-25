@@ -14,7 +14,7 @@ export function Switch({ children, className, ...props }: SwitchProps) {
     <AriaSwitch
       {...props}
       className={cx(
-        "group inline-flex shrink-0 cursor-pointer items-center gap-2.5 text-body text-ink data-disabled:cursor-not-allowed data-disabled:opacity-50",
+        "group relative inline-flex shrink-0 cursor-pointer items-center gap-2.5 text-body text-ink data-disabled:cursor-not-allowed data-disabled:opacity-50",
         className,
       )}
     >

@@ -34,7 +34,8 @@ use engineer_icm::{validate_slug, IcmStore, OpenRun};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::http::ApiError;
-use crate::icm::auto_finish::{complete_when_all_kept, FinishedBy};
+use crate::icm::auto_finish::{complete_when_all_kept, has_kept_work, FinishedBy};
+use crate::icm::check_runner::start_checks_when_seen;
 use crate::icm::dto::{
     ApproveNodeRequest, ArtifactWriteQuery, ArtifactWriteResponse, AttemptRequest,
     CompleteNodeRequest, CreateRunRequest, CreateWorkItemRequest, HumanInputRequest,
@@ -600,6 +601,8 @@ async fn get_run(
     let run = store
         .load_run(&work_item_id, &run_id)
         .map_err(icm_err_to_api)?;
+    let key = RunKey::new(&workspace, &work_item_id, &run_id);
+    start_checks_when_seen(&state, &key, &store).await;
     Ok(Json(build_run_detail_from_store(
         &state,
         &ws,
@@ -702,7 +705,9 @@ async fn start_node_handler(
         actor_id: "ecplane".to_owned(),
         actor_role: None,
     };
-    if complete_when_all_kept(&mut open, &node_id, by, now).map_err(icm_err_to_api)? {
+    if has_kept_work(&open, &node_id)
+        && complete_when_all_kept(&mut open, &node_id, by, now).map_err(icm_err_to_api)?
+    {
         settle(&state, &key, &mut open, now).await;
     }
 

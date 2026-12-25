@@ -6,7 +6,7 @@ import { DeliveryModal, webUrl } from "./DeliveryModal";
 import { RunCheckButton } from "./RunCheckButton";
 import type { PanelAction } from "./taskPatch";
 import { TrunkCheckDetails } from "./TrunkCheckDetails";
-import { checkOf, integrationBlocker } from "./trunkChecks";
+import { adviceId, checkAdvice, checkOf, integrationBlocker } from "./trunkChecks";
 import { TrunkCheckStatus } from "./TrunkCheckStatus";
 
 /** The branches that collect this run's merged tasks, and how each was delivered. */
@@ -59,6 +59,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               <RunCheckButton workspaceId={workspaceId} run={run} trunk={trunk} action={action} />
               <Button
                 variant="secondary"
+                aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
                 size="small"
                 isDisabled={action.busy || trunk.integrated || isBlocked}
                 onPress={() => setDelivery({ trunk, mode: "merge" })}
@@ -67,6 +68,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               </Button>
               <Button
                 variant="secondary"
+                aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
                 size="small"
                 isDisabled={action.busy || isBlocked}
                 onPress={() => setDelivery({ trunk, mode: "pr_export" })}

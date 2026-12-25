@@ -65,7 +65,8 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
   ])("a check that is %s is said, and never blocks by itself", (check, label, canRun) => {
     render(show(runWith(check)));
     expect(screen.queryByText(label)).not.toBeNull();
-    expect(runCheck() !== null).toBe(canRun);
+    expect(runCheck() !== null).toBe(canRun || check === "running");
+    expect(runCheck()?.getAttribute("data-pending") ?? null).toBe(check === "running" ? "true" : null);
     expect(isDisabled("Integrate (Merge)")).toBe(false);
     expect(isDisabled("Record PR Handoff")).toBe(false);
     expect(screen.queryByText("2 tests failed") !== null).toBe(check === "failed");
@@ -74,13 +75,14 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
 
   it.each<[TrunkCheck, RegExp]>([
     ["failed", /has to pass/],
-    ["outdated", /changed after its check/],
+    ["outdated", /changed since the check/],
     ["not_checked", /Run the check before/],
     ["running", /Wait for the check/],
     ["no_command", /asks for a passing check/],
   ])("a check that is %s blocks where a passing one is required", (check, why) => {
     render(show(runWith(check, { isRequired: true })));
-    expect(screen.queryByText(why)).not.toBeNull();
+    const advice = screen.getByText(why);
+    expect(screen.getByRole("button", { name: "Integrate (Merge)" }).getAttribute("aria-describedby")).toBe(advice.id);
     expect(isDisabled("Integrate (Merge)")).toBe(true);
     expect(isDisabled("Record PR Handoff")).toBe(true);
   });
@@ -100,6 +102,9 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
     const { unmount } = render(show(runWith("no_command", { integrated: true })));
     expect(screen.queryByText(/check command/)).toBeNull();
     unmount();
+    const later = render(show(runWith("outdated", { integrated: true, isRequired: true })));
+    expect(isDisabled("Record PR Handoff")).toBe(false);
+    later.unmount();
     render(show(runWith("not_checked", { merged_tasks: [] })));
     expect(runCheck()).toBeNull();
   });

@@ -65,6 +65,15 @@ pub(super) fn complete_when_all_merged(
     }
 }
 
+/// Whether a person decided to keep merged work of a step since the run was last sent back.
+pub(super) fn has_kept_work(open: &OpenRun<'_>, node_id: &str) -> bool {
+    open.tasks.iter().any(|task| {
+        task.meta.status == ManagedTaskStatus::Done
+            && task.meta.retained_in_epoch == Some(open.run.epoch)
+            && is_owned_by(&open.workflow, task, node_id)
+    })
+}
+
 /// Finishes a step whose merged work is all kept after something before it was sent back. A step
 /// that was itself sent back or reopened stays open, because somebody expects a change in it.
 pub(super) fn complete_when_all_kept(
