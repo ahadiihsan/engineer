@@ -25,6 +25,7 @@ import { Modal, ModalBody, ModalFooter, ModalHeader } from "@/components/base/mo
 import { Popover, PopoverTrigger } from "@/components/base/popover/popover";
 import { SearchField } from "@/components/base/search-field/search-field";
 import { cx } from "@/utils/cx";
+import { usePullRequests } from "../utils/usePullRequests";
 import { connectChat, type ChatConnectionState } from "../utils/chatConnection";
 import { AgentChatView } from "./AgentChatView";
 import { AgentIcon, agentLabel } from "./AgentIcon";
@@ -32,6 +33,7 @@ import { DEFAULT_CHAT_RUNNERS } from "./AgentSelector";
 import { ProposedBranchSwitchCard, parseProposedBranchSwitch } from "./ProposedBranchSwitchCard";
 import { ProposedWorkItemsCard, parseProposedWorkItems } from "./ProposedWorkItemsCard";
 import { ContextResourcesPicker } from "./ContextResourcesPicker";
+import { pullRequestStatusLabel, pullRequestVisual } from "./PullRequestLinks";
 import { WorkspaceBranchPicker } from "./WorkspaceBranchPicker";
 import { WorkspaceFilesView, type FilesSubTab } from "./WorkspaceFilesView";
 import type { LocalFileCitation } from "./RichMarkdown";
@@ -356,8 +358,8 @@ export function WorkspaceChatView({
       if (!targetWs) return;
       const seq = terminalSeqRef.current++;
       const id = `term-${Date.now()}-${seq}`;
-      const existing = rightTabsByWs[targetWs] ?? [];
-      const tabTitle = existing.length === 0 ? targetWs : `${targetWs} (${existing.length + 1})`;
+      const terminals = (rightTabsByWs[targetWs] ?? []).filter((tab) => tab.kind === "terminal");
+      const tabTitle = terminals.length === 0 ? targetWs : `${targetWs} (${terminals.length + 1})`;
       const newTab: RightPanelTab = {
         id,
         kind: "terminal",
@@ -410,17 +412,57 @@ export function WorkspaceChatView({
     [rightTabsByWs, selectedWs],
   );
 
+  const pullRequestTabActive =
+    currentRightTabs.find((tab) => tab.id === currentActiveRightTabId)?.kind === "pull_request";
+  const pullRequestPanelOpen = rightPanelOpen && pullRequestTabActive;
+  const terminalPanelOpen = rightPanelOpen && !pullRequestTabActive;
+
   const toggleRightPanel = useCallback(() => {
-    if (rightPanelOpen) {
+    if (terminalPanelOpen) {
       setRightPanelOpen(false);
       return;
     }
-    if (currentRightTabs.length === 0 && selectedWs) {
-      openNewTerminalTab(selectedWs);
-    } else {
-      setRightPanelOpen(true);
+    const lastOtherTab = currentRightTabs.filter((tab) => tab.kind !== "pull_request").at(-1);
+    if (!lastOtherTab) {
+      if (selectedWs) openNewTerminalTab(selectedWs);
+      return;
     }
-  }, [currentRightTabs.length, openNewTerminalTab, rightPanelOpen, selectedWs]);
+    if (pullRequestTabActive) {
+      setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: lastOtherTab.id }));
+    }
+    setRightPanelOpen(true);
+  }, [currentRightTabs, openNewTerminalTab, pullRequestTabActive, selectedWs, terminalPanelOpen]);
+
+  const togglePullRequestPanel = useCallback(() => {
+    if (pullRequestPanelOpen) {
+      setRightPanelOpen(false);
+      return;
+    }
+    if (!selectedWs) return;
+    const tabId = `pull-request:${selectedWs}`;
+    setRightTabsByWs((prev) => {
+      const existing = prev[selectedWs] ?? [];
+      if (existing.some((tab) => tab.id === tabId)) return prev;
+      const tab: RightPanelTab = {
+        id: tabId,
+        kind: "pull_request",
+        title: "Pull request",
+        workspace: selectedWs,
+      };
+      return { ...prev, [selectedWs]: [...existing, tab] };
+    });
+    setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: tabId }));
+    setRightPanelOpen(true);
+  }, [pullRequestPanelOpen, selectedWs]);
+
+  const pullRequests = usePullRequests({
+    workspace: selectedWs,
+    branch: workspaces.find((w) => w.id === selectedWs)?.targets?.[0]?.current_branch,
+    enabled: isVisible,
+    activeTurn,
+  });
+  const currentPullRequests = pullRequests.data?.pull_requests ?? [];
+  const pullRequestLabel = currentPullRequests.map(pullRequestStatusLabel).join("; ");
 
   useEffect(() => {
     if (!isDraggingSplit) return;
@@ -1420,16 +1462,40 @@ export function WorkspaceChatView({
                       {wsError}
                     </span>
                   )}
+                  {currentPullRequests.length > 0 && (
+                    <button
+                      type="button"
+                      aria-label={pullRequestPanelOpen ? "Hide pull request panel" : pullRequestLabel}
+                      aria-pressed={pullRequestPanelOpen}
+                      title={pullRequestLabel}
+                      onClick={togglePullRequestPanel}
+                      className={cx(
+                        "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-1.5 font-mono text-caption-2-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+                        pullRequestPanelOpen
+                          ? "bg-background-secondary-default"
+                          : "hover:bg-background-secondary-hover",
+                      )}
+                    >
+                      {currentPullRequests.map((pr) => {
+                        const { Icon, tone } = pullRequestVisual(pr);
+                        return (
+                          <span key={`${pr.repo}#${pr.number}`} className={cx("inline-flex items-center gap-1", tone)}>
+                            <Icon />#{pr.number}
+                          </span>
+                        );
+                      })}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    aria-label={rightPanelOpen ? "Hide terminal panel" : "Open terminal panel"}
-                    aria-pressed={rightPanelOpen}
-                    title={rightPanelOpen ? "Hide terminal panel" : "Open terminal"}
+                    aria-label={terminalPanelOpen ? "Hide terminal panel" : "Open terminal panel"}
+                    aria-pressed={terminalPanelOpen}
+                    title={terminalPanelOpen ? "Hide terminal panel" : "Open terminal"}
                     disabled={!selectedWs}
                     onClick={toggleRightPanel}
                     className={cx(
                       "inline-flex size-7 cursor-pointer items-center justify-center rounded-lg outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:opacity-40",
-                      rightPanelOpen
+                      terminalPanelOpen
                         ? "bg-background-secondary-default text-text-primary"
                         : "text-foreground-icon-tertiary hover:bg-background-secondary-hover hover:text-text-primary",
                     )}
@@ -1693,6 +1759,7 @@ export function WorkspaceChatView({
                     tabs={currentRightTabs}
                     activeTabId={currentActiveRightTabId}
                     theme={theme}
+                    pullRequests={pullRequests}
                     onSelectTab={(id) => {
                       if (!selectedWs) return;
                       setActiveRightTabByWs((prev) => ({ ...prev, [selectedWs]: id }));

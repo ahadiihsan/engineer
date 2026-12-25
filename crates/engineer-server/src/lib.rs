@@ -19,6 +19,7 @@ mod features;
 mod git_worktree;
 mod github;
 mod github_project;
+mod github_pull_request;
 mod http;
 mod instance;
 mod mentions;

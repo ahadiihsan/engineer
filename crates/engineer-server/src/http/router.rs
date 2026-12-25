@@ -8,7 +8,9 @@ use std::sync::Arc;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
-use crate::{context_resources, embeddings, features, github, http, settings, AppState};
+use crate::{
+    context_resources, embeddings, features, github, github_pull_request, http, settings, AppState,
+};
 
 pub(crate) fn build(state: Arc<AppState>) -> Router {
     Router::new()
@@ -168,5 +170,13 @@ fn github_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/workspaces/{workspace}/work-items/{id}/github/refresh",
             post(github::refresh_issue),
+        )
+        .route(
+            "/api/workspaces/{workspace}/pull-requests",
+            get(github_pull_request::list),
+        )
+        .route(
+            "/api/workspaces/{workspace}/pull-requests/{owner}/{repo}/{number}",
+            get(github_pull_request::get),
         )
 }

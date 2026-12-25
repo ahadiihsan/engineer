@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  RiArrowRightSLine,
   RiFileCodeLine,
   RiGitCommitLine,
   RiRefreshLine,
@@ -9,7 +10,7 @@ import { Spinner } from "@/components/base/spinner/spinner";
 import { ScrollFade, useScrollFade } from "@/components/foundations/scroll-fade/scroll-fade";
 import { cx } from "@/utils/cx";
 import { highlightSingleLine } from "../utils/highlight";
-import type { WorkspaceDiffFile, WorkspaceDiffResponse } from "../types";
+import type { DiffFile, WorkspaceDiffResponse } from "../types";
 
 function parseHunkStarts(header: string): { oldStart: number; newStart: number } {
   const m = header.match(/@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@/);
@@ -25,9 +26,23 @@ function splitFilePath(path: string): { name: string; dir: string } {
   return { name: path.slice(idx + 1), dir: path.slice(0, idx) };
 }
 
-function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
+export function DiffFileSection({
+  file,
+  targetId,
+  previousPath,
+  collapsible = false,
+  defaultOpen = true,
+}: {
+  file: DiffFile;
+  targetId?: string;
+  previousPath?: string;
+  collapsible?: boolean;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   const { name, dir } = splitFilePath(file.path);
-  const focusKey = `${file.target_id}::${file.path}`;
+  const focusKey = targetId ? `${targetId}::${file.path}` : file.path;
+  const location = [targetId, dir].filter(Boolean).join("/");
 
   return (
     <section
@@ -36,14 +51,27 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
     >
       <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-separator-border bg-background-secondary-default px-3.5 py-2">
         <div className="flex min-w-0 items-center gap-2">
+          {collapsible && (
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-label={`${open ? "Collapse" : "Expand"} ${file.path}`}
+              onClick={() => setOpen((prev) => !prev)}
+              className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-tertiary outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            >
+              <RiArrowRightSLine
+                aria-hidden
+                className={cx("size-4", open ? "rotate-90" : "rtl:rotate-180")}
+              />
+            </button>
+          )}
           <RiFileCodeLine
             className="size-3.5 shrink-0 text-foreground-icon-secondary"
             aria-hidden
           />
           <span className="truncate text-body-2-medium text-text-primary">{name}</span>
-          <span className="truncate font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
-            {file.target_id}
-            {dir ? `/${dir}` : ""}
+          <span className="min-w-0 shrink-[999] truncate font-mono text-caption-1-regular text-text-tertiary" dir="ltr">
+            {previousPath ? `${previousPath} → ${file.path}` : location}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5 font-mono text-caption-1-medium tabular-nums">
@@ -52,7 +80,7 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
         </div>
       </div>
 
-      <div className="code-hljs overflow-x-auto bg-background-primary-default font-mono text-caption-1-regular leading-5" dir="ltr">
+      {open && <div className="code-hljs overflow-x-auto bg-background-primary-default font-mono text-caption-1-regular leading-5" dir="ltr">
         {file.hunks.length === 0 ? (
           <p className="px-4 py-3 text-text-tertiary">No textual diff hunks.</p>
         ) : (
@@ -67,8 +95,10 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
                   const isAdd = rawLine.startsWith("+") && !rawLine.startsWith("+++");
                   const isDel = rawLine.startsWith("-") && !rawLine.startsWith("---");
                   const codeText = isAdd || isDel ? rawLine.slice(1) : rawLine.startsWith(" ") ? rawLine.slice(1) : rawLine;
-                  const oldNo = isAdd ? "" : String(oldStart++);
-                  const newNo = isDel ? "" : String(newStart++);
+                  // "\\ No newline at end of file" annotates the line above; it is not a file line.
+                  const isNote = rawLine.startsWith("\\");
+                  const oldNo = isAdd || isNote ? "" : String(oldStart++);
+                  const newNo = isDel || isNote ? "" : String(newStart++);
                   const html = highlightSingleLine(codeText, name);
                   return (
                     <div
@@ -103,7 +133,7 @@ function DiffFileSection({ file }: { file: WorkspaceDiffFile }) {
             );
           })
         )}
-      </div>
+      </div>}
     </section>
   );
 }
@@ -204,7 +234,11 @@ export function DiffReviewPane({
             </div>
           ) : (
             diff.files.map((file) => (
-              <DiffFileSection key={`${file.target_id}::${file.path}`} file={file} />
+              <DiffFileSection
+                key={`${file.target_id}::${file.path}`}
+                file={file}
+                targetId={file.target_id}
+              />
             ))
           )}
         </div>
