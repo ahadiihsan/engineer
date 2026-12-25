@@ -14,9 +14,9 @@ use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     ContextSnapshot, ExecutionProfile, ManagedTask, ManagedTaskAgentMode, ManagedTaskStatus,
     NodeDef, NodeExecStatus, RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkState,
-    WorkflowRun,
+    WorkflowDef, WorkflowRun,
 };
-use engineer_icm::task_scope::task_allowed_paths;
+use engineer_icm::task_scope::{is_owned_by, task_allowed_paths};
 use engineer_icm::{IcmStore, OpenRun};
 
 use crate::chat::{launch_headless_chat_with_turns, ChatApprovalLevel, ChatLaunchConfig};
@@ -35,24 +35,12 @@ use crate::icm::task_turns::{follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, workplace_of};
 use crate::{load_ws, AppState};
 
-/// Returns `true` when `task` belongs to the execution scope of `(node_id, task_group)`.
-///
-/// Matches the engine's `AllDone` scoping rules exactly:
-/// - when `task_group` is `Some(group)`, matches `task.meta.task_group == Some(group)`
-/// - when `task_group` is `None`, matches `task.meta.executor_node_id == Some(node_id)`
-pub fn task_in_node_scope(task: &ManagedTask, node_id: &str, task_group: Option<&str>) -> bool {
-    match task_group {
-        Some(group) => task.meta.task_group.as_deref() == Some(group),
-        None => task.meta.executor_node_id.as_deref() == Some(node_id),
-    }
-}
-
 /// Selects eligible managed task IDs for an `Execution` node attempt.
 ///
 /// Filters strictly by:
 /// - `matches!(task.meta.status, ManagedTaskStatus::Open | ManagedTaskStatus::Assigned)`
 ///   (never claiming `ReconciliationRequired`, `InProgress`, `InReview`, `Blocked`, `Done`, or `Cancelled`)
-/// - matching `task_group` (when `Some(g)`) or `executor_node_id == Some(node_id)`
+/// - `node_id` being the step that works on the task
 ///   (never claiming sibling parallel execution nodes' tasks)
 /// - `origin_epoch == current_epoch || retained_in_epoch == Some(current_epoch)`
 /// - every ID in `depends_on` exists and has `ManagedTaskStatus::Done`
@@ -61,10 +49,10 @@ pub fn task_in_node_scope(task: &ManagedTask, node_id: &str, task_group: Option<
 /// Orders candidates by `priority.rank() ASC, id ASC` (where `rank()` is `0=Critical .. 3=Low`),
 /// capped by `max_parallel.saturating_sub(running_for_node)`.
 pub fn select_eligible_tasks(
+    workflow: &WorkflowDef,
     tasks: &[ManagedTask],
     exec: &RunExecutionState,
     node_id: &str,
-    task_group: Option<&str>,
     current_epoch: u32,
     max_parallel: usize,
 ) -> Vec<String> {
@@ -83,7 +71,7 @@ pub fn select_eligible_tasks(
                 && (rec.executor_node_id.as_deref() == Some(node_id)
                     || task_by_id
                         .get(rec.task_id.as_str())
-                        .is_some_and(|t| task_in_node_scope(t, node_id, task_group)))
+                        .is_some_and(|t| is_owned_by(workflow, t, node_id)))
         })
         .count();
 
@@ -104,7 +92,7 @@ pub fn select_eligible_tasks(
             if !task.meta.auto_work {
                 return false;
             }
-            if !task_in_node_scope(task, node_id, task_group) {
+            if !is_owned_by(workflow, task, node_id) {
                 return false;
             }
             if task.meta.origin_epoch != current_epoch
@@ -514,7 +502,13 @@ pub(super) async fn start_execution(
     let nodes = steps_to_execute(&open, target_node_id.as_deref()).map_err(icm_err_to_api)?;
     let mut scheduled = Vec::new();
     for (node, attempt) in nodes {
-        for queued in requeue_stopped_tasks(&open.tasks, &open.execution, &node, Utc::now()) {
+        for queued in requeue_stopped_tasks(
+            &open.workflow,
+            &open.tasks,
+            &open.execution,
+            &node.id,
+            Utc::now(),
+        ) {
             open.save_task(&queued).map_err(icm_err_to_api)?;
         }
         scheduled.extend(due_tasks(&ws, &open, &node));
@@ -639,10 +633,10 @@ fn due_tasks(ws: &WorkspaceConfig, open: &OpenRun<'_>, node: &NodeDef) -> Vec<St
         })
         .max(1);
     select_eligible_tasks(
+        &open.workflow,
         &open.tasks,
         &open.execution,
         &node.id,
-        policy.and_then(|p| p.task_group.as_deref()),
         open.run.epoch,
         max_parallel,
     )
@@ -711,6 +705,25 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use tempfile::TempDir;
+
+    /// A step `plan`, followed by coding steps that each have a task group or none.
+    fn workflow_of(steps: &[(&str, Option<&str>)]) -> WorkflowDef {
+        let node = |id: &str, profile: &str, group: Option<&str>| {
+            serde_json::json!({
+                "id": id, "name": id, "kind": { "type": "task" }, "profile": profile,
+                "requires_repo": false, "participant": { "kind": "agent", "runner": "claude" },
+                "task_policy": { "managed_tasks": { "task_group": group } },
+            })
+        };
+        let coding = steps
+            .iter()
+            .map(|(id, group)| node(id, "execution", *group));
+        let nodes: Vec<_> = std::iter::once(node("plan", "cognitive", None))
+            .chain(coding)
+            .collect();
+        serde_json::from_value(serde_json::json!({ "id": "w", "name": "w", "nodes": nodes }))
+            .expect("workflow")
+    }
 
     #[expect(
         clippy::too_many_arguments,
@@ -781,6 +794,10 @@ mod tests {
 
     #[test]
     fn select_eligible_tasks_enforces_task_group_isolation_deps_epoch_and_parallel_cap() {
+        let wf = workflow_of(&[
+            ("backend_dev", Some("backend")),
+            ("frontend_dev", Some("frontend")),
+        ]);
         let tasks = vec![
             make_task(
                 "be-low",
@@ -957,19 +974,18 @@ mod tests {
         );
 
         // Epoch 2, max_parallel = 3, with 1 already Running => capacity 2.
-        let picked = select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 3);
+        let picked = select_eligible_tasks(&wf, &tasks, &exec, "backend_dev", 2, 3);
         assert_eq!(picked, vec!["be-dep-blocked", "be-retained"]);
 
         // Frontend group only claims frontend tasks, never backend tasks.
-        let fe_picked =
-            select_eligible_tasks(&tasks, &exec, "frontend_dev", Some("frontend"), 2, 2);
+        let fe_picked = select_eligible_tasks(&wf, &tasks, &exec, "frontend_dev", 2, 2);
         assert_eq!(fe_picked, vec!["fe-1"]);
 
         // max_parallel = 1 when 1 is already Running => capacity 0.
-        let capped = select_eligible_tasks(&tasks, &exec, "backend_dev", Some("backend"), 2, 1);
+        let capped = select_eligible_tasks(&wf, &tasks, &exec, "backend_dev", 2, 1);
         assert!(capped.is_empty());
 
-        // Without task_group, matches executor_node_id strictly.
+        // A task that names its step is picked up even without the group of that step.
         let mut by_exec = tasks;
         by_exec.push(make_task(
             "be-direct",
@@ -983,8 +999,8 @@ mod tests {
             Some("api"),
             &["src/direct.rs"],
         ));
-        let direct = select_eligible_tasks(&by_exec, &exec, "backend_dev", None, 2, 3);
-        assert_eq!(direct, vec!["be-direct"]);
+        let direct = select_eligible_tasks(&wf, &by_exec, &exec, "backend_dev", 2, 4);
+        assert_eq!(direct, vec!["be-dep-blocked", "be-retained", "be-direct"]);
     }
 
     #[test]
@@ -1053,6 +1069,7 @@ mod tests {
         t_minor_ord0.meta.order = Some(0);
 
         let picked = select_eligible_tasks(
+            &workflow_of(&[("dev", None)]),
             &[
                 t_manual,
                 t_minor_unord,
@@ -1062,7 +1079,6 @@ mod tests {
             ],
             &RunExecutionState::default(),
             "dev",
-            None,
             1,
             10,
         );

@@ -4,6 +4,7 @@ import { Button } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
 import { DeliveryModal, webUrl } from "./DeliveryModal";
 import type { PanelAction } from "./taskPatch";
+import { TrunkCheckStatus } from "./TrunkCheckStatus";
 
 /** The branches that collect this run's merged tasks, and how each was delivered. */
 export function TrunkList({ workspaceId, run, actors, action }: {
@@ -29,6 +30,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               <Tag tone={trunk.integrated ? "soft" : "outline"}>
                 {trunk.integrated ? "Integrated" : "Pending integration"}
               </Tag>
+              {!trunk.integrated && <TrunkCheckStatus check={run.trunk_checks[trunk.repo]} />}
             </div>
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-compact font-normal">
               <dt className="text-ink-soft">Base branch</dt>

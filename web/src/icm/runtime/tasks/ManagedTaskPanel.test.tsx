@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ManagedTask, NodeExecution, RunDetailDto } from "../../types";
+import type { ManagedTask, NodeExecution, RunDetailDto, TrunkCheck } from "../../types";
 import { ManagedTaskPanel } from "./ManagedTaskPanel";
 
 let executed: string[];
@@ -58,4 +58,25 @@ it.each(["failed", "interrupted"])("runs a task again after its agent %s", async
 it.each(["running", "awaiting_review", "conflict"])("does not offer to run a task that is %s", (execStatus) => {
   render(panel("in_progress", execStatus));
   expect(screen.queryByRole("button", { name: /^Run/ })).toBeNull();
+});
+
+it.each<[TrunkCheck, string]>([
+  ["passed", "Check passed"],
+  ["failed", "Check failed"],
+  ["outdated", "Check outdated"],
+  ["not_checked", "Not checked"],
+  ["no_command", "No check command"],
+])("says that a check is %s next to the button that integrates", (check, label) => {
+  const { props } = panel("open");
+  const trunk = { repo: "app", base_branch: "main", trunk_branch: "icm/run-1/trunk", merged_tasks: ["t-1"], integrated: false };
+  const withTrunk = (integrated: boolean) => ({
+    ...props.run,
+    execution_state: { active: false, tasks: {}, trunks: { app: { ...trunk, integrated } } },
+    trunk_checks: { app: check },
+  });
+  const { rerender } = render(<ManagedTaskPanel {...props} run={withTrunk(false)} />);
+  expect(screen.queryByText(label)).not.toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Integrate (Merge)" }).disabled).toBe(false);
+  rerender(<ManagedTaskPanel {...props} run={withTrunk(true)} />);
+  expect(screen.queryByText(label)).toBeNull();
 });

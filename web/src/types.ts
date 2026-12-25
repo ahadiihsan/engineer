@@ -42,6 +42,7 @@ export interface DevExecutionConfig {
   default_agent: AgentProfile;
   max_parallel_tasks: number;
   merge_strategy: MergeStrategy;
+  require_passing_check: boolean;
 }
 
 export interface WorkspaceSummary {

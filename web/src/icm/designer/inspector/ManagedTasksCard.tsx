@@ -23,11 +23,11 @@ function ManagedTaskSettings({ managed, role, existingGroups, updateManaged }: {
           label={
             <TipLabel
               text="Task group (optional)"
-              tip="Scopes tasks to a named group (e.g., backend or frontend) so parallel execution steps only pick up their own tasks. Leave blank to include all tasks."
+              tip="Scopes tasks to a named group (e.g., backend or frontend) so parallel execution steps only pick up their own tasks. Leave blank to only pick up tasks that name this step."
             />
           }
           size="small"
-          placeholder="All tasks (or e.g., backend)"
+          placeholder="e.g., backend"
           value={managed.task_group ?? ""}
           onChange={(task_group) => updateManaged({ task_group: task_group.trim() || null })}
         />

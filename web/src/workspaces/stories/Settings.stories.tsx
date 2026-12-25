@@ -20,7 +20,7 @@ const DRAFT: SettingsDraft = {
   folders: ["/code/shop", "/code/shop-emails"],
   projects: [{ title: "Shop roadmap", url: "https://github.com/orgs/example/projects/3" }],
   projectAddress: "",
-  execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash" },
+  execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", require_passing_check: false },
   parallelTasks: "2",
 };
 

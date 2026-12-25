@@ -466,6 +466,9 @@ pub struct DevExecutionConfig {
     pub max_parallel_tasks: usize,
     #[serde(default)]
     pub merge_strategy: MergeStrategy,
+    /// Only integrate an ICM run whose current code passed its verification command.
+    #[serde(default)]
+    pub require_passing_check: bool,
 }
 
 impl Default for DevExecutionConfig {
@@ -474,6 +477,7 @@ impl Default for DevExecutionConfig {
             default_agent: AgentProfile::default(),
             max_parallel_tasks: default_max_parallel_tasks(),
             merge_strategy: MergeStrategy::default(),
+            require_passing_check: false,
         }
     }
 }
@@ -986,6 +990,7 @@ mod tests {
         assert_eq!(ws.dev_execution.max_parallel_tasks, 2);
         assert_eq!(ws.dev_execution.merge_strategy, MergeStrategy::Squash);
         assert_eq!(ws.dev_execution.default_agent.agent, "claude");
+        assert!(!ws.dev_execution.require_passing_check);
         assert_eq!(ws.dev_execution.default_agent.model, None);
         assert_eq!(ws.dev_execution.default_agent.thinking_level, None);
 
@@ -998,6 +1003,7 @@ mod tests {
             },
             max_parallel_tasks: 4,
             merge_strategy: MergeStrategy::RebaseFf,
+            require_passing_check: true,
         };
         updated.save().unwrap();
         let reloaded = WorkspaceConfig::load_from_dir(tmp.path()).unwrap();

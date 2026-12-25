@@ -1,23 +1,9 @@
 //! Attempt-aware generic MCP tools (`icm_*`) for custom ICM workflows.
 //!
-//! Exposes 12 workflow-agnostic tools over stdio JSON-RPC 2.0:
-//! 1. `icm_list_runs`
-//! 2. `icm_get_node_context`
-//! 3. `icm_read_reference`
-//! 4. `icm_submit_artifact`
-//! 5. `icm_update_internal_task`
-//! 6. `icm_create_managed_tasks`
-//! 7. `icm_update_managed_task`
-//! 8. `icm_request_human_input`
-//! 9. `icm_complete_node`
-//! 10. `icm_request_revision`
-//! 11. `icm_run_verification`
-//! 12. `icm_fail_managed_task`
-//! 13. `icm_propose_work_items`
-//! 12. `icm_propose_work_items`
+//! `docs/icm/storage.md` lists the tools.
 //!
-//! Every mutating tool acquires the cross-process `.run.lock` (`RunFileLock`)
-//! and enforces `expected_attempt`. External MCP client session and filesystem
+//! Every tool that changes a run holds its cross-process `.run.lock` (`RunFileLock`), and those
+//! that act on a step enforce `expected_attempt`. External MCP client session and filesystem
 //! isolation is honestly labeled `Advisory`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,10 +18,10 @@ use engineer_icm::context::{detect_context_drift, resolve_reference_file, sha256
 use engineer_icm::engine::{CompleteNodeInput, NodeAction, RunCommand, Waiver};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, ManagedTaskStatus, NodeExecStatus,
-    RunExecutionState, TaskExecRecord, TaskExecStatus, TrunkVerification, VerificationOutcome,
-    MCP_ACTOR_ID,
+    EdgeKind, EnforcementLevel, InternalTaskStatus, ManagedTask, NodeExecStatus, RunExecutionState,
+    TaskExecStatus, TrunkVerification, VerificationOutcome, MCP_ACTOR_ID,
 };
+use engineer_icm::task_scope::waits_for;
 use engineer_icm::validate::forward_ancestors;
 use engineer_icm::{validate_slug, IcmStore, NewTask, TaskChanges, Workplace};
 use serde_json::{json, Value};
@@ -271,7 +257,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "icm_run_verification",
-            "description": "Run the target repository's configured verify_cmd and collect git diff --stat for the specified node attempt, writing the report inside attempts/<node_id>/attempt-<expected_attempt>/artifacts/ (default: verification-report.md).",
+            "description": "Run the target repository's configured verify_cmd and collect git diff --stat for the specified node attempt, writing the report inside attempts/<node_id>/attempt-<expected_attempt>/artifacts/ (default: verification-report.md). A finished step can run it too; its documents then stay as they are.",
             "inputSchema": {
                 "type": "object",
                 "required": ["work_item_id", "run_id", "node_id", "expected_attempt"],
@@ -288,7 +274,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "icm_fail_managed_task",
-            "description": "Mark a managed task as failing verification, append the failure reason to the task body, reopen the task for re-implementation, and record execution_state status=failed with last_error.",
+            "description": "Mark a managed task that is not merged yet as failing verification, append the failure reason to the task body, reopen the task for re-implementation, and record execution_state status=failed with last_error. A merged task cannot be reopened this way: use icm_request_revision to send the work back.",
             "inputSchema": {
                 "type": "object",
                 "required": ["work_item_id", "run_id", "node_id", "expected_attempt", "task_id", "reason"],
@@ -635,19 +621,10 @@ fn handle_get_node_context(
     let artifacts = store
         .list_artifacts(work_item_id, run_id, node_id, exec.attempt)
         .map_err(|e| e.to_string())?;
-    let task_group = node
-        .task_policy
-        .managed_tasks
-        .as_ref()
-        .and_then(|p| p.task_group.as_deref());
     let managed_tasks: Vec<&ManagedTask> = open
         .tasks
         .iter()
-        .filter(|t| {
-            t.meta.origin_node_id == node_id
-                || t.meta.executor_node_id.as_deref() == Some(node_id)
-                || (task_group.is_some() && t.meta.task_group.as_deref() == task_group)
-        })
+        .filter(|t| t.meta.origin_node_id == node_id || waits_for(&open.workflow, &node, t))
         .collect();
 
     let mut authorized_revisions: Vec<Value> = Vec::new();
@@ -1268,7 +1245,9 @@ fn handle_run_verification(
         .latest_attempt(node_id, expected_attempt)
         .map_err(|e| e.to_string())?;
     let status = latest.status;
-    if status.is_terminal() {
+    // The result belongs to the trunk, so a finished step can still ask for it.
+    let is_finished = status == NodeExecStatus::Completed;
+    if status.is_terminal() && !is_finished {
         return Err(IcmError::InvalidTransition(format!(
             "cannot run verification on terminal node '{node_id}' ({status:?})"
         ))
@@ -1459,8 +1438,8 @@ fn handle_run_verification(
         Some(exit_code),
     )?;
 
-    // A submission that waits for approval keeps the documents it was made with.
-    let is_submitted = status == NodeExecStatus::AwaitingApproval;
+    // Submitted and finished steps keep the documents they were submitted with.
+    let is_submitted = is_finished || status == NodeExecStatus::AwaitingApproval;
     let bytes = report_md.as_bytes();
     if !is_submitted {
         store
@@ -1524,60 +1503,9 @@ fn handle_fail_managed_task(
         .to_string());
     }
 
-    let mut task = open
-        .required_task(task_id)
-        .map_err(|e| e.to_string())?
-        .clone();
-    let mut exec_state = open.execution.clone();
-    if exec_state
-        .tasks
-        .get(task_id)
-        .is_some_and(|rec| rec.status == TaskExecStatus::Running)
-    {
-        return Err(IcmError::InvalidTransition(format!(
-            "cannot fail managed task '{task_id}' while its agent is running"
-        ))
-        .to_string());
-    }
-    let now = Utc::now();
-    task.meta.status = ManagedTaskStatus::Open;
-    task.meta.updated_at = now;
-    if !task.body.is_empty() && !task.body.ends_with('\n') {
-        task.body.push('\n');
-    }
-    if !task.body.is_empty() {
-        task.body.push('\n');
-    }
-    task.body.push_str(&format!(
-        "### Verification Failed ({node_id} attempt {expected_attempt} at {})\n\n{reason}\n",
-        now.to_rfc3339()
-    ));
-    open.save_task(&task).map_err(|e| e.to_string())?;
-
-    let rec = exec_state
-        .tasks
-        .entry(task_id.to_owned())
-        .or_insert_with(|| TaskExecRecord {
-            task_id: task_id.to_owned(),
-            status: TaskExecStatus::Failed,
-            task_exec_attempt: 1,
-            executor_attempt: expected_attempt,
-            executor_node_id: task.meta.executor_node_id.clone(),
-            repo: task.meta.target_repo.clone(),
-            branch: None,
-            worktree_path: None,
-            dirty_worktree: false,
-            existing_commits: Vec::new(),
-            scope_violations: Vec::new(),
-            diff_stats: None,
-            last_error: None,
-            updated_at: Some(now),
-        });
-    rec.status = TaskExecStatus::Failed;
-    rec.last_error = Some(reason.to_owned());
-    rec.updated_at = Some(now);
-    let exec_status_out = rec.status;
-    open.save_execution(exec_state).map_err(|e| e.to_string())?;
+    let task = open
+        .fail_task(task_id, node_id, expected_attempt, reason, Utc::now())
+        .map_err(|e| e.to_string())?;
 
     Ok(json!({
         "work_item_id": work_item_id,
@@ -1586,7 +1514,7 @@ fn handle_fail_managed_task(
         "attempt": expected_attempt,
         "task_id": task_id,
         "status": task.meta.status,
-        "exec_status": exec_status_out,
+        "exec_status": TaskExecStatus::Failed,
         "reason": reason,
     }))
 }
@@ -1655,9 +1583,10 @@ mod tests {
     use engineer_icm::engine::start_run;
     use engineer_icm::model::{
         ArtifactContract, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind, ExecutionProfile,
-        GovernanceSpec, IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, NodeContextSpec,
-        NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope, ResourceResolutionMode,
-        TargetAccessMode, TargetAccessRule, TaskPolicy, TrunkState, WorkflowDef,
+        GovernanceSpec, IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, ManagedTaskStatus,
+        NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
+        ResourceResolutionMode, TargetAccessMode, TargetAccessRule, TaskPolicy, TrunkState,
+        WorkflowDef,
     };
     use tempfile::TempDir;
 
@@ -2509,24 +2438,45 @@ mod tests {
         assert!(is_err);
         assert_eq!(outcome(), VerificationOutcome::Failed);
 
-        // While a submission waits for approval, the check can still be run, but the
+        // Once the step is submitted or finished, the check can still be run, but the
         // submitted documents stay as they are.
-        let mut run = store.load_run("wi-1", "run-1").expect("run");
-        for exec in &mut run.executions {
-            if exec.node_id == "draft" {
-                exec.status = NodeExecStatus::AwaitingApproval;
+        let set_status = |status| {
+            let mut run = store.load_run("wi-1", "run-1").expect("run");
+            for exec in &mut run.executions {
+                if exec.node_id == "draft" {
+                    exec.status = status;
+                }
             }
+            store.save_run(&run).expect("save run");
+        };
+        for (id, status, command, expected) in [
+            (
+                6,
+                NodeExecStatus::AwaitingApproval,
+                "true",
+                VerificationOutcome::Passed,
+            ),
+            (
+                7,
+                NodeExecStatus::Completed,
+                "exit 3",
+                VerificationOutcome::Failed,
+            ),
+        ] {
+            set_status(status);
+            ws.targets[0].verify_cmd = Some(command.to_owned());
+            ws.save().expect("save ws");
+            let (is_err, payload, err_text) = verify(id, "late-report.md");
+            assert!(!is_err, "{err_text}");
+            assert_eq!(payload["report_path"], Value::Null);
+            assert_eq!(outcome(), expected);
+            assert!(store
+                .read_artifact("wi-1", "run-1", "draft", 1, "late-report.md")
+                .is_err());
         }
-        store.save_run(&run).expect("save run");
-        ws.targets[0].verify_cmd = Some("true".to_owned());
-        ws.save().expect("save ws");
-        let (is_err, payload, err_text) = verify(6, "late-report.md");
-        assert!(!is_err, "{err_text}");
-        assert_eq!(payload["report_path"], Value::Null);
-        assert_eq!(outcome(), VerificationOutcome::Passed);
-        assert!(store
-            .read_artifact("wi-1", "run-1", "draft", 1, "late-report.md")
-            .is_err());
+
+        set_status(NodeExecStatus::Superseded);
+        assert!(verify(8, "late-report.md").0);
     }
 
     #[test]

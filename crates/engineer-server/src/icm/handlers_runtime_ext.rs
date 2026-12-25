@@ -1130,7 +1130,7 @@ async fn run_automation_handler(
         .map_err(icm_err_to_api)?;
     commit(&state, &key, &mut open, &applied, now).await?;
 
-    let detail = build_run_detail(&store, &open.run, &open.work_item, &open.workflow)?;
+    let detail = build_run_detail(&ws, &store, &open.run, &open.work_item, &open.workflow)?;
     let output_preview = evidence.chars().take(1200).collect();
 
     Ok(Json(RunAutomationResponse {

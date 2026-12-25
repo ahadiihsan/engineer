@@ -14,15 +14,16 @@ export function latestExecutions(run: WorkflowRun) {
   return latest;
 }
 
+/** The step that works on a task. Follows `owning_node` in `engineer-icm`. */
 export function taskOwner(workflow: WorkflowDef, task: ManagedTask) {
   if (task.meta.executor_node_id) return workflow.nodes.find(({ id }) => id === task.meta.executor_node_id);
-  if (task.meta.task_group != null) {
-    const matching = workflow.nodes.filter((node) =>
-      node.profile === "execution" && node.task_policy.managed_tasks?.task_group === task.meta.task_group,
-    );
-    if (matching.length) return matching.length === 1 ? matching[0] : undefined;
-  }
-  return workflow.nodes.find(({ id }) => id === task.meta.origin_node_id);
+  const origin = workflow.nodes.find(({ id }) => id === task.meta.origin_node_id);
+  if (task.meta.task_group == null) return origin;
+  const coding = workflow.nodes.filter((node) =>
+    node.profile === "execution" && node.task_policy.managed_tasks?.task_group === task.meta.task_group,
+  );
+  if (!coding.length) return origin;
+  return coding.length === 1 ? coding[0] : coding.find((node) => node === origin);
 }
 
 export function useRunAction(refresh: () => Promise<void>) {

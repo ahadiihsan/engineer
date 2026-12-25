@@ -124,7 +124,6 @@ function UnresolvedContext({ step }: { step: Step }) {
   return <>
     <DriftWarning
       drift={run.context_drift[node.id] ?? []}
-      blocked={node.context.drift_policy === "block_until_refreshed"}
       onRefresh={reload}
       busy={action.busy}
     />

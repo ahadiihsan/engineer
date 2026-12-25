@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { IntegrateMode, TrunkState } from "../../types";
 import { DeliveryModal } from "../tasks/DeliveryModal";
+import { TrunkCheckStatus } from "../tasks/TrunkCheckStatus";
 import { Button } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
 import type { Step } from "./useStep";
@@ -22,9 +23,12 @@ export function TrunkIntegration({ step }: { step: Step }) {
                   {trunk.trunk_branch} → {trunk.base_branch}
                 </span>
               </div>
-              <Tag tone={trunk.integrated ? "soft" : "outline"}>
-                {trunk.integrated ? "Integrated" : "Pending integration"}
-              </Tag>
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag tone={trunk.integrated ? "soft" : "outline"}>
+                  {trunk.integrated ? "Integrated" : "Pending integration"}
+                </Tag>
+                {!trunk.integrated && <TrunkCheckStatus check={run.trunk_checks[trunk.repo]} />}
+              </div>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-caption font-normal text-ink-soft">
               <span>

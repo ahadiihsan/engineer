@@ -13,9 +13,10 @@ use crate::engine::status::recompute_run_status;
 use crate::error::{IcmError, Result};
 use crate::model::{
     ApprovalDecision, ApprovalRecord, EdgeDef, EdgeState, GovernanceState, InternalTaskStatus,
-    ManagedTask, ManagedTaskCompletionRule, ManagedTaskStatus, NodeDef, NodeExecStatus,
-    NodeExecution, NodeKind, NodeResult, TrunkState, WorkflowRun,
+    ManagedTaskCompletionRule, ManagedTaskStatus, NodeDef, NodeExecStatus, NodeExecution, NodeKind,
+    NodeResult, TrunkState, WorkflowRun,
 };
+use crate::task_scope::{owning_node, waits_for};
 
 /// Payload supplied when submitting a candidate result to [`complete_node`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -57,7 +58,7 @@ pub(super) fn complete_node(
         )));
     }
 
-    validate_outputs_and_tasks(run, node, exec, facts.tasks, artifact_digests)?;
+    validate_outputs_and_tasks(run, facts, node, exec, artifact_digests)?;
 
     let candidate_digest = compute_candidate_digest(&input.outcome, &input.data, artifact_digests);
     if is_resubmission
@@ -238,7 +239,7 @@ pub(super) fn decide_node(
     let governance_state = match &record.decision {
         ApprovalDecision::Approved => {
             ensure_submission_unchanged(exec, &record.candidate_digest, artifact_digests)?;
-            validate_outputs_and_tasks(run, node, exec, facts.tasks, artifact_digests)?;
+            validate_outputs_and_tasks(run, facts, node, exec, artifact_digests)?;
             GovernanceState::Approved
         }
         ApprovalDecision::Rejected => GovernanceState::Rejected,
@@ -335,9 +336,9 @@ fn ensure_submission_unchanged(
 
 fn validate_outputs_and_tasks(
     run: &WorkflowRun,
+    facts: &RunFacts<'_>,
     node: &NodeDef,
     exec: &NodeExecution,
-    tasks: &[ManagedTask],
     artifact_digests: &BTreeMap<String, String>,
 ) -> Result<()> {
     // 1. Required output contracts.
@@ -397,7 +398,8 @@ fn validate_outputs_and_tasks(
     // 3. Node-scoped managed task policies.
     if let Some(policy) = &node.task_policy.managed_tasks {
         if policy.min_tasks_required > 0 {
-            let valid_origin_count = tasks
+            let valid_origin_count = facts
+                .tasks
                 .iter()
                 .filter(|t| {
                     t.meta.origin_node_id == node.id
@@ -415,14 +417,13 @@ fn validate_outputs_and_tasks(
 
         if let ManagedTaskCompletionRule::AllDone { allow_zero_done } = policy.completion_rule {
             let mut done_count = 0usize;
-            for task in tasks {
-                let in_scope = match &policy.task_group {
-                    Some(group) => task.meta.task_group.as_deref() == Some(group.as_str()),
-                    None => task.meta.executor_node_id.as_deref() == Some(node.id.as_str()),
-                };
-                if !in_scope || task.meta.status == ManagedTaskStatus::Cancelled {
+            for task in facts.tasks {
+                let is_waiting = waits_for(facts.workflow, node, task);
+                if !is_waiting || task.meta.status == ManagedTaskStatus::Cancelled {
                     continue;
                 }
+                // Says so when nobody can tell which step runs the task.
+                owning_node(facts.workflow, task)?;
                 if task.meta.status != ManagedTaskStatus::Done {
                     return Err(IcmError::ContractViolation(format!(
                         "node '{}' managed task '{}' is {:?}; AllDone requires all non-cancelled tasks Done",

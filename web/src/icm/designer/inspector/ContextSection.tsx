@@ -35,16 +35,6 @@ export function ContextSection({ node, nodes, upstreamNodes, policies, catalog, 
             : "Allows reusing prior session context instead of starting clean."
         }
       />
-      <Choice<NodeDef["context"]["drift_policy"]>
-        label="Drift policy"
-        tip="Applies to sources using 'Live with hash check'. Determines what happens if a mounted or referenced file changes after this step begins."
-        value={context.drift_policy}
-        options={[
-          ["warn_and_continue", "Warn and continue", "Logs a warning and keeps running if a live source file changes mid-step."],
-          ["block_until_refreshed", "Block until refreshed", "Stops the step until the context snapshot is refreshed."],
-        ]}
-        onChange={(drift_policy) => setContext({ drift_policy })}
-      />
       <PolicyReferences policies={policies} refs={context.policy_refs} onChange={(policy_refs) => setContext({ policy_refs })} />
       <Sources
         label="Mount"

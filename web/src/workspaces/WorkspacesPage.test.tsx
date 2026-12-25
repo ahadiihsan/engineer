@@ -11,7 +11,7 @@ const alpha: WorkspaceSummary = {
   active: true,
   targets: [{ name: "shop", path: "/code/shop", base_branch: "main", verify_cmd: null, exists: true }],
   github_projects: [],
-  dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash" },
+  dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", require_passing_check: false },
 };
 const beta: WorkspaceSummary = { ...alpha, id: "beta", targets: [{ ...alpha.targets[0], exists: false }] };
 const file = (filename: string, rest: Partial<WorkspaceFileItem> = {}): WorkspaceFileItem => ({
@@ -180,6 +180,7 @@ test("saves all changed settings together and goes back to the chat", async () =
   expect(screen.getByText("Enter a whole number from 1 to 16.")).toBeTruthy();
   expect(save().disabled).toBe(true);
   fireEvent.change(tasks(), { target: { value: "4" } });
+  fireEvent.click(screen.getByRole("switch", { name: "Require a passing check before integrating" }));
 
   await waitFor(() => expect(save().disabled).toBe(false));
   fireEvent.click(save());
@@ -191,7 +192,7 @@ test("saves all changed settings together and goes back to the chat", async () =
     body: {
       folders: ["/code/shop", "/code/api"],
       projects: [],
-      dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 4, merge_strategy: "squash" },
+      dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 4, merge_strategy: "squash", require_passing_check: true },
     },
   });
 });

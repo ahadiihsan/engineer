@@ -24,6 +24,7 @@ const DEFAULT_EXECUTION: DevExecutionConfig = {
   default_agent: { agent: "claude", model: null, thinking_level: null },
   max_parallel_tasks: 2,
   merge_strategy: "squash",
+  require_passing_check: false,
 };
 const MAX_PARALLEL_TASKS = 16;
 const PROJECT_URL = /^https:\/\/github\.com\/orgs\/([a-z\d-]+)\/projects\/([1-9]\d*)(?:\/views\/[1-9]\d*)?\/?(?:[?#].*)?$/i;
@@ -55,6 +56,7 @@ export function bodyOf({ folders, projects, execution, parallelTasks }: Settings
       default_agent: { agent, model: model?.trim() || null, thinking_level: thinking_level || null },
       max_parallel_tasks: Number(parallelTasks),
       merge_strategy: execution.merge_strategy,
+      require_passing_check: execution.require_passing_check,
     },
   };
 }

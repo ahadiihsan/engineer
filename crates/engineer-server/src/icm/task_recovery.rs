@@ -9,12 +9,13 @@ use engineer_core::config::{GlobalConfig, WorkspaceConfig};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     ManagedTask, ManagedTaskStatus, NodeDef, RunExecutionState, TaskExecRecord, TaskExecStatus,
+    WorkflowDef,
 };
 use engineer_icm::store::RunFileLock;
+use engineer_icm::task_scope::is_owned_by;
 use engineer_icm::IcmStore;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::icm::runner::task_in_node_scope;
 use crate::icm::settle::has_running_task;
 use crate::AppState;
 
@@ -82,25 +83,21 @@ fn recover_run(store: &IcmStore, work_item_id: &str, run_id: &str) -> Result<(),
     store.save_execution_state(work_item_id, run_id, &execution)
 }
 
-/// Puts the tasks of `node` whose last attempt failed or was stopped back in the
+/// Puts the tasks of a step whose last attempt failed or was stopped back in the
 /// queue and returns the ones that changed. Called when a person starts
 /// execution, never by the runner itself, so a failing task cannot loop.
 pub(super) fn requeue_stopped_tasks(
+    workflow: &WorkflowDef,
     tasks: &[ManagedTask],
     exec_state: &RunExecutionState,
-    node: &NodeDef,
+    node_id: &str,
     now: DateTime<Utc>,
 ) -> Vec<ManagedTask> {
-    let task_group = node
-        .task_policy
-        .managed_tasks
-        .as_ref()
-        .and_then(|policy| policy.task_group.as_deref());
     tasks
         .iter()
         .filter(|task| {
             task.meta.status == ManagedTaskStatus::InProgress
-                && task_in_node_scope(task, &node.id, task_group)
+                && is_owned_by(workflow, task, node_id)
                 && exec_state
                     .tasks
                     .get(&task.meta.id)

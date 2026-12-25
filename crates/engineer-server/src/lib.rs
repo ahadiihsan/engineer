@@ -436,6 +436,7 @@ mod api_tests {
                     },
                     max_parallel_tasks: 4,
                     merge_strategy: MergeStrategy::RebaseFf,
+                    require_passing_check: true,
                 }),
             }),
         )
@@ -448,6 +449,7 @@ mod api_tests {
             workspaces.0[0].dev_execution.merge_strategy,
             MergeStrategy::RebaseFf
         );
+        assert!(workspaces.0[0].dev_execution.require_passing_check);
     }
 
     #[tokio::test]

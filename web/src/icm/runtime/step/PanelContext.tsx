@@ -10,14 +10,13 @@ import { Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from 
 import { Tag } from "@/ds/Tag";
 import type { Step } from "./useStep";
 
-export function DriftWarning({ drift, blocked, onRefresh, busy }: {
-  drift: string[]; blocked: boolean; onRefresh: () => void; busy: boolean;
+export function DriftWarning({ drift, onRefresh, busy }: {
+  drift: string[]; onRefresh: () => void; busy: boolean;
 }) {
   if (!drift.length) return null;
   return <section role="status" className="flex flex-col gap-2 rounded-card bg-ink/6 p-3 text-compact font-normal text-ink">
     <h3 className="text-label">Context drift</h3>
     <ul className="list-disc ps-5">{drift.map((entry) => <li key={entry} className="break-all">{entry}</li>)}</ul>
-    {blocked && <p>This attempt blocks reads of drifted files. Restore the pinned file content, then check again.</p>}
     <Button variant="secondary" size="tiny" className="self-start" isDisabled={busy} onPress={onRefresh}>Check Context Again</Button>
   </section>;
 }
@@ -44,8 +43,7 @@ export function PanelContext({ step, context }: { step: Step; context: NodeConte
   }
   return (
     <div className="flex flex-col gap-4">
-      <DriftWarning drift={context.context_drift} blocked={context.context_snapshot.drift_policy === "block_until_refreshed"}
-        busy={action.busy} onRefresh={onRefresh} />
+      <DriftWarning drift={context.context_drift} busy={action.busy} onRefresh={onRefresh} />
       <section className="flex flex-col gap-2">
         <h3 className="text-heading">Input Artifacts</h3>
         {context.input_statuses.length ? (
