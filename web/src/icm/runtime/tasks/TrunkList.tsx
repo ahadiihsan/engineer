@@ -3,7 +3,10 @@ import type { ActorProfile, IntegrateMode, RunDetailDto, TrunkState } from "../.
 import { Button } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
 import { DeliveryModal, webUrl } from "./DeliveryModal";
+import { RunCheckButton } from "./RunCheckButton";
 import type { PanelAction } from "./taskPatch";
+import { TrunkCheckDetails } from "./TrunkCheckDetails";
+import { checkOf, integrationBlocker } from "./trunkChecks";
 import { TrunkCheckStatus } from "./TrunkCheckStatus";
 
 /** The branches that collect this run's merged tasks, and how each was delivered. */
@@ -22,6 +25,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
         <p className="text-compact font-normal text-ink-soft">No delivery trunks have been created.</p>
       )}
       {trunks.map((trunk) => {
+        const isBlocked = integrationBlocker(run, trunk) !== null;
         const link = trunk.handoff_pr_url && webUrl(trunk.handoff_pr_url);
         return (
           <article key={trunk.repo} className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-4">
@@ -30,7 +34,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               <Tag tone={trunk.integrated ? "soft" : "outline"}>
                 {trunk.integrated ? "Integrated" : "Pending integration"}
               </Tag>
-              {!trunk.integrated && <TrunkCheckStatus check={run.trunk_checks[trunk.repo]} />}
+              {!trunk.integrated && <TrunkCheckStatus check={checkOf(run, trunk)} />}
             </div>
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-compact font-normal">
               <dt className="text-ink-soft">Base branch</dt>
@@ -50,11 +54,13 @@ export function TrunkList({ workspaceId, run, actors, action }: {
                 )}
               </dd>
             </dl>
+            <TrunkCheckDetails run={run} trunk={trunk} />
             <div className="flex flex-wrap gap-2">
+              <RunCheckButton workspaceId={workspaceId} run={run} trunk={trunk} action={action} />
               <Button
                 variant="secondary"
                 size="small"
-                isDisabled={action.busy || trunk.integrated}
+                isDisabled={action.busy || trunk.integrated || isBlocked}
                 onPress={() => setDelivery({ trunk, mode: "merge" })}
               >
                 Integrate (Merge)
@@ -62,7 +68,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               <Button
                 variant="secondary"
                 size="small"
-                isDisabled={action.busy}
+                isDisabled={action.busy || isBlocked}
                 onPress={() => setDelivery({ trunk, mode: "pr_export" })}
               >
                 Record PR Handoff

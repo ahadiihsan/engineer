@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState } from "react";
 import { Button } from "@/ds/Button";
 import { Select } from "@/ds/Select";
+import { ChecksSection } from "../settings/ChecksSection";
 import { ExecutionSection } from "../settings/ExecutionSection";
 import { FoldersSection } from "../settings/FoldersSection";
 import { ProjectsSection } from "../settings/ProjectsSection";
@@ -18,9 +19,10 @@ type Story = StoryObj;
 const nothing = () => {};
 const DRAFT: SettingsDraft = {
   folders: ["/code/shop", "/code/shop-emails"],
+  checkCommands: { "/code/shop": "npm ci && npm test" },
   projects: [{ title: "Shop roadmap", url: "https://github.com/orgs/example/projects/3" }],
   projectAddress: "",
-  execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", require_passing_check: false },
+  execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", check_automatically: true, require_passing_check: false },
   parallelTasks: "2",
 };
 
@@ -70,4 +72,10 @@ function ExecutionDemo() {
     />
   );
 }
+function ChecksDemo() {
+  const { draft, change } = useDemoDraft();
+  return <ChecksSection draft={draft} onChange={change} />;
+}
+export const Checks: Story = { render: () => <ChecksDemo /> };
+
 export const DevExecution: Story = { render: () => <ExecutionDemo /> };

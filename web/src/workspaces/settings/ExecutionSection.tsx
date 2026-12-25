@@ -1,9 +1,8 @@
 import { useId, type ReactNode } from "react";
 import { Select } from "@/ds/Select";
-import { Switch } from "@/ds/Switch";
 import { TextField } from "@/ds/TextField";
 import type { DevExecutionConfig, MergeStrategy } from "../../types";
-import { SettingsCard, SettingsSection } from "./SettingsSection";
+import { SettingsSection } from "./SettingsSection";
 import { parallelTasksError, type ChangeDraft, type SettingsDraft } from "./settingsDraft";
 
 const AGENTS = [
@@ -18,7 +17,6 @@ const MERGE_STRATEGIES: { id: MergeStrategy; label: string }[] = [
   { id: "rebase_ff", label: "Rebase fast-forward" },
   { id: "merge", label: "Merge commit" },
 ];
-const CHECK_TITLE = "Require a passing check before integrating";
 
 interface ExecutionSectionProps {
   draft: SettingsDraft;
@@ -33,7 +31,6 @@ export function ExecutionSection({ draft, onChange, renderModelControl, isDisabl
   const { execution, parallelTasks } = draft;
   const { agent } = execution.default_agent;
   const modelLabel = useId();
-  const checkHelp = useId();
   const set = (change: Partial<DevExecutionConfig>) => onChange((prev) => ({ execution: { ...prev.execution, ...change } }));
   const agents = AGENTS.some(({ id }) => id === agent) ? AGENTS : [...AGENTS, { id: agent, label: agent }];
 
@@ -67,22 +64,6 @@ export function ExecutionSection({ draft, onChange, renderModelControl, isDisabl
           onChange={(merge_strategy) => set({ merge_strategy })}
         />
       </div>
-      <SettingsCard
-        title={CHECK_TITLE}
-        details={
-          <span id={checkHelp} className="text-caption font-normal text-ink-soft">
-            An ICM run is only integrated when its current code passed the repository&apos;s <code>verify_cmd</code>.
-          </span>
-        }
-      >
-        <Switch
-          aria-label={CHECK_TITLE}
-          aria-describedby={checkHelp}
-          isSelected={execution.require_passing_check}
-          isDisabled={isDisabled}
-          onChange={(require_passing_check) => set({ require_passing_check })}
-        />
-      </SettingsCard>
     </SettingsSection>
   );
 }

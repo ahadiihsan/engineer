@@ -5,6 +5,7 @@ const CHECKS: Record<TrunkCheck, { label: string; state: State }> = {
   passed: { label: "Check passed", state: "done" },
   failed: { label: "Check failed", state: "failed" },
   outdated: { label: "Check outdated", state: "idle" },
+  running: { label: "Checking…", state: "live" },
   not_checked: { label: "Not checked", state: "idle" },
   no_command: { label: "No check command", state: "idle" },
 };

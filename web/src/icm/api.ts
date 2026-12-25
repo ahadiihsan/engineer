@@ -690,6 +690,14 @@ export function mergeTask(
   );
 }
 
+/** Starts the check of the code on a trunk. The answer comes before the result does. */
+export function checkTrunk(workspace: string, runId: string, repo: string, query?: RunLookupQuery): Promise<RunDetailDto> {
+  return requestJson<RunDetailDto>(
+    `/api/icm/workspaces/${enc(workspace)}/runs/${enc(runId)}/trunks/${enc(repo)}/check${runLookupQs(query)}`,
+    { method: "POST" },
+  );
+}
+
 export function integrateTrunk(
   workspace: string,
   runId: string,

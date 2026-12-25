@@ -1,6 +1,9 @@
 import { useState } from "react";
 import type { IntegrateMode, TrunkState } from "../../types";
 import { DeliveryModal } from "../tasks/DeliveryModal";
+import { RunCheckButton } from "../tasks/RunCheckButton";
+import { TrunkCheckDetails } from "../tasks/TrunkCheckDetails";
+import { checkOf, integrationBlocker } from "../tasks/trunkChecks";
 import { TrunkCheckStatus } from "../tasks/TrunkCheckStatus";
 import { Button } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
@@ -27,19 +30,21 @@ export function TrunkIntegration({ step }: { step: Step }) {
                 <Tag tone={trunk.integrated ? "soft" : "outline"}>
                   {trunk.integrated ? "Integrated" : "Pending integration"}
                 </Tag>
-                {!trunk.integrated && <TrunkCheckStatus check={run.trunk_checks[trunk.repo]} />}
+                {!trunk.integrated && <TrunkCheckStatus check={checkOf(run, trunk)} />}
               </div>
             </div>
+            <TrunkCheckDetails run={run} trunk={trunk} />
             <div className="flex flex-wrap items-center justify-between gap-2 text-caption font-normal text-ink-soft">
               <span>
                 Merged tasks: {trunk.merged_tasks.length > 0 ? trunk.merged_tasks.join(", ") : "None"}
                 {trunk.handoff_pr_url ? ` · PR: ${trunk.handoff_pr_url}` : ""}
               </span>
               <div className="flex flex-wrap gap-2">
+                <RunCheckButton workspaceId={workspaceId} run={run} trunk={trunk} action={action} />
                 <Button
                   size="small"
                   variant="secondary"
-                  isDisabled={action.busy || trunk.integrated}
+                  isDisabled={action.busy || trunk.integrated || integrationBlocker(run, trunk) !== null}
                   onPress={() => setSelection({ trunk, mode: "merge" })}
                 >
                   Integrate (Merge)
@@ -47,7 +52,7 @@ export function TrunkIntegration({ step }: { step: Step }) {
                 <Button
                   size="small"
                   variant="secondary"
-                  isDisabled={action.busy}
+                  isDisabled={action.busy || integrationBlocker(run, trunk) !== null}
                   onPress={() => setSelection({ trunk, mode: "pr_export" })}
                 >
                   Record PR Handoff

@@ -11,7 +11,7 @@ const alpha: WorkspaceSummary = {
   active: true,
   targets: [{ name: "shop", path: "/code/shop", base_branch: "main", verify_cmd: null, exists: true }],
   github_projects: [],
-  dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", require_passing_check: false },
+  dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 2, merge_strategy: "squash", check_automatically: true, require_passing_check: false },
 };
 const beta: WorkspaceSummary = { ...alpha, id: "beta", targets: [{ ...alpha.targets[0], exists: false }] };
 const file = (filename: string, rest: Partial<WorkspaceFileItem> = {}): WorkspaceFileItem => ({
@@ -95,7 +95,7 @@ test("shows the chat, files or settings beside the list", async () => {
   press("Actions for alpha");
   fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
   expect(screen.getAllByRole("heading", { level: 3 }).map(({ textContent }) => textContent)).toEqual([
-    "Internal storage", "Source folders", "GitHub organization Projects", "Dev Execution",
+    "Internal storage", "Source folders", "GitHub organization Projects", "Dev Execution", "Checks",
   ]);
   press("Manage files");
   expect(await screen.findByRole("heading", { name: /alpha files/ })).toBeTruthy();
@@ -180,7 +180,14 @@ test("saves all changed settings together and goes back to the chat", async () =
   expect(screen.getByText("Enter a whole number from 1 to 16.")).toBeTruthy();
   expect(save().disabled).toBe(true);
   fireEvent.change(tasks(), { target: { value: "4" } });
+  expect(screen.getByRole<HTMLInputElement>("switch", { name: "Run the check automatically" }).checked).toBe(true);
+  fireEvent.click(screen.getByRole("switch", { name: "Run the check automatically" }));
+  const command = field("Check command for shop");
+  expect(screen.getAllByText(/ecplane does not check this repository/)).toHaveLength(2);
   fireEvent.click(screen.getByRole("switch", { name: "Require a passing check before integrating" }));
+  expect(screen.getAllByText(/cannot be integrated/)).toHaveLength(2);
+  fireEvent.change(command, { target: { value: " npm test " } });
+  expect(screen.getAllByText(/cannot be integrated/)).toHaveLength(1);
 
   await waitFor(() => expect(save().disabled).toBe(false));
   fireEvent.click(save());
@@ -192,7 +199,8 @@ test("saves all changed settings together and goes back to the chat", async () =
     body: {
       folders: ["/code/shop", "/code/api"],
       projects: [],
-      dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 4, merge_strategy: "squash", require_passing_check: true },
+      check_commands: { "/code/shop": "npm test", "/code/api": "" },
+      dev_execution: { default_agent: { agent: "claude", model: null, thinking_level: null }, max_parallel_tasks: 4, merge_strategy: "squash", check_automatically: false, require_passing_check: true },
     },
   });
 });

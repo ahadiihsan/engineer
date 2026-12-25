@@ -42,6 +42,8 @@ export interface DevExecutionConfig {
   default_agent: AgentProfile;
   max_parallel_tasks: number;
   merge_strategy: MergeStrategy;
+  /** Checks merged work once nothing is left to merge. */
+  check_automatically: boolean;
   require_passing_check: boolean;
 }
 

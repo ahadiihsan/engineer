@@ -78,7 +78,7 @@ impl TrunkCheck {
             Self::Failed => "failed its check; fix the code and run the check again",
             Self::Outdated => "changed after its check; run the check again",
             Self::NoCommand => {
-                "has no check command; set `verify_cmd` for the repository in the workspace settings"
+                "has no check command; set one for the repository in the workspace settings"
             }
         };
         Err(ApiError::conflict(format!(
