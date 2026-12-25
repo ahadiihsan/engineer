@@ -11,6 +11,7 @@ mod digest;
 pub mod evaluator;
 mod finish;
 mod join;
+mod merged_work;
 mod next_actions;
 mod propagate;
 mod redo;
@@ -18,7 +19,7 @@ mod status;
 mod work;
 
 pub use apply::apply;
-pub use command::{Applied, NodeAction, RunCommand, RunEffect, RunFacts, Waiver};
+pub use command::{Applied, NodeAction, RunCommand, RunEffect, RunFacts, TaskDecision, Waiver};
 pub use digest::compute_candidate_digest;
 pub use evaluator::{evaluate_condition, EvalContext};
 pub use finish::CompleteNodeInput;

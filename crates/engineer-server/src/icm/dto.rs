@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use engineer_core::config::MergeStrategy;
+use engineer_icm::engine::TaskDecision;
 use engineer_icm::model::{
     ApprovalDecision, ApprovalRecord, CancelReason, ContextPolicyDef, ContextSnapshot, DriftPolicy,
     EnforcementLevel, GovernanceState, IcmWorkItem, InternalTask, InternalTaskStatus, ManagedTask,
@@ -305,19 +306,10 @@ pub(crate) struct CreateManagedTaskRequest {
     pub(crate) task: NewTask,
 }
 
-/// Reconciliation decision for a task marked `ReconciliationRequired` after rewind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReconcileTaskAction {
-    Retain,
-    Rework,
-    Cancel,
-}
-
 /// Request body for `POST .../runs/{run_id}/tasks/{task_id}/reconcile`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ReconcileTaskRequest {
-    pub(crate) action: ReconcileTaskAction,
+    pub(crate) action: TaskDecision,
     pub(crate) actor_id: String,
 }
 

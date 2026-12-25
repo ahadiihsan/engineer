@@ -14,15 +14,17 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use engineer_core::config::WorkspaceConfig;
 use engineer_icm::context::validate_task_target_subset;
+use engineer_icm::engine::{RunCommand, TaskDecision};
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
     unsatisfied_task_dependencies, ContextSnapshot, ManagedTask, ManagedTaskStatus,
     ScopeExceptionRecord, TaskDiffStats, TaskExecRecord, TaskExecStatus, TrunkState,
 };
 use engineer_icm::task_scope::{owning_node, task_repo};
-use engineer_icm::TaskChanges;
+use engineer_icm::{OpenRun, TaskChanges};
 
 use crate::http::ApiError;
 use crate::icm::auto_finish::{complete_when_all_kept, complete_when_all_merged, FinishedBy};
@@ -31,8 +33,8 @@ use crate::icm::check_runner::start_check;
 use crate::icm::dto::{
     CreateManagedTaskRequest, ExecuteTaskRequest, ExecutionControlResponse, IntegrateMode,
     IntegrateTrunkRequest, IntegrateTrunkResponse, MergeTaskRequest, MergeTaskResponse,
-    ReconcileTaskAction, ReconcileTaskRequest, ReviseScopeRequest, ReviseScopeResponse,
-    RunDetailDto, RunLookupQuery, StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
+    ReconcileTaskRequest, ReviseScopeRequest, ReviseScopeResponse, RunDetailDto, RunLookupQuery,
+    StartExecutionRequest, StopExecutionRequest, TaskDiffResponse,
 };
 use crate::icm::git::{
     compute_task_diff, ensure_worktree_fully_committed, integrate_trunk_to_base, merge_task_branch,
@@ -273,62 +275,23 @@ async fn reconcile_task_handler(
 
     let key = RunKey::new(&workspace, &work_item_id, &run_id);
     let (_inproc, mut open) = open_run(&state, &key, &store).await?;
-    let mut task = open
+    let now = Utc::now();
+    let command = RunCommand::DecideTask {
+        task_id: task_id.clone(),
+        decision: body.action,
+        actor_id: actor_id.clone(),
+    };
+    let applied = open.apply(command, now).map_err(icm_err_to_api)?;
+    if body.action == TaskDecision::Rework {
+        clear_for_rework(&ws, &mut open, &task_id, now)?;
+    }
+    open.commit(&applied).map_err(icm_err_to_api)?;
+    let task = open
         .required_task(&task_id)
         .map_err(icm_err_to_api)?
         .clone();
 
-    if task.meta.status != ManagedTaskStatus::ReconciliationRequired {
-        return Err(icm_err_to_api(IcmError::InvalidTransition(format!(
-            "cannot reconcile task '{task_id}' from status {:?}; expected ReconciliationRequired",
-            task.meta.status
-        ))));
-    }
-
-    let now = Utc::now();
-    match body.action {
-        ReconcileTaskAction::Retain => {
-            // Merged work that is kept is still on the trunk, so there is nothing left to merge.
-            task.meta.status = if open.is_merged(&task_id) {
-                ManagedTaskStatus::Done
-            } else if task.meta.executor_node_id.is_some() {
-                ManagedTaskStatus::Assigned
-            } else {
-                ManagedTaskStatus::Open
-            };
-            task.meta.retained_in_epoch = Some(open.run.epoch);
-        }
-        ReconcileTaskAction::Rework => {
-            task.meta.status = ManagedTaskStatus::Open;
-            task.meta.retained_in_epoch = Some(open.run.epoch);
-            let mut exec_state = open.execution.clone();
-            if let Some(rec) = exec_state.tasks.get_mut(&task_id) {
-                if rec.status != TaskExecStatus::Running {
-                    if rec.status == TaskExecStatus::Merged {
-                        let repo = rec.repo.as_deref().unwrap_or_default();
-                        let (repo_path, _) = resolve_ws_target(&ws, repo)?;
-                        set_merged_branch_aside(&repo_path, &run_id, &task_id)
-                            .map_err(ApiError::conflict)?;
-                        rec.branch = None;
-                        rec.worktree_path = None;
-                    }
-                    rec.status = TaskExecStatus::Idle;
-                    rec.scope_violations.clear();
-                    rec.last_error = None;
-                    rec.updated_at = Some(now);
-                    open.save_execution(exec_state).map_err(icm_err_to_api)?;
-                }
-            }
-        }
-        ReconcileTaskAction::Cancel => {
-            task.meta.status = ManagedTaskStatus::Cancelled;
-            task.meta.retained_in_epoch = None;
-        }
-    }
-    task.meta.updated_at = now;
-    open.save_task(&task).map_err(icm_err_to_api)?;
-
-    if body.action != ReconcileTaskAction::Rework {
+    if body.action != TaskDecision::Rework {
         if let Ok(owner) = owning_node(&open.workflow, &task).map(|owner| owner.id.clone()) {
             let by = FinishedBy {
                 actor_id,
@@ -339,6 +302,34 @@ async fn reconcile_task_handler(
     }
     settle(&state, &key, &mut open, now).await;
     Ok(Json(task))
+}
+
+/// Forgets how the last work on a task went, so that an agent can start on it again.
+fn clear_for_rework(
+    ws: &WorkspaceConfig,
+    open: &mut OpenRun<'_>,
+    task_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let mut execution = open.execution.clone();
+    let Some(record) = execution.tasks.get_mut(task_id) else {
+        return Ok(());
+    };
+    if record.status == TaskExecStatus::Running {
+        return Ok(());
+    }
+    if record.status == TaskExecStatus::Merged {
+        let repo = record.repo.as_deref().unwrap_or_default();
+        let (repo_path, _) = resolve_ws_target(ws, repo)?;
+        set_merged_branch_aside(&repo_path, &open.run.id, task_id).map_err(ApiError::conflict)?;
+        record.branch = None;
+        record.worktree_path = None;
+    }
+    record.status = TaskExecStatus::Idle;
+    record.scope_violations.clear();
+    record.last_error = None;
+    record.updated_at = Some(now);
+    open.save_execution(execution).map_err(icm_err_to_api)
 }
 
 async fn revise_scope_handler(

@@ -10,13 +10,14 @@ use crate::engine::attempt::{
 use crate::engine::command::RunFacts;
 use crate::engine::finish::collect_completed_artifacts;
 use crate::engine::join::{needs_given_up_branches, settle_downstream_joins, was_given_up};
+use crate::engine::merged_work::ask_about_sent_back;
 use crate::engine::propagate::{handle_activated_target, handle_not_taken_target, propagate};
 use crate::engine::status::{is_left_behind, recompute_run_status};
 use crate::error::{IcmError, Result};
 use crate::model::{
     CancelReason, EdgeKind, EdgeState, GovernanceState, ManagedTask, ManagedTaskStatus, NodeDef,
-    NodeExecStatus, NodeExecution, NodeKind, NodeResult, ReconciliationItem, RevisionRecord,
-    RunExecutionState, WorkflowDef, WorkflowRun,
+    NodeExecStatus, NodeExecution, NodeKind, NodeResult, RevisionRecord, RunExecutionState,
+    WorkflowDef, WorkflowRun,
 };
 use crate::task_scope::owning_node;
 use crate::validate::{forward_ancestors, forward_descendants};
@@ -365,8 +366,8 @@ fn outcome_of(
 /// `run.epoch`, superseding `target_node_id` and its forward descendants
 /// (preserving unaffected ancestors and independent parallel branches), marking
 /// managed tasks affected via **either origin or owner** as
-/// [`ManagedTaskStatus::ReconciliationRequired`], and recording already-merged
-/// trunk commits in `run.reconciliation_items`.
+/// [`ManagedTaskStatus::ReconciliationRequired`], and asking about the work they
+/// already merged in `run.reconciliation_items`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn request_revision(
     run: &mut WorkflowRun,
@@ -386,8 +387,6 @@ pub(super) fn request_revision(
 
     let mut affected = forward_descendants(wf, target_node_id);
     affected.insert(target_node_id.to_owned());
-
-    let new_epoch = run.epoch + 1;
 
     // Identify and mark affected managed tasks (origin, owner or exec_state record).
     let mut known_task_ids = BTreeSet::new();
@@ -412,28 +411,6 @@ pub(super) fn request_revision(
         }
     }
 
-    // Record merged trunk commits belonging to affected (or untracked) tasks.
-    for (repo, trunk) in &exec_state.trunks {
-        for merged_task_id in &trunk.merged_tasks {
-            let is_affected_or_unknown = affected_task_ids.contains(merged_task_id)
-                || !known_task_ids.contains(merged_task_id);
-            if is_affected_or_unknown {
-                run.reconciliation_items.push(ReconciliationItem {
-                    id: format!("reconcile-e{new_epoch}-{repo}-{merged_task_id}"),
-                    epoch: new_epoch,
-                    kind: "merged_commit".to_owned(),
-                    description: format!(
-                        "Task '{merged_task_id}' was already merged into trunk '{}' (repo '{repo}') before revision to '{target_node_id}'",
-                        trunk.trunk_branch
-                    ),
-                    resolved: false,
-                    resolution_note: None,
-                    resolved_by: None,
-                });
-            }
-        }
-    }
-
     let new_attempt = apply_revision_graph(
         run,
         wf,
@@ -444,6 +421,19 @@ pub(super) fn request_revision(
         actor_id,
         now,
     )?;
+
+    // Merged work of affected (or unknown) tasks is still on the trunk, so somebody has to decide.
+    for trunk in exec_state.trunks.values() {
+        for task_id in &trunk.merged_tasks {
+            if known_task_ids.contains(task_id) && !affected_task_ids.contains(task_id) {
+                continue;
+            }
+            let is_cancelled = tasks.iter().any(|task| {
+                task.meta.id == *task_id && task.meta.status == ManagedTaskStatus::Cancelled
+            });
+            ask_about_sent_back(run, trunk, task_id, is_cancelled, target_node_id);
+        }
+    }
     run.updated_at = now;
     recompute_run_status(run, wf);
     Ok(new_attempt)

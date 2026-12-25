@@ -462,6 +462,9 @@ export interface ReconciliationItem {
   id: string;
   epoch: number;
   kind: string;
+  /** The task whose merged work this is about, and the repository it is in. */
+  task_id?: string | null;
+  repo?: string | null;
   description: string;
   resolved: boolean;
   resolution_note?: string | null;
