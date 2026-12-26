@@ -1,5 +1,5 @@
-//! HTTP and WebSocket routes for workspace sessions, work-item sessions,
-//! interactive PTY terminals, and structured agent chat streams.
+//! HTTP and WebSocket routes for workspace sessions, work-item sessions and
+//! structured agent chat streams.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,16 +15,16 @@ use engineer_core::execution::{load_execution_state, save_execution_state};
 use engineer_core::manifest::build_context_manifest;
 use engineer_core::playbook::{intake_prompt, workspace_prompt};
 use engineer_core::sessions::{
-    create_session, create_session_with_metadata, create_session_with_mode, delete_session,
-    get_session_record, list_sessions, read_session_log, reopen_session, set_session_archived,
-    update_session_title, validate_session_id, SessionMode, SessionRecord, SessionStatus,
+    create_session_with_metadata, create_session_with_mode, delete_session, get_session_record,
+    list_sessions, read_session_log, reopen_session, set_session_archived, update_session_title,
+    validate_session_id, SessionMode, SessionRecord, SessionStatus,
 };
 use engineer_core::state::{load_work_item_for_review, Stage, TicketMeta, TicketStatus, WorkItem};
 use serde::{Deserialize, Serialize};
 
 use crate::http::workspace::{load_ws, WorkspaceQuery};
 use crate::http::{lock_unpoisoned, ApiError};
-use crate::{chat, git_worktree, orchestrator, pty, usage, AppState};
+use crate::{chat, git_worktree, orchestrator, usage, AppState};
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -73,13 +73,11 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             "/api/work-items/{id}/sessions/{sid}/kill",
             post(post_kill_session),
         )
-        .route("/api/pty", get(ws_pty))
-        .route("/api/terminal", get(ws_terminal))
         .route("/api/chat", get(ws_chat))
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct PtyQuery {
+pub(crate) struct ChatQuery {
     pub(crate) workspace: String,
     pub(crate) runner: Option<String>,
     pub(crate) item: Option<String>,
@@ -279,12 +277,8 @@ async fn get_sessions(
     let item = load_work_item_for_review(&ws, &id)?;
     let mut sessions = list_sessions(&item.dir)?;
     for s in &mut sessions {
-        let pty_key = pty::SessionHub::key(&q.workspace, &id, &s.id);
         let chat_key = chat::ChatHub::key(&q.workspace, &id, &s.id);
-        if s.status == SessionStatus::Running
-            && !state.hub.is_alive(&pty_key)
-            && !state.chat_hub.is_alive(&chat_key)
-        {
+        if s.status == SessionStatus::Running && !state.chat_hub.is_alive(&chat_key) {
             s.status = SessionStatus::Closed;
         }
         s.empty = session_is_empty(&item.dir, s);
@@ -293,7 +287,7 @@ async fn get_sessions(
 }
 
 pub(crate) fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
-    if rec.mode == SessionMode::Chat || rec.log_file.ends_with(".chat.jsonl") {
+    if rec.is_chat() {
         return !chat::has_saved_messages(item_dir, &rec.id);
     }
     read_session_log(item_dir, &rec.id)
@@ -301,11 +295,10 @@ pub(crate) fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
         .unwrap_or(true)
 }
 
-fn latest_empty_session_for_launch(
+pub(super) fn latest_empty_session_for_launch(
     item_dir: &Path,
     item: &WorkItem,
-    q: &PtyQuery,
-    mode: SessionMode,
+    q: &ChatQuery,
 ) -> Option<SessionRecord> {
     if q.resume_session.is_some() || q.attach.is_some() {
         return None;
@@ -321,10 +314,7 @@ fn latest_empty_session_for_launch(
         .ok()?
         .into_iter()
         .find(|s| !s.archived && s.stage == stage && s.ticket == ticket)?;
-    if latest.mode != mode {
-        return None;
-    }
-    session_is_empty(item_dir, &latest).then_some(latest)
+    (latest.is_chat() && session_is_empty(item_dir, &latest)).then_some(latest)
 }
 
 async fn post_kill_session(
@@ -334,10 +324,8 @@ async fn post_kill_session(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     let item = load_work_item_for_review(&ws, &id)?;
-    let pty_key = pty::SessionHub::key(&q.workspace, &id, &sid);
     let chat_key = chat::ChatHub::key(&q.workspace, &id, &sid);
-    let killed = state.hub.kill(&pty_key, &item.dir, &sid)
-        || state.chat_hub.kill(&chat_key, &item.dir, &sid);
+    let killed = state.chat_hub.kill(&chat_key, &item.dir, &sid);
     Ok(Json(serde_json::json!({ "killed": killed, "id": sid })))
 }
 
@@ -455,9 +443,7 @@ pub(crate) fn prepare_session_launch(
     ws: &WorkspaceConfig,
     item: &mut WorkItem,
     item_id: String,
-    q: PtyQuery,
-    mode: SessionMode,
-    default_runner: &str,
+    q: ChatQuery,
 ) -> Result<PreparedSession, ApiError> {
     let previous = q
         .resume_session
@@ -469,6 +455,12 @@ pub(crate) fn prepare_session_launch(
                 .ok_or_else(|| ApiError::not_found(format!("Session `{id}` was not found")))
         })
         .transpose()?;
+    if let Some(old) = previous.as_ref().filter(|session| !session.is_chat()) {
+        return Err(ApiError::conflict(format!(
+            "Session `{}` ran in the terminal, which ecplane no longer has. You can still read it. Start a new session to go on.",
+            old.id
+        )));
+    }
     let previous_empty = previous
         .as_ref()
         .is_some_and(|p| session_is_empty(&item.dir, p));
@@ -487,8 +479,8 @@ pub(crate) fn prepare_session_launch(
         .as_ref()
         .map(|s| s.runner.clone())
         .or(q.runner)
-        .unwrap_or_else(|| default_runner.to_string());
-    if mode == SessionMode::Chat && !chat::supports_chat_mode(&runner) {
+        .unwrap_or_else(|| "claude".to_string());
+    if !chat::supports_chat_mode(&runner) {
         return Err(ApiError::bad_request(format!(
             "Runner `{runner}` does not support Chat Mode"
         )));
@@ -587,10 +579,8 @@ pub(crate) fn prepare_session_launch(
     };
     let session = if let Some(prev) = &previous {
         reopen_session(&item.dir, &prev.id)?
-    } else if mode == SessionMode::Chat {
-        create_session_with_mode(&item.dir, stage, ticket, &runner, SessionMode::Chat)?
     } else {
-        create_session(&item.dir, stage, ticket, &runner)?
+        create_session_with_mode(&item.dir, stage, ticket, &runner, SessionMode::Chat)?
     };
     let (effective_model, effective_thinking_level) = if let Some(previous) = &previous {
         (previous.model.clone(), previous.thinking_level.clone())
@@ -636,160 +626,10 @@ pub(crate) fn prepare_session_launch(
     })
 }
 
-async fn ws_pty(
-    ws_upgrade: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    Query(mut q): Query<PtyQuery>,
-) -> Result<Response, ApiError> {
-    let ws = load_ws(&state, &q.workspace)?;
-    let item_id = q.item.clone().ok_or_else(|| {
-        ApiError::bad_request(
-            "PTY session must be bound to a Work Item (`item` query param)".to_string(),
-        )
-    })?;
-    let mut item = load_work_item_for_review(&ws, &item_id)?;
-    if item.readme.meta.draft {
-        return Err(ApiError::conflict(
-            "Move the draft to Planning before starting an agent session".to_string(),
-        ));
-    }
-    if let Some(attach_sid) = q.attach.as_deref() {
-        let key = pty::SessionHub::key(&q.workspace, &item_id, attach_sid);
-        if let Some(running) = state.hub.get(&key) {
-            let session_id = attach_sid.to_string();
-            return Ok(ws_upgrade
-                .on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
-        }
-        return Err(ApiError::not_found(format!(
-            "Running session `{attach_sid}` is no longer active"
-        )));
-    }
-    if let Some(resume_sid) = q.resume_session.as_deref() {
-        let key = pty::SessionHub::key(&q.workspace, &item_id, resume_sid);
-        if let Some(running) = state.hub.get(&key) {
-            let session_id = resume_sid.to_string();
-            return Ok(ws_upgrade
-                .on_upgrade(move |socket| pty::attach_pty_socket(socket, running, session_id)));
-        }
-    }
-    if q.resume_session.is_none() {
-        if let Some(reusable) =
-            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Terminal)
-        {
-            let key = pty::SessionHub::key(&q.workspace, &item_id, &reusable.id);
-            if let Some(running) = state.hub.get(&key) {
-                return Ok(ws_upgrade.on_upgrade(move |socket| {
-                    pty::attach_pty_socket(socket, running, reusable.id)
-                }));
-            }
-            q.resume_session = Some(reusable.id);
-        }
-    }
-
-    let prep = prepare_session_launch(
-        &state,
-        &ws,
-        &mut item,
-        item_id,
-        q,
-        SessionMode::Terminal,
-        "shell",
-    )?;
-    let cfg = pty::PtyLaunchConfig {
-        workspace: prep.workspace_name,
-        cwd: prep.cwd,
-        runner: prep.runner,
-        session_id: prep.session_id,
-        item_id: prep.item_id,
-        stage: prep.stage.map(|s| s.as_str().to_string()),
-        item_dir: prep.item_dir,
-        artifacts_dir: prep.artifacts_dir,
-        extra_source_dirs: prep.extra_source_dirs,
-        seed_prompt: (!prep.resume).then_some(prep.seed_prompt),
-        resume: prep.resume,
-        sql_mcp_enabled: prep.sql_mcp_enabled,
-        sql_mcp_internal: prep.sql_mcp_internal,
-    };
-    let hub = Arc::clone(&state.hub);
-
-    Ok(ws_upgrade.on_upgrade(move |socket| pty::handle_pty_socket(socket, cfg, hub)))
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalQuery {
-    workspace: String,
-    id: Option<String>,
-    title: Option<String>,
-    cwd: Option<String>,
-    attach: Option<String>,
-}
-
-async fn ws_terminal(
-    ws_upgrade: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<TerminalQuery>,
-) -> Result<Response, ApiError> {
-    let ws = load_ws(&state, &q.workspace)?;
-    if let Some(attach_id) = q.attach.as_deref() {
-        if let Some(running) = state.terminal_hub.get(&q.workspace, attach_id) {
-            return Ok(
-                ws_upgrade.on_upgrade(move |socket| pty::attach_terminal_socket(socket, running))
-            );
-        }
-        return Err(ApiError::not_found(format!(
-            "Terminal `{attach_id}` is no longer active"
-        )));
-    }
-
-    let id =
-        q.id.map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("term-{}", chrono::Utc::now().timestamp_millis()));
-
-    if let Some(existing) = state.terminal_hub.get(&q.workspace, &id) {
-        return Ok(
-            ws_upgrade.on_upgrade(move |socket| pty::attach_terminal_socket(socket, existing))
-        );
-    }
-
-    let cwd = q
-        .cwd
-        .as_deref()
-        .and_then(|requested| {
-            let trimmed = requested.trim();
-            ws.targets
-                .iter()
-                .find(|t| t.name == trimmed || t.path.to_string_lossy() == trimmed)
-                .map(|t| t.path.clone())
-        })
-        .or_else(|| ws.targets.first().map(|t| t.path.clone()))
-        .unwrap_or_else(|| ws.artifacts_dir.clone());
-
-    let default_title = cwd
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "Terminal".to_string());
-    let title = q
-        .title
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_title);
-
-    let cfg = pty::TerminalLaunchConfig {
-        workspace: q.workspace,
-        id,
-        title,
-        cwd,
-    };
-    let hub = Arc::clone(&state.terminal_hub);
-    Ok(ws_upgrade.on_upgrade(move |socket| pty::handle_terminal_socket(socket, cfg, hub)))
-}
-
 pub(crate) fn workspace_chat_preferences(
     global: &GlobalConfig,
     runner: &str,
-    query: &PtyQuery,
+    query: &ChatQuery,
     previous: Option<&SessionRecord>,
 ) -> (Option<String>, Option<String>) {
     let model = query
@@ -812,7 +652,7 @@ pub(crate) fn workspace_chat_preferences(
 async fn ws_chat(
     ws_upgrade: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    Query(mut q): Query<PtyQuery>,
+    Query(mut q): Query<ChatQuery>,
 ) -> Result<Response, ApiError> {
     let ws = load_ws(&state, &q.workspace)?;
     if q.scope.as_deref() == Some("workspace") {
@@ -980,9 +820,7 @@ async fn ws_chat(
         }
     }
     if q.resume_session.is_none() {
-        if let Some(reusable) =
-            latest_empty_session_for_launch(&item.dir, &item, &q, SessionMode::Chat)
-        {
+        if let Some(reusable) = latest_empty_session_for_launch(&item.dir, &item, &q) {
             let workspace_name = q.workspace.clone();
             let key = chat::ChatHub::key(&workspace_name, &item_id, &reusable.id);
             if let Some(running) = state.chat_hub.get(&key) {
@@ -994,15 +832,7 @@ async fn ws_chat(
         }
     }
 
-    let prep = prepare_session_launch(
-        &state,
-        &ws,
-        &mut item,
-        item_id,
-        q,
-        SessionMode::Chat,
-        "claude",
-    )?;
+    let prep = prepare_session_launch(&state, &ws, &mut item, item_id, q)?;
     let managed_task = if prep.stage == Some(Stage::Dev) {
         load_execution_state(&prep.item_dir)?
             .tickets

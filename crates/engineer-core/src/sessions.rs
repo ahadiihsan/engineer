@@ -9,7 +9,7 @@ use crate::state::Stage;
 
 static SESSION_INDEX_LOCK: Mutex<()> = Mutex::new(());
 
-/// Lifecycle status of a Work Item agent/terminal session.
+/// Lifecycle status of a Work Item agent session.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
@@ -18,6 +18,10 @@ pub enum SessionStatus {
 }
 
 /// Execution mode of a Work Item agent session.
+///
+/// ecplane no longer starts sessions in a terminal. `Terminal` stays so that older session
+/// lists still load and their transcripts can be read. It is the default because the oldest
+/// records do not name a mode.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
@@ -63,22 +67,19 @@ pub struct SessionRecord {
     pub empty: bool,
 }
 
+impl SessionRecord {
+    /// False for an old terminal session, which can be read but not continued.
+    pub fn is_chat(&self) -> bool {
+        self.mode == SessionMode::Chat || self.log_file.ends_with(".chat.jsonl")
+    }
+}
+
 /// Lists all recorded sessions for a Work Item, newest first.
 pub fn list_sessions(item_dir: &Path) -> Result<Vec<SessionRecord>> {
     let _guard = SESSION_INDEX_LOCK.lock().unwrap();
     let mut records = read_index(&index_path(item_dir))?.unwrap_or_default();
     records.reverse();
     Ok(records)
-}
-
-/// Creates and persists a new terminal session record with its launch scope.
-pub fn create_session(
-    item_dir: &Path,
-    stage: Option<Stage>,
-    ticket: Option<String>,
-    runner: &str,
-) -> Result<SessionRecord> {
-    create_session_with_mode(item_dir, stage, ticket, runner, SessionMode::Terminal)
 }
 
 /// Creates and persists a new session record with an explicit execution mode.
@@ -170,7 +171,7 @@ pub struct ChatSessionSettings<'a> {
 /// Opens the chat session `session_id`, recording it on first use so its transcript, runner and
 /// agent session survive a restart. An existing record and its transcript are kept as they are.
 ///
-/// Unlike [`create_session`], the caller chooses the ID.
+/// Unlike [`create_session_with_mode`], the caller chooses the ID.
 pub fn open_chat_session(
     item_dir: &Path,
     session_id: &str,
@@ -520,7 +521,9 @@ pub fn read_session_log(item_dir: &Path, session_id: &str) -> Result<String> {
     if !path.exists() {
         return Ok(String::new());
     }
-    std::fs::read_to_string(&path).map_err(|source| EngineerError::Io { path, source })
+    // What a terminal printed is not always valid text; the rest of it must stay readable.
+    let printed = std::fs::read(&path).map_err(|source| EngineerError::Io { path, source })?;
+    Ok(String::from_utf8_lossy(&printed).into_owned())
 }
 
 pub const ATTACHMENT_MAX_BYTES: usize = 20 * 1024 * 1024;
@@ -882,8 +885,22 @@ mod tests {
     #[test]
     fn creates_and_closes_stage_tagged_sessions() {
         let tmp = TempDir::new().unwrap();
-        let s1 = create_session(tmp.path(), Some(Stage::Brief), None, "codex").unwrap();
-        let s2 = create_session(tmp.path(), Some(Stage::Spec), None, "claude").unwrap();
+        let s1 = create_session_with_mode(
+            tmp.path(),
+            Some(Stage::Brief),
+            None,
+            "codex",
+            SessionMode::Terminal,
+        )
+        .unwrap();
+        let s2 = create_session_with_mode(
+            tmp.path(),
+            Some(Stage::Spec),
+            None,
+            "claude",
+            SessionMode::Terminal,
+        )
+        .unwrap();
         assert_eq!(s1.id, "sess-001");
         assert_eq!(s1.stage, Some(Stage::Brief));
         assert_eq!(s1.mode, SessionMode::Terminal);
@@ -911,7 +928,9 @@ mod tests {
     fn an_unreadable_session_list_is_reported_and_left_untouched() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
-        let id = create_session(dir, None, None, "claude").unwrap().id;
+        let id = create_session_with_mode(dir, None, None, "claude", SessionMode::Terminal)
+            .unwrap()
+            .id;
         let index = dir.join("sessions").join("index.json");
         let readable = std::fs::read_to_string(&index).unwrap();
 
@@ -923,7 +942,8 @@ mod tests {
             let changes: Vec<(&str, Result<()>)> = vec![
                 (
                     "create",
-                    create_session(dir, None, None, "codex").map(|_| ()),
+                    create_session_with_mode(dir, None, None, "codex", SessionMode::Terminal)
+                        .map(|_| ()),
                 ),
                 ("title", update_session_title(dir, &id, "Title")),
                 ("agent title", update_session_title_agent(dir, &id, "Title")),

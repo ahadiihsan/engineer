@@ -12,7 +12,7 @@ The biggest gaps affecting users right now:
 
 1. **Diff review is broken/no-op in stage sessions** — `ChangedFilesCard` renders in chat, but `App.tsx` does not pass `onReviewChanges`, so clicking **Review** or a file row does nothing.
 2. **Local file citation preview is missing in stage sessions** — `App.tsx` does not pass `onOpenLocalFile`, so file links in markdown do not open a preview pane.
-3. **No right panel (Terminal / File Preview / Diff Review) in stage sessions** — only `WorkspaceChatView.tsx` mounts `WorkspaceRightPanel`.
+3. **No right panel (File Preview / Diff Review) in stage sessions** — only `WorkspaceChatView.tsx` mounts `WorkspaceRightPanel`.
 4. **Worktree diff snapshot bug in `ChatHub` (backend)** — `ChatHub` always snapshots `base_cfg.mention_targets` (`ws.targets`, the main repo paths) instead of the ticket's isolated git worktree (`prep.cwd`), so `FileChanges` cards in Dev/task sessions miss edits made inside the worktree.
 5. **Worktree file resolution gap (backend)** — `resolve_any_workspace_file` only searches `ws.targets` and `ws.artifacts_dir`, not ticket worktree paths, so previewing cited files from a ticket worktree will 404 or show the main repo's copy.
 6. **Custom MCP tool cards (`propose_work_items`, etc.) are not rendered in stage sessions** — `App.tsx` does not pass `renderToolCall`.
@@ -29,7 +29,7 @@ The biggest gaps affecting users right now:
 |---|---|---|---|
 | `onReviewChanges` (`ChangedFilesCard` **Review** button & file row click) | Passed → `openDiffReviewTab` | **Omitted** (no-op via `onReviewChanges?.(...)` in [AgentChatView.tsx](../web/src/components/AgentChatView.tsx#L898-L905)) | **Bug / gap** |
 | `onOpenLocalFile` (markdown local file citations) | Passed → `openFilePreviewTab` | **Omitted** (no-op in [RichMarkdown.tsx](../web/src/components/RichMarkdown.tsx#L268-L275)) | **Gap** |
-| Right panel (`WorkspaceRightPanel`: Terminal, File Preview, Diff Review tabs) | Mounted with resizable vertical split ([WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx#L1410-L1454)) | **Not mounted** (ticket diffs live separately in `TaskDiffReview` at [App.tsx](../web/src/App.tsx#L3898)) | **Gap** |
+| Right panel (`WorkspaceRightPanel`: File Preview, Diff Review tabs) | Mounted with resizable vertical split ([WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx#L1410-L1454)) | **Not mounted** (ticket diffs live separately in `TaskDiffReview` at [App.tsx](../web/src/App.tsx#L3898)) | **Gap** |
 | `branchControl` (`WorkspaceBranchPicker`) | Passed ([WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx#L1298-L1310)) | **Omitted** | **Gap** |
 | `resourcesControl` (`ContextResourcesPicker`) | Passed ([WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx#L1311-L1324)) | **Omitted** | **Gap** |
 | `attachmentUploadUrl` | Explicit `/api/workspaces/{ws}/attachments` ([WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx#L1340)) | Uses default work-item URL (`/api/work-items/{id}/attachments?workspace=...`) | **OK (intentional)** |
@@ -38,7 +38,7 @@ The biggest gaps affecting users right now:
 | `readOnly` | Always live/auto-resumed on click | `selectedSessionId !== "live"` for closed transcripts | **OK (intentional)** |
 | `onChangeModel` persistence | Sends WS `set_model` only (server persists per session) | Sends WS `set_model` + `saveRunnerModel(...)` locally ([App.tsx](../web/src/App.tsx#L4683-L4692)) | **Minor inconsistency** |
 | Session archive & rename | Supported via `/api/workspaces/{ws}/sessions/{sid}/archive` and `/title` | Not exposed in the same way | **Check if desired** |
-| `SessionMode::Terminal` | Not supported (`Chat` only) | Supported alongside `Chat` ([App.tsx](../web/src/App.tsx#L4710-L4745)) | **OK (intentional)** |
+| `SessionMode::Terminal` | Not supported (`Chat` only) | Removed. Old transcripts can still be read | **OK (intentional)** |
 
 ### 2.2 Backend (`ws_chat`, `ChatHub`, diff & file APIs)
 
@@ -110,7 +110,7 @@ It has no awareness of an optional `item` / `ticket` worktree path, so a cited a
   - Keep `TaskDiffReview` ([App.tsx](../web/src/App.tsx#L3898)) for the merge-approval flow (branch vs trunk + commits), while letting chat's **Review** card show the current diff for the session's active scope.
 
 ### Task 3 — Wire `WorkspaceRightPanel`, `onReviewChanges`, and `onOpenLocalFile` in Stage Sessions (Frontend)
-- Extract or share the right-panel tab state helpers (`openFilePreviewTab`, `openDiffReviewTab`, `openNewTerminalTab`, `closeRightTab`) currently embedded in [WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx).
+- Extract or share the right-panel tab state helpers (`openFilePreviewTab`, `openDiffReviewTab`, `closeRightTab`) currently embedded in [WorkspaceChatView.tsx](../web/src/components/WorkspaceChatView.tsx).
 - Mount `WorkspaceRightPanel` alongside `AgentChatView` in the work-item session drawer/pane in [App.tsx](../web/src/App.tsx#L4626-L4706) with a resizable split divider matching `WorkspaceChatView`.
 - Pass into `AgentChatView`:
   - `onOpenLocalFile` → opens `FilePreviewPane` (passing `item`/`ticket` when a ticket session is active so worktree files resolve accurately).

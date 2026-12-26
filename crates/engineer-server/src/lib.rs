@@ -22,7 +22,6 @@ mod icm;
 mod instance;
 mod mentions;
 mod orchestrator;
-mod pty;
 mod settings;
 mod usage;
 
@@ -31,8 +30,6 @@ pub(crate) use http::{load_ws, ApiError};
 
 pub(crate) struct AppState {
     pub global_config_path: PathBuf,
-    pub hub: Arc<pty::SessionHub>,
-    pub terminal_hub: Arc<pty::TerminalHub>,
     pub chat_hub: Arc<chat::ChatHub>,
     pub orchestrator: Arc<orchestrator::Orchestrator>,
     pub icm: Arc<icm::IcmService>,
@@ -65,8 +62,6 @@ pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
     ));
     Arc::new(AppState {
         global_config_path,
-        hub: Arc::new(pty::SessionHub::default()),
-        terminal_hub: Arc::new(pty::TerminalHub::default()),
         chat_hub,
         mutations: orchestrator.mutations(),
         orchestrator,
@@ -114,7 +109,7 @@ pub async fn serve(global_config_path: PathBuf, addr: SocketAddr) -> Result<(), 
         () = instance::shutdown_signal() => {
             let _ = shutdown_tx.send(());
             // Give in-flight requests a short window to finish, then force-close
-            // long-lived SSE (/api/events) and WebSocket (/api/pty, /api/chat) connections.
+            // long-lived SSE (/api/events) and WebSocket (/api/chat) connections.
             match tokio::time::timeout(Duration::from_millis(400), &mut server).await {
                 Ok(res) => res.unwrap_or_else(|e| Err(std::io::Error::other(e.to_string()))),
                 Err(_) => {
@@ -150,7 +145,7 @@ mod api_tests {
     };
     use features::sessions::{
         delete_workspace_session, prepare_session_launch, workspace_chat_preferences,
-        workspace_sessions_root, PtyQuery, WORKSPACE_SESSION_KEY,
+        workspace_sessions_root, ChatQuery, WORKSPACE_SESSION_KEY,
     };
     use features::work_items::{
         delete_attachment_handler, get_execution, get_tickets, patch_ticket_meta, post_attachment,
@@ -228,16 +223,7 @@ mod api_tests {
                 "thinking_level": "high",
             }))
             .unwrap();
-            prepare_session_launch(
-                &state,
-                &ws,
-                item,
-                "FEAT-1".into(),
-                query,
-                SessionMode::Chat,
-                "claude",
-            )
-            .unwrap()
+            prepare_session_launch(&state, &ws, item, "FEAT-1".into(), query).unwrap()
         };
         let saved = resume(&mut item);
         assert_eq!(
@@ -251,16 +237,8 @@ mod api_tests {
             "work_scope": true,
         }))
         .unwrap();
-        let fresh = prepare_session_launch(
-            &state,
-            &ws,
-            &mut item,
-            "FEAT-1".into(),
-            fresh_query,
-            SessionMode::Terminal,
-            "shell",
-        )
-        .unwrap();
+        let fresh =
+            prepare_session_launch(&state, &ws, &mut item, "FEAT-1".into(), fresh_query).unwrap();
         assert_eq!(fresh.cwd, saved.cwd);
         let execution = engineer_core::execution::load_execution_state(&item.dir).unwrap();
         assert_eq!(execution.work_trunks["app"], "work/FEAT-1");
@@ -320,7 +298,7 @@ mod api_tests {
         for (runner, model) in runners {
             let launch =
                 serde_json::json!({ "workspace": "demo", "scope": "workspace", "runner": runner });
-            let mut query: PtyQuery = serde_json::from_value(launch).unwrap();
+            let mut query: ChatQuery = serde_json::from_value(launch).unwrap();
             let expected = (Some(model.to_owned()), Some("low".to_owned()));
             assert_eq!(
                 workspace_chat_preferences(&global, runner, &query, None),

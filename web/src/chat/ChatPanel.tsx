@@ -44,7 +44,7 @@ interface ChatPanelProps {
   theme: "light" | "dark";
 }
 
-/** The open chat with its agent, and the terminal, files and changes beside it. */
+/** The open chat with its agent, and the files and changes beside it. */
 export function ChatPanel({
   open, side, target, tags, leading, onNewChat, onOpenInDirectory, onManageContext, onOpenEmbeddingSettings,
   onBranchSwitched, onWorkItemsCreated, onOpenWorkItem, theme,
@@ -63,7 +63,6 @@ export function ChatPanel({
           theme={theme}
           onSelectTab={side.selectTab}
           onCloseTab={side.closeTab}
-          onNewTerminal={side.openTerminal}
           onCollapse={side.close}
           onOpenInDirectory={({ targetId, path, line }) => onOpenInDirectory({ ref: `${targetId}/${path}`, line })}
         />

@@ -151,14 +151,7 @@ async fn only_the_page_itself_may_call_the_api() {
 #[tokio::test]
 async fn the_api_needs_the_access_key() {
     let server = server();
-    for path in [
-        API,
-        "/api/terminal",
-        "/api/pty",
-        "/api/chat",
-        "/api/events",
-        "/api/icm/workflows",
-    ] {
+    for path in [API, "/api/chat", "/api/events", "/api/icm/workflows"] {
         let answer = server.send(Method::GET, path, &[("host", HOST)]).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
         assert!(

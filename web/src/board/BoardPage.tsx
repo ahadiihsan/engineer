@@ -1,8 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
-import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { WebLinksAddon } from "@xterm/addon-web-links";
 import {
   RiAddLine,
   RiArrowDownSLine,
@@ -34,6 +31,7 @@ import { AgentIcon, agentLabel } from "../components/AgentIcon";
 import { AgentChat } from "../components/AgentChat";
 import type { AgentChatSuggestion } from "../components/AgentChatView";
 import { AgentPickerModal } from "../components/AgentPickerModal";
+import { TerminalTranscript, ranInTerminal } from "./TerminalTranscript";
 import { NewWorkItemModal, type PendingWorkItemFile } from "../components/NewWorkItemModal";
 import { ReviewBoardView, type ReviewArtifactState } from "../components/ReviewBoardView";
 import { TagChip, TagInput, normalizeTags } from "../components/TagInput";
@@ -104,8 +102,6 @@ function ClosingPopover({ children, ...props }: ClosingPopoverProps) {
   );
 }
 
-const CHAT_CAPABLE_RUNNERS = new Set(["claude", "codex", "agy", "opencode", "commandcode"]);
-const supportsChatMode = (r: string) => CHAT_CAPABLE_RUNNERS.has(r);
 const getSavedRunnerModel = (r: string): string | null => {
   try {
     return window.localStorage.getItem(`engineer.model.${r}`);
@@ -275,7 +271,7 @@ export function BoardPage({
 
   const [boardFilter, setBoardFilter] = useState<"all" | "FEATURE" | "ISSUE" | "gate">("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const visibleRunners = useMemo(() => [...enabledRunners(agentSettings), "shell"], [agentSettings]);
+  const visibleRunners = useMemo(() => enabledRunners(agentSettings), [agentSettings]);
   const boardSearchInputRef = useRef<HTMLInputElement>(null);
   const reviewBoardTriggerRef = useRef<HTMLButtonElement>(null);
   const selectedWorkspacesRef = useRef<string[]>(selectedWorkspaces);
@@ -315,7 +311,6 @@ export function BoardPage({
   const agentPanelOpen = detailPane === "sessions";
   const [agentScope, setAgentScope] = useState<AgentScope>({ kind: "stage" });
   const [liveSessionId, setLiveSessionId] = useState<string | null>(null);
-  const ptyConnectTimer = useRef<number | undefined>(undefined);
   const panelHeadingRef = useRef<HTMLHeadingElement>(null);
   const panelTriggerRef = useRef<HTMLElement | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
@@ -358,22 +353,13 @@ export function BoardPage({
   const newTitleRef = useRef<HTMLInputElement>(null);
 
   const [runner, setRunner] = useState("codex");
-  const [preferredMode, setPreferredMode] = useState<SessionMode>("chat");
-  const [sessionViewMode, setSessionViewMode] = useState<SessionMode>("terminal");
-  const [ptyConnected, setPtyConnected] = useState(false);
+  const [sessionViewMode, setSessionViewMode] = useState<SessionMode>("chat");
   const boardChat = useChat();
   const { connection: chatConnectionState, connected: chatConnected, close: closeChat } = boardChat;
   const [chatRightPanelOpen, setChatRightPanelOpen] = useState(false);
   const [chatRightTabs, setChatRightTabs] = useState<RightPanelTab[]>([]);
   const [chatActiveRightTabId, setChatActiveRightTabId] = useState<string | null>(null);
 
-  const termElRef = useRef<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const replayElRef = useRef<HTMLDivElement | null>(null);
-  const replayTermRef = useRef<Terminal | null>(null);
-  const replayFitRef = useRef<FitAddon | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
   const stageAutoOpenKeyRef = useRef<string | null>(null);
   const selectedRefRef = useRef(selectedRef);
   selectedRefRef.current = selectedRef;
@@ -604,153 +590,17 @@ export function BoardPage({
     };
   }, [activeWs, selectedId, selectedDraft, fetchManifest, fetchSessions]);
 
-  // Live PTY xterm.js lifecycle
-  useEffect(() => {
-    if (!drawerOpen || selectedSessionId !== "live" || !termElRef.current) return;
-    if (termRef.current) {
-      fitRef.current?.fit();
-      return;
-    }
-
-    const term = new Terminal({
-      cursorBlink: true,
-      screenReaderMode: true,
-      fontSize: 12.5,
-      lineHeight: 1.35,
-      letterSpacing: 0,
-      scrollback: 5000,
-      fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace',
-      theme: {
-        background: "#121316",
-        foreground: "#F4F5F7",
-        cursor: "#F26A2E",
-        selectionBackground: "rgba(242, 106, 46, 0.28)",
-      },
-    });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
-    term.open(termElRef.current);
-    fit.fit();
-    term.focus();
-
-    term.onData((data) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: "input", data }));
-      }
-    });
-
-    termRef.current = term;
-    fitRef.current = fit;
-
-    let resizeTimer: number | undefined;
-    const sendResize = () => {
-      window.clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
-        if (!termElRef.current?.clientWidth) return;
-        fit.fit();
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-        }
-      }, 50);
-    };
-
-    const observer = new ResizeObserver(sendResize);
-    observer.observe(termElRef.current);
-    return () => {
-      window.clearTimeout(resizeTimer);
-      observer.disconnect();
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
-    };
-  }, [drawerOpen, selectedSessionId]);
-
-  // Past session transcript replay
-  useEffect(() => {
-    if (!drawerOpen || selectedSessionId === "home" || selectedSessionId === "live" || !replayElRef.current) {
-      if (replayTermRef.current) {
-        replayTermRef.current.dispose();
-        replayTermRef.current = null;
-        replayFitRef.current = null;
-      }
-      return;
-    }
-    if (!replayTermRef.current) {
-      const replay = new Terminal({
-        disableStdin: true,
-        cursorBlink: false,
-        screenReaderMode: true,
-        fontSize: 12.5,
-        lineHeight: 1.35,
-        letterSpacing: 0,
-        scrollback: 5000,
-        fontFamily: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace',
-        theme: {
-          background: "#121316",
-          foreground: "#F4F5F7",
-        },
-      });
-      const fit = new FitAddon();
-      replay.loadAddon(fit);
-      replay.loadAddon(new WebLinksAddon());
-      replay.open(replayElRef.current);
-      fit.fit();
-      replayTermRef.current = replay;
-      replayFitRef.current = fit;
-    }
-    const replay = replayTermRef.current;
-    replay.reset();
-    replayFitRef.current?.fit();
-    if (sessionLog) {
-      replay.write(sessionLog);
-    } else {
-      replay.writeln("\x1b[90m(empty session log)\x1b[0m");
-    }
-
-    let resizeTimer: number | undefined;
-    const observer = new ResizeObserver(() => {
-      window.clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
-        if (!replayElRef.current?.clientWidth) return;
-        replayFitRef.current?.fit();
-      }, 50);
-    });
-    observer.observe(replayElRef.current);
-    return () => {
-      window.clearTimeout(resizeTimer);
-      observer.disconnect();
-    };
-  }, [drawerOpen, selectedSessionId, sessionLog]);
-
-  useEffect(() => {
-    if (!drawerOpen && replayTermRef.current) {
-      replayTermRef.current.dispose();
-      replayTermRef.current = null;
-      replayFitRef.current = null;
-    }
-  }, [drawerOpen]);
-
   useEffect(() => {
     if (drawerOpen && agentPanelOpen && selectedSessionId === "home") {
       panelHeadingRef.current?.focus();
     }
   }, [drawerOpen, agentPanelOpen, selectedSessionId, showVerification]);
 
-  const detachPtySocket = () => {
-    window.clearTimeout(ptyConnectTimer.current);
-    wsRef.current?.close();
-    wsRef.current = null;
-    setPtyConnected(false);
-    termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
-    closeChat();
-  };
-
-  const stopPtySession = async () => {
+  const stopSession = async () => {
     const workspace = activeWs;
     const itemId = selectedId;
     const sessionId = liveSessionId;
-    detachPtySocket();
+    closeChat();
     if (workspace && itemId && sessionId) {
       await fetch(
         `/api/work-items/${encodeURIComponent(itemId)}/sessions/${encodeURIComponent(sessionId)}/kill?workspace=${encodeURIComponent(workspace)}`,
@@ -761,7 +611,7 @@ export function BoardPage({
   };
 
   const closeAgentPanel = () => {
-    detachPtySocket();
+    closeChat();
     setSelectedSessionId("home");
     setVerificationVisible(false);
     setAgentPanelExpanded(false);
@@ -774,7 +624,7 @@ export function BoardPage({
 
   const showAgentHistory = (scope: AgentScope, filter: "stage" | "all" = "stage") => {
     panelTriggerRef.current = document.activeElement as HTMLElement | null;
-    detachPtySocket();
+    closeChat();
     setVerificationVisible(false);
     setAgentScope(scope);
     setSessionReopenFilter(filter);
@@ -784,79 +634,12 @@ export function BoardPage({
     setDetailPane("sessions");
   };
 
-  const connectPtySocket = (params: URLSearchParams, banner?: string, prompt?: string) => {
-    detachPtySocket();
-    setSessionViewMode("terminal");
-    setLiveSessionId(params.get("attach"));
-    setVerificationVisible(false);
-    setSelectedSessionId("live");
-    setDetailPane("sessions");
-
-    ptyConnectTimer.current = window.setTimeout(() => {
-      const term = termRef.current;
-      if (term) {
-        term.reset();
-        if (banner) term.writeln(banner);
-      }
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const sock = new WebSocket(`${proto}//${window.location.host}/api/pty?${params.toString()}`);
-      sock.binaryType = "arraybuffer";
-      sock.onopen = () => {
-        if (wsRef.current !== sock) return;
-        setPtyConnected(true);
-        if (prompt) {
-          window.setTimeout(() => {
-            if (wsRef.current === sock && sock.readyState === WebSocket.OPEN) {
-              sock.send(JSON.stringify({ type: "input", data: `${prompt}\r` }));
-            }
-          }, 450);
-        }
-        fitRef.current?.fit();
-        if (termRef.current) {
-          sock.send(JSON.stringify({ type: "resize", cols: termRef.current.cols, rows: termRef.current.rows }));
-        }
-      };
-      sock.onmessage = (ev) => {
-        if (wsRef.current !== sock) return;
-        if (ev.data instanceof ArrayBuffer) {
-          termRef.current?.write(new Uint8Array(ev.data));
-        } else {
-          try {
-            const { session_id } = JSON.parse(ev.data) as { session_id: string };
-            const item = params.get("item");
-            const workspace = params.get("workspace");
-            if (item && workspace && isCurrentItem(workspace, item)) {
-              setLiveSessionId(session_id);
-              void fetchSessions(workspace, item);
-            }
-          } catch {
-            // ignore malformed control frame
-          }
-        }
-      };
-      sock.onclose = () => {
-        if (wsRef.current !== sock) return;
-        setPtyConnected(false);
-        termRef.current?.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
-        const item = params.get("item");
-        const workspace = params.get("workspace");
-        if (item && workspace === activeWsRef.current && item === selectedIdRef.current) {
-          fetchSessions(workspace, item);
-        }
-      };
-      wsRef.current = sock;
-      sock.onerror = () => {
-        if (wsRef.current === sock) termRef.current?.writeln("\r\n[engineer] Could not connect to the agent session.");
-      };
-    }, 30);
-  };
-
-  const connectChatSocket = (params: URLSearchParams) => {
+  const connectSession = (params: URLSearchParams) => {
     const item = params.get("item");
     const workspace = params.get("workspace");
     const sessionId = params.get("attach") ?? params.get("resume_session");
     const preserveTranscript = selectedSessionId === "live" && sessionId !== null && sessionId === liveSessionId;
-    detachPtySocket();
+    closeChat();
     setSessionViewMode("chat");
     setLiveSessionId(sessionId);
     setVerificationVisible(false);
@@ -910,38 +693,29 @@ export function BoardPage({
     });
   };
 
-  const startPtySession = (
+  const startSession = (
     scope: AgentScope,
     chosenRunner: string,
     previous?: SessionRecord,
-    modeOverride?: SessionMode,
     targetOverride?: { workspace: string; itemId: string },
   ) => {
     const workspace = targetOverride?.workspace ?? selectedItem?.workspace ?? activeWs;
     const itemId = targetOverride?.itemId ?? selectedId;
     if (!workspace || !itemId) return;
     setAgentScope(scope);
-    const effectiveMode =
-      modeOverride ??
-      previous?.mode ??
-      (supportsChatMode(chosenRunner) ? preferredMode : "terminal");
     const params = new URLSearchParams({ workspace, runner: chosenRunner, item: itemId });
     if (scope.kind === "ticket") params.set("ticket", scope.file);
     if (scope.kind === "work") params.set("work_scope", "true");
     if (previous) params.set("resume_session", previous.id);
-    if (effectiveMode === "chat" && supportsChatMode(chosenRunner)) {
-      if (!previous) {
-        const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
-        const savedModel = agentSetting?.default_model || getSavedRunnerModel(chosenRunner);
-        if (savedModel) params.set("model", savedModel);
-        if (agentSetting?.default_thinking_level) {
-          params.set("thinking_level", agentSetting.default_thinking_level);
-        }
+    if (!previous) {
+      const agentSetting = agentSettings?.find((a) => a.id === chosenRunner);
+      const savedModel = agentSetting?.default_model || getSavedRunnerModel(chosenRunner);
+      if (savedModel) params.set("model", savedModel);
+      if (agentSetting?.default_thinking_level) {
+        params.set("thinking_level", agentSetting.default_thinking_level);
       }
-      connectChatSocket(params);
-      return;
     }
-    connectPtySocket(params, `[engineer] ${previous ? "Resuming" : "Starting"} ${agentLabel(chosenRunner)} for ${itemId}…`);
+    connectSession(params);
   };
 
   const resumeSession = (session: SessionRecord) => {
@@ -949,10 +723,10 @@ export function BoardPage({
       ? { kind: "ticket", file: session.ticket }
       : session.stage ? { kind: "stage" } : { kind: "work" };
     setRunner(session.runner);
-    startPtySession(scope, session.runner, session, session.log_file.endsWith(".chat.jsonl") ? "chat" : session.mode);
+    startSession(scope, session.runner, session);
   };
 
-  const attachPtySession = (sess: SessionRecord) => {
+  const attachSession = (sess: SessionRecord) => {
     const workspace = selectedItem?.workspace ?? activeWs;
     const itemId = selectedId;
     if (!workspace || !itemId) return;
@@ -970,11 +744,7 @@ export function BoardPage({
       item: itemId,
       attach: sess.id,
     });
-    if (sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl")) {
-      connectChatSocket(params);
-    } else {
-      connectPtySocket(params);
-    }
+    connectSession(params);
   };
 
   const chooseAgent = async (scope: AgentScope) => {
@@ -1013,15 +783,13 @@ export function BoardPage({
         return session.ticket === scope.file || (matchingTask ? session.ticket === matchingTask.id : false);
       };
       const latest = list.find((session) => !session.archived && matchesScope(session));
-      if (latest?.empty) {
+      if (latest?.empty && !ranInTerminal(latest)) {
         setPendingAgentScope(null);
-        const latestMode: SessionMode =
-          latest.mode ?? (latest.log_file.endsWith(".chat.jsonl") ? "chat" : "terminal");
         if (selectedSessionIdRef.current === "live" && liveSessionId === latest.id) {
           setDetailPane("sessions");
         } else {
           setRunner(latest.runner);
-          startPtySession(scope, latest.runner, latest, latestMode, { workspace, itemId });
+          startSession(scope, latest.runner, latest, { workspace, itemId });
         }
         return;
       }
@@ -1042,15 +810,14 @@ export function BoardPage({
       requestId === sessionInspectRequestRef.current &&
       isCurrentItem(workspace, itemId) &&
       selectedSessionIdRef.current === sess.id;
-    detachPtySocket();
+    closeChat();
     setSessionLog("");
     boardChat.show([], sess.runner);
     setSelectedSessionId(sess.id);
     selectedSessionIdRef.current = sess.id;
     setDetailPane("sessions");
-    const isChat = sess.mode === "chat" || sess.log_file.endsWith(".chat.jsonl");
     try {
-      if (isChat) {
+      if (!ranInTerminal(sess)) {
         setSessionViewMode("chat");
         const res = await fetch(
           `/api/work-items/${encodeURIComponent(itemId)}/sessions/${encodeURIComponent(sess.id)}/chat?workspace=${encodeURIComponent(workspace)}`,
@@ -1068,7 +835,7 @@ export function BoardPage({
       );
       if (!res.ok) return;
       const data = await res.json();
-      if (isCurrent()) setSessionLog(data.log || "(empty session log)");
+      if (isCurrent()) setSessionLog(data.log ?? "");
     } catch {
       // Ignore aborted or failed session history reads.
     }
@@ -1203,7 +970,7 @@ export function BoardPage({
     ) {
       agentLookupAbortRef.current?.abort();
       sessionInspectAbortRef.current?.abort();
-      detachPtySocket();
+      closeChat();
       setSessions([]);
       setManifest(null);
     }
@@ -1238,7 +1005,7 @@ export function BoardPage({
     ) {
       agentLookupAbortRef.current?.abort();
       sessionInspectAbortRef.current?.abort();
-      detachPtySocket();
+      closeChat();
       setSessions([]);
       setManifest(null);
     }
@@ -1416,7 +1183,7 @@ export function BoardPage({
     agentLookupAbortRef.current?.abort();
     sessionInspectAbortRef.current?.abort();
     setPendingAgentScope(null);
-    detachPtySocket();
+    closeChat();
     setLiveSessionId(null);
     setAgentPanelExpanded(false);
     setChatRightPanelOpen(false);
@@ -1558,7 +1325,7 @@ export function BoardPage({
       if (sameItem) {
         const session = sessions.find((s) => s.id === liveSessionId);
         if (session?.stage && !session.ticket && session.stage === targetItem?.stage) {
-          await stopPtySession();
+          await stopSession();
           closeAgentPanel();
         }
       }
@@ -1722,7 +1489,7 @@ export function BoardPage({
     if (selectedSessionId === "live" && (!liveSessionId || liveSessionId === activeSession.id)) {
       return;
     }
-    attachPtySession(activeSession);
+    attachSession(activeSession);
   }, [
     drawerOpen,
     selectedItem,
@@ -3451,12 +3218,12 @@ export function BoardPage({
                                   const sess = sessions.find((s) => s.id === sid);
                                   if (sess) {
                                     if (sess.status === "running") {
-                                      attachPtySession(sess);
+                                      attachSession(sess);
                                     } else {
                                       void inspectPastSession(sess);
                                     }
                                   } else {
-                                    connectChatSocket(new URLSearchParams({
+                                    connectSession(new URLSearchParams({
                                       workspace: selectedItem.workspace ?? activeWs,
                                       item: selectedItem.id,
                                       attach: sid,
@@ -4096,7 +3863,7 @@ export function BoardPage({
                       )
                     : baseSessions;
                   const canResumeSession = (session: SessionRecord) =>
-                    session.status === "closed" && canOpenSession(session) &&
+                    session.status === "closed" && !ranInTerminal(session) && canOpenSession(session) &&
                     (!session.ticket || ticketCards.some((ticket) =>
                       (ticket.workspace ?? "") === (selectedItem.workspace ?? "") &&
                       ticket.parent_id === selectedItem.id &&
@@ -4188,7 +3955,7 @@ export function BoardPage({
                                 <div key={s.id} className="flex items-center">
                                   <button type="button" aria-label={`${canReattachSession(s) ? "Reattach to" : "View logs for"} ${agentLabel(s.runner)} session ${s.id}`}
                                     onClick={() => {
-                                      if (canReattachSession(s)) attachPtySession(s);
+                                      if (canReattachSession(s)) attachSession(s);
                                       else inspectPastSession(s);
                                     }}
                                     className={cx("flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-ink/2 transition-colors", actionFocus)}
@@ -4312,7 +4079,7 @@ export function BoardPage({
                             tip="Back to sessions"
                             className="min-h-8 min-w-8 shrink-0 justify-center px-1.5"
                             onPress={() => {
-                              detachPtySocket();
+                              closeChat();
                               setSelectedSessionId("home");
                             }}
                           >
@@ -4335,7 +4102,7 @@ export function BoardPage({
                             onChange={(id) => {
                               const found = sessions.find((x) => x.id === id);
                               if (!found) return;
-                              if (canReattachSession(found)) attachPtySession(found);
+                              if (canReattachSession(found)) attachSession(found);
                               else inspectPastSession(found);
                             }}
                           />
@@ -4417,21 +4184,21 @@ export function BoardPage({
                               New
                             </Button>
                           )}
-                          {(ptyConnected || (sessionViewMode === "chat" && chatConnected)) && (
+                          {chatConnected && (
                             <IconButton
                               variant="danger"
                               size="small"
                               icon={RiStopCircleLine}
                               label="Stop session"
                               className="ms-1 shrink-0"
-                              onPress={stopPtySession}
+                              onPress={stopSession}
                             />
                           )}
                         </div>
                       </div>
 
                       {inspectedSess && canResumeSession(inspectedSess) &&
-                        (selectedSessionId !== "live" || (!chatConnected && !ptyConnected && !chatConnecting)) && (
+                        (selectedSessionId !== "live" || (!chatConnected && !chatConnecting)) && (
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-ink/6 px-3 py-2 text-caption text-ink">
                           <span>
                             Closed session (<code>{inspectedSess.id}</code>).
@@ -4541,44 +4308,11 @@ export function BoardPage({
                           </div>
                         </div>
                       ) : (
-                      <div className="flex flex-1 min-h-0 flex-col p-2">
-                        <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-panel border border-(--color-terminal-border) bg-(--color-terminal-bg) shadow-rest">
-                          <div className="flex items-center justify-between border-b border-(--color-terminal-border) bg-(--color-terminal-bar) px-3.5 py-2 font-mono text-caption text-(--color-terminal-text)">
-                            <div className="flex items-center gap-2 min-w-0 truncate">
-                              <AgentIcon
-                                runner={
-                                  selectedSessionId === "live"
-                                    ? runner
-                                    : sessions.find((x) => x.id === selectedSessionId)?.runner ?? runner
-                                }
-                                size={14}
-                              />
-                              <span className="truncate">
-                                {selectedSessionId === "live"
-                                  ? `${agentLabel(inspectedSess?.runner ?? runner)} · ${inspectedSess ? sessionScopeLabel(inspectedSess) : selectedItem.id}`
-                                  : `transcript · ${selectedSessionId}`}
-                              </span>
-                            </div>
-                            <span
-                              className={cx(
-                                "ms-2 shrink-0 rounded-full px-2 py-0.5 text-micro font-semibold",
-                                ptyConnected
-                                  ? "bg-ink/6 text-ink"
-                                  : "bg-ink/6 text-ink-soft"
-                              )}
-                            >
-                              {ptyConnected ? "connected" : "idle"}
-                            </span>
-                          </div>
-                          <div className="flex-1 min-h-0 px-2.5 py-2 bg-(--color-terminal-bg)">
-                            {selectedSessionId === "live" ? (
-                              <div ref={termElRef} className="xterm-host" />
-                            ) : (
-                              <div ref={replayElRef} className="xterm-host" />
-                            )}
-                          </div>
-                        </div>
-                      </div>
+                        <TerminalTranscript
+                          sessionId={selectedSessionId}
+                          runner={inspectedSess?.runner ?? runner}
+                          printed={sessionLog}
+                        />
                       )}
                     </>
                   );
@@ -4593,18 +4327,15 @@ export function BoardPage({
       <AgentPickerModal
         isOpen={drawerOpen && pendingAgentScope !== null}
         onClose={() => setPendingAgentScope(null)}
-        preferredMode={preferredMode}
-        setPreferredMode={setPreferredMode}
         visibleRunners={visibleRunners}
         agentSettings={agentSettings}
-        supportsChatMode={supportsChatMode}
         getSavedRunnerModel={getSavedRunnerModel}
         agentLabel={agentLabel}
         onSelectRunner={(option) => {
           if (!pendingAgentScope) return;
           setPendingAgentScope(null);
           setRunner(option);
-          startPtySession(pendingAgentScope, option);
+          startSession(pendingAgentScope, option);
         }}
       />
 
