@@ -7,6 +7,7 @@ import { focusRing } from "@/ds/styles";
 import { Tooltip } from "@/ds/Tooltip";
 import { readable } from "../../fields";
 import type { NodeDef, NodeExecStatus, NodeExecution } from "../../types";
+import { ACTIVITY, needsReader, type AgentActivity } from "../agentActivity";
 
 const HINTS: Partial<Record<NodeExecStatus, string>> = {
   awaiting_approval: "Needs review",
@@ -16,12 +17,13 @@ const HINTS: Partial<Record<NodeExecStatus, string>> = {
   failed: "Failed",
   skipped: "Skipped",
 };
+const NO_ACTIVITIES: ReadonlyMap<string, AgentActivity> = new Map();
 const NEEDS_READER: readonly NodeExecStatus[] = ["awaiting_approval", "waiting_human"];
 /** A step that has been reached: the line into it is drawn in ink. */
 const REACHED: readonly NodeExecStatus[] = ["completed", "awaiting_approval", "waiting_human", "running", "ready", "blocked", "failed"];
 
 /** The mark of one step. Done is filled, the step being worked on has a ring, what is still to come is hollow. */
-function StepMark({ status }: { status: NodeExecStatus }) {
+function StepMark({ status, activity }: { status: NodeExecStatus; activity?: AgentActivity }) {
   if (status === "completed") {
     return (
       <span className="flex size-5 items-center justify-center rounded-full bg-ink bg-(image:--sheen-ink) text-surface shadow-ink">
@@ -37,10 +39,11 @@ function StepMark({ status }: { status: NodeExecStatus }) {
     );
   }
   if (status === "running" || NEEDS_READER.includes(status) || status === "ready") {
-    const isSolid = NEEDS_READER.includes(status);
+    const isSolid = NEEDS_READER.includes(status) || needsReader(activity);
+    const isAtWork = status === "running" && (!activity || activity === "works");
     return (
       <span className="relative flex size-5 items-center justify-center rounded-full border-[1.5px] border-ink bg-surface">
-        {status === "running" && <span aria-hidden className="absolute size-2 rounded-full bg-ink motion-safe:animate-halo" />}
+        {isAtWork && <span aria-hidden className="absolute size-2 rounded-full bg-ink motion-safe:animate-halo" />}
         <span aria-hidden className={cx("rounded-full bg-ink", isSolid ? "size-3" : "size-2")} />
       </span>
     );
@@ -112,6 +115,8 @@ interface StageRailProps {
   /** `overview`, `tasks`, `graph` or `node:<id>`. */
   selectedKey: string;
   taskCount: number;
+  /** What the agents of the running steps do, by step. */
+  activities?: ReadonlyMap<string, AgentActivity>;
   /** Before the work item starts, the steps are only a preview. */
   started: boolean;
   collapsed: boolean;
@@ -121,7 +126,7 @@ interface StageRailProps {
 }
 
 /** The steps a work item goes through, top to bottom, with the other ways to look at it below. */
-export function StageTimelineRail({ stageNodes, executions, selectedKey, taskCount, started, collapsed, onToggleCollapse, onSelect }: StageRailProps) {
+export function StageTimelineRail({ stageNodes, executions, selectedKey, taskCount, activities = NO_ACTIVITIES, started, collapsed, onToggleCollapse, onSelect }: StageRailProps) {
   const statusOf = (node: NodeDef): NodeExecStatus => (started ? executions.get(node.id)?.status ?? "pending" : "pending");
   const counted = stageNodes.filter((node) => statusOf(node) !== "skipped");
   const doneCount = counted.filter((node) => statusOf(node) === "completed").length;
@@ -190,7 +195,9 @@ export function StageTimelineRail({ stageNodes, executions, selectedKey, taskCou
             {stageNodes.map((node, index) => {
               const status = statusOf(node);
               const next = stageNodes[index + 1];
-              const hint = started ? HINTS[status] : undefined;
+              const activity = activities.get(node.id);
+              const hint = activity ? ACTIVITY[activity].label : started ? HINTS[status] : undefined;
+              const isWaiting = NEEDS_READER.includes(status) || needsReader(activity);
               const subline = hint ?? node.board_group ?? undefined;
               return (
                 <li key={node.id} className="relative">
@@ -206,11 +213,11 @@ export function StageTimelineRail({ stageNodes, executions, selectedKey, taskCou
                     />
                   )}
                   <RailItem
-                    name={`${node.name} (${readable(status)})`}
+                    name={`${node.name} (${activity ? ACTIVITY[activity].label : readable(status)})`}
                     isCurrent={selectedKey === `node:${node.id}`}
                     isCollapsed={collapsed}
                     isDisabled={status === "pending"}
-                    lead={<span className="relative z-10 flex shrink-0">{<StepMark status={status} />}</span>}
+                    lead={<span className="relative z-10 flex shrink-0"><StepMark status={status} activity={activity} /></span>}
                     onPress={() => onSelect(`node:${node.id}`)}
                   >
                     <span className="flex min-w-0 flex-1 flex-col py-1.5">
@@ -220,7 +227,7 @@ export function StageTimelineRail({ stageNodes, executions, selectedKey, taskCou
                         {!hint && <span className="sr-only">, {readable(status)}</span>}
                       </span>
                       {subline && (
-                        <span className={cx("truncate text-micro", NEEDS_READER.includes(status) ? "text-ink" : status === "failed" || status === "blocked" ? "text-fail" : "font-normal text-ink-soft")}>
+                        <span className={cx("truncate text-micro", isWaiting ? "text-ink" : status === "failed" || status === "blocked" ? "text-fail" : "font-normal text-ink-soft")}>
                           {subline}
                         </span>
                       )}

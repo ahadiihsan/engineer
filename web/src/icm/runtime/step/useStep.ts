@@ -25,7 +25,12 @@ function suggestedRole({ governance, participant }: NodeDef): string {
 /** One step of a run: what it was given, who is acting on it, and everything they can do to it. */
 export function useStep({ workspaceId, run, node, execution, actors, refresh }: StepInput) {
   const action = useRunAction(refresh);
-  const actor = useActor(workspaceId, node.assignee, suggestedRole(node));
+  const actor = useActor(workspaceId, {
+    suggestedId: node.assignee,
+    suggestedRole: suggestedRole(node),
+    // Where no roles are named, nobody sees which one would be recorded.
+    acceptsRole: (role) => node.governance.approver_roles.includes(role),
+  });
   const [loaded, setLoaded] = useState<NodeContextResponse | null>(null);
   const [contextError, setContextError] = useState<unknown>(null);
   const [contextRequest, setContextRequest] = useState(0);
@@ -64,7 +69,7 @@ export function useStep({ workspaceId, run, node, execution, actors, refresh }: 
       decision,
       comment: comment.trim(),
     }, query));
-    if (ok) rememberActor(workspaceId, actorId);
+    if (ok) rememberActor(workspaceId, actorId, actorRole);
     return ok;
   }
 

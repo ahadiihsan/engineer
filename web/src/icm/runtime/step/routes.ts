@@ -17,17 +17,16 @@ const PROGRESS_RANK: Partial<Record<NodeExecution["status"], number>> = {
   completed: 1,
 };
 
+/** Where someone goes on after a step: at one that can be started or is under way, not at a finished one. */
+const NEXT_RANK: typeof PROGRESS_RANK = { ...PROGRESS_RANK, ready: 3, completed: undefined };
+
 function forwardEdges(workflow: WorkflowDef) {
   return workflow.edges.filter((edge) => edge.kind === "forward");
 }
 
-/** The step after `nodeId` that the work has already reached, preferring one still in progress. */
-export function findDownstreamActiveNode(
-  run: RunDetailDto,
-  nodeId: string,
-  executions: ReadonlyMap<string, NodeExecution>,
-): NodeDef | null {
-  const edges = forwardEdges(run.workflow);
+/** Every node that comes after `nodeId`, nearest first, with how many edges away it is. */
+function nodesAfter(workflow: WorkflowDef, nodeId: string): Array<{ node: NodeDef; depth: number }> {
+  const edges = forwardEdges(workflow);
   const depth = new Map<string, number>();
   const queue: string[] = [];
   for (const edge of edges) {
@@ -36,23 +35,47 @@ export function findDownstreamActiveNode(
     depth.set(edge.to, 1);
   }
   const visited = new Set<string>();
-  const reached: Array<{ node: NodeDef; depth: number; rank: number }> = [];
+  const found: Array<{ node: NodeDef; depth: number }> = [];
   for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
     if (visited.has(id)) continue;
     visited.add(id);
     const nodeDepth = depth.get(id) ?? 1;
-    const node = run.workflow.nodes.find((candidate) => candidate.id === id);
-    const status = executions.get(id)?.status;
-    const rank = status && PROGRESS_RANK[status];
-    if (node && rank && !ROUTING_KINDS.has(node.kind.type)) reached.push({ node, depth: nodeDepth, rank });
+    const node = workflow.nodes.find((candidate) => candidate.id === id);
+    if (node) found.push({ node, depth: nodeDepth });
     for (const edge of edges) {
       if (edge.from !== id || visited.has(edge.to)) continue;
       queue.push(edge.to);
       depth.set(edge.to, nodeDepth + 1);
     }
   }
-  const [first] = [...reached].sort((a, b) => b.rank - a.rank || b.depth - a.depth);
+  return found;
+}
+
+/** The step after `nodeId` that the work has already reached, preferring one still in progress. */
+export function findDownstreamActiveNode(
+  run: RunDetailDto,
+  nodeId: string,
+  executions: ReadonlyMap<string, NodeExecution>,
+  ranks = PROGRESS_RANK,
+): NodeDef | null {
+  const reached = nodesAfter(run.workflow, nodeId).flatMap(({ node, depth }) => {
+    const status = executions.get(node.id)?.status;
+    const rank = status && ranks[status];
+    return rank && !ROUTING_KINDS.has(node.kind.type) ? [{ node, depth, rank }] : [];
+  });
+  const [first] = reached.sort((a, b) => b.rank - a.rank || b.depth - a.depth);
   return first?.node ?? null;
+}
+
+/** Whether the work went from `nodeId` to the end of the workflow. After that the step cannot be reopened. */
+export function hasReachedEnd(run: RunDetailDto, nodeId: string, executions: ReadonlyMap<string, NodeExecution>): boolean {
+  return nodesAfter(run.workflow, nodeId)
+    .some(({ node }) => node.kind.type === "end" && executions.get(node.id)?.status === "completed");
+}
+
+/** The step to go on with once `nodeId` is done. */
+export function findNextStep(run: RunDetailDto, nodeId: string, executions: ReadonlyMap<string, NodeExecution>): NodeDef | null {
+  return findDownstreamActiveNode(run, nodeId, executions, NEXT_RANK);
 }
 
 /** The steps `node` may be sent back to: earlier ones that someone works on. */

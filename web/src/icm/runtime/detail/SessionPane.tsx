@@ -24,7 +24,7 @@ function heading(run: RunDetailDto, { view, task, stage, sessions }: SessionPane
   if (task) {
     const record = run.execution_state.tasks[task.meta.id];
     return {
-      title: `${isTaskLive(run, task) ? "Active Session" : "Task Session"} · ${task.meta.title}`,
+      title: `Session · ${task.meta.title}`,
       detail: `${task.meta.id} · ${readable(task.meta.status)}${record ? ` · Attempt ${record.task_exec_attempt}` : ""}`,
     };
   }
@@ -52,7 +52,7 @@ export function SessionPane({ workspaceId, run, executions, pane, action, onPick
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {task && !isHistory && run.execution_state.tasks[task.meta.id]?.branch && (
-            <Button size="tiny" variant="secondary" onPress={() => pane.showDiff(task.meta.id)}>View Diff</Button>
+            <Button size="tiny" variant="secondary" onPress={() => pane.showDiff(task.meta.id)}>View changes</Button>
           )}
           <Button size="tiny" variant={isHistory ? "primary" : "secondary"} onPress={pane.toggleHistory}>
             {isHistory ? "Back to chat" : `History (${pane.sessionCount})`}

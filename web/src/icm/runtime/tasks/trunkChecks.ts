@@ -1,4 +1,4 @@
-import type { RunDetailDto, TrunkCheck, TrunkState } from "../../types";
+import type { RunDetailDto, RunExecutionState, TrunkCheck, TrunkState } from "../../types";
 
 const IN_SETTINGS = "in the workspace settings";
 
@@ -12,6 +12,11 @@ const TO_DO: Record<Exclude<TrunkCheck, "passed">, string> = {
 };
 
 export const checkOf = (run: RunDetailDto, { repo }: TrunkState): TrunkCheck => run.trunk_checks[repo] ?? "not_checked";
+
+/** Whether merged work still has to reach the branch it was made for. */
+export function hasCodeToIntegrate({ trunks }: RunExecutionState): boolean {
+  return Object.values(trunks).some(({ integrated, merged_tasks }) => !integrated && merged_tasks.length > 0);
+}
 
 /** Why the code of a trunk cannot be integrated now, or null when it can or already is. */
 export function integrationBlocker(run: RunDetailDto, trunk: TrunkState): string | null {

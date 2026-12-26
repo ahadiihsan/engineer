@@ -204,7 +204,8 @@ export function WorkflowAssignmentsModal({
 
                   <div className="w-full shrink-0 sm:w-56">
                     <Choice
-                      label=""
+                      label={`Workflow of ${ws.workspace_id}`}
+                      isLabelHidden
                       value={selectedVal}
                       options={[
                         ["__global__", `Use global (${assignments.global_workflow?.name ?? "None"})`],

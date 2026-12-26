@@ -1,22 +1,24 @@
 import * as icmApi from "../../api";
 import { readable } from "../../fields";
 import type { ActorProfile, ManagedTask, ReconcileTaskAction, RunDetailDto } from "../../types";
-import { ActionError, ActorFields, type useActor } from "../runActions";
+import { ActionError, ActorFields, useDialogAction, type useActor } from "../runActions";
 import { Button } from "@/ds/Button";
 import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
 import type { PanelAction } from "./taskPatch";
 
 /** Settles a task whose step was sent back after the task had started. */
-export function ReconcileTaskDialog({ workspaceId, run, task, decision, actors, actor, action, onClose }: {
+export function ReconcileTaskDialog({ workspaceId, run, task, decision, actors, actor, page, onClose }: {
   workspaceId: string;
   run: RunDetailDto;
   task: ManagedTask;
   decision: ReconcileTaskAction;
   actors: ActorProfile[];
   actor: ReturnType<typeof useActor>;
-  action: PanelAction;
+  /** The page this opens over. */
+  page: PanelAction;
   onClose: () => void;
 }) {
+  const action = useDialogAction(page);
   const actorId = actor.actorId.trim();
   return (
     <DialogFrame isOpen onOpenChange={(open) => { if (!open && !action.busy) onClose(); }} size="small">

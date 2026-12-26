@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Choice } from "../../fields";
-import { ActorFields } from "../runActions";
+import { ActionError, ActorFields } from "../runActions";
 import { Button } from "@/ds/Button";
 import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
 import { TextField } from "@/ds/TextField";
@@ -23,6 +23,7 @@ export function SendBackDialog({ step, comment, asksActor, onClose }: {
         description="Choose an earlier step to revise. Downstream steps will rerun once updated."
       />
       <DialogBody className="flex flex-col gap-3">
+        <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
         <Choice
           label="Send back to"
           value={targetId}

@@ -1,4 +1,4 @@
-import { RiCloseLine, RiEyeOffLine } from "@remixicon/react";
+import { RiCloseLine } from "@remixicon/react";
 import { IconButton } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
 import { cx } from "@/ds/cx";
@@ -41,7 +41,6 @@ export function InspectorHeader({ node, onClose }: { node: NodeDef; onClose: () 
             </Tag>
           ) : (
             <Tag tone="outline" className="gap-1 rounded-full px-2 py-0.5 text-ink-soft">
-              <RiEyeOffLine aria-hidden className="size-3" />
               {UNGROUPED_COLUMN}
             </Tag>
           )}

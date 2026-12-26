@@ -22,8 +22,7 @@ use engineer_core::rag::ContextResourcesRegistry;
 use engineer_icm::engine::CompleteNodeInput;
 use engineer_icm::error::IcmError;
 use engineer_icm::model::{
-    AutomationCapability, ContextSnapshot, ExecutionProfile, IcmWorkItem, NodeDef, NodeExecStatus,
-    PolicyScope, WorkflowRun,
+    AutomationCapability, ExecutionProfile, IcmWorkItem, NodeExecStatus, PolicyScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,6 +36,7 @@ use crate::icm::chat_sessions::{
 };
 use crate::icm::dto::{RunDetailDto, RunLookupQuery};
 use crate::icm::handlers_runs::{build_run_detail, commit, open_run, resolve_work_item_id};
+use crate::icm::step_prompt::step_instruction;
 use crate::icm::supervisor::{Agent, RunKey};
 use crate::icm::task_turns::{follow_step_session, follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, workplace_of};
@@ -108,7 +108,11 @@ pub(crate) struct RunSessionSummaryDto {
     pub title: Option<String>,
     pub created_at: String,
     pub status: String,
+    /// The session is open. Its agent may still have nothing to do.
     pub is_active: bool,
+    pub is_working: bool,
+    /// The agent asked for a permission or an answer, and goes on once a person gives it.
+    pub waits_for_person: bool,
     pub archived: bool,
     pub empty: bool,
 }
@@ -221,138 +225,7 @@ async fn get_catalog(
     }))
 }
 
-fn build_node_system_instruction(
-    run: &WorkflowRun,
-    node: &NodeDef,
-    attempt: u32,
-    status: engineer_icm::model::NodeExecStatus,
-    snapshot: &ContextSnapshot,
-) -> String {
-    use engineer_icm::model::{NodeExecStatus, ParticipantSpec};
-    let is_human_only = matches!(node.participant, ParticipantSpec::Human { .. });
-    let is_shielded = status.is_terminal() || status == NodeExecStatus::AwaitingApproval;
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "You are operating on an ICM workflow node.\n\
-         - Work Item ID: `{}`\n\
-         - Run ID: `{}`\n\
-         - Node ID: `{}` ({})\n\
-         - Attempt: `{}` (Epoch `{}`)\n\
-         - Current Status: `{:?}`\n\
-         - Participant Mode: `{}`\n\
-         - Execution Profile: `{:?}`\n\n",
-        run.work_item_id,
-        run.id,
-        node.id,
-        node.name,
-        attempt,
-        run.epoch,
-        status,
-        if is_human_only {
-            "human (Q&A / advisory only — NO artifact write access)"
-        } else if matches!(node.participant, ParticipantSpec::HumanAgent { .. }) {
-            "human_agent (collaborative — both human and agent may write artifacts)"
-        } else {
-            "agent (agent owns artifact writing)"
-        },
-        node.profile
-    ));
-
-    if is_human_only {
-        out.push_str(
-            "## Q&A Only Mode (Strict)\n\
-             This stage is owned by a **human**. You do NOT have permission to write artifacts or complete this node.\n\
-             Help the human reason, answer questions about mounted context, review drafts pasted in chat, and propose text in your replies for the human to write themselves.\n\n",
-        );
-    }
-
-    if is_shielded {
-        out.push_str(&format!(
-            "## Artifact Shield Notice\n\
-             This attempt is currently `{status:?}` — its artifacts are **shielded and read-only**.\n\
-             You may answer questions, explain decisions, and discuss potential changes, but do NOT attempt to overwrite artifacts.\n\
-             If changes are needed, tell the human to change the node status first (send back / retry / reopen, or propose a rewind if a downstream stage has already started).\n\n"
-        ));
-    }
-
-    if !node.instructions.trim().is_empty() {
-        out.push_str("## Node Instructions\n");
-        out.push_str(node.instructions.trim());
-        out.push_str("\n\n");
-    }
-
-    if !node.instruction_constraints.is_empty() {
-        out.push_str("## Behavioral Constraints\n");
-        for c in &node.instruction_constraints {
-            out.push_str(&format!("- {c}\n"));
-        }
-        out.push('\n');
-    }
-
-    if !snapshot.mounted_files.is_empty() {
-        out.push_str("## Mounted Context Files (Read Directly)\n");
-        for f in &snapshot.mounted_files {
-            out.push_str(&format!("- {} ({})\n", f.logical_source, f.resolved_path));
-        }
-        out.push('\n');
-    }
-
-    if !snapshot.reference_files.is_empty() {
-        out.push_str("## On-Demand Reference Files (Use `icm_read_reference` when needed)\n");
-        for f in &snapshot.reference_files {
-            out.push_str(&format!("- {}\n", f.logical_source));
-        }
-        out.push('\n');
-    }
-
-    if !snapshot.hard_excluded_paths.is_empty() {
-        out.push_str("## Hard-Excluded Patterns (Do NOT access)\n");
-        for p in &snapshot.hard_excluded_paths {
-            out.push_str(&format!("- `{p}`\n"));
-        }
-        out.push('\n');
-    }
-
-    if !node.outputs.is_empty() {
-        out.push_str("## Required Output Artifacts\n");
-        for o in &node.outputs {
-            let req = if o.required { "required" } else { "optional" };
-            out.push_str(&format!("- `{}` ({req}): {}\n", o.path, o.description));
-        }
-        out.push('\n');
-    }
-
-    if !matches!(
-        node.participant,
-        engineer_icm::model::ParticipantSpec::Human { .. }
-    ) && !status.is_terminal()
-        && status != engineer_icm::model::NodeExecStatus::AwaitingApproval
-    {
-        out.push_str(&format!(
-            "## ICM MCP Tools for This Attempt\n\
-             - Submit artifacts with `icm_submit_artifact(work_item_id=\"{}\", run_id=\"{}\", node_id=\"{}\", expected_attempt={}, path=..., content=...)`\n\
-             - Need a human decision? Call `icm_request_human_input(work_item_id=\"{}\", run_id=\"{}\", node_id=\"{}\", expected_attempt={}, question=...)`\n\
-             - Complete this node with `icm_complete_node(work_item_id=\"{}\", run_id=\"{}\", node_id=\"{}\", expected_attempt={}, outcome=..., summary=...)`\n",
-            run.work_item_id,
-            run.id,
-            node.id,
-            attempt,
-            run.work_item_id,
-            run.id,
-            node.id,
-            attempt,
-            run.work_item_id,
-            run.id,
-            node.id,
-            attempt,
-        ));
-    }
-
-    out
-}
-
-fn parse_icm_session_meta(
+pub(crate) fn parse_icm_session_meta(
     run_id: &str,
     session_id: &str,
 ) -> (Option<String>, Option<u32>, Option<String>) {
@@ -387,33 +260,38 @@ async fn list_run_sessions_handler(
         .map_err(icm_err_to_api)?;
     let records = engineer_core::sessions::list_sessions(&item_dir)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let out = records
-        .into_iter()
-        .filter_map(|rec| {
-            let (node_id, attempt, task_id) = parse_icm_session_meta(&run_id, &rec.id);
-            let chat_key = ChatHub::key(&ws.id, &work_item_id, &rec.id);
-            let is_active = state.chat_hub.get(&chat_key).is_some();
-            let empty = session_is_empty(&item_dir, &rec);
-            // Opening a chat records it, so leave out the ones nobody wrote in.
-            if empty && !is_active {
-                return None;
-            }
-            Some(RunSessionSummaryDto {
-                id: rec.id,
-                node_id,
-                attempt,
-                task_id,
-                runner: rec.runner,
-                model: rec.model,
-                title: rec.title,
-                created_at: rec.created_at,
-                status: session_status(rec.status, is_active).to_owned(),
-                is_active,
-                archived: rec.archived,
-                empty,
-            })
-        })
-        .collect();
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let chat_key = ChatHub::key(&ws.id, &work_item_id, &rec.id);
+        let chat = state.chat_hub.get(&chat_key);
+        let is_active = chat.is_some();
+        let empty = session_is_empty(&item_dir, &rec);
+        // Opening a chat records it, so leave out the ones nobody wrote in.
+        if empty && !is_active {
+            continue;
+        }
+        let (is_working, waits_for_person) = match chat {
+            Some(chat) => (chat.active_turn().await, chat.waits_for_person().await),
+            None => (false, false),
+        };
+        let (node_id, attempt, task_id) = parse_icm_session_meta(&run_id, &rec.id);
+        out.push(RunSessionSummaryDto {
+            id: rec.id,
+            node_id,
+            attempt,
+            task_id,
+            runner: rec.runner,
+            model: rec.model,
+            title: rec.title,
+            created_at: rec.created_at,
+            status: session_status(rec.status, is_active).to_owned(),
+            is_active,
+            is_working,
+            waits_for_person,
+            archived: rec.archived,
+            empty,
+        });
+    }
     Ok(Json(out))
 }
 
@@ -544,8 +422,11 @@ async fn ws_node_chat(
         .iter()
         .map(|t| (t.name.clone(), t.path.clone()))
         .collect();
+    let work_item = store
+        .load_work_item(&work_item_id)
+        .map_err(icm_err_to_api)?;
     let system_instruction =
-        build_node_system_instruction(&run, node, q.attempt, exec_status, &snapshot);
+        step_instruction(&work_item, &run, node, q.attempt, exec_status, &snapshot);
     open_session(&item_dir, &session_id, &agent, None)?;
     let agent_session_id = existing_session
         .filter(|rec| rec.runner == agent.runner)

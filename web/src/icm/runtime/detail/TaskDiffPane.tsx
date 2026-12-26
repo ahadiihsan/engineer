@@ -22,7 +22,7 @@ export function TaskDiffPane({ workspaceId, run, task, executions, actors, refre
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-ground px-4 py-2.5">
         <div className="min-w-0">
           <p className="truncate text-compact font-semibold text-ink">
-            Task Diff · {task.meta.title}
+            Changes · {task.meta.title}
           </p>
           <p className="text-micro font-normal text-ink-soft">
             {task.meta.id} · {readable(task.meta.status)}
@@ -34,12 +34,12 @@ export function TaskDiffPane({ workspaceId, run, task, executions, actors, refre
             variant="secondary"
             onPress={onShowSession}
           >
-            {task.meta.status === "in_progress" ? "Active Session" : "Session"}
+            Open session
           </Button>
           <IconButton
             icon={RiCloseLine}
             size="tiny"
-            label="Close diff panel"
+            label="Close changes"
             onPress={onClose}
           />
         </div>

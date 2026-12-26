@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ActorProfile, NodeDef, NodeExecution, RunDetailDto } from "../../types";
+import type { ActorProfile, ManagedTask, NodeDef, NodeExecution, RunDetailDto } from "../../types";
 import { approverRole } from "../runActions";
 import type { StepDraft } from "./drafts";
 import { StepView } from "./StepView";
@@ -73,6 +73,8 @@ beforeEach(() => {
       approvals.push(JSON.parse(String(init?.body)));
       return Response.json({});
     }
+    if (url.includes("/start")) return Response.json({});
+    if (url.includes("/sessions")) return Response.json([]);
     if (url.includes("/complete")) {
       submissions.push(JSON.parse(String(init?.body)));
       return Response.json({});
@@ -187,9 +189,9 @@ it("asks who is approving instead of picking someone", async () => {
   await screen.findByText("Version one");
   expect(button("Approve").disabled).toBe(true);
 
-  fireEvent.change(screen.getByLabelText("Actor ID"), { target: { value: "alex" } });
+  fireEvent.change(screen.getByLabelText("Your name"), { target: { value: "alex" } });
   expect(button("Approve").disabled).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: /Local role/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Your role/ }));
   fireEvent.click(await screen.findByRole("option", { name: "pm" }));
   await waitFor(() => expect(button("Approve").disabled).toBe(false));
   fireEvent.click(button("Approve"));
@@ -197,6 +199,119 @@ it("asks who is approving instead of picking someone", async () => {
   await waitFor(() => expect(approvals).toHaveLength(1));
   expect(approvals[0]).toMatchObject({ actor_id: "alex", actor_role: "pm" });
   await waitFor(() => expect(localStorage.getItem("engineer.icm.defaultActor.demo")).toBe("alex"));
+
+  // Next time the same person is known by name and role, and can change both.
+  cleanup();
+  render(view(executionWith("awaiting_approval", "d1"), knownApprover));
+  await screen.findByText(/Recorded as alex \(pm\)/);
+  await waitFor(() => expect(button("Approve").disabled).toBe(false));
+});
+
+it("shows the role that follows from who it is, before it is recorded", async () => {
+  localStorage.setItem("engineer.icm.defaultActor.demo", "sam");
+  render(view(executionWith("awaiting_approval", "d1"), knownApprover));
+  fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+  expect(screen.getByRole("button", { name: /Your role/ }).textContent).toContain("lead");
+});
+
+it("leads on from a finished step to where the work is now", async () => {
+  const next = { ...node, id: "build", name: "Build" };
+  const done = executionWith("completed");
+  const run = {
+    ...runWith(done),
+    executions: [done, { ...executionWith("ready"), node_id: "build" }],
+    workflow: { nodes: [node, next], edges: [{ id: "e", from: "draft", to: "build", kind: "forward" }] },
+  } as unknown as RunDetailDto;
+  const opened = vi.fn();
+  const props = { layout: "page" as const, workspaceId: "demo", node, execution: done, actors: [], refresh: async () => {}, draft: undefined, onDraftChange: () => {} } satisfies Partial<Parameters<typeof StepView>[0]>;
+  const { rerender } = render(<StepView {...props} run={run} onOpenStep={opened} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Go to Build" }));
+  expect(opened).toHaveBeenCalledWith("build");
+
+  rerender(<StepView {...props} run={runWith(done)} onOpenStep={opened} />);
+  expect(screen.queryByRole("button", { name: /Go to|Integrate/ })).toBeNull();
+
+  // The last step is done, and the merged code is not where it belongs yet.
+  const trunks = { app: { repo: "app", base_branch: "main", trunk_branch: "t", merged_tasks: ["t-1"], integrated: false } };
+  const over = { ...runWith(done), status: "completed", execution_state: { active: false, tasks: {}, trunks } } as RunDetailDto;
+  const openedTasks = vi.fn();
+  rerender(<StepView {...props} run={over} onOpenStep={opened} onOpenTasks={openedTasks} />);
+  fireEvent.click(screen.getByRole("button", { name: "Integrate the code" }));
+  expect(openedTasks).toHaveBeenCalledOnce();
+});
+
+it("offers to reopen a finished step only until the workflow has ended", async () => {
+  const finished = executionWith("completed", "d1");
+  const end = { id: "end", name: "End", kind: { type: "end" } } as unknown as NodeDef;
+  const pageAt = (endStatus: string) => {
+    const run = {
+      ...runWith(finished),
+      executions: [finished, { ...finished, node_id: "end", status: endStatus }],
+      workflow: { nodes: [node, end], edges: [{ id: "e", from: "draft", to: "end", kind: "forward" }] },
+    } as unknown as RunDetailDto;
+    return <Page workspaceId="demo" run={run} node={node} execution={finished} actors={[]} refresh={async () => {}} />;
+  };
+  const { rerender } = render(pageAt("pending"));
+  await screen.findByText("Version one");
+  expect(button("Reopen step")).not.toBeNull();
+
+  rerender(pageAt("completed"));
+  expect(screen.queryByRole("button", { name: /Reopen/ })).toBeNull();
+  expect(screen.queryByText("The workflow has ended, so this step stays as it is.")).not.toBeNull();
+});
+
+it("does not carry a role over to a step that does not accept it", async () => {
+  localStorage.setItem("engineer.icm.defaultActor.demo", "sam");
+  localStorage.setItem("engineer.icm.defaultActorRole.demo", "designer");
+  render(view(executionWith("awaiting_approval", "d1"), knownApprover));
+  await screen.findByText(/Recorded as sam \(lead\)/);
+  await waitFor(() => expect(button("Approve").disabled).toBe(false));
+});
+
+it("tells who writes an empty document, and opens the agent's session once the step runs", async () => {
+  artifacts = [];
+  digest = null;
+  const agentNode = { ...node, participant: { kind: "agent", runner: "claude" } } as unknown as NodeDef;
+  const opened: string[] = [];
+  const page = (status: string) => (
+    <StepView
+      layout="page" workspaceId="demo" run={runWith(executionWith(status))} node={agentNode} execution={executionWith(status)}
+      actors={[]} refresh={async () => {}} draft={undefined} onDraftChange={() => {}} onOpenAgent={() => opened.push("agent")}
+    />
+  );
+  const { rerender } = render(page("ready"));
+  await screen.findByText(/The agent writes this document/);
+  expect(screen.getAllByRole("button", { name: "Start step" })).toHaveLength(1);
+  fireEvent.click(button("Start step"));
+  await waitFor(() => expect(opened).toEqual(["agent"]));
+
+  rerender(page("running"));
+  await screen.findByText(/The agent writes this document/);
+  expect(screen.queryByText(/Write it here/)).toBeNull();
+});
+
+it("leads from a coding step to its tasks", async () => {
+  artifacts = [];
+  const coding = {
+    ...node, id: "draft", name: "Build", outputs: [], profile: "execution", participant: { kind: "agent", runner: "claude" },
+    task_policy: { managed_tasks: { completion_rule: { mode: "all_done" } } },
+  } as unknown as NodeDef;
+  const execution = executionWith("running");
+  const run = { ...runWith(execution), workflow: { nodes: [coding], edges: [] } } as unknown as RunDetailDto;
+  const task = (id: string, status: string) =>
+    ({ meta: { id, title: id, status, origin_node_id: "draft", executor_node_id: "draft" }, body: "" }) as unknown as ManagedTask;
+  const opened: string[] = [];
+  render(
+    <StepView
+      layout="page" workspaceId="demo" run={run} node={coding} execution={execution} actors={[]} refresh={async () => {}}
+      tasks={[task("a", "done"), task("b", "open")]} onOpenTasks={() => opened.push("tasks")}
+      draft={undefined} onDraftChange={() => {}} onOpenAgent={() => {}}
+    />,
+  );
+  expect(screen.queryByText("1 of 2 coding tasks merged")).not.toBeNull();
+  expect(screen.queryByText("No document to hand in")).toBeNull();
+  fireEvent.click(button("Open tasks"));
+  expect(opened).toEqual(["tasks"]);
 });
 
 it("derives the approver role only when it is certain", () => {

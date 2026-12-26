@@ -7,7 +7,9 @@ import { Button } from "@/ds/Button";
 import { ButtonGroup, GroupButton } from "@/ds/ButtonGroup";
 import { Spinner } from "@/ds/Spinner";
 import { cx } from "@/ds/cx";
-import { EmptyStepActions } from "./StepButtons";
+import type { AgentActivity } from "../agentActivity";
+import { emptyHint } from "./access";
+import { OpenAgentButton } from "./StepButtons";
 import type { Step } from "./useStep";
 import type { StepDocument, StepDocuments } from "./useStepDocuments";
 
@@ -15,6 +17,7 @@ interface DocumentCardProps {
   step: Step;
   documents: StepDocuments;
   document: StepDocument;
+  activity?: AgentActivity;
   onOpenAgent?: () => void;
 }
 
@@ -105,7 +108,7 @@ function EditActions({ step, documents, document }: DocumentCardProps) {
   );
 }
 
-function DocumentBody({ step, documents, document, onOpenAgent }: DocumentCardProps) {
+function DocumentBody({ step, documents, document, activity, onOpenAgent }: DocumentCardProps) {
   const theme = useThemeMode();
   const { path, text, error } = document;
   if (document.isEditing) {
@@ -139,7 +142,7 @@ function DocumentBody({ step, documents, document, onOpenAgent }: DocumentCardPr
       </div>
     );
   }
-  if (!document.exists || !text.trim()) return <EmptyDocument step={step} onOpenAgent={onOpenAgent} />;
+  if (!document.exists || !text.trim()) return <EmptyDocument step={step} activity={activity} onOpenAgent={onOpenAgent} />;
   if (document.mode === "raw") {
     return (
       <pre className="overflow-x-auto whitespace-pre-wrap bg-ground/25 p-5 font-mono text-compact font-normal text-ink">
@@ -150,19 +153,19 @@ function DocumentBody({ step, documents, document, onOpenAgent }: DocumentCardPr
   return <article className="p-5 sm:p-6"><RichMarkdown content={text} theme={theme} /></article>;
 }
 
-function EmptyDocument({ step, onOpenAgent }: { step: Step; onOpenAgent?: () => void }) {
+function EmptyDocument({ step, activity, onOpenAgent }: Pick<DocumentCardProps, "step" | "activity" | "onOpenAgent">) {
+  const { description } = step.node;
   return (
     <div className="flex flex-col items-center gap-3 px-6 py-8 text-center">
       <RiFileTextLine aria-hidden className="size-5 text-ink-soft" />
-      <div className="flex flex-col gap-1">
-        <p className="text-compact text-ink">{step.isStartable ? "Ready to start" : "No deliverable yet"}</p>
-        <p className="max-w-sm text-caption font-normal text-ink-soft">
-          {step.node.description || (step.isStartable
-            ? "Start this step to begin drafting or open the session."
-            : "Draft content directly or open the session to generate it.")}
+      <div className="flex max-w-sm flex-col gap-1">
+        <p className="text-compact text-ink">{step.isStartable ? "Ready to start" : "Nothing written yet"}</p>
+        {description && <p className="text-caption font-normal text-pretty text-ink-soft">{description}</p>}
+        <p className="text-caption font-normal text-pretty text-ink-soft">
+          {emptyHint(step.node, { isStartable: step.isStartable, activity })}
         </p>
       </div>
-      <EmptyStepActions step={step} onOpenAgent={onOpenAgent} />
+      <OpenAgentButton step={step} onOpenAgent={onOpenAgent} />
     </div>
   );
 }

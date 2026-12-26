@@ -172,7 +172,7 @@ export function CreateIcmWorkItemModal({
               inputRef={titleRef}
               label="Title"
               isRequired
-              error="Enter a title."
+              error={attempted && !title.trim() ? "Enter a title." : undefined}
               placeholder="Short descriptive title"
               value={title}
               onChange={setTitle}

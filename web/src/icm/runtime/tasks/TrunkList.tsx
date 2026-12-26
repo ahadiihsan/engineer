@@ -1,12 +1,10 @@
-import { useState } from "react";
-import type { ActorProfile, IntegrateMode, RunDetailDto, TrunkState } from "../../types";
-import { Button } from "@/ds/Button";
+import type { ActorProfile, RunDetailDto } from "../../types";
 import { Tag } from "@/ds/Tag";
-import { DeliveryModal, webUrl } from "./DeliveryModal";
-import { RunCheckButton } from "./RunCheckButton";
+import { webUrl } from "./DeliveryModal";
 import type { PanelAction } from "./taskPatch";
+import { TrunkActions } from "./TrunkActions";
 import { TrunkCheckDetails } from "./TrunkCheckDetails";
-import { adviceId, checkAdvice, checkOf, integrationBlocker } from "./trunkChecks";
+import { checkOf } from "./trunkChecks";
 import { TrunkCheckStatus } from "./TrunkCheckStatus";
 
 /** The branches that collect this run's merged tasks, and how each was delivered. */
@@ -16,16 +14,14 @@ export function TrunkList({ workspaceId, run, actors, action }: {
   actors: ActorProfile[];
   action: PanelAction;
 }) {
-  const [delivery, setDelivery] = useState<{ trunk: TrunkState; mode: IntegrateMode } | null>(null);
   const trunks = Object.values(run.execution_state.trunks);
   return (
     <section className="flex flex-col gap-3 border-t border-line pt-4">
-      <h3 className="text-title text-ink">Delivery / Trunk Integration</h3>
+      <h3 className="text-title text-ink">Delivery</h3>
       {!trunks.length && (
-        <p className="text-compact font-normal text-ink-soft">No delivery trunks have been created.</p>
+        <p className="text-compact font-normal text-ink-soft">Nothing to deliver yet. Merged tasks are collected here.</p>
       )}
       {trunks.map((trunk) => {
-        const isBlocked = integrationBlocker(run, trunk) !== null;
         const link = trunk.handoff_pr_url && webUrl(trunk.handoff_pr_url);
         return (
           <article key={trunk.repo} className="flex flex-col gap-2 rounded-panel border border-line bg-surface p-4">
@@ -43,7 +39,7 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               <dd className="break-all font-mono text-ink">{trunk.trunk_branch}</dd>
               <dt className="text-ink-soft">Merged tasks</dt>
               <dd className="break-all text-ink">{trunk.merged_tasks.join(", ") || "None"}</dd>
-              <dt className="text-ink-soft">PR handoff</dt>
+              <dt className="text-ink-soft">Pull request</dt>
               <dd className="break-all text-ink">
                 {link ? (
                   <a href={link} target="_blank" rel="noreferrer" className="text-ink underline">
@@ -55,40 +51,10 @@ export function TrunkList({ workspaceId, run, actors, action }: {
               </dd>
             </dl>
             <TrunkCheckDetails run={run} trunk={trunk} />
-            <div className="flex flex-wrap gap-2">
-              <RunCheckButton workspaceId={workspaceId} run={run} trunk={trunk} action={action} />
-              <Button
-                variant="secondary"
-                aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
-                size="small"
-                isDisabled={action.busy || trunk.integrated || isBlocked}
-                onPress={() => setDelivery({ trunk, mode: "merge" })}
-              >
-                Integrate (Merge)
-              </Button>
-              <Button
-                variant="secondary"
-                aria-describedby={checkAdvice(run, trunk) ? adviceId(run, trunk) : undefined}
-                size="small"
-                isDisabled={action.busy || isBlocked}
-                onPress={() => setDelivery({ trunk, mode: "pr_export" })}
-              >
-                Record PR Handoff
-              </Button>
-            </div>
+            <TrunkActions workspaceId={workspaceId} run={run} trunk={trunk} actors={actors} action={action} />
           </article>
         );
       })}
-      {delivery && (
-        <DeliveryModal
-          selection={delivery}
-          workspaceId={workspaceId}
-          run={run}
-          actors={actors}
-          action={action}
-          onClose={() => setDelivery(null)}
-        />
-      )}
     </section>
   );
 }

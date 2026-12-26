@@ -4,6 +4,7 @@ import {
   deriveBoardColumns,
   getColumnWidth,
   isUngroupedColumn,
+  isUnplaced,
   looksHorizontal,
   resolveNodeBoardGroup,
   UNGROUPED_COLUMN,
@@ -29,7 +30,7 @@ export function useBoardColumns(draft: WorkflowDef, canvasWidth: number | null) 
   });
   const [columnToRemove, setColumnToRemove] = useState<string | null>(null);
   /** Places the nodes by column, instead of where they were saved. */
-  const [isAutoVertical, setAutoVertical] = useState(() => looksHorizontal(draft.nodes));
+  const [isAutoVertical, setAutoVertical] = useState(() => looksHorizontal(draft.nodes) || isUnplaced(draft.nodes));
 
   const allColumns = useMemo(
     () => deriveBoardColumns(draft.nodes, draft.edges, columnOrder),

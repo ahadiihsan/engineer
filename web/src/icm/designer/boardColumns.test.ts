@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { EdgeDef, NodeDef, NodeKind } from "../types";
-import { computeVerticalColumnLayout, deriveBoardColumns, VERTICAL_NODE_WIDTH } from "./boardColumns";
+import { computeVerticalColumnLayout, deriveBoardColumns, isUnplaced, VERTICAL_NODE_WIDTH } from "./boardColumns";
 import { computeVerticalEdgeRoutes, estimateNodeHeight, type Point } from "./edgeRouting";
 
 const NARROW = 360;
@@ -164,4 +164,12 @@ describe("connections of stacked parallel steps", () => {
     const all = computeVerticalEdgeRoutes(nodes, [edge("a", "c"), edge("x", "b")], (each) => positions[each.id]);
     expect(Math.min(...all.get("a-c")!.points.map((point) => point.x))).toBeLessThan(80);
   });
+});
+
+test("a workflow written by hand has no places for its cards", () => {
+  expect(isUnplaced([node("a", "task"), node("b", "task"), node("c", "end")])).toBe(true);
+  expect(isUnplaced([node("a", "task"), node("b", "task", null, 80)])).toBe(false);
+  // One card cannot cover another, wherever it is.
+  expect(isUnplaced([node("a", "task")])).toBe(false);
+  expect(isUnplaced([])).toBe(false);
 });

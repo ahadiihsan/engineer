@@ -25,10 +25,29 @@ describe("workItemStatusBadge", () => {
     expect(workItemStatusBadge(ENTRIES.completed)).toEqual({ label: "Completed", state: "done" });
   });
 
+  test("does not call work completed while its code still has to be integrated", () => {
+    const trunk = { repo: "app", base_branch: "main", trunk_branch: "icm/trunk/run-1", merged_tasks: ["T-1"], integrated: false };
+    const withTrunk = (change: object) => ({
+      ...ENTRIES.completed,
+      execution_state: { ...ENTRIES.completed.execution_state, trunks: { app: { ...trunk, ...change } } },
+    });
+    expect(workItemStatusBadge(withTrunk({}))).toEqual({ label: "Code to integrate", state: "started" });
+    expect(workItemStatusBadge(withTrunk({ integrated: true })).label).toBe("Completed");
+    expect(workItemStatusBadge(withTrunk({ merged_tasks: [] })).label).toBe("Completed");
+  });
+
   test("asks to reconcile when the run has an open reconciliation item", () => {
     const run = { ...sampleRun("wi-2", { planning: "running" }), reconciliation_items: [{ resolved: false }] as never };
     expect(workItemStatusBadge(sampleEntry({ id: "wi-2", title: "Drifted", run }))).toEqual({ label: "Reconcile", state: "attention" });
   });
+});
+
+test("puts an agent that waits before everything else", () => {
+  const waiting = [{ node_id: "planning", task_id: "T-1" }];
+  expect(workItemStatusBadge({ ...ENTRIES.needsApproval, waiting })).toEqual({ label: "Needs your permission", state: "attention" });
+  const running = { status: "running" } as never;
+  expect(taskStateBadge(sampleTask("T-1", "Waits", "in_progress"), running, waiting)).toEqual({ label: "Needs your permission", state: "attention" });
+  expect(taskStateBadge(sampleTask("T-2", "Works", "in_progress"), running, waiting).label).toBe("Running");
 });
 
 describe("taskStateBadge", () => {

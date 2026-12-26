@@ -1,8 +1,9 @@
-import { computeTopologicalDepths, isUngroupedColumn } from "../../designer/boardColumns";
+import { computeTopologicalDepths } from "../../designer/boardColumns";
 import { readable } from "../../fields";
 import type { BoardWorkItemEntry, ManagedTask, NodeDef, NodeExecution, PolicyScope, TaskExecRecord, WorkflowBinding, WorkflowDef } from "../../types";
 import { type State } from "@/ds/Status";
-import { taskOwner } from "../runActions";
+import { ACTIVITY } from "../agentActivity";
+import { hasCodeToIntegrate } from "../tasks/trunkChecks";
 
 export function workflowKey(wf: { scope: string; id: string } | null | undefined): string {
   return wf ? `${wf.scope}:${wf.id}` : "__none__";
@@ -27,23 +28,13 @@ export function latestExecMap(run: { executions: NodeExecution[] }): Map<string,
   return map;
 }
 
-export function deriveColumnsFromWorkflow(wf: WorkflowDef | null | undefined): string[] {
-  if (!wf) return [];
+export function inFlowOrder(wf: WorkflowDef): NodeDef[] {
   const depths = computeTopologicalDepths(wf.nodes, wf.edges);
-  const sorted = [...wf.nodes].sort((a, b) => (
+  return [...wf.nodes].sort((a, b) => (
     (depths.get(a.id) ?? 0) - (depths.get(b.id) ?? 0)
     || a.position_x - b.position_x
     || a.position_y - b.position_y
   ));
-  const seen = new Set<string>();
-  const cols: string[] = [];
-  for (const node of sorted) {
-    const group = node.board_group?.trim();
-    if (!group || isUngroupedColumn(group) || seen.has(group)) continue;
-    seen.add(group);
-    cols.push(group);
-  }
-  return cols;
 }
 
 /** Where a column stands in the flow, as one of the design system's state marks: told apart by shape, not colour. */
@@ -70,7 +61,11 @@ export interface StateBadge {
   state: State;
 }
 
-export function taskStateBadge(task: ManagedTask, exec?: TaskExecRecord): StateBadge {
+/** An agent that waits stands still until someone answers it, so that comes first. */
+const AGENT_WAITS: StateBadge = { label: ACTIVITY.waits.label, state: "attention" };
+
+export function taskStateBadge(task: ManagedTask, exec?: TaskExecRecord, waiting: BoardWorkItemEntry["waiting"] = []): StateBadge {
+  if (waiting.some(({ task_id }) => task_id === task.meta.id)) return AGENT_WAITS;
   if (task.meta.status === "reconciliation_required") return { label: "Reconcile", state: "attention" };
   if (task.meta.status === "done") return { label: "Done", state: "done" };
   if (task.meta.status === "cancelled") return { label: "Cancelled", state: "idle" };
@@ -86,7 +81,12 @@ export function taskStateBadge(task: ManagedTask, exec?: TaskExecRecord): StateB
 export function workItemStatusBadge(entry: BoardWorkItemEntry): StateBadge {
   const { run, workflow } = entry;
   if (!run) return { label: "Not started", state: "idle" };
-  if (run.status === "completed") return { label: "Completed", state: "done" };
+  if (entry.waiting?.length) return AGENT_WAITS;
+  if (run.status === "completed") {
+    return hasCodeToIntegrate(entry.execution_state)
+      ? { label: "Code to integrate", state: "started" }
+      : { label: "Completed", state: "done" };
+  }
   if (run.status === "failed") return { label: "Failed", state: "failed" };
   if (run.status === "cancelled") return { label: "Cancelled", state: "idle" };
   if (run.reconciliation_items.some((r) => !r.resolved)) return { label: "Reconcile", state: "attention" };
@@ -116,62 +116,8 @@ export function getPrimaryActiveNode(entry: BoardWorkItemEntry, workflow?: Workf
   return workflow.nodes.find((n) => n.kind.type === "start") ?? null;
 }
 
-export function resolveWorkItemColumn(
-  entry: BoardWorkItemEntry,
-  boardColumns: string[],
-  fallbackWorkflow?: WorkflowDef | null,
-): { column: string; activeNode: NodeDef | null; activeNodes: NodeDef[] } {
-  const firstCol = boardColumns[0] ?? "Unassigned";
-  const lastCol = boardColumns[boardColumns.length - 1] ?? firstCol;
-  const wf = entry.workflow ?? fallbackWorkflow;
-  if (!entry.run || !wf) {
-    return { column: firstCol, activeNode: null, activeNodes: [] };
-  }
-  if (entry.run.status === "completed") {
-    return { column: lastCol, activeNode: wf.nodes.find((n) => n.kind.type === "end") ?? null, activeNodes: [] };
-  }
-  const execs = latestExecMap(entry.run);
-  const activeNodes = wf.nodes.filter((node) => {
-    const st = execs.get(node.id)?.status;
-    return st === "awaiting_approval" || st === "waiting_human" || st === "failed" || st === "blocked" || st === "running" || st === "ready";
-  });
-  const primary = getPrimaryActiveNode(entry, wf);
-  if (!primary) return { column: firstCol, activeNode: null, activeNodes };
-  if (primary.kind.type === "start") return { column: firstCol, activeNode: primary, activeNodes };
-  if (primary.kind.type === "end") return { column: lastCol, activeNode: primary, activeNodes };
-  const direct = primary.board_group?.trim();
-  if (direct && boardColumns.includes(direct)) return { column: direct, activeNode: primary, activeNodes };
-  // Walk backward/forward to nearest named board column
-  for (const node of activeNodes) {
-    const g = node.board_group?.trim();
-    if (g && boardColumns.includes(g)) return { column: g, activeNode: node, activeNodes };
-  }
-  return { column: firstCol, activeNode: primary, activeNodes };
-}
-
-export function resolveTaskColumn(
-  task: ManagedTask,
-  entry: BoardWorkItemEntry,
-  boardColumns: string[],
-  fallbackWorkflow?: WorkflowDef | null,
-): string {
-  const wf = entry.workflow ?? fallbackWorkflow;
-  if (!wf) return boardColumns[0] ?? "Unassigned";
-  const owner = taskOwner(wf, task) ?? wf.nodes.find((n) => n.id === task.meta.origin_node_id);
-  const group = owner?.board_group?.trim();
-  if (group && boardColumns.includes(group)) return group;
-  return resolveWorkItemColumn(entry, boardColumns, fallbackWorkflow).column;
-}
-
 export function orderedWorkNodes(wf: WorkflowDef): NodeDef[] {
-  const depths = computeTopologicalDepths(wf.nodes, wf.edges);
-  return wf.nodes
-    .filter((node) => node.kind.type === "task" || node.kind.type === "approval")
-    .sort((a, b) => (
-      (depths.get(a.id) ?? 0) - (depths.get(b.id) ?? 0)
-      || a.position_x - b.position_x
-      || a.position_y - b.position_y
-    ));
+  return inFlowOrder(wf).filter((node) => node.kind.type === "task" || node.kind.type === "approval");
 }
 
 /** How far one step of a work item has got, for the strip on its card. */

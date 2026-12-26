@@ -11,13 +11,14 @@ mod protocol;
 #[cfg(test)]
 mod protocol_types;
 mod transport;
+mod waiting;
 
 pub use models::{list_opencode_models, probe_runner_models};
 pub use protocol::*;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -372,6 +373,7 @@ impl RunningChat {
             st.current_model = model;
             st.available_models.clear();
             st.pending_approvals.clear();
+            self.announce_wait();
             st.queued_prompts.clear();
             if std::mem::replace(&mut st.active_turn, false) {
                 let _ = self.turn_tx.send((false, "interrupted".to_string()));
@@ -706,6 +708,7 @@ pub struct ChatHub {
     sessions: StdMutex<HashMap<String, Arc<RunningChat>>>,
     /// Held while a chat is looked up and started, so one session never gets two agents.
     starting: StdMutex<()>,
+    waits: waiting::WaitSignal,
 }
 
 impl ChatHub {
@@ -751,6 +754,7 @@ impl ChatHub {
             chat.alive.store(false, Ordering::SeqCst);
             let _ = mark_session_closed(item_dir, session_id);
             sessions.remove(key);
+            chat.announce_wait();
         }
     }
 
@@ -775,6 +779,7 @@ impl ChatHub {
                 emitter.set_queued_prompts(Vec::new()).await;
             });
             running.send_driver_cmd(DriverCommand::Shutdown);
+            running.announce_wait();
             return true;
         }
         false
@@ -801,6 +806,7 @@ impl ChatHub {
             }
             let _ = running.turn_tx.send((false, "killed".to_string()));
             running.send_driver_cmd(DriverCommand::Shutdown);
+            running.announce_wait();
         }
         count
     }
@@ -868,6 +874,19 @@ fn can_resume_natively(runner: &str, agent_session_id: Option<&str>) -> bool {
 }
 
 /// Reads persisted chat messages from `<item_dir>/sessions/<sid>.chat.jsonl`.
+/// Whether anything was said in a chat. Reads no further than its first message.
+pub(crate) fn has_saved_messages(item_dir: &Path, session_id: &str) -> bool {
+    let file = safe_session_chat_path(item_dir, session_id)
+        .ok()
+        .and_then(|path| std::fs::File::open(path).ok());
+    file.is_some_and(|file| {
+        std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| serde_json::from_str::<ChatMessage>(line.trim()).is_ok())
+    })
+}
+
 pub fn load_persisted_chat_messages(item_dir: &Path, session_id: &str) -> Vec<ChatMessage> {
     let Ok(path) = safe_session_chat_path(item_dir, session_id) else {
         return Vec::new();
@@ -1106,6 +1125,7 @@ impl ChatEmitter {
         st.pending_approvals.push(approval.clone());
         self.running
             .publish(&st, &ChatServerEvent::ApprovalRequest { approval });
+        self.running.announce_wait();
     }
 
     pub async fn resolve_approval(&self, request_id: &str, decision: &str) {
@@ -1118,6 +1138,7 @@ impl ChatEmitter {
                 decision: decision.to_string(),
             },
         );
+        self.running.announce_wait();
     }
 
     pub async fn set_turn_active(&self, active_turn: bool, status: &str) {
@@ -1358,8 +1379,35 @@ pub(crate) fn sanitize_thinking_level(level: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The config file this server was started with, if it is not the usual one. Agents run in other folders,
+/// where a relative path would lead to another file.
+fn config_override(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(value.filter(|value| !value.is_empty())?);
+    Some(std::path::absolute(&path).unwrap_or(path))
+}
+
+/// What ecplane's own tools need to find this server's data, for agents that start them without their own
+/// environment.
+pub(crate) fn ecplane_tools_env(cfg: &ChatLaunchConfig) -> BTreeMap<&'static str, String> {
+    let config = config_override(std::env::var_os("ENGINEER_CONFIG"));
+    [
+        ("ENGINEER_WORKSPACE", Some(cfg.workspace.clone())),
+        ("ENGINEER_ITEM", Some(cfg.item_id.clone())),
+        (
+            "ENGINEER_CONFIG",
+            config.map(|path| path.to_string_lossy().into_owned()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect()
+}
+
 pub(crate) fn apply_common_env(cmd: &mut tokio::process::Command, cfg: &ChatLaunchConfig) {
     cmd.current_dir(&cfg.cwd);
+    if let Some(config) = config_override(std::env::var_os("ENGINEER_CONFIG")) {
+        cmd.env("ENGINEER_CONFIG", config);
+    }
     cmd.env("ENGINEER_WORKSPACE", &cfg.workspace);
     cmd.env("ENGINEER_ARTIFACTS_DIR", &cfg.artifacts_dir);
     cmd.env("ENGINEER_ITEM", &cfg.item_id);
@@ -1789,6 +1837,30 @@ pub(crate) mod test_support {
         });
         hub.insert(key, Arc::clone(&running));
         running
+    }
+
+    /// The agent asks for permission to run a command. Returns the id of its request.
+    pub(crate) async fn ask_permission(running: &Arc<RunningChat>) -> &'static str {
+        let approval = PendingApproval {
+            request_id: "ask-1".to_string(),
+            kind: ApprovalKind::Permission,
+            tool_name: "Bash".to_string(),
+            summary: "npm test".to_string(),
+            input: serde_json::Value::Null,
+            questions: Vec::new(),
+        };
+        let running = Arc::clone(running);
+        ChatEmitter { running }
+            .push_approval_request(approval)
+            .await;
+        "ask-1"
+    }
+
+    pub(crate) async fn answer(running: &Arc<RunningChat>, request_id: &str) {
+        let running = Arc::clone(running);
+        ChatEmitter { running }
+            .resolve_approval(request_id, "allow_once")
+            .await;
     }
 
     pub(crate) async fn end_turn(running: &Arc<RunningChat>) {
@@ -2438,6 +2510,21 @@ read -r end
         let st = running.state.lock().await;
         assert_eq!(st.runner, "claude");
         assert!(!st.pending_handoff);
+    }
+
+    #[test]
+    fn agents_in_other_folders_find_the_config_of_this_server() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            config_override(Some("live/config.yaml".into())),
+            Some(here.join("live/config.yaml"))
+        );
+        assert_eq!(
+            config_override(Some("/etc/engineer.yaml".into())),
+            Some(PathBuf::from("/etc/engineer.yaml"))
+        );
+        assert_eq!(config_override(Some("".into())), None);
+        assert_eq!(config_override(None), None);
     }
 
     #[test]

@@ -67,8 +67,8 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
     expect(screen.queryByText(label)).not.toBeNull();
     expect(runCheck() !== null).toBe(canRun || check === "running");
     expect(runCheck()?.getAttribute("data-pending") ?? null).toBe(check === "running" ? "true" : null);
-    expect(isDisabled("Integrate (Merge)")).toBe(false);
-    expect(isDisabled("Record PR Handoff")).toBe(false);
+    expect(isDisabled("Integrate")).toBe(false);
+    expect(isDisabled("Record pull request")).toBe(false);
     expect(screen.queryByText("2 tests failed") !== null).toBe(check === "failed");
     expect(screen.queryByText(/has no check command/) !== null).toBe(check === "no_command");
   });
@@ -82,14 +82,26 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
   ])("a check that is %s blocks where a passing one is required", (check, why) => {
     render(show(runWith(check, { isRequired: true })));
     const advice = screen.getByText(why);
-    expect(screen.getByRole("button", { name: "Integrate (Merge)" }).getAttribute("aria-describedby")).toBe(advice.id);
-    expect(isDisabled("Integrate (Merge)")).toBe(true);
-    expect(isDisabled("Record PR Handoff")).toBe(true);
+    expect(screen.getByRole("button", { name: "Integrate" }).getAttribute("aria-describedby")).toBe(advice.id);
+    expect(isDisabled("Integrate")).toBe(true);
+    expect(isDisabled("Record pull request")).toBe(true);
   });
 
   it("a passed check lets the code through where one is required", () => {
     render(show(runWith("passed", { isRequired: true })));
-    expect(isDisabled("Integrate (Merge)")).toBe(false);
+    expect(isDisabled("Integrate")).toBe(false);
+  });
+
+  it("makes what comes next stand out once the run is over", () => {
+    const over = (check: TrunkCheck) => ({ ...runWith(check, { isRequired: true }), status: "completed" }) as RunDetailDto;
+    const look = (name: string) => screen.getByRole("button", { name }).className;
+    const { unmount } = render(show(over("outdated")));
+    expect(look("Run check")).not.toBe(look("Record pull request"));
+    expect(look("Integrate")).toBe(look("Record pull request"));
+    unmount();
+    render(show(over("passed")));
+    expect(look("Integrate")).not.toBe(look("Record pull request"));
+    expect(look("Run check")).toBe(look("Record pull request"));
   });
 
   it("starts the check of the repository", async () => {
@@ -103,7 +115,7 @@ describe.each(Object.entries(PLACES))("in %s", (_place, show) => {
     expect(screen.queryByText(/check command/)).toBeNull();
     unmount();
     const later = render(show(runWith("outdated", { integrated: true, isRequired: true })));
-    expect(isDisabled("Record PR Handoff")).toBe(false);
+    expect(isDisabled("Record pull request")).toBe(false);
     later.unmount();
     render(show(runWith("not_checked", { merged_tasks: [] })));
     expect(runCheck()).toBeNull();

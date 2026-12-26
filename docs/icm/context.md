@@ -9,9 +9,10 @@ Agents do better work with less to read. A step therefore names what it needs, a
 | Kind | Meaning |
 | --- | --- |
 | Mounted files | The agent is told to read these |
+| Documents of earlier steps | The step's [inputs](workflows.md). The agent is told to read them, and whether a person approved or rejected them. Coding tasks get the same list as the step that runs them |
 | Reference files | The agent sees the names and asks for a file when it needs it |
 | Excluded paths | Left out of both lists. Tasks may not change them, and an input that is excluded blocks the step |
-| Hard-excluded paths | The same, but only a policy can set them, and they are checked again whenever a reference file is read |
+| Hard-excluded paths | The same, but only a policy can set them, and they are checked again whenever a file is read by name |
 | Targets | Repositories, each `read_only` or `read_write`, with allowed and excluded paths |
 | Constraints | Rules added to the instructions |
 
@@ -40,7 +41,7 @@ Some limits are checked by ecplane. Others are instructions that an agent is exp
 | Limit | Level |
 | --- | --- |
 | Artifacts are only written inside the folder of their attempt | Enforced |
-| Reference files are only served from the step's list, never from hard-excluded paths | Enforced |
+| Files are only served by name if they are among the step's reference files or usable inputs, and never from hard-excluded paths | Enforced |
 | A task with changes outside its paths cannot be merged | Enforced, at the merge |
 | Commands for an old attempt are refused | Enforced |
 | A person can only approve what they saw | Enforced, by the digest |

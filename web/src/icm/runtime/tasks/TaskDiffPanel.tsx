@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import * as icmApi from "../../api";
 import { Lines } from "../../fields";
 import type { ActorProfile, ManagedTask, NodeExecution, RunDetailDto, TaskDiffResponse } from "../../types";
-import { ActionError, ActorFields, useActor, useRunAction } from "../runActions";
+import { ActionError, ActorFields, rememberActor, useActor, useDialogAction, useRunAction } from "../runActions";
 import { Button } from "@/ds/Button";
 import { DialogBody, DialogFooter, DialogFrame, DialogHeader } from "@/ds/Dialog";
 import { Spinner } from "@/ds/Spinner";
@@ -61,6 +61,7 @@ export function TaskDiffPanel({
   const [paths, setPaths] = useState<string[]>([]);
   const [reason, setReason] = useState("");
   const actor = useActor(workspaceId);
+  const hintId = useId();
   const { id: runId, work_item_id } = run;
   const record = run.execution_state.tasks[task.meta.id];
   const taskId = task.meta.id;
@@ -94,12 +95,21 @@ export function TaskDiffPanel({
   const action = useRunAction(async () => {
     await loadLatest();
     await refresh();
-  });
+  // A refused merge leaves the changes on screen as they were read. New ones are asked for by the reader.
+  }, refresh);
+  const revision = useDialogAction(action);
   const violations = [...new Set([...(diff?.scope_violations ?? []), ...(record?.scope_violations ?? [])])];
   const current = diff && execution && record && diff.task_exec_attempt === record.task_exec_attempt
     && diff.executor_attempt === execution.attempt && record.executor_attempt === execution.attempt;
   const canMerge = current && ["awaiting_review", "conflict"].includes(record.status)
     && !immutableTaskStates.has(task.meta.status) && violations.length === 0;
+  const isSettled = immutableTaskStates.has(task.meta.status) || record?.status === "merged";
+  /** Why Merge is off, when nothing else on the page says it. */
+  const mergeHint = !diff || !current || violations.length > 0 ? null
+    : task.meta.status === "reconciliation_required" ? "Decide on the card of this task what happens to it first."
+      : isSettled ? "These changes are settled."
+      : !canMerge ? "You can merge once the agent hands in its work."
+        : !actor.actorId.trim() || !actor.role.trim() ? "Enter your name and role to merge." : null;
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -113,15 +123,14 @@ export function TaskDiffPanel({
                   {diff.task_branch} → {diff.trunk_branch}
                 </span>
                 <span className="tabular-nums">
-                  {diff.files_changed} files · <span className="text-ink">+{diff.additions}</span>{" "}
+                  {diff.files_changed} {diff.files_changed === 1 ? "file" : "files"} · <span className="text-ink">+{diff.additions}</span>{" "}
                   <span className="text-fail">−{diff.deletions}</span>
                 </span>
-                <Tag>Task exec {diff.task_exec_attempt}</Tag>
-                <Tag>Node attempt {diff.executor_attempt}</Tag>
+                {diff.task_exec_attempt > 1 && <Tag>Attempt {diff.task_exec_attempt}</Tag>}
               </div>
               {!current && (
                 <p className="text-compact font-normal text-ink">
-                  This diff does not match the current execution. Refresh before merging.
+                  The agent has worked on since. Refresh to see its latest changes before you merge.
                 </p>
               )}
               {diff.changed_files.length > 0 && (
@@ -135,7 +144,7 @@ export function TaskDiffPanel({
           )}
           {!!violations.length && (
             <div role="alert" className="flex flex-col gap-2 rounded-card bg-fail/8 p-3 text-fail">
-              <h3 className="text-label">Scope Violations Block Merge</h3>
+              <h3 className="text-label">These files are outside the task, so it cannot be merged</h3>
               <ul className="list-disc ps-5 text-compact font-normal">
                 {violations.map((path) => <li key={path} className="break-all">{path}</li>)}
               </ul>
@@ -144,7 +153,7 @@ export function TaskDiffPanel({
           {diff?.diff_text && <StructuredDiffView diffText={diff.diff_text} flush />}
           {!!task.meta.scope_exceptions.length && (
             <section className="flex flex-col gap-1.5 border-t border-line pt-3">
-              <h3 className="text-caption font-semibold uppercase tracking-wide text-ink-soft">Recorded Scope Revisions</h3>
+              <h3 className="text-caption font-semibold uppercase tracking-wide text-ink-soft">Recorded scope changes</h3>
               {task.meta.scope_exceptions.map((entry, index) => (
                 <div key={index} className="text-caption font-normal text-ink-soft">
                   {entry.actor_id} ({entry.actor_role}) · {entry.reason} · {entry.added_paths.join(", ")}
@@ -152,15 +161,18 @@ export function TaskDiffPanel({
               ))}
             </section>
           )}
-          <div className="border-t border-line pt-3">
-            <ActorFields actors={actors} actor={actor} showRole disabled={action.busy} />
-          </div>
+          {!isSettled && (
+            <div className="border-t border-line pt-3">
+              <ActorFields actors={actors} actor={actor} showRole disabled={action.busy} />
+            </div>
+          )}
         </div>
       </div>
 
       <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line bg-surface px-4 py-2.5">
+        {mergeHint && <p id={hintId} className="me-auto text-caption font-normal text-pretty text-ink-soft">{mergeHint}</p>}
         <Button variant="secondary" size="small" isDisabled={loading || action.busy} onPress={() => void loadLatest()}>
-          Refresh Diff
+          Refresh
         </Button>
         {!!violations.length && (
           <Button
@@ -169,12 +181,13 @@ export function TaskDiffPanel({
             isDisabled={!current || immutableTaskStates.has(task.meta.status) || action.busy}
             onPress={() => { setPaths(violations); setReason(""); setRevising(true); }}
           >
-            Revise Scope
+            Widen the scope
           </Button>
         )}
         <Button
           variant="primary"
           size="small"
+          aria-describedby={mergeHint ? hintId : undefined}
           isDisabled={!canMerge || loading || action.busy || !actor.actorId.trim() || !actor.role.trim()}
           onPress={async () => {
             if (!canMerge || !diff) return;
@@ -184,7 +197,9 @@ export function TaskDiffPanel({
               actor_id: actor.actorId.trim(),
               actor_role: actor.role.trim(),
             }, { work_item_id }));
-            if (ok) onClose();
+            if (!ok) return;
+            rememberActor(workspaceId, actor.actorId.trim(), actor.role.trim());
+            onClose();
           }}
         >
           Merge
@@ -192,23 +207,23 @@ export function TaskDiffPanel({
       </footer>
 
       {revising && (
-        <DialogFrame isOpen onOpenChange={(open) => { if (!open && !action.busy) setRevising(false); }} size="small">
-          <DialogHeader title="Revise Task Scope" description="Record a reason for each scope expansion. Repository target rules and hard exclusions still apply." />
+        <DialogFrame isOpen onOpenChange={(open) => { if (!open && !revision.busy) setRevising(false); }} size="small">
+          <DialogHeader title="Widen the scope of this task" description="Say why the task may change these files too. Files that the repository rules exclude stay excluded." />
           <DialogBody className="flex flex-col gap-3">
-            <ActionError error={action.error} busy={action.busy} refresh={() => void action.reload()} />
-            <ActorFields actors={actors} actor={actor} showRole disabled={action.busy} />
-            <div inert={action.busy}><Lines label="Paths to add" value={paths} onChange={setPaths} /></div>
-            <TextField label="Reason" rows={3} size="small" value={reason} onChange={setReason} isDisabled={action.busy} />
+            <ActionError error={revision.error} busy={revision.busy} refresh={() => void revision.reload()} />
+            <ActorFields actors={actors} actor={actor} showRole disabled={revision.busy} />
+            <div inert={revision.busy}><Lines label="Paths to add" value={paths} onChange={setPaths} /></div>
+            <TextField label="Reason" rows={3} size="small" value={reason} onChange={setReason} isDisabled={revision.busy} />
           </DialogBody>
           <DialogFooter>
-            <Button variant="secondary" isDisabled={action.busy} onPress={() => setRevising(false)}>Cancel</Button>
+            <Button variant="secondary" isDisabled={revision.busy} onPress={() => setRevising(false)}>Cancel</Button>
             <Button
               variant="primary"
-              isDisabled={!current || action.busy || !reason.trim() || !actor.actorId.trim() || !actor.role.trim()
+              isDisabled={!current || revision.busy || !reason.trim() || !actor.actorId.trim() || !actor.role.trim()
                 || !paths.some((path) => path.trim())}
               onPress={async () => {
                 if (!current || !diff) return;
-                const ok = await action.perform(() => icmApi.reviseTaskScope(workspaceId, run.id, taskId, {
+                const ok = await revision.perform(() => icmApi.reviseTaskScope(workspaceId, run.id, taskId, {
                   expected_attempt: diff.executor_attempt,
                   added_paths: paths.map((path) => path.trim()).filter(Boolean),
                   actor_id: actor.actorId.trim(),
@@ -218,7 +233,7 @@ export function TaskDiffPanel({
                 if (ok) setRevising(false);
               }}
             >
-              Apply Scope Revision
+              Widen the scope
             </Button>
           </DialogFooter>
         </DialogFrame>

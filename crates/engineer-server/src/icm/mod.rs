@@ -17,7 +17,10 @@ pub(crate) mod handlers_runs;
 pub(crate) mod handlers_runtime_ext;
 pub(crate) mod handlers_tasks;
 pub mod runner;
+#[cfg(test)]
+mod session_list_tests;
 mod settle;
+mod step_prompt;
 mod supervisor;
 #[cfg(test)]
 mod supervisor_tests;

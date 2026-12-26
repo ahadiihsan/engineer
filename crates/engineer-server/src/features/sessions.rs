@@ -294,7 +294,7 @@ async fn get_sessions(
 
 pub(crate) fn session_is_empty(item_dir: &Path, rec: &SessionRecord) -> bool {
     if rec.mode == SessionMode::Chat || rec.log_file.ends_with(".chat.jsonl") {
-        return chat::load_persisted_chat_messages(item_dir, &rec.id).is_empty();
+        return !chat::has_saved_messages(item_dir, &rec.id);
     }
     read_session_log(item_dir, &rec.id)
         .map(|log| log.is_empty())

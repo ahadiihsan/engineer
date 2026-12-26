@@ -2,9 +2,13 @@ import { RiArrowGoBackLine, RiPlayLine } from "@remixicon/react";
 import { Button } from "@/ds/Button";
 import type { Step } from "./useStep";
 
-export function StartStepButton({ step }: { step: Step }) {
+/** Starts the step, then leads to where its work goes on. */
+export function StartStepButton({ step, onStarted }: { step: Step; onStarted?: () => void }) {
+  async function start() {
+    if (await step.start()) onStarted?.();
+  }
   return (
-    <Button variant="primary" size="small" icon={RiPlayLine} isDisabled={step.action.busy} onPress={() => void step.start()}>
+    <Button variant="primary" size="small" icon={RiPlayLine} isDisabled={step.action.busy} onPress={() => void start()}>
       Start step
     </Button>
   );
@@ -20,16 +24,13 @@ export function SendBackButton({ step, onPress }: { step: Step; onPress: () => v
   );
 }
 
-/** What to do next in a step that has nothing to show yet. */
-export function EmptyStepActions({ step, onOpenAgent }: { step: Step; onOpenAgent?: () => void }) {
+/** Leads from a step that has nothing to show yet to the agent that works on it, or answers questions about it. */
+export function OpenAgentButton({ step, onOpenAgent }: { step: Step; onOpenAgent?: () => void }) {
+  const { kind } = step.node.participant;
+  if (step.execution.status !== "running" || kind === "system" || !onOpenAgent) return null;
   return (
-    <div className="flex flex-wrap justify-center gap-2">
-      {step.isStartable && <StartStepButton step={step} />}
-      {step.execution.status === "running" && onOpenAgent && (
-        <Button size="small" variant="secondary" onPress={onOpenAgent}>
-          {step.node.participant.kind === "human" ? "Ask agent (Q&A)" : "Open session"}
-        </Button>
-      )}
-    </div>
+    <Button size="small" variant={kind === "agent" ? "primary" : "secondary"} onPress={onOpenAgent}>
+      {kind === "human" ? "Ask the agent" : "Open session"}
+    </Button>
   );
 }

@@ -10,9 +10,9 @@ use tokio::sync::mpsc;
 
 use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
-    apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalKind,
-    ApprovalQuestion, ApprovalQuestionOption, ChatAttachmentRef, ChatBlock, ChatEmitter,
-    ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
+    apply_common_env, ecplane_tools_env, now_timestamp, should_auto_approve, AgentFolders,
+    ApprovalKind, ApprovalQuestion, ApprovalQuestionOption, ChatAttachmentRef, ChatBlock,
+    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
     PendingApproval,
 };
 
@@ -72,6 +72,17 @@ pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
 
 async fn write_ndjson(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
     write_json_line(stdin, val, "claude").await
+}
+
+fn deny_json(request_id: &str, message: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": { "behavior": "deny", "message": message }
+        }
+    })
 }
 
 fn build_user_message_json(text: &str, attachments: &[ChatAttachmentRef]) -> Value {
@@ -200,10 +211,7 @@ pub async fn run_claude_driver(
                 "engineer": {
                     "command": exe.to_string_lossy(),
                     "args": ["mcp"],
-                    "env": {
-                        "ENGINEER_WORKSPACE": cfg.workspace,
-                        "ENGINEER_ITEM": cfg.item_id
-                    }
+                    "env": ecplane_tools_env(&cfg)
                 }
             }
         });
@@ -305,17 +313,7 @@ pub async fn run_claude_driver(
                     DriverCommand::AnswerApproval { request_id, decision, answers } => {
                         if let Some((tool_name, orig_input)) = pending_permissions.remove(&request_id) {
                             let resp = if decision == "deny" {
-                                json!({
-                                    "type": "control_response",
-                                    "response": {
-                                        "subtype": "success",
-                                        "request_id": request_id,
-                                        "response": {
-                                            "behavior": "deny",
-                                            "message": "Denied by user in Engineer UI"
-                                        }
-                                    }
-                                })
+                                deny_json(&request_id, "Denied by user in Engineer UI")
                             } else {
                                 let mut updated = orig_input;
                                 if tool_name == "AskUserQuestion" {
@@ -555,6 +553,14 @@ pub async fn run_claude_driver(
                             }
                         }
                     }
+                    // Claude no longer needs an answer, for example because its turn was stopped.
+                    "control_cancel_request" => {
+                        if let Some(id) = val.get("request_id").and_then(Value::as_str) {
+                            if pending_permissions.remove(id).is_some() {
+                                emitter.resolve_approval(id, "expired").await;
+                            }
+                        }
+                    }
                     "result" => {
                         if let Some(u) = val.get("usage") {
                             let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -578,6 +584,13 @@ pub async fn run_claude_driver(
                         }
                         let status =
                             turn_end_status(&val, std::mem::take(&mut interrupt_pending));
+                        // After a turn that finished, an agent in the background may still wait.
+                        if status != "idle" {
+                            for (request_id, _) in std::mem::take(&mut pending_permissions) {
+                                emitter.resolve_approval(&request_id, "expired").await;
+                                write_ndjson(&mut stdin, &deny_json(&request_id, "The turn was stopped")).await?;
+                            }
+                        }
                         emitter.set_turn_active(false, status).await;
                     }
                     "control_request" => {

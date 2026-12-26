@@ -473,6 +473,27 @@ struct EventsQuery {
     icm: bool,
 }
 
+/// Tells the board when an agent begins or stops to wait for a person.
+fn forward_waits(
+    mut waits: broadcast::Receiver<String>,
+    workspace: String,
+    tx: broadcast::Sender<String>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let is_ours = match waits.recv().await {
+                Ok(changed) => changed == workspace,
+                Err(broadcast::error::RecvError::Lagged(_)) => true,
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let is_unwatched = tx.receiver_count() == 0;
+            if is_unwatched || (is_ours && tx.send("change".to_string()).is_err()) {
+                break;
+            }
+        }
+    });
+}
+
 async fn sse_events(
     State(state): State<Arc<AppState>>,
     Query(q): Query<EventsQuery>,
@@ -493,6 +514,9 @@ async fn sse_events(
     };
     let (tx, mut rx) = broadcast::channel::<String>(32);
     let tx_exec = (!q.icm).then(|| tx.clone());
+    if q.icm {
+        forward_waits(state.chat_hub.subscribe_waits(), ws.id.clone(), tx.clone());
+    }
 
     std::thread::spawn(move || {
         let tx_clone = tx.clone();
@@ -583,6 +607,22 @@ mod tests {
     use engineer_core::config::init_workspace;
     use engineer_core::sessions::create_session_with_mode;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn the_board_hears_only_of_agents_in_its_own_workspace() {
+        let (waits, of_all) = broadcast::channel(8);
+        let (tx, mut board) = broadcast::channel(8);
+        forward_waits(of_all, "ours".to_owned(), tx);
+
+        for workspace in ["theirs", "ours", "theirs"] {
+            waits.send(workspace.to_owned()).expect("signal");
+        }
+        drop(waits);
+
+        assert_eq!(board.recv().await.as_deref(), Ok("change"));
+        // The stream ends with its source, so nothing else can still come.
+        assert_eq!(board.recv().await, Err(broadcast::error::RecvError::Closed));
+    }
 
     #[tokio::test]
     async fn dashboard_includes_workspace_chat_usage() {

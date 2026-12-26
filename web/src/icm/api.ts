@@ -509,7 +509,11 @@ export interface RunSessionSummary {
   title?: string | null;
   created_at: string;
   status: string;
+  /** The session is open. Its agent may still have nothing to do. */
   is_active: boolean;
+  is_working: boolean;
+  /** The agent asked for a permission or an answer, and goes on once a person gives it. */
+  waits_for_person: boolean;
   archived: boolean;
   empty: boolean;
 }

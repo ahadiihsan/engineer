@@ -2,7 +2,8 @@ import { RiGitBranchLine, RiPlayLine, RiTerminalBoxLine } from "@remixicon/react
 import { readable } from "../../fields";
 import type { ReconcileTaskAction } from "../../types";
 import { Button } from "@/ds/Button";
-import type { TaskView } from "./taskModel";
+import type { AgentActivity } from "../agentActivity";
+import { reviewExecStates, type TaskView } from "./taskModel";
 
 export interface TaskCommands {
   onRun: () => void;
@@ -12,8 +13,9 @@ export interface TaskCommands {
 }
 
 /** What can be done with a task right now: run it, watch it, review its changes, or settle it. */
-export function TaskActions({ view, hasSession, busy, onRun, onWatch, onReview, onReconcile }: TaskCommands & {
+export function TaskActions({ view, activity, hasSession, busy, onRun, onWatch, onReview, onReconcile }: TaskCommands & {
   view: TaskView;
+  activity: AgentActivity;
   hasSession: boolean;
   busy: boolean;
 }) {
@@ -22,6 +24,7 @@ export function TaskActions({ view, hasSession, busy, onRun, onWatch, onReview, 
   const showActiveSession = meta.status === "in_progress" || record?.status === "running";
   const showDoneSession = meta.status === "done";
   const hasBlockingDeps = blockingDeps.length > 0;
+  const needsReview = record !== undefined && reviewExecStates.has(record.status);
   return (
     <div className="flex flex-wrap items-center gap-2 ps-6 pt-0.5">
       {meta.status === "reconciliation_required" ? (
@@ -32,14 +35,14 @@ export function TaskActions({ view, hasSession, busy, onRun, onWatch, onReview, 
         ))
       ) : showActiveSession ? (
         <Button
-          variant="secondary"
+          variant={activity === "waits" ? "primary" : "secondary"}
           size="small"
           icon={RiTerminalBoxLine}
           isDisabled={!hasSession}
           tip={!hasSession ? "No active session recorded for this task" : undefined}
           onPress={onWatch}
         >
-          {stopped ? "Task Session" : "Active Session"}
+          {activity === "waits" ? "Answer the agent" : "Open session"}
         </Button>
       ) : showDoneSession ? (
         <Button
@@ -50,7 +53,7 @@ export function TaskActions({ view, hasSession, busy, onRun, onWatch, onReview, 
           tip={!hasSession ? "No execution session recorded for this task" : undefined}
           onPress={onWatch}
         >
-          Task Session
+          Open session
         </Button>
       ) : null}
       {(waitingToRun || stopped) && (
@@ -66,8 +69,8 @@ export function TaskActions({ view, hasSession, busy, onRun, onWatch, onReview, 
         </Button>
       )}
       {record?.branch && (
-        <Button variant="secondary" size="small" icon={RiGitBranchLine} onPress={onReview}>
-          {record.status === "awaiting_review" || record.status === "conflict" ? "View Diff & Merge" : "View Diff"}
+        <Button variant={needsReview ? "primary" : "secondary"} size="small" icon={RiGitBranchLine} onPress={onReview}>
+          {needsReview ? "Review changes" : "View changes"}
         </Button>
       )}
     </div>

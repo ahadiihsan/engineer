@@ -1,15 +1,20 @@
 import { readable } from "../../fields";
+import { Status } from "@/ds/Status";
 import { Tag } from "@/ds/Tag";
+import { ACTIVITY, type AgentActivity } from "../agentActivity";
 import { execStatusTone, formatAgentSummary, taskStatusTone, type TaskView } from "./taskModel";
 
-export function TaskBadges({ task, record }: TaskView) {
+export function TaskBadges({ view: { task, record }, activity }: { view: TaskView; activity: AgentActivity }) {
+  const isRunning = record?.status === "running";
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {task.meta.task_group && <Tag tone="outline">{task.meta.task_group}</Tag>}
-      <Tag tone={taskStatusTone(task.meta.status)}>
-        {readable(task.meta.status)}
-      </Tag>
-      {record && (
+      {isRunning ? <Status state={ACTIVITY[activity].state}>{ACTIVITY[activity].label}</Status> : (
+        <Tag tone={taskStatusTone(task.meta.status)}>
+          {readable(task.meta.status)}
+        </Tag>
+      )}
+      {record && !isRunning && (
         <Tag tone={execStatusTone(record.status)}>
           {readable(record.status)}
         </Tag>
@@ -33,7 +38,7 @@ export function TaskSummary({ view }: { view: TaskView }) {
       {meta.order != null && (
         <span className="font-mono text-ink">#{meta.order}</span>
       )}
-      <span>{owner ? owner.name : "Executor unresolved"}</span>
+      <span>{owner ? owner.name : "No step works on it"}</span>
       {!autoWork && (
         <Tag>Manual only</Tag>
       )}

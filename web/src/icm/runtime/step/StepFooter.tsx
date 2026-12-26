@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { RiCheckLine, RiCloseLine, RiInformationLine, RiRefreshLine } from "@remixicon/react";
+import { RiArrowRightLine, RiCheckLine, RiCloseLine, RiInformationLine, RiRefreshLine } from "@remixicon/react";
 import { Choice, readable } from "../../fields";
 import { ActorFields } from "../runActions";
 import { Button } from "@/ds/Button";
@@ -20,7 +20,7 @@ function DetailsButton({ onPress }: { onPress: () => void }) {
     <button
       type="button"
       onClick={onPress}
-      className="inline-flex cursor-pointer items-center gap-1.5 rounded-control px-2 py-1 text-caption text-ink-soft transition-colors hover:bg-ground hover:text-ink-soft"
+      className="inline-flex cursor-pointer items-center gap-1.5 rounded-control px-2 py-1 text-caption text-ink-soft transition-colors hover:bg-ground hover:text-ink"
     >
       <RiInformationLine aria-hidden className="size-3.5" />
       <span>Technical details</span>
@@ -34,14 +34,21 @@ interface OutcomeProps {
   onChooseOutcome: (outcome: string) => void;
 }
 
-export function StepFooter({ step, onSendBack, onOpenDetails, ...outcome }: FooterProps & OutcomeProps) {
+export function StepFooter({ step, onSendBack, onOpenDetails, onStarted, isWorkOpen, next, ...outcome }: FooterProps & OutcomeProps & {
+  /** Leads to where the work of the started step goes on. */
+  onStarted?: () => void;
+  /** There is work left that finishes the step, so completing it by hand is not the next thing to do. */
+  isWorkOpen: boolean;
+  /** What to go on with once this step is done. */
+  next?: { label: string; onOpen: () => void } | null;
+}) {
   const { status } = step.execution;
   return (
     <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-5 py-3">
       <DetailsButton onPress={onOpenDetails} />
       <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
-        {status === "running" && <CompleteActions step={step} onSendBack={onSendBack} {...outcome} />}
-        {step.isStartable && <StartStepButton step={step} />}
+        {status === "running" && <CompleteActions step={step} onSendBack={onSendBack} isWorkOpen={isWorkOpen} {...outcome} />}
+        {step.isStartable && <StartStepButton step={step} onStarted={onStarted} />}
         {status === "completed" && (
           <>
             <span className="inline-flex items-center gap-1.5 text-compact text-ink">
@@ -49,6 +56,9 @@ export function StepFooter({ step, onSendBack, onOpenDetails, ...outcome }: Foot
               Completed
             </span>
             <SendBackButton step={step} onPress={onSendBack} />
+            {next && (
+              <Button variant="primary" size="small" trailingIcon={RiArrowRightLine} onPress={next.onOpen}>{next.label}</Button>
+            )}
           </>
         )}
       </div>
@@ -56,8 +66,9 @@ export function StepFooter({ step, onSendBack, onOpenDetails, ...outcome }: Foot
   );
 }
 
-function CompleteActions({ step, onSendBack, chosenOutcome, onChooseOutcome }: OutcomeProps & {
+function CompleteActions({ step, onSendBack, isWorkOpen, chosenOutcome, onChooseOutcome }: OutcomeProps & {
   step: Step;
+  isWorkOpen: boolean;
   onSendBack: () => void;
 }) {
   const outcomes = useMemo(() => decisionOutcomes(step.run, step.node), [step.run, step.node]);
@@ -68,7 +79,8 @@ function CompleteActions({ step, onSendBack, chosenOutcome, onChooseOutcome }: O
       {outcomes.length > 0 && (
         <div className="w-40">
           <Choice
-            label=""
+            label="Outcome"
+            isLabelHidden
             value={outcome}
             options={outcomes.map((option) => [option, readable(option)])}
             onChange={onChooseOutcome}
@@ -78,7 +90,7 @@ function CompleteActions({ step, onSendBack, chosenOutcome, onChooseOutcome }: O
       )}
       <SendBackButton step={step} onPress={onSendBack} />
       <Button
-        variant="primary"
+        variant={isWorkOpen ? "secondary" : "primary"}
         size="small"
         icon={RiCheckLine}
         isDisabled={busy}

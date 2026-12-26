@@ -1,6 +1,7 @@
 //! Context policy composition, canonical containment checks, input resolution,
 //! on-demand reference retrieval, and drift detection.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -13,10 +14,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{IcmError, Result};
 use crate::model::{
-    CancelReason, ContextPolicyDef, ContextSnapshot, ContextSource, EnforcementLevel,
-    ExecutionProfile, GovernanceState, InputResolutionStatus, NodeDef, NodeExecStatus,
-    PinnedPolicyRef, ResolvedFile, ResolvedInput, ResolvedTarget, ResourceResolutionMode,
-    TargetAccessMode, TargetAccessRule, WorkflowRun,
+    artifact_source, CancelReason, ContextPolicyDef, ContextSnapshot, ContextSource,
+    EnforcementLevel, ExecutionProfile, GovernanceState, InputResolutionStatus, NodeDef,
+    NodeExecStatus, PinnedPolicyRef, ResolvedFile, ResolvedInput, ResolvedTarget,
+    ResourceResolutionMode, TargetAccessMode, TargetAccessRule, WorkflowRun,
 };
 use crate::paths::{sanitize_relative_path, validate_slug, verify_canonical_containment};
 
@@ -217,10 +218,8 @@ pub fn resolve_inputs(
         let rel_str = path_to_slash(&rel);
         let qualified = format!("{}/{}", art.node_id, rel_str);
 
-        if is_excluded_by_any(&rel_str, hard_excluded_paths)
-            || is_excluded_by_any(&qualified, hard_excluded_paths)
-            || is_excluded_by_any(&rel_str, excluded_paths)
-            || is_excluded_by_any(&qualified, excluded_paths)
+        if is_artifact_excluded(&art.node_id, &rel_str, hard_excluded_paths)
+            || is_artifact_excluded(&art.node_id, &rel_str, excluded_paths)
         {
             results.push(ResolvedInput {
                 node_id: art.node_id.clone(),
@@ -444,8 +443,8 @@ pub fn resolve_inputs(
 
                 if let Ok(rel_within) = canon_artifact.strip_prefix(&canon_artifact_root) {
                     let rel_within_str = path_to_slash(rel_within);
-                    if is_excluded_by_any(&rel_within_str, hard_excluded_paths)
-                        || is_excluded_by_any(&rel_within_str, excluded_paths)
+                    if is_artifact_excluded(&art.node_id, &rel_within_str, hard_excluded_paths)
+                        || is_artifact_excluded(&art.node_id, &rel_within_str, excluded_paths)
                     {
                         results.push(ResolvedInput {
                             node_id: art.node_id.clone(),
@@ -502,8 +501,62 @@ pub fn resolve_inputs(
     Ok(results)
 }
 
-/// Validates and resolves an on-demand reference file request against the snapshot's
-/// `reference_files` allowlist, `hard_excluded_paths`, `authorized_roots`, and SHA-256 digest.
+/// A file that an attempt may ask for.
+struct ReadableFile<'a> {
+    logical_source: Cow<'a, str>,
+    resolved_path: &'a str,
+    captured_path: Option<&'a str>,
+    /// Where it is read from: the attempt's own copy, if it was given one.
+    location: &'a str,
+    sha256: &'a str,
+}
+
+impl<'a> ReadableFile<'a> {
+    fn reference(file: &'a ResolvedFile) -> Self {
+        let captured_path = file.captured_path.as_deref();
+        Self {
+            logical_source: Cow::Borrowed(&file.logical_source),
+            resolved_path: &file.resolved_path,
+            captured_path,
+            location: match file.resolution_mode {
+                ResourceResolutionMode::CapturedCopy => {
+                    captured_path.unwrap_or(&file.resolved_path)
+                }
+                ResourceResolutionMode::LiveWithHashCheck => &file.resolved_path,
+            },
+            sha256: &file.sha256,
+        }
+    }
+
+    /// A finished step cannot change its documents, so the attempt has no copy of them.
+    fn earlier_document(input: &'a ResolvedInput) -> Option<Self> {
+        let path = input.resolved_path.as_deref()?;
+        Some(Self {
+            logical_source: Cow::Owned(input.logical_source()),
+            resolved_path: path,
+            captured_path: None,
+            location: path,
+            sha256: input.sha256.as_deref()?,
+        })
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        self.logical_source == name
+            || self.resolved_path == name
+            || self.captured_path == Some(name)
+    }
+}
+
+fn readable_files(snapshot: &ContextSnapshot) -> impl Iterator<Item = ReadableFile<'_>> {
+    let references = snapshot.reference_files.iter();
+    let documents = snapshot.earlier_documents();
+    references
+        .map(ReadableFile::reference)
+        .chain(documents.filter_map(ReadableFile::earlier_document))
+}
+
+/// Validates and resolves an on-demand file request against the snapshot's `reference_files` and
+/// usable `inputs`, `hard_excluded_paths`, `authorized_roots`, and SHA-256 digest.
 ///
 /// Returns `(canonical_path, drifted)` where `drifted` is `true` if the current file's
 /// SHA-256 differs from the snapshot digest.
@@ -532,11 +585,7 @@ pub fn resolve_reference_file(
         )));
     }
 
-    let Some(entry) = snapshot.reference_files.iter().find(|f| {
-        f.logical_source == requested_path
-            || f.resolved_path == requested_path
-            || f.captured_path.as_deref() == Some(requested_path)
-    }) else {
+    let Some(entry) = readable_files(snapshot).find(|file| file.is_called(requested_path)) else {
         return Err(IcmError::ScopeViolation(format!(
             "reference path '{requested_path}' is not in snapshot reference allowlist"
         )));
@@ -551,15 +600,7 @@ pub fn resolve_reference_file(
         }
     }
 
-    let target_str = match entry.resolution_mode {
-        ResourceResolutionMode::CapturedCopy => entry
-            .captured_path
-            .as_deref()
-            .unwrap_or(&entry.resolved_path),
-        ResourceResolutionMode::LiveWithHashCheck => &entry.resolved_path,
-    };
-    let target_path = Path::new(target_str);
-
+    let target_path = Path::new(entry.location);
     let (canon_root, canonical) = verify_contained_in_any_root(authorized_roots, target_path)?;
     if let Ok(rel_within_root) = canonical.strip_prefix(&canon_root) {
         let rel_str = path_to_slash(rel_within_root);
@@ -905,14 +946,9 @@ fn resolve_source(
             validate_slug(node_id)?;
             let rel = sanitize_relative_path(path)?;
             let rel_str = path_to_slash(&rel);
-            let qualified = format!("{node_id}/{rel_str}");
-            let logical = format!("artifact:{node_id}:{rel_str}");
-            if is_excluded_by_any(&rel_str, hard_excluded_paths)
-                || is_excluded_by_any(&qualified, hard_excluded_paths)
-                || is_excluded_by_any(&logical, hard_excluded_paths)
-                || is_excluded_by_any(&rel_str, excluded_paths)
-                || is_excluded_by_any(&qualified, excluded_paths)
-                || is_excluded_by_any(&logical, excluded_paths)
+            let logical = artifact_source(node_id, &rel_str);
+            if is_artifact_excluded(node_id, &rel_str, hard_excluded_paths)
+                || is_artifact_excluded(node_id, &rel_str, excluded_paths)
             {
                 return Ok(None);
             }
@@ -937,14 +973,8 @@ fn resolve_source(
             let canon = verify_canonical_containment(&artifact_root, &artifact_root.join(&rel))?;
             let _ = verify_canonical_containment(input.run_dir, &canon)?;
             let resolved_rel = canonical_relative_path(&artifact_root, &canon)?;
-            let resolved_qualified = format!("{node_id}/{resolved_rel}");
-            let resolved_logical = format!("artifact:{node_id}:{resolved_rel}");
-            if is_excluded_by_any(&resolved_rel, hard_excluded_paths)
-                || is_excluded_by_any(&resolved_qualified, hard_excluded_paths)
-                || is_excluded_by_any(&resolved_logical, hard_excluded_paths)
-                || is_excluded_by_any(&resolved_rel, excluded_paths)
-                || is_excluded_by_any(&resolved_qualified, excluded_paths)
-                || is_excluded_by_any(&resolved_logical, excluded_paths)
+            if is_artifact_excluded(node_id, &resolved_rel, hard_excluded_paths)
+                || is_artifact_excluded(node_id, &resolved_rel, excluded_paths)
             {
                 return Ok(None);
             }
@@ -1239,6 +1269,13 @@ fn extract_logical_rel_path(s: &str) -> Option<&str> {
 fn is_excluded_by_any(candidate: &str, patterns: &[String]) -> bool {
     let norm = normalize_pattern(candidate);
     patterns.iter().any(|p| path_matches_exclude(p, &norm))
+}
+
+/// A pattern can name an artifact by its path, as `step/path`, or as `artifact:step:path`.
+fn is_artifact_excluded(node_id: &str, path: &str, patterns: &[String]) -> bool {
+    is_excluded_by_any(path, patterns)
+        || is_excluded_by_any(&format!("{node_id}/{path}"), patterns)
+        || is_excluded_by_any(&artifact_source(node_id, path), patterns)
 }
 
 fn path_matches_exclude(raw_pattern: &str, candidate: &str) -> bool {

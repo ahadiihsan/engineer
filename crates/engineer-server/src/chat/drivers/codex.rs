@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -701,6 +702,20 @@ fn build_codex_server_response(
     }
 }
 
+/// Codex starts ecplane's tools itself, and gives them only the variables named here.
+fn ecplane_tools_settings(exe: &Path) -> [String; 3] {
+    let exe = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    [
+        format!("mcp_servers.engineer.command=\"{exe}\""),
+        "mcp_servers.engineer.args=[\"mcp\"]".to_owned(),
+        "mcp_servers.engineer.env_vars=[\"ENGINEER_CONFIG\",\"ENGINEER_WORKSPACE\",\"ENGINEER_ITEM\"]"
+            .to_owned(),
+    ]
+}
+
 pub async fn run_codex_driver(
     cfg: ChatLaunchConfig,
     emitter: ChatEmitter,
@@ -715,18 +730,9 @@ pub async fn run_codex_driver(
         "tools.update_plan.enabled=true",
     ]);
     if let Ok(exe) = std::env::current_exe() {
-        let exe_str = exe
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        cmd.args([
-            "-c",
-            &format!("mcp_servers.engineer.command=\"{exe_str}\""),
-            "-c",
-            "mcp_servers.engineer.args=[\"mcp\"]",
-            "-c",
-            "mcp_servers.engineer.env_vars=[\"ENGINEER_WORKSPACE\",\"ENGINEER_ITEM\"]",
-        ]);
+        for setting in ecplane_tools_settings(&exe) {
+            cmd.args(["-c", &setting]);
+        }
     }
     apply_common_env(&mut cmd, &cfg);
     run_app_server(cmd, cfg, emitter, cmd_rx).await
@@ -1418,6 +1424,19 @@ mod tests {
             readable: Vec::new(),
             item_dir: dir.join("records"),
             artifacts_dir: dir.join("records"),
+        }
+    }
+
+    /// Without the config, the tools would read and change the workspaces of another ecplane.
+    #[test]
+    fn ecplanes_tools_use_the_same_config_as_ecplane() {
+        let settings = ecplane_tools_settings(Path::new("/opt/ec \"plane\"/engineer"));
+        assert_eq!(
+            settings[0],
+            r#"mcp_servers.engineer.command="/opt/ec \"plane\"/engineer""#
+        );
+        for name in ["ENGINEER_CONFIG", "ENGINEER_WORKSPACE", "ENGINEER_ITEM"] {
+            assert!(settings[2].contains(&format!("\"{name}\"")), "{name}");
         }
     }
 

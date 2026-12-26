@@ -1,6 +1,7 @@
-import { readable } from "../../fields";
 import type { NodeDef, NodeExecution, RunDetailDto } from "../../types";
 import { NodeStatus } from "../RunGraphCanvas";
+import { participantLabel } from "../step/access";
+import { hasCodeToIntegrate } from "../tasks/trunkChecks";
 import { Button } from "@/ds/Button";
 import { cx } from "@/ds/cx";
 
@@ -53,7 +54,7 @@ export function OverviewView({ workspaceId, run, stageNodes, executions, current
                     <NodeStatus execution={exec} />
                   </div>
                   <span className="text-micro font-normal text-ink-soft">
-                    {node.board_group || "Unassigned"} · {readable(node.profile)}
+                    {[node.board_group, participantLabel(node)].filter(Boolean).join(" · ")}
                   </span>
                 </button>
               );
@@ -66,6 +67,9 @@ export function OverviewView({ workspaceId, run, stageNodes, executions, current
             <Button variant="primary" size="small" onPress={() => onOpen(`node:${currentNode.id}`)}>
               Open {currentNode.name}
             </Button>
+          )}
+          {run.status === "completed" && hasCodeToIntegrate(run.execution_state) && (
+            <Button variant="primary" size="small" onPress={() => onOpen("tasks")}>Integrate the code</Button>
           )}
           {taskCount > 0 && (
             <Button size="small" variant="secondary" onPress={() => onOpen("tasks")}>
