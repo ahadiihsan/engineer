@@ -3,6 +3,7 @@ import { RiCheckLine, RiChat3Line, RiFileList3Line, RiStackLine } from "@remixic
 import { Select } from "@/ds/Select";
 import { useThemeMode } from "@/src/utils/theme";
 import { MarkdownEditor } from "../../components/MarkdownEditor";
+import { isTool } from "../../chat/toolName";
 import { TagInput, normalizeTags } from "../../components/TagInput";
 import * as icmApi from "../api";
 import { ErrorNotice } from "../fields";
@@ -415,7 +416,7 @@ export function IcmIntakeChatModal({
               },
             ]}
             renderToolCall={(call) => {
-              if (call.name !== "icm_propose_work_items") return null;
+              if (!isTool(call.name, "icm_propose_work_items")) return null;
               const parsed = parseIcmProposal(call.input);
               if (!parsed) return null;
               return (

@@ -12,8 +12,8 @@ use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
     apply_common_env, now_timestamp, should_auto_approve, AgentFolders, ApprovalKind,
     ApprovalQuestion, ApprovalQuestionOption, ChatApprovalLevel, ChatAttachmentRef, ChatBlock,
-    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
-    PendingApproval,
+    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, Lookups,
+    ModelOption, PendingApproval,
 };
 
 pub(crate) fn parse_codex_models(arr: &[Value]) -> (Vec<ModelOption>, HashMap<String, String>) {
@@ -482,6 +482,18 @@ fn classify_codex_server_request(
     }
 }
 
+/// Codex says itself which tool of which server it is about to call.
+fn is_lookup(lookups: &Lookups, method: &str, params: &Value) -> bool {
+    let call = &params["_meta"];
+    method == "mcpServer/elicitation/request"
+        && params["serverName"] == "engineer"
+        && call["codex_approval_kind"] == "mcp_tool_call"
+        && call["tool_params"].is_object()
+        && call["tool_name"]
+            .as_str()
+            .is_some_and(|tool| lookups.allow(tool, &call["tool_params"]))
+}
+
 fn can_auto_approve_codex_request(
     level: ChatApprovalLevel,
     folders: &AgentFolders,
@@ -793,6 +805,7 @@ pub(in crate::chat) async fn run_app_server(
     let mut pending_server_reqs: HashMap<String, (Value, String, Value)> = HashMap::new();
     let mut activities = super::codex_activity::TurnActivities::default();
     let folders = AgentFolders::of(&cfg);
+    let lookups = Lookups::of(&cfg);
     let mut file_changes = FileChanges::new();
     let mut batch = tokio::time::interval(std::time::Duration::from_millis(80));
     batch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1107,7 +1120,9 @@ pub(in crate::chat) async fn run_app_server(
                     let level = emitter.approval_level().await;
                     let changes = file_changes_of(&file_changes, &params);
                     let info = classify_codex_server_request(method, &params, changes);
-                    if can_auto_approve_codex_request(level, &folders, &info) {
+                    if is_lookup(&lookups, method, &params)
+                        || can_auto_approve_codex_request(level, &folders, &info)
+                    {
                         if let Ok(result) = build_codex_server_response(method, &params, "allow_once", None) {
                             write_rpc(
                                 &mut stdin,
@@ -1484,6 +1499,39 @@ mod tests {
             &folders(),
             &info
         ));
+    }
+
+    /// Taken from a real request of Codex 0.171.
+    #[test]
+    fn a_lookup_is_recognized_by_what_codex_says_about_the_call() {
+        const ASK: &str = "mcpServer/elicitation/request";
+        let lookups = Lookups::in_workspace("demo");
+        let ask = |server: &str, kind: &str, tool: &str, arguments: Value| {
+            json!({
+                "serverName": server, "mode": "form", "threadId": "t", "turnId": "u",
+                "message": format!("Allow the {server} MCP server to run tool \"{tool}\"?"),
+                "requestedSchema": { "type": "object", "properties": {} },
+                "_meta": { "codex_approval_kind": kind, "tool_name": tool, "tool_params": arguments }
+            })
+        };
+        let listing = ask("engineer", "mcp_tool_call", "icm_list_runs", json!({}));
+        assert!(is_lookup(&lookups, ASK, &listing));
+        assert!(!is_lookup(&lookups, "item/tool/requestUserInput", &listing));
+        for request in [
+            ask("files", "mcp_tool_call", "icm_list_runs", json!({})),
+            ask("engineer", "other", "icm_list_runs", json!({})),
+            ask("engineer", "mcp_tool_call", "icm_complete_node", json!({})),
+            ask(
+                "engineer",
+                "mcp_tool_call",
+                "icm_list_runs",
+                json!({ "workspace": "other" }),
+            ),
+            ask("engineer", "mcp_tool_call", "icm_list_runs", Value::Null),
+            json!({ "serverName": "engineer", "message": "icm_list_runs" }),
+        ] {
+            assert!(!is_lookup(&lookups, ASK, &request), "{request}");
+        }
     }
 
     #[test]
