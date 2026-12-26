@@ -1,5 +1,5 @@
-//! HTTP routes for workspace summaries, git status/branch switching, files,
-//! workspace-level attachments, and interactive terminal lifecycle.
+//! HTTP routes for workspace summaries, git status/branch switching, files
+//! and workspace-level attachments.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use engineer_core::config::{GlobalConfig, WorkspaceConfig};
@@ -23,7 +23,7 @@ use crate::http::workspace::{
     attachment_response, detect_git_branch, load_ws, UploadAttachmentBody,
 };
 use crate::http::{lock_unpoisoned, ApiError};
-use crate::{context_resources, git_worktree, pty, AppState};
+use crate::{context_resources, git_worktree, AppState};
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -55,11 +55,6 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(
             "/api/workspaces/{workspace}/attachments/{filename}",
             get(get_workspace_attachment).delete(delete_workspace_attachment),
-        )
-        .route("/api/workspaces/{workspace}/terminals", get(list_terminals))
-        .route(
-            "/api/workspaces/{workspace}/terminals/{id}",
-            delete(delete_terminal),
         )
 }
 
@@ -408,21 +403,4 @@ pub(crate) async fn get_workspace_files(
         total_size,
         files,
     }))
-}
-
-async fn list_terminals(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path(workspace): axum::extract::Path<String>,
-) -> Result<Json<Vec<pty::TerminalInfo>>, ApiError> {
-    let _ws = load_ws(&state, &workspace)?;
-    Ok(Json(state.terminal_hub.list_for_workspace(&workspace)))
-}
-
-async fn delete_terminal(
-    State(state): State<Arc<AppState>>,
-    axum::extract::Path((workspace, id)): axum::extract::Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let _ws = load_ws(&state, &workspace)?;
-    let _ = state.terminal_hub.kill(&workspace, &id);
-    Ok(StatusCode::NO_CONTENT)
 }

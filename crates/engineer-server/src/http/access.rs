@@ -1,9 +1,9 @@
 //! The access key that ties the control plane to the person who started it.
 //!
-//! The API can read files and start shells, so being able to reach the port is not
+//! The API can read files and start agents, so being able to reach the port is not
 //! enough. `engineer ui` prints a link with the key, and opening it once stores the
 //! key as a cookie in that browser. The key file is readable by its owner only. The key
-//! never comes from the environment, which every agent and terminal inherits.
+//! never comes from the environment, which every agent inherits.
 
 use std::net::SocketAddr;
 use std::path::Path;

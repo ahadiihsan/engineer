@@ -1477,16 +1477,24 @@ mod tests {
         secondary.name = "secondary".to_string();
         ws.targets.push(secondary);
         write_work_trunks(&item, &[("secondary", "work/other")]);
-        engineer_core::sessions::create_session(
+        engineer_core::sessions::create_session_with_mode(
             &item.dir,
             Some(engineer_core::state::Stage::Dev),
             None,
-            "shell",
+            "claude",
+            engineer_core::sessions::SessionMode::Chat,
         )
         .unwrap();
         assert_eq!(work_item_branches(&ws, &item).await.unwrap().len(), 1);
 
-        engineer_core::sessions::create_session(&item.dir, None, None, "shell").unwrap();
+        engineer_core::sessions::create_session_with_mode(
+            &item.dir,
+            None,
+            None,
+            "claude",
+            engineer_core::sessions::SessionMode::Chat,
+        )
+        .unwrap();
         assert_eq!(
             work_item_branches(&ws, &item).await.unwrap(),
             vec![
@@ -1659,7 +1667,14 @@ mod tests {
         enable_listener(&config);
         let mut item = setup_item(&ws, "FEAT-1", "Unlinked");
         assert!(set_pull_requests(&mut item, vec![sample_pull_request(9)]).unwrap());
-        engineer_core::sessions::create_session(&item.dir, None, None, "shell").unwrap();
+        engineer_core::sessions::create_session_with_mode(
+            &item.dir,
+            None,
+            None,
+            "claude",
+            engineer_core::sessions::SessionMode::Chat,
+        )
+        .unwrap();
         let _gh = fake_gh(
             r#"case "$*" in
   *"repos/acme/app/pulls/1"*) printf '%s\n' '{"mergeable":true}' ;;

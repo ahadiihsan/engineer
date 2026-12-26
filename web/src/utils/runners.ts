@@ -1,6 +1,6 @@
 import type { AgentSetting } from "../types";
 
-const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "deepseek", "commandcode"];
+const COMMAND_RUNNERS = ["codex", "claude", "agy", "opencode", "commandcode"];
 
 /** The agents that can be started. All of them until the settings have loaded. */
 export function enabledRunners(settings: AgentSetting[] | null): string[] {

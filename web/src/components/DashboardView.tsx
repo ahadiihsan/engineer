@@ -281,8 +281,9 @@ export function DashboardView({
       rows.push({
         id,
         label: agentLabel(id),
-        available: true,
-        enabled: true,
+        // The settings list every agent ecplane can start; an older one only has its history.
+        available: agentSettings === null,
+        enabled: agentSettings === null,
         sessions: u?.sessions ?? s.total_sessions,
         running: s.running_sessions,
         messages: u?.messages ?? 0,
@@ -328,7 +329,7 @@ export function DashboardView({
             <div className="grid gap-6 lg:grid-cols-2">
               <Panel
                 title="Session Token Breakdown"
-                description={`Tokens consumed across Engineer chat & terminal sessions${hasEstimates ? " (~ includes transcript estimates)" : ""}`}
+                description={`Tokens consumed across Engineer agent sessions${hasEstimates ? " (~ includes transcript estimates)" : ""}`}
                 action={
                   <Tag tone="outline">
                     <RiCoinLine aria-hidden className="size-3" />

@@ -1,24 +1,20 @@
 import {
-  RiAddLine,
   RiCloseLine,
   RiFileTextLine,
   RiGitCommitLine,
   RiLayoutRightLine,
-  RiTerminalBoxLine,
 } from "@remixicon/react";
 import { DiffReviewPane } from "./DiffReviewPane";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { TerminalPane } from "./TerminalPane";
 import { cx } from "@/ds/cx";
 
-export type RightPanelTabKind = "terminal" | "file" | "diff";
+export type RightPanelTabKind = "file" | "diff";
 
 export interface RightPanelTab {
   id: string;
   kind: RightPanelTabKind;
   title: string;
   workspace: string;
-  cwd?: string;
   fileRef?: string;
   line?: number;
   endLine?: number;
@@ -32,7 +28,6 @@ export interface WorkspaceRightPanelProps {
   theme?: "light" | "dark";
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
-  onNewTerminal?: () => void;
   onCollapse: () => void;
   onOpenInDirectory?: (target: { targetId: string; path: string; line?: number }) => void;
 }
@@ -43,7 +38,6 @@ export function WorkspaceRightPanel({
   theme = "dark",
   onSelectTab,
   onCloseTab,
-  onNewTerminal,
   onCollapse,
   onOpenInDirectory,
 }: WorkspaceRightPanelProps) {
@@ -77,18 +71,8 @@ export function WorkspaceRightPanel({
                         : "text-ink-soft",
                     )}
                   />
-                ) : tab.kind === "diff" ? (
-                  <RiGitCommitLine
-                    aria-hidden
-                    className={cx(
-                      "size-3.5 shrink-0",
-                      isActive
-                        ? "text-ink"
-                        : "text-ink-soft",
-                    )}
-                  />
                 ) : (
-                  <RiTerminalBoxLine
+                  <RiGitCommitLine
                     aria-hidden
                     className={cx(
                       "size-3.5 shrink-0",
@@ -117,17 +101,6 @@ export function WorkspaceRightPanel({
               </div>
             );
           })}
-          {onNewTerminal && (
-            <button
-              type="button"
-              aria-label="New terminal tab"
-              title="New terminal"
-              onClick={onNewTerminal}
-              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-control text-ink-soft outline-none transition-colors duration-150 hover:bg-ink/6 hover:text-ink focus-visible:ring-2 focus-visible:ring-ink"
-            >
-              <RiAddLine aria-hidden className="size-4" />
-            </button>
-          )}
         </div>
 
         <button
@@ -145,44 +118,14 @@ export function WorkspaceRightPanel({
       <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {tabs.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-            <RiTerminalBoxLine aria-hidden className="size-6 text-ink-soft" />
+            <RiLayoutRightLine aria-hidden className="size-6 text-ink-soft" />
             <p className="text-compact font-normal text-ink-soft">
-              No panes open.
+              Files and changes you open from the chat show here.
             </p>
-            {onNewTerminal && (
-              <button
-                type="button"
-                onClick={onNewTerminal}
-                className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-control border border-line-strong bg-ground px-3 py-1.5 text-caption text-ink outline-none transition-colors duration-150 hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-ink"
-              >
-                <RiAddLine aria-hidden className="size-3.5" />
-                New terminal
-              </button>
-            )}
           </div>
         ) : (
           tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
-            if (tab.kind === "terminal") {
-              return (
-                <div
-                  key={tab.id}
-                  className={cx(
-                    "h-full min-h-0 w-full flex-1",
-                    isActive ? "flex" : "hidden",
-                  )}
-                >
-                  <TerminalPane
-                    workspace={tab.workspace}
-                    terminalId={tab.id}
-                    title={tab.title}
-                    cwd={tab.cwd}
-                    active={isActive}
-                    theme={theme}
-                  />
-                </div>
-              );
-            }
             if (tab.kind === "file" && (tab.fileRef || tab.resourceId)) {
               return (
                 <div

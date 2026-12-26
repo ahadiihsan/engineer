@@ -23,7 +23,6 @@ flowchart TB
         ORCH["Task Orchestrator & Scheduler"]
         WT["Git Worktree Manager"]
         CHUB["ChatHub (/api/chat WS)"]
-        PHUB["SessionHub / PTY (/api/pty WS)"]
         GH["GitHub Poller (60s via gh CLI)"]
     end
 
@@ -38,10 +37,10 @@ flowchart TB
     subgraph Disk["Local Filesystem & External CLIs"]
         FS["~/.engineer/ + artifacts_dir/"]
         REPO["Target Git Repos + .worktrees/"]
-        AGENTS["CLIs: claude, codex, agy, opencode, deepseek, command-code, gcloud, sql-mcp"]
+        AGENTS["CLIs: claude, codex, agy, opencode, command-code, gcloud, sql-mcp"]
     end
 
-    WEB --> API & SSE & CHUB & PHUB
+    WEB --> API & SSE & CHUB
     CLI --> Core
     CLI -->|"engineer ui"| Server
     CLI -->|"engineer mcp"| MCP
@@ -50,7 +49,7 @@ flowchart TB
     API & ORCH & GH --> Core
     ORCH --> WT & CHUB
     WT --> REPO
-    CHUB & PHUB --> AGENTS
+    CHUB --> AGENTS
     Core --> FS
     VER --> REPO
 ```
@@ -83,7 +82,7 @@ flowchart TB
 │   ├── execution_state.yaml             # WorkItemExecutionState (sequence_active, work_trunks, per-ticket ExecState)
 │   ├── sessions/
 │   │   ├── index.json                   # Vec<SessionRecord>
-│   │   └── sess-NNN.{log|chat.jsonl}    # PTY raw log or structured Chat JSONL transcript
+│   │   └── sess-NNN.{log|chat.jsonl}    # Chat JSONL transcript, or the raw output of an old terminal session
 │   └── attachments/att-<ms>-<name>      # Uploaded media (<= 20 MiB)
 └── archive/<ITEM-ID>/                   # Work item folder moved here upon reaching Delivery
 ```
@@ -227,19 +226,23 @@ sequenceDiagram
 
 ---
 
-## 5. Agent Sessions: Chat Mode vs Terminal (PTY)
+## 5. Agent Sessions
 
-| Aspect | Chat Mode (`/api/chat` WS) | Terminal / PTY Mode (`/api/pty` WS) |
-| :--- | :--- | :--- |
-| **Supported Runners** | `claude`, `codex`, `agy`, `opencode`, `commandcode` | `claude`, `codex`, `agy`, `opencode`, `deepseek`, `commandcode`, `shell` |
-| **Driver Protocol** | `claude` (`stream-json`), `codex` (`app-server` JSON-RPC), `agy` & `opencode` (`acp` JSON-RPC) | `portable-pty` + `xterm.js` |
-| **MCP Registration** | Auto-registers `engineer mcp` stdio server (`--mcp-config` for Claude, `-c mcp_servers.engineer` for Codex, `mcpServers` in ACP `session/new`) | Depends on CLI config |
-| **Transcript Persistence** | `<item>/sessions/sess-NNN.chat.jsonl` or `<ws>/.workspace/sessions/sess-NNN.chat.jsonl` | `<item>/sessions/sess-NNN.log` |
-| **Scope & Lifecycle** | Work-item bound (`item=...`) or workspace-scoped (`scope=workspace`); early prompts queued until driver init completes; workspace sessions auto-resume on click and can be archived (`PUT /api/workspaces/{ws}/sessions/{sid}/archive`) | Work-item bound (`item=...`) |
-| **Orchestrator Usage** | Used exclusively by background task execution (`ApprovalLevel::Auto`) | Never used by orchestrator |
-| **Media Attachments** | Supported (`POST /attachments`, <= 20 MiB, magic-byte check) and mounted in context manifests | Not supported |
-| **Model & Effort Picker** | Unified `ModelSelector` (groups model effort variants + `Faster` ↔ `Smarter` thinking-level control) | Uses runner default or session launch flags |
-| **Live Supervision** | Reattachable via `ChatHub` (signed-in, same-origin only); replays JSONL + streams live events; inline approval cards (`ask`, `auto_edits`, `auto`) & DOMPurify-sanitized Markdown | Reattachable via `SessionHub` (signed-in, same-origin only); replays ring buffer + streams PTY output |
+Agents always run as a chat (`/api/chat` WS).
+
+| Aspect | How it works |
+| :--- | :--- |
+| **Supported Runners** | `claude`, `codex`, `agy`, `opencode`, `commandcode` |
+| **Driver Protocol** | `claude` (`stream-json`), `codex` (`app-server` JSON-RPC), `agy` & `opencode` (`acp` JSON-RPC) |
+| **MCP Registration** | Auto-registers `engineer mcp` stdio server (`--mcp-config` for Claude, `-c mcp_servers.engineer` for Codex, `mcpServers` in ACP `session/new`) |
+| **Transcript Persistence** | `<item>/sessions/sess-NNN.chat.jsonl` or `<ws>/.workspace/sessions/sess-NNN.chat.jsonl` |
+| **Scope & Lifecycle** | Work-item bound (`item=...`) or workspace-scoped (`scope=workspace`); early prompts queued until driver init completes; workspace sessions auto-resume on click and can be archived (`PUT /api/workspaces/{ws}/sessions/{sid}/archive`) |
+| **Orchestrator Usage** | Background task execution uses the same chats (`ApprovalLevel::Auto`) |
+| **Media Attachments** | Supported (`POST /attachments`, <= 20 MiB, magic-byte check) and mounted in context manifests |
+| **Model & Effort Picker** | Unified `ModelSelector` (groups model effort variants + `Faster` ↔ `Smarter` thinking-level control) |
+| **Live Supervision** | Reattachable via `ChatHub` (signed-in, same-origin only); replays JSONL + streams live events; inline approval cards (`ask`, `auto_edits`, `auto`) & DOMPurify-sanitized Markdown |
+
+**Old terminal sessions.** Earlier versions could also run an agent or a shell in a terminal. Records with `mode: terminal` (or no mode) stay in `index.json` and still load. Their output, `sess-NNN.log`, is shown as plain text without colours or cursor movements. They cannot be resumed; `ws_chat` answers with a conflict. Do not remove `SessionMode::Terminal`: a session list with an unknown mode cannot be read.
 
 ---
 
@@ -257,7 +260,7 @@ sequenceDiagram
 
 ### 6.2 Global Settings (`GET`/`PUT /api/settings`)
 Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **GitHub**, **SQL Databases**, **Google Cloud**):
-1. **AI Agents**: Scans `PATH` for `codex`, `claude`, `agy`, `opencode`, `deepseek`, `command-code`; enables/disables runners and configures `default_model` and `default_thinking_level` via `ModelSelector`.
+1. **AI Agents**: Scans `PATH` for `codex`, `claude`, `agy`, `opencode`, `command-code`; enables/disables runners and configures `default_model` and `default_thinking_level` via `ModelSelector`.
 2. **GitHub**: Toggles 60s background polling of connected repos and GitHub Projects into Draft work items.
 3. **SQL Databases (SQL MCP)**: Enables SQL tools in `engineer-mcp`, read-only toggle (with hardened read-only SQL filtering), encrypted DB credentials (AES-256-GCM via `~/.engineer/master.key`), per-workspace scoping (delisted automatically on workspace removal), and live connection testing (`SELECT 1`).
 4. **Google Cloud (GCloud CLI)**: Enable toggle, read-only mode, live auth check (`gcloud auth list` + ADC), and modal login flow.
@@ -280,6 +283,6 @@ Organized in `EngineerSettings` as a two-pane category layout (**AI Agents**, **
 | **Intake & Drafts** | Webhook notifier (Sentry/PagerDuty/Datadog) + bounded log scripts | **GitHub Issues & ProjectV2 60s polling**, manual `New Work Item` modal, and **Workspace PRD intake** (`propose_work_items` MCP tool + human confirmation into `Draft` or `Brief`) with normalized `tags`. |
 | **Workspaces & Onboarding** | CLI `engineer init` only | **VS Code–style Welcome empty state + `AddWorkspaceModal`** (git repo, non-git folder, or standalone), **Workspace Chat** with session archive & auto-resume, full-panel workspace settings, and workspace delisting on removal. |
 | **Task Execution** | Sequential single-ticket "pager" editing target repo directly | **Parallel background `Orchestrator`** with work trunk (`work/<id>`), isolated worktrees (`tasks/<id>/<ticket>`), in-app `TaskDiffReview`, local merge strategies, and conflict supervision. |
-| **Agent Interaction** | Collapsible bottom `xterm.js` PTY terminal only | **Structured Chat Mode** (default, with media attachments & inline approvals) + toggleable **Terminal (PTY)** in a split pane inside the Work Item modal. |
+| **Agent Interaction** | Collapsible bottom `xterm.js` PTY terminal only | **Structured chat** with media attachments & inline approvals. The terminal was removed; old terminal sessions can still be read. |
 | **Delivery Stage** | Active Stage 8 agent session that writes ADRs & runs `delivery_sync` | **Auto-archived** to `archive/<ID>` upon advancing from `Verification` or marking last ticket `Done`, if the latest work passed verification. |
 | **Integrations** | Not in PRD | **SQL MCP bridge**, **GCloud CLI**, **GitHub Projects**, and **Agent model probing**. |

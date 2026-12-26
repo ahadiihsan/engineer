@@ -43,7 +43,7 @@ beforeEach(() => {
     if (method !== "GET") calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     if (failing && url.endsWith(failing)) return Response.json({ error: "The server said no." }, { status: 500 });
     if (url.endsWith("/alpha/files")) return Response.json({ workspace: "alpha", artifacts_dir: "/tmp/alpha", files, total_size: 10 });
-    if (url.endsWith("/sessions") || url.endsWith("/terminals")) return Response.json([]);
+    if (url.endsWith("/sessions")) return Response.json([]);
     if (url.endsWith("/context-resources")) return Response.json({ entries: [], counts: { total: 0, synced: 0, unindexed: 0, stale: 0 } });
     if (url.endsWith("/directory")) return Response.json({ roots: [], entries: [] });
     if (url.endsWith("/pick-folder")) return Response.json(await pickFolder());
@@ -104,6 +104,15 @@ test("shows the chat, files or settings beside the list", async () => {
   ]);
   press("Registered Workspaces");
   expect(screen.getByRole("heading", { name: "Workspace chat · alpha" })).toBeTruthy();
+});
+
+test("opens and hides the panel beside the chat", () => {
+  show();
+  press("Open side panel");
+  expect(screen.getByText("Files and changes you open from the chat show here.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /terminal/i })).toBeNull();
+  fireEvent.click(screen.getAllByRole("button", { name: "Hide side panel" })[0]!);
+  expect(screen.queryByText("Files and changes you open from the chat show here.")).toBeNull();
 });
 
 test("opens the workspace folder and says why that failed", async () => {

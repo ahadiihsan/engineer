@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { RiArrowRightSLine, RiFolder3Line, RiTerminalBoxLine } from "@remixicon/react";
+import { RiArrowRightSLine, RiFolder3Line, RiLayoutRightLine } from "@remixicon/react";
 import { Button, IconButton } from "@/ds/Button";
 import { Tag } from "@/ds/Tag";
 import type { useChat } from "../hooks/useChat";
@@ -38,8 +38,8 @@ export function ChatHeader({ workspace, title, isIntake, error, leading, isPanel
         {error && <span role="alert" title={error} className="truncate text-caption text-fail">{error}</span>}
         <IconButton
           size="small"
-          icon={RiTerminalBoxLine}
-          label={isPanelOpen ? "Hide terminal panel" : "Open terminal panel"}
+          icon={RiLayoutRightLine}
+          label={isPanelOpen ? "Hide side panel" : "Open side panel"}
           aria-pressed={isPanelOpen}
           className={isPanelOpen ? "bg-ink/8 text-ink" : undefined}
           onPress={onTogglePanel}
