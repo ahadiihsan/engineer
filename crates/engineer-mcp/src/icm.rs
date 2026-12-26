@@ -51,7 +51,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "icm_get_node_context",
-            "description": "Return a node's attempt context (snapshot, input statuses, drift, enforcement labels, instructions, internal/managed tasks, and advisory session_boundary). Auto-starts a Ready node under the run lock after validating its inputs.",
+            "description": "Return a node's attempt context (snapshot, input statuses, the documents of earlier steps to build on, drift, enforcement labels, instructions, internal/managed tasks, and advisory session_boundary). Auto-starts a Ready node under the run lock after validating its inputs.",
             "inputSchema": {
                 "type": "object",
                 "required": ["work_item_id", "run_id", "node_id"],
@@ -65,7 +65,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "icm_read_reference",
-            "description": "Read a single allowlisted reference file on demand for the specified node attempt, enforcing hard_exclude policies and reporting SHA-256 drift.",
+            "description": "Read a single allowlisted file for the specified node attempt, a reference file or a document of an earlier step, enforcing hard_exclude policies and reporting SHA-256 drift.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -80,7 +80,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "run_id": { "type": "string" },
                     "node_id": { "type": "string" },
                     "expected_attempt": { "type": "integer", "minimum": 1 },
-                    "path": { "type": "string", "description": "Logical source or resolved path listed in context_snapshot.reference_files." },
+                    "path": { "type": "string", "description": "Name from earlier_documents, or logical source or resolved path from context_snapshot.reference_files." },
                     "workspace": { "type": "string" }
                 }
             }
@@ -628,6 +628,20 @@ fn handle_get_node_context(
         .filter(|t| t.meta.origin_node_id == node_id || waits_for(&open.workflow, &node, t))
         .collect();
 
+    let earlier_documents: Vec<Value> = snapshot
+        .earlier_documents()
+        .map(|document| {
+            let writer = open.run.producer_of(document);
+            json!({
+                "name": document.logical_source(),
+                "node_id": document.node_id,
+                "path": document.path,
+                "is_outdated": writer.is_some_and(|w| w.status == NodeExecStatus::Superseded),
+                "governance_state": writer.map(|w| w.governance_state),
+            })
+        })
+        .collect();
+
     let mut authorized_revisions: Vec<Value> = Vec::new();
     let mut seen_rev_targets = BTreeSet::new();
     let mut declared_rev_edges: Vec<_> = open
@@ -673,6 +687,7 @@ fn handle_get_node_context(
         "blocked_reason": exec.blocked_reason,
         "context_snapshot": snapshot,
         "input_statuses": snapshot.inputs,
+        "earlier_documents": earlier_documents,
         "context_drift": context_drift,
         "enforcement": enforcement_summary(),
         "instructions": node.instructions,
@@ -687,7 +702,7 @@ fn handle_get_node_context(
             "enforcement": "Advisory",
             "snapshot_session_isolation": snapshot.session_isolation,
             "external_client_note": EXTERNAL_CLIENT_NOTE,
-            "rule": "Operate strictly within mounted_files, reference_files (read on demand via icm_read_reference), and targets. Do not pull excluded_paths or hard_excluded_paths into this session."
+            "rule": "Operate strictly within mounted_files, earlier_documents and reference_files (both read by name via icm_read_reference), and targets. Do not pull excluded_paths or hard_excluded_paths into this session."
         }
     }))
 }
@@ -1305,11 +1320,11 @@ mod tests {
     use engineer_core::config::init_workspace;
     use engineer_icm::engine::start_run;
     use engineer_icm::model::{
-        ArtifactContract, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind, ExecutionProfile,
-        GovernanceSpec, IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy, ManagedTaskStatus,
-        NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef, PolicyScope,
-        ResourceResolutionMode, TargetAccessMode, TargetAccessRule, TaskPolicy, TrunkState,
-        VerificationOutcome, WorkflowDef,
+        ArtifactContract, ArtifactRef, ContextPolicyDef, ContextSource, EdgeDef, EdgeKind,
+        ExecutionProfile, GovernanceSpec, IcmWorkItem, InternalTaskTemplate, ManagedTaskPolicy,
+        ManagedTaskStatus, NodeContextSpec, NodeDef, NodeKind, ParticipantSpec, PolicyRef,
+        PolicyScope, ResourceResolutionMode, TargetAccessMode, TargetAccessRule, TaskPolicy,
+        TrunkState, VerificationOutcome, WorkflowDef,
     };
     use std::process::Command;
     use tempfile::TempDir;
@@ -1519,7 +1534,14 @@ mod tests {
                     targets: Vec::new(),
                     automation: None,
                     task_policy: TaskPolicy::default(),
-                    inputs: Vec::new(),
+                    inputs: vec![ArtifactRef {
+                        node_id: "draft".into(),
+                        path: "draft.md".into(),
+                        required: true,
+                        require_approved: false,
+                        allow_if_branch_not_taken: false,
+                        allow_rejected_evidence: false,
+                    }],
                     outputs: Vec::new(),
                     governance: GovernanceSpec::default(),
                     board_group: None,
@@ -1921,6 +1943,38 @@ mod tests {
             .load_node_result("wi-1", "run-1", "draft", 1)
             .expect("saved result.yaml");
         assert_eq!(saved_result.outcome, "ok");
+
+        // The next step learns which documents it builds on, and can read them.
+        let review = json!({ "work_item_id": "wi-1", "run_id": "run-1", "node_id": "review" });
+        let (is_err, context, text) =
+            call_rpc(&global_cfg, &repo, 90, "icm_get_node_context", review);
+        assert!(!is_err, "{text}");
+        assert_eq!(
+            context["earlier_documents"],
+            json!([{
+                "name": "artifact:draft:draft.md",
+                "node_id": "draft",
+                "path": "draft.md",
+                "is_outdated": false,
+                "governance_state": "not_required",
+            }])
+        );
+        let (is_err, document, text) = call_rpc(
+            &global_cfg,
+            &repo,
+            91,
+            "icm_read_reference",
+            json!({
+                "work_item_id": "wi-1",
+                "run_id": "run-1",
+                "node_id": "review",
+                "expected_attempt": 1,
+                "path": context["earlier_documents"][0]["name"]
+            }),
+        );
+        assert!(!is_err, "{text}");
+        assert_eq!(document["content"], "# Draft v1\n");
+        assert_eq!(document["drifted"], false);
 
         // 10. icm_request_revision bumps epoch, creates draft attempt 2, reconciles task t-1
         let (is_err, rev_payload, text) = call_rpc(

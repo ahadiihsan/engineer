@@ -204,6 +204,18 @@ pub struct ResolvedInput {
     pub message: Option<String>,
 }
 
+impl ResolvedInput {
+    /// The name by which an agent can ask for this document.
+    pub fn logical_source(&self) -> String {
+        artifact_source(&self.node_id, &self.path)
+    }
+}
+
+/// Names an artifact of a step, in the way that context lists and read requests spell it.
+pub(crate) fn artifact_source(node_id: &str, path: &str) -> String {
+    format!("artifact:{node_id}:{path}")
+}
+
 /// Concrete resolved context file captured in a node attempt snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedFile {
@@ -267,4 +279,13 @@ pub struct ContextSnapshot {
     #[serde(default)]
     pub inputs: Vec<ResolvedInput>,
     pub resolved_at: DateTime<Utc>,
+}
+
+impl ContextSnapshot {
+    /// The documents of earlier steps that this attempt builds on and may read.
+    pub fn earlier_documents(&self) -> impl Iterator<Item = &ResolvedInput> {
+        self.inputs.iter().filter(|input| {
+            input.status == InputResolutionStatus::Resolved && input.resolved_path.is_some()
+        })
+    }
 }

@@ -126,7 +126,7 @@ A 409 means that the run is not in a state that allows the request. The message 
 | --- | --- |
 | `icm_list_runs` | Lists runs and the steps that can be worked on |
 | `icm_get_node_context` | Returns the context, tasks and decisions of a step. Starts the step if it is ready |
-| `icm_read_reference` | Reads one file from the step's reference list |
+| `icm_read_reference` | Reads one of the step's reference files, or a document of an earlier step that it builds on |
 | `icm_submit_artifact` | Writes an artifact |
 | `icm_update_internal_task` | Updates a checklist entry |
 | `icm_create_managed_tasks` | Creates tasks, all or none |

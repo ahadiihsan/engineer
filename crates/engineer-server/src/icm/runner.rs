@@ -29,7 +29,7 @@ use crate::icm::git::{
 };
 use crate::icm::handlers_runs::{open_run, RUN_LOCK_TIMEOUT_MS};
 use crate::icm::settle::has_running_task;
-use crate::icm::step_prompt::assignment;
+use crate::icm::step_prompt::{assignment, earlier_documents};
 use crate::icm::supervisor::{mark_unsettled, schedule, stop_agents, RunKey, Schedule};
 use crate::icm::task_recovery::{record_launch_failure, requeue_stopped_tasks};
 use crate::icm::task_turns::{follow_task_session, TaskSession};
@@ -149,6 +149,7 @@ pub fn select_eligible_tasks(
 /// and reference files are listed for on-demand retrieval only.
 pub fn build_task_prompt(
     work_item: &IcmWorkItem,
+    run: &WorkflowRun,
     task: &ManagedTask,
     snapshot: &ContextSnapshot,
     branch: &str,
@@ -169,6 +170,7 @@ pub fn build_task_prompt(
 
     out.push('\n');
     out.push_str(&assignment(work_item));
+    out.push_str(&earlier_documents(run, snapshot));
 
     out.push_str("## Authorized Write Scope (Enforced at Merge Gate)\n");
     if effective_allowed.is_empty() {
@@ -337,8 +339,8 @@ pub(super) fn launch_task_execution(
     let work_item = store
         .load_work_item(&run.work_item_id)
         .map_err(icm_err_to_api)?;
-    let prompt =
-        build_task_prompt(&work_item, task, &snapshot, &task_branch).map_err(icm_err_to_api)?;
+    let prompt = build_task_prompt(&work_item, run, task, &snapshot, &task_branch)
+        .map_err(icm_err_to_api)?;
 
     ensure_run_trunk(&repo_path, &base_branch, &trunk_branch).map_err(ApiError::conflict)?;
     exec_state
@@ -707,6 +709,7 @@ pub(super) fn launch_due_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icm::step_prompt::tests::after_plan;
     use engineer_icm::model::EnforcementLevel;
     use engineer_icm::model::{
         DriftPolicy, ManagedTaskMeta, ManagedTaskPriority, ResolvedTarget, TargetAccessMode,
@@ -1118,7 +1121,11 @@ mod tests {
             clamped_by_profile: false,
             enforcement: EnforcementLevel::Advisory,
         }];
-        let snapshot = make_snapshot(targets, &[".env", "secrets/**"]);
+        let (run, context) = after_plan("approved");
+        let snapshot = ContextSnapshot {
+            inputs: context.inputs,
+            ..make_snapshot(targets, &[".env", "secrets/**"])
+        };
 
         let ok_task = make_task(
             "t-ok",
@@ -1132,11 +1139,15 @@ mod tests {
             Some("api"),
             &["src/backend/mod.rs"],
         );
-        let prompt = build_task_prompt(&work_item, &ok_task, &snapshot, "icm/run-1/t-ok")
+        let prompt = build_task_prompt(&work_item, &run, &ok_task, &snapshot, "icm/run-1/t-ok")
             .expect("valid prompt");
         assert!(
             prompt.contains("Title: Greet groups\n") && prompt.contains("\nNames, joined.\n"),
             "agents must know what their task is a part of: {prompt}"
+        );
+        assert!(
+            prompt.contains("- `plan.md` of the step `plan`, approved: /records/plan.md\n"),
+            "agents must know the approved plan: {prompt}"
         );
         assert!(prompt.contains("src/backend/mod.rs"));
         assert!(prompt.contains("icm/run-1/t-ok"));
@@ -1160,7 +1171,7 @@ mod tests {
             &["src/frontend/app.tsx"],
         );
         assert!(matches!(
-            build_task_prompt(&work_item, &bad_scope, &snapshot, "icm/run-1/t-bad"),
+            build_task_prompt(&work_item, &run, &bad_scope, &snapshot, "icm/run-1/t-bad"),
             Err(IcmError::ScopeViolation(_))
         ));
 
@@ -1177,7 +1188,7 @@ mod tests {
             &[".env"],
         );
         assert!(matches!(
-            build_task_prompt(&work_item, &bad_exclude, &snapshot, "icm/run-1/t-env"),
+            build_task_prompt(&work_item, &run, &bad_exclude, &snapshot, "icm/run-1/t-env"),
             Err(IcmError::ScopeViolation(_))
         ));
     }

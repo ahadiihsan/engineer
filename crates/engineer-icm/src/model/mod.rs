@@ -16,6 +16,7 @@ pub use node::{
     InternalTaskTemplate, JoinPolicy, ManagedTaskCompletionRule, ManagedTaskPolicy,
     NodeContextSpec, NodeDef, NodeKind, TaskPolicy,
 };
+pub(crate) use policy::artifact_source;
 pub use policy::{
     ContextPolicyDef, ContextSnapshot, ContextSource, DriftPolicy, EnforcementLevel,
     InputResolutionStatus, PolicyRef, PolicyScope, ResolvedFile, ResolvedInput, ResolvedTarget,

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::error::{IcmError, Result};
 use crate::model::actor::AuthorityEnforcement;
-use crate::model::policy::PolicyScope;
+use crate::model::policy::{PolicyScope, ResolvedInput};
 use crate::model::task::InternalTask;
 use crate::model::workflow::PinnedPolicyRef;
 
@@ -256,6 +256,13 @@ impl WorkflowRun {
             .iter()
             .filter(|e| e.node_id == node_id)
             .max_by_key(|e| e.attempt)
+    }
+
+    /// The attempt that wrote a document which a later step builds on.
+    pub fn producer_of(&self, input: &ResolvedInput) -> Option<&NodeExecution> {
+        self.executions.iter().find(|execution| {
+            execution.node_id == input.node_id && Some(execution.attempt) == input.producer_attempt
+        })
     }
 
     /// The latest execution of a node, if it is the attempt that the caller has in mind.

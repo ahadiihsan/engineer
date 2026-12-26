@@ -1,7 +1,8 @@
 //! What the agent of a step is told before its first message.
 
 use engineer_icm::model::{
-    ContextSnapshot, IcmWorkItem, NodeDef, NodeExecStatus, ParticipantSpec, WorkflowRun,
+    ContextSnapshot, GovernanceState, IcmWorkItem, NodeDef, NodeExecStatus, ParticipantSpec,
+    ResolvedInput, WorkflowRun,
 };
 
 /// Text of a person inside ecplane's own: without closing tags, it cannot end a section and pass for ecplane's.
@@ -29,6 +30,54 @@ pub(crate) fn assignment(work_item: &IcmWorkItem) -> String {
         "## Work Item\nTitle: {title}\n\
          What was asked for as a whole. Do only your part of it, as described in the other sections.\n\
          <objective>\n{objective}\n</objective>\n\n"
+    )
+}
+
+/// What an agent has to know about this document: whether a person decided on it, and if it still counts.
+fn review_of(run: &WorkflowRun, document: &ResolvedInput) -> &'static str {
+    let Some(writer) = run.producer_of(document) else {
+        return "";
+    };
+    if writer.status == NodeExecStatus::Superseded {
+        return ", outdated, so do not follow it";
+    }
+    match writer.governance_state {
+        GovernanceState::Approved => ", approved",
+        GovernanceState::Rejected => ", rejected, so do not follow it",
+        _ => "",
+    }
+}
+
+/// The documents of earlier steps that this one builds on, and how to read them. Empty without any.
+pub(crate) fn earlier_documents(run: &WorkflowRun, snapshot: &ContextSnapshot) -> String {
+    let documents: Vec<_> = snapshot.earlier_documents().collect();
+    let Some(first) = documents.first() else {
+        return String::new();
+    };
+    let list: String = documents
+        .iter()
+        .map(|document| {
+            format!(
+                "- `{}` of the step `{}`{}: {}\n",
+                quoted_line(&document.path),
+                document.node_id,
+                review_of(run, document),
+                quoted_line(document.resolved_path.as_deref().unwrap_or_default()),
+            )
+        })
+        .collect();
+    format!(
+        "## Documents of Earlier Steps\n\
+         Your work builds on these. Read them before you start. Follow the approved ones: a person \
+         decided on them. If you cannot, say so instead of deciding otherwise.\n\
+         {list}\
+         If you cannot open a file at its path, ask for it by name: \
+         `icm_read_reference(work_item_id=\"{}\", run_id=\"{}\", node_id=\"{}\", expected_attempt={}, path=\"{}\")`\n\n",
+        run.work_item_id,
+        run.id,
+        snapshot.node_id,
+        snapshot.attempt,
+        quoted_line(&first.logical_source()),
     )
 }
 
@@ -71,6 +120,7 @@ pub(crate) fn step_instruction(
     ));
 
     out.push_str(&assignment(work_item));
+    out.push_str(&earlier_documents(run, snapshot));
 
     if is_human_only {
         out.push_str(
@@ -164,7 +214,7 @@ pub(crate) fn step_instruction(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use chrono::Utc;
 
     use super::*;
@@ -197,6 +247,87 @@ mod tests {
             NodeExecStatus::Running,
             &snapshot,
         )
+    }
+
+    /// A run whose step `plan` has ended, and the context of the step `build`, which builds on it.
+    pub(crate) fn after_plan(review: &str) -> (WorkflowRun, ContextSnapshot) {
+        let now = "2026-12-26T08:00:00Z";
+        let run = serde_json::json!({
+            "id": "run-1", "work_item_id": "wi-1", "workflow_id": "w", "workflow_scope": "workspace",
+            "workflow_version": 1, "epoch": 1, "created_at": now, "updated_at": now,
+            "executions": [
+                { "node_id": "plan", "attempt": 1, "epoch": 1, "governance_state": "rejected" },
+                { "node_id": "plan", "attempt": 2, "epoch": 1, "governance_state": review },
+            ],
+        });
+        let input = |path: &str, status: &str| {
+            serde_json::json!({
+                "node_id": "plan", "path": path, "required": true, "status": status,
+                "producer_attempt": 2, "resolved_path": format!("/records/{path}"), "sha256": "sha256:1",
+            })
+        };
+        let context = serde_json::json!({
+            "node_id": "build", "attempt": 3, "epoch": 1, "fresh_session": true,
+            "session_isolation": "enforced", "resolved_at": now,
+            "inputs": [input("plan.md", "resolved"), input("draft.md", "unapproved")],
+        });
+        (
+            serde_json::from_value(run).expect("run"),
+            serde_json::from_value(context).expect("context"),
+        )
+    }
+
+    #[test]
+    fn names_the_documents_a_step_builds_on_and_how_to_read_them() {
+        let (run, context) = after_plan("approved");
+        let text = earlier_documents(&run, &context);
+        assert!(
+            text.contains("- `plan.md` of the step `plan`, approved: /records/plan.md\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "icm_read_reference(work_item_id=\"wi-1\", run_id=\"run-1\", node_id=\"build\", expected_attempt=3, path=\"artifact:plan:plan.md\")"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("draft.md"), "only what may be read: {text}");
+    }
+
+    #[test]
+    fn never_passes_a_rejected_document_for_an_approved_one() {
+        let (run, context) = after_plan("rejected");
+        let text = earlier_documents(&run, &context);
+        assert!(
+            text.contains("`plan`, rejected, so do not follow it: "),
+            "{text}"
+        );
+
+        let (run, context) = after_plan("not_required");
+        let text = earlier_documents(&run, &context);
+        assert!(text.contains("- `plan.md` of the step `plan`: "), "{text}");
+    }
+
+    #[test]
+    fn never_passes_an_outdated_document_for_an_approved_one() {
+        let (mut run, context) = after_plan("approved");
+        run.executions[1].status = NodeExecStatus::Superseded;
+        let text = earlier_documents(&run, &context);
+        assert!(
+            text.contains("`plan`, outdated, so do not follow it: "),
+            "{text}"
+        );
+        assert!(!text.contains(", approved:"), "{text}");
+    }
+
+    #[test]
+    fn says_nothing_about_documents_when_a_step_needs_none() {
+        let (run, context) = after_plan("approved");
+        let context = ContextSnapshot {
+            inputs: Vec::new(),
+            ..context
+        };
+        assert_eq!(earlier_documents(&run, &context), "");
     }
 
     #[tokio::test]

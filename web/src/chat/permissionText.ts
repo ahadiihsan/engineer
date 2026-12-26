@@ -72,7 +72,7 @@ const ECPLANE_ACTIONS: Record<string, Action> = {
     title: named("node_id", (step) => `Read the assignment of the step ${step}`, "Read the assignment of a step"),
     inTitle: ["node_id"],
   },
-  icm_read_reference: { title: "Read a reference file", main: ["path"] },
+  icm_read_reference: { title: "Read a document", main: ["path"] },
   icm_submit_artifact: { title: named("path", (path) => `Save ${path}`, "Save a document"), main: ["content"], inTitle: ["path", "node_id"] },
   icm_update_internal_task: {
     title: named("task_id", (task) => `Change ${task} on the checklist`, "Change the checklist"),
