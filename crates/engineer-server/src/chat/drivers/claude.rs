@@ -12,8 +12,8 @@ use crate::chat::transport::{join_prompt_with_attachments, write_json_line};
 use crate::chat::{
     apply_common_env, ecplane_tools_env, now_timestamp, should_auto_approve, AgentFolders,
     ApprovalKind, ApprovalQuestion, ApprovalQuestionOption, ChatAttachmentRef, ChatBlock,
-    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, ModelOption,
-    PendingApproval,
+    ChatEmitter, ChatLaunchConfig, ChatMessage, ChatRole, DriverCommand, EffortOption, Lookups,
+    ModelOption, PendingApproval,
 };
 
 pub(crate) fn parse_claude_models(arr: &[Value]) -> Vec<ModelOption> {
@@ -269,6 +269,7 @@ pub async fn run_claude_driver(
     }
 
     let folders = AgentFolders::of(&cfg);
+    let lookups = Lookups::of(&cfg);
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut agent_session_reported = false;
     let mut interrupt_pending = false;
@@ -600,7 +601,9 @@ pub async fn run_claude_driver(
                                 let tool_name = req.get("tool_name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                                 let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
                                 let level = emitter.approval_level().await;
-                                if tool_name != "AskUserQuestion" && should_auto_approve(level, &folders, &tool_name, &input) {
+                                if is_lookup(&lookups, &tool_name, &input)
+                                    || tool_name != "AskUserQuestion" && should_auto_approve(level, &folders, &tool_name, &input)
+                                {
                                     let resp = json!({
                                         "type": "control_response",
                                         "response": {
@@ -648,6 +651,14 @@ pub async fn run_claude_driver(
     Ok(())
 }
 
+/// Claude puts the name of the server in front of a tool. A server of the same name that comes with
+/// a repository is not started, because ecplane names its own on the command line.
+fn is_lookup(lookups: &Lookups, tool_name: &str, input: &Value) -> bool {
+    tool_name
+        .strip_prefix("mcp__engineer__")
+        .is_some_and(|tool| lookups.allow(tool, input))
+}
+
 /// Claude also reports a turn it had to abandon (out of credit, too many steps)
 /// as a `result`, so finishing is not the same as succeeding.
 fn turn_end_status(result: &Value, interrupted: bool) -> &'static str {
@@ -663,6 +674,26 @@ fn turn_end_status(result: &Value, interrupted: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_is_recognized_by_the_name_of_ecplanes_server() {
+        let lookups = Lookups::in_workspace("demo");
+        assert!(is_lookup(
+            &lookups,
+            "mcp__engineer__icm_list_runs",
+            &json!({})
+        ));
+        for tool in [
+            "icm_list_runs",
+            "mcp__other__icm_list_runs",
+            "mcp__engineer__icm_complete_node",
+            "mcp__other__mcp__engineer__icm_list_runs",
+            "mcp__engineer__mcp__engineer__icm_list_runs",
+            "Bash",
+        ] {
+            assert!(!is_lookup(&lookups, tool, &json!({})), "{tool}");
+        }
+    }
 
     #[test]
     fn a_turn_claude_abandoned_is_not_reported_as_finished() {

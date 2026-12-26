@@ -6,6 +6,7 @@ mod auto_approval;
 pub mod citations;
 mod drivers;
 pub mod handoff;
+mod lookups;
 mod models;
 mod protocol;
 #[cfg(test)]
@@ -32,6 +33,7 @@ use engineer_core::sessions::{
     update_session_thinking_level, update_session_title_agent,
 };
 use futures_util::{SinkExt, StreamExt};
+pub(crate) use lookups::Lookups;
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 struct ActiveDriver {

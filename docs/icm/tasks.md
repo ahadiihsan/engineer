@@ -75,6 +75,14 @@ The chat of a step uses what was asked for, then what that chat used before, the
 
 Task agents may edit files in their worktree without asking.
 
+Claude and Codex may also use some of ecplane's own tools without asking, in every approval mode ([`lookups.rs`](../../crates/engineer-server/src/chat/lookups.rs)). They change nothing:
+
+- list the runs of their workspace;
+- propose work items, which only a person can create;
+- read the assignment and the documents of their own step.
+
+Asking for the assignment of a step that has not started yet would start it, so that needs a permission. So does everything about another step, run or workspace, and every tool that changes something. The other agents describe a request in their own words, so ecplane always asks for them.
+
 ## Keeping agents and runs together
 
 Agents change runs through the MCP tools, in another process. The server therefore does not wait to be told. It remembers the agents it started, compares them with the run on disk every second, and stops those whose work was called off. An agent that sent its own step back may finish its answer, for up to five minutes.

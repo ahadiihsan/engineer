@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { parseProposedBranchSwitch, ProposedBranchSwitchCard } from "../components/ProposedBranchSwitchCard";
 import { parseProposedWorkItems, ProposedWorkItemsCard } from "../components/ProposedWorkItemsCard";
+import { isTool } from "./toolName";
 
 interface ToolCall {
   call_id: string;
@@ -21,9 +22,6 @@ interface ProposalContext {
   onWorkItemsCreated: () => void;
   onOpenWorkItem: (item: string, workspace: string) => void;
 }
-
-/** Agents add the name of their server in front, such as `mcp__engineer__propose_work_items`. */
-const isTool = (name: string, tool: string) => name === tool || (name.endsWith(tool) && "_/:.".includes(name.at(-tool.length - 1) ?? " "));
 
 /** The card for something an agent proposes and the user confirms. Null for every other tool. */
 export function proposalCard(call: ToolCall, result: ToolResult | undefined, context: ProposalContext): ReactNode {
