@@ -31,12 +31,6 @@
   }
 }
 
-.xterm-host {
-  width: 100%;
-  height: 100%;
-  min-height: 240px;
-}
-
 /* Markdown and diagrams written by agents and people. */
 .rich-md {
   color: var(--color-ink);

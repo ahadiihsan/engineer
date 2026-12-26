@@ -132,7 +132,7 @@ enum Commands {
         action: PlaybookAction,
     },
 
-    /// Start the local Control Plane Web UI & interactive PTY server
+    /// Start the local Control Plane Web UI server
     Ui {
         /// Port to bind the local web server
         #[arg(long, default_value_t = 4321)]

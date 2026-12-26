@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { RiSparklingLine } from "@remixicon/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { DashboardView } from "../components/DashboardView";
-import type { DashboardSummary, WorkspaceMetrics } from "../types";
+import type { AgentSetting, DashboardSummary, WorkspaceMetrics } from "../types";
 import { DASH_COUNT, litDashes, Meter } from "./Meter";
 import { StatCards } from "./StatCards";
 
@@ -129,14 +129,14 @@ const DASHBOARD: DashboardSummary = {
 };
 
 describe("DashboardView", () => {
-  const renderDashboard = (dashboard: DashboardSummary | null) => {
+  const renderDashboard = (dashboard: DashboardSummary | null, agentSettings: AgentSetting[] | null = null) => {
     const onSelectWorkItem = vi.fn();
     const onToggleWorkspace = vi.fn();
     render(
       <DashboardView
         selectedWorkspaces={[]}
         workspaces={[]}
-        agentSettings={null}
+        agentSettings={agentSettings}
         dashboard={dashboard}
         onSelectWorkItem={onSelectWorkItem}
         onToggleWorkspace={onToggleWorkspace}
@@ -144,6 +144,13 @@ describe("DashboardView", () => {
     );
     return { onSelectWorkItem, onToggleWorkspace };
   };
+
+  test("does not call an agent ready that ecplane can no longer start", () => {
+    const old = { runner: "deepseek", total_sessions: 2, running_sessions: 0, chat_sessions: 0, terminal_sessions: 2 };
+    renderDashboard({ ...DASHBOARD, runners: [old] }, []);
+    expect(screen.getByText("DeepSeek")).toBeTruthy();
+    expect(screen.getByText("0 ready")).toBeTruthy();
+  });
 
   test("says what is missing before any data has arrived", () => {
     renderDashboard(null);

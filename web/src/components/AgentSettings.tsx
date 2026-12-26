@@ -23,7 +23,7 @@ export function useAgentModels(agentId: string, enabled = true, refreshToken = 0
 
   useEffect(() => {
     setModels(getCachedModels(agentId));
-    if (!enabled || !agentId || agentId === "deepseek") {
+    if (!enabled || !agentId) {
       setLoadingModels(false);
       return;
     }
@@ -94,7 +94,7 @@ function AgentRow({
       </div>
 
       <div className="flex shrink-0 items-center justify-end gap-3 ps-8 sm:ps-0">
-        {agent.available && agent.id !== "deepseek" && (
+        {agent.available && (
           <ModelSelector
             currentModel={agent.default_model ?? null}
             availableModels={models}

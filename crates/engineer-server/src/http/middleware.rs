@@ -13,7 +13,7 @@ use super::{assets, ApiError};
 /// Only ecplane's own scripts run. Images come from ecplane or GitHub, because loading
 /// one from anywhere else lets the text of an agent message send data to that site.
 /// GitHub's `camo` host is left out because it fetches images from any site.
-/// Mermaid and the terminal add inline styles, and the fonts come from Google.
+/// Mermaid adds inline styles, and the fonts come from Google.
 const PAGE_POLICY: &str = "default-src 'self'; \
     script-src 'self'; \
     style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \

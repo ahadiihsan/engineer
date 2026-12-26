@@ -293,7 +293,8 @@ async fn get_dashboard(
                             s.clone(),
                         ));
                         sessions_total += 1;
-                        let is_running = s.status == SessionStatus::Running;
+                        // Nothing runs in a terminal any more, whatever an old list says.
+                        let is_running = s.is_chat() && s.status == SessionStatus::Running;
                         if is_running {
                             sessions_running += 1;
                         }

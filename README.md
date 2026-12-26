@@ -129,7 +129,7 @@ Break down raw PRDs into atomic, vertically shippable work items or run multi-ag
 | **Stage & Gate State Machine** | `triage → brief → spec → design → tickets → dev → verification → delivery`, with human approval gates, stage parity checks, and upstream rewind. |
 | **Orchestrated Dev Execution** | Per-task git worktrees, work-trunk branching (`work/<item-id>`), DAG scheduling, in-app diff review, and live agent session jump-in. |
 | **ICM Workflow Engine** | Draw your own workflow with branches, approvals and context rules, and run people and agents through it. See [docs/icm](docs/icm/README.md). |
-| **Local Web Control Plane** | `engineer ui` serves an embedded React 19 UI on `127.0.0.1:4321` with Kanban board, interactive PTY terminals, chat mode, and file manager. |
+| **Local Web Control Plane** | `engineer ui` serves an embedded React 19 UI on `127.0.0.1:4321` with Kanban board, agent chats, and file manager. |
 | **Stdio MCP Server** | `engineer mcp` exposes bounded stage context, artifact submission, verification, PRD proposals, and AES-256-GCM encrypted SQL MCP tooling. |
 
 ### Footprint

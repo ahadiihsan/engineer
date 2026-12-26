@@ -5,6 +5,8 @@
 
 pub(crate) mod dashboard;
 pub(crate) mod mentions;
+#[cfg(test)]
+mod old_terminal_sessions_tests;
 pub(crate) mod sessions;
 pub(crate) mod work_items;
 pub(crate) mod workspaces;

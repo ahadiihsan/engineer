@@ -72,7 +72,6 @@ const KNOWN_AGENTS: &[(&str, &str, &str)] = &[
     ("claude", "Claude", "claude"),
     ("agy", "Antigravity", "agy"),
     ("opencode", "OpenCode", "opencode"),
-    ("deepseek", "DeepSeek", "deepseek"),
     ("commandcode", "Command Code", "command-code"),
 ];
 
@@ -1360,8 +1359,6 @@ mod tests {
         ));
         Arc::new(AppState {
             global_config_path,
-            hub: Arc::new(crate::pty::SessionHub::default()),
-            terminal_hub: Arc::new(crate::pty::TerminalHub::default()),
             chat_hub,
             mutations: orchestrator.mutations(),
             orchestrator,
@@ -1566,7 +1563,7 @@ mod tests {
             find_binary_in_dirs("opencode", [bin_dir.clone()]),
             Some(fake_bin.to_string_lossy().into_owned())
         );
-        assert_eq!(find_binary_in_dirs("deepseek", [bin_dir]), None);
+        assert_eq!(find_binary_in_dirs("codex", [bin_dir]), None);
 
         let cfg_path = tmp.path().join("config.yaml");
         let state = test_state(cfg_path);
@@ -1575,7 +1572,7 @@ mod tests {
         assert!(initial.0.agents.iter().all(|a| a.enabled));
 
         let mut map = BTreeMap::new();
-        map.insert("deepseek".to_string(), false);
+        map.insert("commandcode".to_string(), false);
         map.insert("unknown-agent".to_string(), false);
         let updated = put_settings(
             State(Arc::clone(&state)),
@@ -1594,13 +1591,13 @@ mod tests {
         .await
         .unwrap();
 
-        let ds = updated
+        let command_code = updated
             .0
             .agents
             .iter()
-            .find(|a| a.id == "deepseek")
+            .find(|a| a.id == "commandcode")
             .unwrap();
-        assert!(!ds.enabled);
+        assert!(!command_code.enabled);
         let oc = updated
             .0
             .agents
