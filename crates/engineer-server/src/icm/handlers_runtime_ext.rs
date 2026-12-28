@@ -40,6 +40,7 @@ use crate::icm::step_prompt::step_instruction;
 use crate::icm::supervisor::{Agent, RunKey};
 use crate::icm::task_turns::{follow_step_session, follow_task_session, TaskSession};
 use crate::icm::{icm_err_to_api, workplace_of};
+use crate::settings::build_agents_dto;
 use crate::{load_ws, AppState};
 use engineer_core::sessions::SessionRecord;
 
@@ -164,6 +165,20 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
 }
 
+/// The agents a step or task can be given to, the same ones as in Settings.
+fn catalog_agents(global: &GlobalConfig) -> Vec<CatalogAgentDto> {
+    build_agents_dto(global)
+        .into_iter()
+        .map(|agent| CatalogAgentDto {
+            id: agent.id,
+            label: agent.label,
+            enabled: agent.enabled && agent.available,
+            default_model: agent.default_model,
+            default_thinking_level: agent.default_thinking_level,
+        })
+        .collect()
+}
+
 async fn get_catalog(
     State(state): State<Arc<AppState>>,
     AxumPath(workspace): AxumPath<String>,
@@ -185,21 +200,7 @@ async fn get_catalog(
         })
         .collect();
 
-    let agents = [
-        ("claude", "Claude Code"),
-        ("codex", "Codex"),
-        ("gemini", "Gemini CLI"),
-        ("opencode", "OpenCode"),
-    ]
-    .into_iter()
-    .map(|(id, label)| CatalogAgentDto {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        enabled: global.agents.is_enabled(id),
-        default_model: global.agents.default_models.get(id).cloned(),
-        default_thinking_level: global.agents.default_thinking_levels.get(id).cloned(),
-    })
-    .collect();
+    let agents = catalog_agents(&global);
 
     let context_resources = ContextResourcesRegistry::load(&ws)
         .map(|reg| {
@@ -1028,4 +1029,33 @@ async fn run_automation_handler(
         output_preview,
         run: detail,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_lists_the_agents_of_the_settings() {
+        let mut global = GlobalConfig::default();
+        global.agents.set_enabled("claude", false);
+        global
+            .agents
+            .set_default_model("codex", Some("codex-model"));
+
+        let agents = catalog_agents(&global);
+
+        let known = build_agents_dto(&global);
+        assert_eq!(
+            agents.iter().map(|agent| &agent.id).collect::<Vec<_>>(),
+            known.iter().map(|agent| &agent.id).collect::<Vec<_>>()
+        );
+        for (agent, known) in agents.iter().zip(&known) {
+            assert!(chat::supports_chat_mode(&agent.id), "{}", agent.id);
+            assert_eq!(agent.enabled, known.enabled && known.available);
+        }
+        let find = |id: &str| agents.iter().find(|agent| agent.id == id).unwrap();
+        assert!(!find("claude").enabled);
+        assert_eq!(find("codex").default_model.as_deref(), Some("codex-model"));
+    }
 }

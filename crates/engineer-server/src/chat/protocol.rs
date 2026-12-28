@@ -343,6 +343,7 @@ pub enum ChatServerEvent {
     RunnerSwitched {
         from_runner: String,
         runner: String,
+        current_thinking_level: Option<String>,
         message: ChatMessage,
     },
     ModelsUpdated {

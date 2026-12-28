@@ -131,7 +131,6 @@ export function IcmLiveChatPanel({
           sessionId={sessionId}
           theme={theme}
           branch={chat.branch}
-          availableRunners={["claude", "codex", "gemini", "opencode"]}
           connected={connected}
           readOnly={readOnly}
           suggestions={suggestions}

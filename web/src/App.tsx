@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { RiRefreshLine } from "@remixicon/react";
 import { Button } from "@/ds/Button";
 import { ConfirmDialog } from "@/ds/Dialog";
@@ -18,7 +18,7 @@ import { GcloudAuthModal } from "./components/GcloudSettings";
 import { AppNavigation } from "./navigation/AppNavigation";
 import { useNavigation } from "./navigation/useNavigation";
 import { EngineerSettings, type SettingsTab } from "./settings/EngineerSettings";
-import { enabledRunners } from "./utils/runners";
+import { enabledRunners, RunnersContext } from "./utils/runners";
 import { useThemeMode } from "./utils/theme";
 import { AddWorkspaceDialog } from "./workspaces/AddWorkspaceDialog";
 import { Welcome } from "./workspaces/Welcome";
@@ -43,7 +43,8 @@ export function App() {
 
   const { workspaces, selected, primary } = selection;
   const { section } = pages;
-  const runner = enabledRunners(server.agents)[0] ?? "codex";
+  const runners = useMemo(() => enabledRunners(server.agents), [server.agents]);
+  const runner = runners[0] ?? "codex";
   const currentWorkspace = opened && selected.includes(opened.workspace) ? opened.workspace : primary;
   const hasNoWorkspace = selection.isLoaded && workspaces.length === 0;
 
@@ -74,7 +75,7 @@ export function App() {
   );
 
   return (
-    <>
+    <RunnersContext value={runners}>
       <AppFrame
         hasSidebar={navigation.layout === "sidebar"}
         pageRef={navigation.pageRef}
@@ -226,6 +227,6 @@ export function App() {
         cancelLabel="Keep editing"
         isDanger
       />
-    </>
+    </RunnersContext>
   );
 }

@@ -53,7 +53,7 @@ export type ChatServerEvent =
   | { "type": "activity_updated", message: ChatMessage, }
   | { "type": "snapshot", session_id: string, runner: string, branch: string | null, status: string, approval_level: ChatApprovalLevel, current_model: string | null, current_thinking_level?: string, available_models: Array<ModelOption>, messages: Array<ChatMessage>, pending_approvals: Array<PendingApproval>, queued_prompts: Array<QueuedPrompt>, active_turn: boolean, live_thinking: string, live_text: string, live_citations?: Array<ChatCitation>, }
   | { "type": "queue_updated", session_id: string, queued_prompts: Array<QueuedPrompt>, }
-  | { "type": "runner_switched", from_runner: string, runner: string, message: ChatMessage, }
+  | { "type": "runner_switched", from_runner: string, runner: string, current_thinking_level: string | null, message: ChatMessage, }
   | { "type": "models_updated", current_model: string | null, available_models: Array<ModelOption>, }
   | { "type": "title_updated", session_id: string, title: string, }
   | { "type": "user_message", message: ChatMessage, }

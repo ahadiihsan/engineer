@@ -92,7 +92,6 @@ export interface AgentChatViewProps {
   currentModel: string | null;
   availableModels: ChatModelOption[];
   currentRunner?: string;
-  availableRunners?: string[];
   thinkingLevel?: string | null;
   activeTurn: boolean;
   liveThinking: string;
@@ -124,6 +123,9 @@ export interface AgentChatViewProps {
     result?: { output: string; is_error: boolean },
   ) => ReactNode;
 }
+
+/** "Switched from Claude to Codex": the chat goes on, but nobody wrote anything. */
+const isSwitchNotice = ({ id }: ChatMessage): boolean => id.startsWith("switch-");
 
 function summarizeToolInput(name: string, input: unknown): string {
   if (!input || typeof input !== "object") return "";
@@ -639,7 +641,6 @@ export function AgentChatView({
   currentModel,
   availableModels,
   currentRunner,
-  availableRunners,
   thinkingLevel,
   activeTurn,
   liveThinking,
@@ -771,6 +772,7 @@ export function AgentChatView({
     () => transcriptActivity(messages),
     [messages]
   );
+  const isUnstarted = visibleMessages.every(isSwitchNotice);
   const chatEntries = useMemo(
     () =>
       buildChatEntries(visibleMessages, toolResultsById, {
@@ -929,33 +931,6 @@ export function AgentChatView({
           className="h-full overflow-y-auto px-5 py-4"
         >
           <div className="mx-auto flex w-full max-w-3xl flex-col px-1">
-            {visibleMessages.length === 0 && !activeTurn && (
-              <div className="relative isolate my-auto flex flex-col items-center gap-3 py-16 text-center text-body text-ink-soft motion-safe:animate-rise-in">
-                <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
-                <span className="inline-flex size-11 items-center justify-center rounded-card border border-line bg-surface text-ink-soft shadow-rest">
-                  <RiImageLine aria-hidden className="size-5" />
-                </span>
-                <span className="max-w-xs text-pretty">Send a message or paste/drop an image to start collaborating.</span>
-                {!readOnly && suggestions && suggestions.length > 0 && (
-                  <div className="mt-2 flex flex-wrap justify-center gap-2">
-                    {suggestions.map((suggestion) => (
-                      <Button
-                        key={suggestion.label}
-                        // One suggestion is the next thing to do; several are a choice.
-                        variant={suggestions.length === 1 ? "primary" : "secondary"}
-                        size="small"
-                        icon={RiSparklingLine}
-                        isDisabled={!connected || uploadingAny}
-                        onPress={() => sendSuggestion(suggestion.prompt)}
-                      >
-                        {suggestion.label}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
             {chatEntries.map((entry, entryIdx) => {
               const prevEntry = entryIdx > 0 ? chatEntries[entryIdx - 1] : null;
               const prevRole = prevEntry
@@ -998,7 +973,7 @@ export function AgentChatView({
               if (msg.role === "system") {
                 if (idx > 0) return null;
                 const systemText = msg.blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
-                if (msg.id.startsWith("switch-")) {
+                if (isSwitchNotice(msg)) {
                   return (
                     <div
                       key={msg.id}
@@ -1164,6 +1139,33 @@ export function AgentChatView({
                 </div>
               );
             })}
+
+            {isUnstarted && !activeTurn && (
+              <div className="relative isolate my-auto flex flex-col items-center gap-3 py-16 text-center text-body text-ink-soft motion-safe:animate-rise-in">
+                <div aria-hidden className="absolute inset-0 -z-10 bg-plane" />
+                <span className="inline-flex size-11 items-center justify-center rounded-card border border-line bg-surface text-ink-soft shadow-rest">
+                  <RiImageLine aria-hidden className="size-5" />
+                </span>
+                <span className="max-w-xs text-pretty">Send a message or paste/drop an image to start collaborating.</span>
+                {!readOnly && suggestions && suggestions.length > 0 && (
+                  <div className="mt-2 flex flex-wrap justify-center gap-2">
+                    {suggestions.map((suggestion) => (
+                      <Button
+                        key={suggestion.label}
+                        // One suggestion is the next thing to do; several are a choice.
+                        variant={suggestions.length === 1 ? "primary" : "secondary"}
+                        size="small"
+                        icon={RiSparklingLine}
+                        isDisabled={!connected || uploadingAny}
+                        onPress={() => sendSuggestion(suggestion.prompt)}
+                      >
+                        {suggestion.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Live streaming turn */}
             {activeTurn && (liveThinking || liveText || !hasLiveWorkGroup) && (
@@ -1498,7 +1500,6 @@ export function AgentChatView({
                   {currentRunner && onChangeRunner && (
                     <AgentSelector
                       currentRunner={currentRunner}
-                      availableRunners={availableRunners}
                       onChangeRunner={onChangeRunner}
                       disabled={!connected || Boolean(readOnly)}
                     />
