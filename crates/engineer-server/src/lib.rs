@@ -55,7 +55,7 @@ pub fn sign_in_link(
 }
 
 pub(crate) fn app_state(global_config_path: PathBuf) -> Arc<AppState> {
-    let chat_hub = Arc::new(chat::ChatHub::default());
+    let chat_hub = Arc::new(chat::ChatHub::with_settings(global_config_path.clone()));
     let orchestrator = Arc::new(orchestrator::Orchestrator::new(
         global_config_path.clone(),
         Arc::clone(&chat_hub),

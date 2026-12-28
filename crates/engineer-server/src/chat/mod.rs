@@ -1,6 +1,7 @@
 //! Structured chat session hub, WebSocket attachment, and driver orchestration.
 
 pub mod activity;
+mod agent_defaults;
 pub mod agent_title;
 mod auto_approval;
 pub mod citations;
@@ -337,6 +338,7 @@ impl RunningChat {
     /// Switches the active runner in-place without closing the session or WebSocket.
     /// Shuts down the current driver, persists the new runner + system divider, probes
     /// the new runner's models, and defers spawning until the next user message.
+    /// Without a `model`, the new runner starts with its defaults from Settings.
     pub async fn switch_runner(
         self: &Arc<Self>,
         new_runner: String,
@@ -350,6 +352,7 @@ impl RunningChat {
             emitter.push_error(msg.clone()).await;
             return Err(msg);
         }
+        let defaults = self.hub.agent_defaults(&new_runner);
 
         let _lifecycle = self.driver_lifecycle.lock().await;
         if !self.alive.load(Ordering::SeqCst) {
@@ -372,7 +375,8 @@ impl RunningChat {
                 st.handoff_from = Some(from_runner.clone());
             }
             st.pending_handoff = true;
-            st.current_model = model;
+            st.current_model = model.or(defaults.model);
+            st.current_thinking_level = defaults.thinking_level;
             st.available_models.clear();
             st.pending_approvals.clear();
             self.announce_wait();
@@ -400,6 +404,11 @@ impl RunningChat {
                 &self.session_id,
                 st.current_model.as_deref(),
             );
+            let _ = update_session_thinking_level(
+                &self.item_dir,
+                &self.session_id,
+                st.current_thinking_level.as_deref(),
+            );
             let emitter = ChatEmitter {
                 running: Arc::clone(self),
             };
@@ -416,6 +425,7 @@ impl RunningChat {
                 &ChatServerEvent::RunnerSwitched {
                     from_runner,
                     runner: new_runner.clone(),
+                    current_thinking_level: st.current_thinking_level.clone(),
                     message: divider_msg,
                 },
             );
@@ -711,6 +721,8 @@ pub struct ChatHub {
     /// Held while a chat is looked up and started, so one session never gets two agents.
     starting: StdMutex<()>,
     waits: waiting::WaitSignal,
+    /// Where the settings are saved. Without it, agents use their own defaults.
+    config_path: Option<PathBuf>,
 }
 
 impl ChatHub {

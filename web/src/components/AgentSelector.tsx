@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { RiArrowDownSLine, RiCheckLine } from "@remixicon/react";
 import { Button as AriaButton } from "react-aria-components";
+import { RunnersContext } from "../utils/runners";
 import { AgentIcon, agentLabel } from "./AgentIcon";
 import { cx } from "@/ds/cx";
 import { Popover } from "@/ds/Popover";
@@ -10,6 +11,7 @@ export const DEFAULT_CHAT_RUNNERS = ["claude", "codex", "agy", "opencode", "comm
 
 export interface AgentSelectorProps {
   currentRunner: string;
+  /** The agents to choose from. Without it, the ones that are turned on. */
   availableRunners?: readonly string[];
   onChangeRunner: (runner: string) => void;
   disabled?: boolean;
@@ -17,11 +19,15 @@ export interface AgentSelectorProps {
 
 export function AgentSelector({
   currentRunner,
-  availableRunners = DEFAULT_CHAT_RUNNERS,
+  availableRunners,
   onChangeRunner,
   disabled = false,
 }: AgentSelectorProps) {
   const [open, setOpen] = useState(false);
+  const enabled = useContext(RunnersContext);
+  const offered = availableRunners ?? enabled;
+  // The agent in use may have been turned off since.
+  const runners = offered.includes(currentRunner) ? offered : [currentRunner, ...offered];
 
   const trigger = (
     <AriaButton
@@ -44,7 +50,7 @@ export function AgentSelector({
     <Popover trigger={trigger} label="Switch agent" placement="top end" isOpen={open} onOpenChange={setOpen} className="w-48 p-1.5">
       <div className="px-2 py-1 text-micro font-semibold text-ink-soft">Switch agent</div>
       <div className="flex flex-col gap-0.5">
-        {availableRunners.map((runner) => {
+        {runners.map((runner) => {
           const active = runner === currentRunner;
           return (
             <button

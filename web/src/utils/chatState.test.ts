@@ -47,9 +47,10 @@ it("tracks tools, approvals, the queue, models and errors", () => {
 
 it("starts clean after switching agent and when the connection drops", () => {
   const switched = reduceChat(play(RUNNING_TURN), {
-    type: "runner_switched", from_runner: "codex", runner: "claude", message: message("switch-1", "system", "Switched"),
+    type: "runner_switched", from_runner: "codex", runner: "claude", current_thinking_level: "low",
+    message: message("switch-1", "system", "Switched"),
   });
-  expect(switched).toMatchObject({ runner: "claude", activeTurn: false, liveText: "" });
+  expect(switched).toMatchObject({ runner: "claude", thinkingLevel: "low", activeTurn: false, liveText: "" });
   expect(switched.messages.at(-1)?.id).toBe("switch-1");
 
   const dropped = disconnectChat(play([...RUNNING_TURN, { type: "approval_request", approval: chatApproval("r1") }]));

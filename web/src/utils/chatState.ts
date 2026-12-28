@@ -105,6 +105,7 @@ export function reduceChat(state: ChatState, event: ChatServerEvent): ChatState 
         ...state,
         ...NOTHING_LIVE,
         runner: event.runner,
+        thinkingLevel: event.current_thinking_level ?? null,
         messages: [...state.messages, event.message],
         pendingApprovals: [],
         activeTurn: false,
